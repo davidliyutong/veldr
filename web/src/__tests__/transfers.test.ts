@@ -207,7 +207,7 @@ describe('the uploads panel', () => {
     await act(async () => root.unmount());
     host.remove();
   });
-  const button = () => host.querySelector<HTMLButtonElement>('button.transfers-tray');
+  const button = () => host.querySelector<HTMLButtonElement>('button[data-transfers]');
   const rows = () => Array.from(host.querySelectorAll('.transfer')).map((r) => r.textContent);
   const click = (label: string) => act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click());
 

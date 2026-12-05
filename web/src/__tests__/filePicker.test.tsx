@@ -154,8 +154,8 @@ describe('FilePicker', () => {
     await click(q('.file-picker-select-all'));
     expect(q('.file-picker-count')?.textContent).toBe(t('conversation.filePicker.selected', { n: 2 }));
     expect(q('.file-picker-select-all')).toBeNull();
-    expect(q('.file-picker-clear')).not.toBeNull();
-    await click(q('.file-picker-clear'));
+    expect(q('[data-action="clear"]')).not.toBeNull();
+    await click(q('[data-action="clear"]'));
     expect(q('.file-picker-count')?.textContent).toBe('');
     expect(q<HTMLButtonElement>('.file-picker-foot .primary')!.disabled).toBe(true);
     await click(q('.file-picker-select-all'));

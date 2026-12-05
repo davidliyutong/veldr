@@ -1,11 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Server, X } from 'lucide-react';
+import { Server } from 'lucide-react';
 import { useStore } from '../state/store';
 import { actions } from '../actions';
 import { t } from '../i18n';
 import { validTarget } from '../lib/machine';
-import { useReturnFocus } from './useDismiss';
-import { useClosable } from '../dialogClose';
+import { Dialog } from '../ui/Dialog';
 
 export interface AddMachineForm {
   target: string;
@@ -74,8 +73,6 @@ export function AddMachineDialog() {
   // The list shows while the target field has the keyboard.
   const [focused, setFocused] = useState(true);
   const close = () => useStore.getState().openAddMachine(false);
-  useClosable(close);
-  useReturnFocus(open);
 
   useEffect(() => {
     if (!open) return;
@@ -118,93 +115,78 @@ export function AddMachineDialog() {
   const enter = (e: React.KeyboardEvent) => e.key === 'Enter' && !sending && void add();
   const title = t('addMachine.title');
   return (
-    <div className="modal-backdrop" data-float="" onMouseDown={(e) => e.target === e.currentTarget && close()}>
-      <div className="modal dialog" role="dialog" aria-label={title}>
-        <div className="modal-head">
-          <span className="modal-title">{title}</span>
-          <span className="spacer" />
-          <button className="icon" title={t('dialog.cancel')} onClick={close}>
-            <X />
-          </button>
-        </div>
-        <div
-          className="dialog-body form"
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === 'Escape') close();
-          }}
-        >
-          <label>
-            <span>{t('addMachine.target')}</span>
-            <input
-              autoFocus
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              role="combobox"
-              aria-expanded={shown.length > 0}
-              aria-controls="ssh-hosts"
-              aria-autocomplete="list"
-              value={form.target}
-              placeholder={t('addMachine.targetPlaceholder')}
-              onChange={set('target')}
-              onFocus={() => setFocused(true)}
-              onBlur={() => setFocused(false)}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowDown' && shown.length) {
-                  e.preventDefault();
-                  setSel((sel + 1) % shown.length);
-                } else if (e.key === 'ArrowUp' && shown.length) {
-                  e.preventDefault();
-                  setSel((sel - 1 + shown.length) % shown.length);
-                } else if (e.key === 'Tab' && !e.shiftKey && shown.length && (sel >= 0 || form.target.trim())) {
-                  e.preventDefault();
-                  pick(shown[Math.max(sel, 0)]);
-                } else if (e.key === 'Enter' && sel >= 0 && shown[sel]) {
-                  e.preventDefault();
-                  pick(shown[sel]);
-                } else enter(e);
-              }}
-            />
-          </label>
-          {shown.length > 0 && (
-            <div className="dir-suggestions ssh-hosts" id="ssh-hosts" role="listbox" aria-label={t('addMachine.fromConfig')}>
-              <div className="ssh-hosts-caption muted small">{t('addMachine.fromConfig')}</div>
-              {shown.map((h, i) => (
-                <div
-                  key={h.alias}
-                  role="option"
-                  aria-selected={i === sel}
-                  className={`dir-suggestion ${i === sel ? 'sel' : ''}`}
-                  onMouseDown={(e) => (e.preventDefault(), pick(h))}
-                >
-                  <Server />
-                  <span className="ellipsis">{h.alias}</span>
-                  {hostDetail(h) && <span className="muted small ellipsis ssh-host-detail">{hostDetail(h)}</span>}
-                </div>
-              ))}
-            </div>
-          )}
-          {problem === 'target' && <div className="error small">{t('addMachine.badTarget')}</div>}
-          <label>
-            <span>{t('addMachine.label')}</span>
-            <input
-              spellCheck={false}
-              value={form.label}
-              placeholder={t('addMachine.labelPlaceholder')}
-              onChange={set('label')}
-              onKeyDown={enter}
-            />
-          </label>
-          <div className="muted small">{t('addMachine.explain')}</div>
-        </div>
-        <div className="dialog-actions">
-          <button onClick={close}>{t('dialog.cancel')}</button>
-          <button className="primary" disabled={sending} onClick={() => void add()}>
-            {t('addMachine.start')}
-          </button>
-        </div>
+    <Dialog title={title} onCancel={close}>
+      <div className="dialog-body form">
+        <label>
+          <span>{t('addMachine.target')}</span>
+          <input
+            autoFocus
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            role="combobox"
+            aria-expanded={shown.length > 0}
+            aria-controls="ssh-hosts"
+            aria-autocomplete="list"
+            value={form.target}
+            placeholder={t('addMachine.targetPlaceholder')}
+            onChange={set('target')}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown' && shown.length) {
+                e.preventDefault();
+                setSel((sel + 1) % shown.length);
+              } else if (e.key === 'ArrowUp' && shown.length) {
+                e.preventDefault();
+                setSel((sel - 1 + shown.length) % shown.length);
+              } else if (e.key === 'Tab' && !e.shiftKey && shown.length && (sel >= 0 || form.target.trim())) {
+                e.preventDefault();
+                pick(shown[Math.max(sel, 0)]);
+              } else if (e.key === 'Enter' && sel >= 0 && shown[sel]) {
+                e.preventDefault();
+                pick(shown[sel]);
+              } else enter(e);
+            }}
+          />
+        </label>
+        {shown.length > 0 && (
+          <div className="dir-suggestions ssh-hosts" id="ssh-hosts" role="listbox" aria-label={t('addMachine.fromConfig')}>
+            <div className="ssh-hosts-caption muted small">{t('addMachine.fromConfig')}</div>
+            {shown.map((h, i) => (
+              <div
+                key={h.alias}
+                role="option"
+                aria-selected={i === sel}
+                className={`dir-suggestion ${i === sel ? 'sel' : ''}`}
+                onMouseDown={(e) => (e.preventDefault(), pick(h))}
+              >
+                <Server />
+                <span className="ellipsis">{h.alias}</span>
+                {hostDetail(h) && <span className="muted small ellipsis ssh-host-detail">{hostDetail(h)}</span>}
+              </div>
+            ))}
+          </div>
+        )}
+        {problem === 'target' && <div className="error small">{t('addMachine.badTarget')}</div>}
+        <label>
+          <span>{t('addMachine.label')}</span>
+          <input
+            spellCheck={false}
+            value={form.label}
+            placeholder={t('addMachine.labelPlaceholder')}
+            onChange={set('label')}
+            onKeyDown={enter}
+          />
+        </label>
+        <div className="muted small">{t('addMachine.explain')}</div>
       </div>
-    </div>
+      <div className="dialog-actions">
+        <button onClick={close}>{t('dialog.cancel')}</button>
+        <button className="primary" disabled={sending} onClick={() => void add()}>
+          {t('addMachine.start')}
+        </button>
+      </div>
+    </Dialog>
   );
 }

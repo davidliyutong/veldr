@@ -5,11 +5,13 @@ import { History } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { hasMessage, t } from '../../i18n';
 import { processText, useVault, type VaultAccess } from './api';
-import { Picker } from '../../components/Picker';
+import { Badge, EmptyState, Select, type Tone } from '../../ui';
+
+type Outcome = 'ok' | 'asked' | 'refused' | 'info';
 
 /** Outcomes: values let out (by the list, to an exempt app, or by a page:
  * a reveal, an export), approved by the user, refused, listed. */
-const OUTCOME: Record<string, 'ok' | 'asked' | 'refused' | 'info'> = {
+const OUTCOME: Record<string, Outcome> = {
   allowed: 'ok',
   exempted: 'ok',
   injected: 'ok',
@@ -19,6 +21,9 @@ const OUTCOME: Record<string, 'ok' | 'asked' | 'refused' | 'info'> = {
   approved_always: 'asked',
   listed: 'info',
 };
+
+/** The tone an outcome's badge is drawn in. */
+const OUTCOME_TONE: Record<Outcome, Tone> = { ok: 'success', asked: 'accent', refused: 'danger', info: 'neutral' };
 
 function resultText(result: string): string {
   const key = `vault.result.${result}`;
@@ -68,10 +73,8 @@ export function AccessLog() {
   return (
     <>
       <div className="vault-toolbar">
-        <Picker
+        <Select
           aria-label={t('vault.log.machine')}
-          label={t('vault.log.machine')}
-          keepOrder
           items={[
             { value: '', label: t('vault.log.allMachines') },
             ...ids.map((m) => ({ value: m, label: m === PAGE ? t('vault.log.page') : label(m) })),
@@ -79,20 +82,20 @@ export function AccessLog() {
           value={machine}
           onChange={setMachine}
         />
-        <select value={outcome} aria-label={t('vault.log.outcome')} onChange={(e) => setOutcome(e.target.value)}>
-          <option value="">{t('vault.log.allOutcomes')}</option>
-          {(['ok', 'asked', 'refused', 'info'] as const).map((o) => (
-            <option key={o} value={o}>
-              {t(`vault.outcome.${o}`)}
-            </option>
-          ))}
-        </select>
+        <Select
+          aria-label={t('vault.log.outcome')}
+          items={[
+            { value: '', label: t('vault.log.allOutcomes') },
+            ...(['ok', 'asked', 'refused', 'info'] as const).map((o) => ({ value: o, label: t(`vault.outcome.${o}`) })),
+          ]}
+          value={outcome}
+          onChange={setOutcome}
+        />
       </div>
       {!shown.length ? (
-        <div className="empty-note">
-          <History />
+        <EmptyState icon={<History />}>
           {log.length ? t('vault.noMatch') : session ? t('vault.log.empty') : t('vault.log.needsSession')}
-        </div>
+        </EmptyState>
       ) : (
         <div className="vault-log">
           {[...days].map(([day, list]) => (
@@ -100,11 +103,11 @@ export function AccessLog() {
               <h4 className="section-head">{day}</h4>
               <ul>
                 {list.map((a, i) => (
-                  <li key={a.id ?? i} className={`vault-entry ${OUTCOME[a.result] ?? 'refused'}`} data-result={a.result}>
+                  <li key={a.id ?? i} className="vault-entry" data-result={a.result} data-outcome={OUTCOME[a.result] ?? 'refused'}>
                     <span className="vault-entry-time mono">{new Date(a.time).toLocaleTimeString()}</span>
                     <span className="vault-entry-body">
                       <span className="vault-entry-line">
-                        <span className={`vault-outcome ${OUTCOME[a.result] ?? 'refused'}`}>{resultText(a.result)}</span>
+                        <Badge tone={OUTCOME_TONE[OUTCOME[a.result] ?? 'refused']}>{resultText(a.result)}</Badge>
                         <span className="vault-entry-tool">{toolText(a.tool)}</span>
                         {(a.count ?? 1) > 1 && <span className="muted">{t('vault.log.count', { count: a.count ?? 1 })}</span>}
                       </span>
@@ -119,7 +122,7 @@ export function AccessLog() {
                         {whoText(a, label)}
                       </span>
                       {(a.process ?? []).length > 0 && (
-                        <span className="vault-entry-who vault-entry-process muted ellipsis" title={t('vault.log.process')}>
+                        <span className="vault-entry-who muted ellipsis" data-process="" title={t('vault.log.process')}>
                           {processText(a.process)}
                         </span>
                       )}

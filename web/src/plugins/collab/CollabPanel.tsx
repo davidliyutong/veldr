@@ -1,12 +1,12 @@
 // Right-sidebar panel for Agent Collaboration, laid out as the other panels
-// are: a toolbar with the tabs (segmented, with icons; only the shown tab
-// keeps its label where the panel is narrow) and Refresh, then the tab's
-// lists in boxes, switches for on/off settings and cards for the forms:
+// are: the tabs (with icons; only the shown tab keeps its label) and Refresh
+// in the panel's header (PanelActions), then the tab's lists in boxes,
+// switches for on/off settings and cards for the forms:
 //   - Workspaces tab: per-workspace Collaboration MCP & Managed Config switches (default OFF),
 //     a workspace configured by choosing its machine and one of its workspaces
 //   - Agents tab: active sessions, per-recipient auto-wake opt-in & cross-workspace access
 //   - Mailbox tab: session inbox viewer (16 KiB / 500 / 7d)
-//   - Managed Config tab: Git-backed skills/agents/rules/mcp publisher with executable MCP confirmation & node activation,
+//   - Managed Config tab: Git-backed skills/agents/rules/mcp publisher with executable MCP confirmation (a dialog) & node activation,
 //     the repository's and the nodes' folders shown in the system's file manager or the file explorer
 import {
   useCallback,
@@ -20,7 +20,6 @@ import {
 } from 'react';
 import {
   Bot,
-  CircleAlert,
   FileCog,
   FileText,
   FolderCog,
@@ -50,6 +49,19 @@ import { Picker, type PickerItem } from '../../components/Picker';
 import { agentKind } from '../../conversation/kinds';
 import { FileExplorerService, useService } from '../platform';
 import { usePluginOn } from '../registry';
+import {
+  Badge,
+  Dialog,
+  EmptyState,
+  ErrorState,
+  PanelActions,
+  Segmented,
+  Select,
+  Spinner,
+  Switch as KitSwitch,
+  TabPanel,
+  Tabs,
+} from '../../ui';
 import {
   activateManagedConfig,
   clearPendingConfirmation,
@@ -84,7 +96,7 @@ const TABS: ReadonlyArray<readonly [TabId, LucideIcon]> = [
   [Tab.Config, FileCog],
 ];
 
-/** The cross-workspace modes as the selects offer them. */
+/** The cross-workspace modes as the choices offer them. */
 const CROSS_MODES: ReadonlyArray<readonly [CrossWorkspaceMode, MessageKey]> = [
   [CrossWorkspace.AlwaysAsk, 'collab.workspaces.crossAlwaysAsk'],
   [CrossWorkspace.FullAccess, 'collab.workspaces.crossFullAccess'],
@@ -112,40 +124,39 @@ export function CollabPanel() {
   const refreshLabel = loading ? t('collab.loading') : t('collab.refresh');
   return (
     <div className="collab-panel" data-panel={COLLAB_PLUGIN}>
-      <div className="collab-toolbar">
-        <div className="segmented sm collab-tabs" role="tablist" aria-label={t('plugins.collab.title')}>
-          {TABS.map(([id, Icon]) => {
+      <PanelActions>
+        <Tabs<TabId>
+          idBase="collab"
+          size="sm"
+          aria-label={t('plugins.collab.title')}
+          value={tab}
+          onChange={setTab}
+          tabs={TABS.map(([id, Icon]) => {
             const label = t(`collab.tab.${id}`);
-            return (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={tab === id}
-                aria-label={label}
-                title={label}
-                className={tab === id ? 'on' : ''}
-                data-tab={id}
-                onClick={() => setTab(id)}
-              >
-                <Icon aria-hidden />
-                <span className="collab-tab-label">{label}</span>
-              </button>
-            );
+            return {
+              value: id,
+              label: (
+                <span className="collab-tab" title={label}>
+                  <Icon aria-hidden />
+                  <span className="collab-tab-label">{label}</span>
+                </span>
+              ),
+            };
           })}
-        </div>
-        <span className="spacer" />
+        />
         <button
           type="button"
-          className="icon collab-refresh"
+          className="icon"
+          data-action="refresh"
           title={refreshLabel}
           aria-label={refreshLabel}
           aria-busy={loading}
+          disabled={loading}
           onClick={() => void loadCollab()}
         >
-          <RefreshCw className={loading ? 'spin' : ''} />
+          {loading ? <Spinner /> : <RefreshCw />}
         </button>
-      </div>
+      </PanelActions>
       <div className="collab-body">
         {viewOnly && (
           <div className="callout">
@@ -153,21 +164,14 @@ export function CollabPanel() {
             <span>{t('collab.viewOnly')}</span>
           </div>
         )}
-        {error && <ErrorNote text={error} />}
-        {tab === Tab.Workspaces && <WorkspacesTab viewOnly={viewOnly} />}
-        {tab === Tab.Agents && <AgentsTab viewOnly={viewOnly} />}
-        {tab === Tab.Mailbox && <MailboxTab />}
-        {tab === Tab.Config && <ManagedConfigTab viewOnly={viewOnly} />}
+        {error && <ErrorState onRetry={() => void loadCollab()}>{error}</ErrorState>}
+        <TabPanel idBase="collab" value={tab}>
+          {tab === Tab.Workspaces && <WorkspacesTab viewOnly={viewOnly} />}
+          {tab === Tab.Agents && <AgentsTab viewOnly={viewOnly} />}
+          {tab === Tab.Mailbox && <MailboxTab />}
+          {tab === Tab.Config && <ManagedConfigTab viewOnly={viewOnly} />}
+        </TabPanel>
       </div>
-    </div>
-  );
-}
-
-function ErrorNote({ text }: { text: string }) {
-  return (
-    <div className="callout error" role="alert">
-      <CircleAlert />
-      <span>{text}</span>
     </div>
   );
 }
@@ -180,7 +184,7 @@ function TabSection({ hint, error, children }: { hint: string; error?: string; c
   return (
     <div className="collab-section">
       <Hint>{hint}</Hint>
-      {error && <ErrorNote text={error} />}
+      {error && <ErrorState>{error}</ErrorState>}
       {children}
     </div>
   );
@@ -188,12 +192,7 @@ function TabSection({ hint, error, children }: { hint: string; error?: string; c
 
 /** What an empty list says, under its icon. */
 function EmptyNote({ icon: Icon, text }: { icon: LucideIcon; text: string }) {
-  return (
-    <div className="empty-note">
-      <Icon />
-      <span>{text}</span>
-    </div>
-  );
+  return <EmptyState icon={<Icon />}>{text}</EmptyState>;
 }
 
 /** A box of Rows. */
@@ -284,7 +283,8 @@ function Setting({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** An on/off switch, as the settings have. */
+/** An on/off switch, as the settings have (toggle: what it is, for its
+ * row's hooks). */
 function Switch({
   checked,
   label,
@@ -299,20 +299,14 @@ function Switch({
   onChange: (next: boolean) => void;
 }) {
   return (
-    <button
-      type="button"
-      role="switch"
-      className="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      data-toggle={toggle}
-      onClick={() => onChange(!checked)}
-    />
+    <span className="collab-switch" data-toggle={toggle}>
+      <KitSwitch checked={checked} aria-label={label} disabled={disabled} onChange={onChange} />
+    </span>
   );
 }
 
-function CrossModeSelect({
+/** How a session may reach other workspaces: one of two. */
+function CrossModeChoice({
   value,
   disabled,
   onChange,
@@ -322,18 +316,14 @@ function CrossModeSelect({
   onChange: (mode: CrossWorkspaceMode) => void;
 }) {
   return (
-    <select
+    <Segmented
+      size="sm"
+      aria-label={t('collab.workspaces.crossMode')}
+      options={CROSS_MODES.map(([mode, label]) => ({ value: mode, label: t(label) }))}
       value={value}
       disabled={disabled}
-      aria-label={t('collab.workspaces.crossMode')}
-      onChange={(e) => onChange(e.target.value as CrossWorkspaceMode)}
-    >
-      {CROSS_MODES.map(([mode, label]) => (
-        <option key={mode} value={mode}>
-          {t(label)}
-        </option>
-      ))}
-    </select>
+      onChange={onChange}
+    />
   );
 }
 
@@ -464,7 +454,7 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
                 />
               </Setting>
               <Setting label={t('collab.workspaces.crossMode')}>
-                <CrossModeSelect
+                <CrossModeChoice
                   value={ws.crossWorkspaceMode}
                   disabled={viewOnly || busy}
                   onChange={(mode) => void apply(ws.nodeId, ws.workspaceId, { crossWorkspaceMode: mode })}
@@ -530,7 +520,7 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
             <Switch checked={managedConfigEnabled} label={t('collab.workspaces.managedConfig')} onChange={setManagedConfigEnabled} />
           </Setting>
           <Setting label={t('collab.workspaces.crossMode')}>
-            <CrossModeSelect value={crossMode} onChange={setCrossMode} />
+            <CrossModeChoice value={crossMode} onChange={setCrossMode} />
           </Setting>
           <Actions>
             <button type="submit" className="primary" disabled={busy || !nodeId || !workspaceId}>
@@ -588,7 +578,7 @@ function AgentsTab({ viewOnly }: { viewOnly: boolean }) {
                 <RowHead>
                   <AgentIcon kind={s.agentKind} className="collab-agent-icon" title={kind} />
                   <RowTitle mono>{s.sessionId}</RowTitle>
-                  <span className="tag collab-kind">{kind}</span>
+                  <Badge className="collab-kind">{kind}</Badge>
                 </RowHead>
                 <RowSub ellipsis title={`${where} · ${s.cwd}`}>
                   {machine}/<WorkspaceName node={s.nodeId} id={s.workspaceId} /> · {s.cwd}
@@ -603,21 +593,17 @@ function AgentsTab({ viewOnly }: { viewOnly: boolean }) {
                   />
                 </Setting>
                 <Setting label={t('collab.agents.tier')}>
-                  <select
+                  <Segmented
+                    size="sm"
+                    aria-label={t('collab.agents.tier')}
+                    options={TIERS.map((tier) => ({ value: tier, label: t(`collab.agents.tier.${tier}`) }))}
                     value={s.permissions.tier}
                     disabled={viewOnly || busy}
-                    aria-label={t('collab.agents.tier')}
-                    onChange={(e) => void updatePerm(s.sessionId, { tier: e.target.value as PermissionTier })}
-                  >
-                    {TIERS.map((tier) => (
-                      <option key={tier} value={tier}>
-                        {t(`collab.agents.tier.${tier}`)}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(tier) => void updatePerm(s.sessionId, { tier })}
+                  />
                 </Setting>
                 <Setting label={t('collab.workspaces.crossMode')}>
-                  <CrossModeSelect
+                  <CrossModeChoice
                     value={s.permissions.crossWorkspace}
                     disabled={viewOnly || busy}
                     onChange={(mode) => void updatePerm(s.sessionId, { crossWorkspace: mode })}
@@ -652,16 +638,19 @@ function MailboxTab() {
 
   return (
     <TabSection hint={t('collab.mailbox.hint')}>
-      <Field label={t('collab.mailbox.selectSession')}>
-        <select value={selected} onChange={(e) => setSelected(e.target.value)}>
-          {sessions.map((s) => (
-            <option key={s.sessionId} value={s.sessionId}>
-              {t('collab.mailbox.session', { session: s.sessionId, agent: agentTitle(s.agentKind) })}
-            </option>
-          ))}
-        </select>
+      <Field label={t('collab.mailbox.selectSession')} picker data-field="session">
+        <Select
+          aria-label={t('collab.mailbox.selectSession')}
+          items={sessions.map((s) => ({
+            value: s.sessionId,
+            label: t('collab.mailbox.session', { session: s.sessionId, agent: agentTitle(s.agentKind) }),
+            keywords: s.agentKind,
+          }))}
+          value={selected || undefined}
+          onChange={setSelected}
+        />
       </Field>
-      {err && <ErrorNote text={err} />}
+      {err && <ErrorState>{err}</ErrorState>}
       {messages.length === 0 ? (
         <EmptyNote icon={Inbox} text={t('collab.mailbox.empty')} />
       ) : (
@@ -671,7 +660,7 @@ function MailboxTab() {
               <RowHead>
                 <RowIcon icon={m.readAt ? MailOpen : Mail} />
                 <RowTitle>{m.subject || m.id}</RowTitle>
-                <span className="tag collab-read">{m.readAt ? t('collab.mailbox.read') : t('collab.mailbox.unread')}</span>
+                <Badge tone={m.readAt ? 'neutral' : 'accent'}>{m.readAt ? t('collab.mailbox.read') : t('collab.mailbox.unread')}</Badge>
               </RowHead>
               <RowSub ellipsis>
                 {t('collab.mailbox.from', { from: m.fromSessionId })} · {t('collab.mailbox.chain', { chain: m.chainId })}
@@ -816,34 +805,40 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
         </List>
       )}
       {pendingConfirmation && (
-        <div className="collab-confirm" role="alertdialog" aria-label={t('collab.config.confirmTitle')} data-exec-mcp-confirm="">
-          <div className="collab-confirm-head">
-            <ShieldAlert />
-            <strong>{t('collab.config.confirmTitle')}</strong>
+        <Dialog
+          title={t('collab.config.confirmTitle')}
+          className="collab-confirm"
+          data-exec-mcp-confirm=""
+          onCancel={() => clearPendingConfirmation()}
+        >
+          <div className="dialog-body collab-confirm-body">
+            <div className="callout warning">
+              <ShieldAlert />
+              <span>{t('collab.config.confirmHint')}</span>
+            </div>
+            <ul className="collab-exec-list">
+              {pendingConfirmation.executableMcp.map((entry) => (
+                <li key={`${entry.path}:${entry.serverName}`}>
+                  <div className="collab-exec-name">
+                    <strong>{entry.serverName}</strong>
+                    <span className="muted ellipsis">{entry.path}</span>
+                  </div>
+                  <code>
+                    {entry.command} {entry.args.join(' ')}
+                  </code>
+                </li>
+              ))}
+            </ul>
           </div>
-          <Hint>{t('collab.config.confirmHint')}</Hint>
-          <ul className="collab-exec-list">
-            {pendingConfirmation.executableMcp.map((entry) => (
-              <li key={`${entry.path}:${entry.serverName}`}>
-                <div className="collab-exec-name">
-                  <strong>{entry.serverName}</strong>
-                  <span className="muted ellipsis">{entry.path}</span>
-                </div>
-                <code>
-                  {entry.command} {entry.args.join(' ')}
-                </code>
-              </li>
-            ))}
-          </ul>
-          <Actions>
-            <button type="button" className="ghost" disabled={busy} onClick={() => clearPendingConfirmation()}>
+          <div className="dialog-actions">
+            <button type="button" disabled={busy} onClick={() => clearPendingConfirmation()}>
               {t('collab.config.cancelConfirm')}
             </button>
             <button type="button" className="primary" data-confirm-exec-mcp="" disabled={busy} onClick={() => void doPublish(true)}>
               {t('collab.config.confirmPublish')}
             </button>
-          </Actions>
-        </div>
+          </div>
+        </Dialog>
       )}
       {!viewOnly && (
         <Card title={t('collab.config.publishTitle')}>
@@ -873,9 +868,9 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
                   </code>
                   <button
                     type="button"
-                    className="icon sm"
+                    className="icon sm danger"
                     title={t('collab.config.removeFile')}
-                    aria-label={t('collab.config.removeFile')}
+                    aria-label={t('collab.config.removeFileNamed', { path: f.path })}
                     onClick={() => removeFile(f.path)}
                   >
                     <X />
@@ -908,10 +903,10 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
             <Row key={r.version} data-release={r.version}>
               <RowHead>
                 <RowTitle mono>{r.version}</RowTitle>
-                <span className="tag">
+                <Badge title={t('collab.config.fileCount', { n: r.fileCount })}>
                   <FileText aria-hidden />
                   {r.fileCount}
-                </span>
+                </Badge>
                 {!viewOnly && (
                   <button type="button" className="sm collab-row-action" disabled={busy} onClick={() => void doActivate(r.version)}>
                     {t('collab.config.activate')}

@@ -4,9 +4,8 @@
 // pointer may move onto it.
 
 import { useLayoutEffect, useRef, useState } from 'react';
-import { Copy } from 'lucide-react';
 import { t } from '../i18n';
-import { useStore } from '../state/store';
+import { CopyButton } from '../ui/CopyButton';
 import type { ShownMath } from '../vt/pane';
 
 /** Space between the formula's rows and the popover, and the popover and
@@ -48,13 +47,6 @@ export function MathPopover({ math, cw, ch }: Props) {
     return () => ro.disconnect();
   }, [math, top, bottom, left]);
 
-  const copy = () => {
-    void navigator.clipboard
-      ?.writeText(math.tex)
-      .then(() => useStore.getState().toast(t('math.copied')))
-      .catch(() => {});
-  };
-
   return (
     <div
       ref={ref}
@@ -65,9 +57,7 @@ export function MathPopover({ math, cw, ch }: Props) {
     >
       {/* KaTeX's own markup; the formula is read with trust off (terminal/mathRender.ts). */}
       <div className="math-render" dangerouslySetInnerHTML={{ __html: math.html }} />
-      <button className="icon math-copy" title={t('math.copy')} aria-label={t('math.copy')} onClick={copy}>
-        <Copy />
-      </button>
+      <CopyButton text={math.tex} label={t('math.copy')} className="math-copy" />
     </div>
   );
 }

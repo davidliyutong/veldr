@@ -381,7 +381,10 @@ describe('EditorPane', () => {
   /** The button named label: by its text or title, else its accessible name (a title with its key). */
   const button = (label: string) => {
     const all = [...host.querySelectorAll<HTMLButtonElement>('button')];
-    return all.find((b) => b.textContent?.trim() === label || b.title === label) ?? all.find((b) => b.getAttribute('aria-label') === label);
+    return (
+      all.find((b) => b.textContent?.trim() === label || b.title === label) ??
+      all.find((b) => b.getAttribute('aria-label') === label || b.querySelector(`:scope > [aria-label="${label}"]`))
+    );
   };
 
   beforeEach(() => {
@@ -768,7 +771,7 @@ describe('EditorPane', () => {
   it('says a file it cannot read is not readable, rather than opening it empty', async () => {
     fileStatus = 403;
     await render();
-    expect(host.querySelector('.files-editor-note.error')?.textContent).toBe(t('files.error.denied'));
+    expect(host.querySelector('.files-editor-note[data-note="error"] .ui-error-body')?.textContent).toBe(t('files.error.denied'));
     expect(editor.model).toBeUndefined();
     fileStatus = 502;
     expect(await loadText('m', '/a.txt')).toEqual({ kind: 'error', message: t('files.error.transport') });
@@ -1162,7 +1165,7 @@ describe('EditorPane', () => {
       expect(host.querySelector('.files-md-preview script')).toBeNull();
       // Preview-first did not initialize Monaco.
       expect(createEditor).not.toHaveBeenCalled();
-      expect(button(t('files.markdown.preview'))?.getAttribute('aria-pressed')).toBe('true');
+      expect(button(t('files.markdown.preview'))?.getAttribute('aria-checked')).toBe('true');
 
       // Switch to Split mode: creates Monaco and updates the live preview on edit.
       await act(async () => button(t('files.markdown.split'))!.click());
@@ -1204,7 +1207,7 @@ describe('EditorPane', () => {
       await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Toggle'), { timeout: 5000 });
       const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
       const mode = () =>
-        ['preview', 'split', 'source'].find((m) => button(t(`files.markdown.${m}` as never))?.getAttribute('aria-pressed') === 'true');
+        ['preview', 'split', 'source'].find((m) => button(t(`files.markdown.${m}` as never))?.getAttribute('aria-checked') === 'true');
       const root = host.querySelector<HTMLElement>('.files-editor')!;
       const key = (init: KeyboardEventInit = {}) => {
         const ev = new KeyboardEvent('keydown', {
@@ -1298,7 +1301,7 @@ describe('EditorPane', () => {
       );
       await flush();
       await flush();
-      expect(button(t('files.markdown.source'))?.getAttribute('aria-pressed')).toBe('true');
+      expect(button(t('files.markdown.source'))?.getAttribute('aria-checked')).toBe('true');
       expect(host.querySelector('.files-md-preview')).toBeNull();
       expect(editor.selections).toEqual([{ startLineNumber: 3, startColumn: 1, endLineNumber: 4, endColumn: 7 }]);
     });
@@ -1675,7 +1678,7 @@ describe('EditorPane', () => {
       await render('/home/u/doc.md');
       await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Switched Markdown'), { timeout: 5000 });
       expect(createEditor).not.toHaveBeenCalled();
-      expect(button(t('files.markdown.preview'))?.getAttribute('aria-pressed')).toBe('true');
+      expect(button(t('files.markdown.preview'))?.getAttribute('aria-checked')).toBe('true');
     });
 
     it('mounts Monaco when reloading after an initial read error (both text and missing file)', async () => {
@@ -1683,7 +1686,7 @@ describe('EditorPane', () => {
       vi.mocked(createEditor).mockClear();
       fileStatus = 500;
       await render('/home/u/flaky.ts');
-      expect(host.querySelector('.files-editor-note.error')).not.toBeNull();
+      expect(host.querySelector('.files-editor-note[data-note="error"]')).not.toBeNull();
       expect(createEditor).not.toHaveBeenCalled();
 
       // Reload succeeds with text: Monaco mounts and displays it.
@@ -1773,7 +1776,7 @@ describe('EditorPane', () => {
       await act(async () => root.unmount());
       root = createRoot(host);
       await render('/home/u/doc.md');
-      expect(button(t('files.markdown.source'))?.getAttribute('aria-pressed')).toBe('true');
+      expect(button(t('files.markdown.source'))?.getAttribute('aria-checked')).toBe('true');
       expect(editor.model?.getValue()).toBe('# Edited\n');
       expect(host.querySelector('.files-dirty')).not.toBeNull();
       // Save button works and writes the edited content.

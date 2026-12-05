@@ -44,6 +44,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   // Task Manager
   'monitor.tm.search': '搜索 PID、名称、命令行、用户…',
   'monitor.tm.clearSearch': '清空搜索',
+  'monitor.tm.view': '视图',
   'monitor.tm.treeView': '树状视图',
   'monitor.tm.listView': '平铺列表',
   'monitor.tm.expandAll': '全部展开',

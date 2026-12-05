@@ -7,7 +7,7 @@ import type { ComponentType, ReactNode } from 'react';
 import type { MenuEntry } from '../contextMenu';
 import type { MessageKey } from '../i18n';
 import type { AgentStatus } from '../lib/machine';
-import type { SettingDef, SettingValue } from '../settings';
+import type { SettingDef, SettingsDomainId, SettingValue } from '../settings';
 import type { NotificationTarget } from '../host';
 import type { PluginView, TerminalLeaf } from '../term/layout';
 import type { ActivationEvent, OverlayDef, PluginCapability, PluginContext, PluginTrustTier } from './platform';
@@ -39,6 +39,11 @@ export interface PanelDef {
   component: ComponentType;
   /** The command that shows it (declared in backend/kernel/config/keybindings). */
   command?: string;
+  /** Its header's actions, after its title: in the right sidebar and in
+   * its pane's header when it is a pane. Actions that act on what its body
+   * holds (a selection, a query, the tab shown) the body draws with
+   * PanelActions (web/src/ui) into the same place, after these. */
+  actions?: ComponentType;
 }
 
 export interface PaneViewProps {
@@ -121,6 +126,9 @@ export interface PaletteItem {
  * setting (an import and an export). */
 export interface PluginSettingsProps {
   viewOnly: boolean;
+  /** The machine whose scope is shown (an extra with extraInMachineScope);
+   * undefined in the user's scope. */
+  machine?: string;
 }
 
 /** What lays out a plugin's settings on its page: the settings of its
@@ -152,6 +160,21 @@ export interface SettingControlProps {
   onChange(v: SettingValue): void;
 }
 
+/** Something a settings page shows besides its settings' rows (a list, a
+ * panel: the chat's trusted folders, the vault's biometrics, the hub's
+ * users), which the settings' search finds the page by. */
+export interface SettingsItem {
+  /** Its name. */
+  label: MessageKey;
+  /** Words it is found by besides its name and its page's (names of
+   * products, not translated). */
+  keywords?: readonly string[];
+  /** Where on its page (openSettings's row), when the page can show it. */
+  row?: string;
+  /** Whether it is there now (absent: always). */
+  visible?(): boolean;
+}
+
 /** A plugin's page in Settings. */
 export interface PluginSettingsDef {
   /** The section of its settings (backend/kernel/config/settings), whose page the
@@ -164,9 +187,16 @@ export interface PluginSettingsDef {
   layout?: ComponentType<PluginSettingsLayoutProps>;
   /** Drawn at the end of the page. */
   extra?: ComponentType<PluginSettingsProps>;
+  /** The extra is also drawn in a machine's scope, about that machine
+   * (what lives on each machine: its processes, its folders). */
+  extraInMachineScope?: boolean;
   /** Controls of its own for some of its settings, by key, in place of
    * the dialog's control of their type (in the user's scope). */
   controls?: Record<string, ComponentType<SettingControlProps>>;
+  /** What its extra or layout shows besides rows (the chat's trusted
+   * folders, the vault's biometrics), for the settings' search to find
+   * the page by. */
+  items?: readonly SettingsItem[];
 }
 
 /** The groups of the new-tab menu that gather several plugins' items
@@ -204,6 +234,10 @@ export interface StatusWidgetDef {
   id: string;
   title: MessageKey;
   component: ComponentType;
+  /** The setting that shows it for every client (monitor.statusBar): hidden
+   * in this browser while that setting is on, its row in Settings says so
+   * (localOverrides.ts). */
+  setting?: string;
 }
 
 export type StatusItemDef = ComponentType | StatusWidgetDef;
@@ -308,6 +342,9 @@ export interface PluginDef {
   deactivate?(): void;
   /** Its settings page. */
   settings?: PluginSettingsDef;
+  /** Where the Plugins page lists it without a settings page of its own
+   * (absent: Plugins & Tools); one with a page is listed where its page is. */
+  domain?: SettingsDomainId;
   panels?: PanelDef[];
   /** Collapsible sections rendered at the bottom of the left sidebar. */
   sidebar?: SidebarSectionDef[];

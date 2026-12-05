@@ -87,9 +87,9 @@ beforeEach(async () => {
     loaded: true,
     defs,
     sections: [
-      { id: 'terminal', order: 30 },
-      { id: 'notifications', order: 50 },
-      { id: 'codeServer', order: 60, advanced: true },
+      { id: 'terminal', order: 30, domain: 'terminal' },
+      { id: 'notifications', order: 50, domain: 'general' },
+      { id: 'codeServer', order: 65, domain: 'plugins' },
     ],
     values,
     problems: [],

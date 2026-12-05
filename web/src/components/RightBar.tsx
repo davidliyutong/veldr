@@ -5,7 +5,7 @@
 // Escape hides it. Large content (diffs, editors, graphs) opens as panes,
 // and a panel itself can be a pane (panelPanes.ts): its rail button or its
 // title dragged onto the panes, or Open in Pane.
-import { memo, useEffect } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, SquareArrowOutUpLeft, X } from 'lucide-react';
 import { moveRailId, orderRailItems, PANEL_WIDTH, useStore } from '../state/store';
 import { usePanels } from '../plugins/registry';
@@ -17,6 +17,7 @@ import { PluginBoundary } from './PluginBoundary';
 import { openPanelInPane, startPanelDrag } from '../panelPanes';
 import { useSwipe } from '../swipe';
 import { DragClass } from '../drag';
+import { PanelActionsSlot } from '../ui/PanelActions';
 
 /** A press that may become a drag of a panel along the rail or onto the panes. */
 function dragPanel(ev: React.PointerEvent, panel: PanelDef, fromRail = false) {
@@ -146,7 +147,10 @@ export const RightBar = memo(function RightBar() {
 
 const Panel = memo(function Panel({ panel }: { panel: PanelDef }) {
   const Body = panel.component;
+  const Actions = panel.actions;
   const viewOnly = useStore((s) => s.viewOnly);
+  // Where the body's own actions go (PanelActions): the header's slot.
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
   useEffect(() => {
     // Escape hides the panel while it lies over the panes.
     const onKey = (ev: KeyboardEvent) => {
@@ -159,32 +163,48 @@ const Panel = memo(function Panel({ panel }: { panel: PanelDef }) {
     <aside className="panel" data-panel={panel.id} aria-label={t(panel.title)}>
       <PanelResizer />
       <div className="panel-head">
-        <span className="panel-title ellipsis" title={t('plugins.dragPanel')} onPointerDown={(e) => dragPanel(e, panel)}>
-          {t(panel.title)}
-        </span>
-        {!viewOnly && (
+        {/* The title and the panel's actions: one line while they fit, the
+            actions below the title when they do not. */}
+        <div className="panel-head-main">
+          <span className="panel-title ellipsis" title={t('plugins.dragPanel')} onPointerDown={(e) => dragPanel(e, panel)}>
+            {t(panel.title)}
+          </span>
+          <span className="panel-actions">
+            {Actions && (
+              <PluginBoundary plugin={t(panel.title)} compact resetKey={panel.id}>
+                <Actions />
+              </PluginBoundary>
+            )}
+            <span className="panel-actions-slot" ref={setSlot} />
+          </span>
+        </div>
+        <span className="panel-head-end">
+          {!viewOnly && (
+            <button
+              className="icon"
+              title={t('plugins.openInPane')}
+              aria-label={t('plugins.openInPane')}
+              onClick={() => void openPanelInPane(panel)}
+            >
+              <SquareArrowOutUpLeft />
+            </button>
+          )}
           <button
             className="icon"
-            title={t('plugins.openInPane')}
-            aria-label={t('plugins.openInPane')}
-            onClick={() => void openPanelInPane(panel)}
+            title={t('plugins.hidePanel')}
+            aria-label={t('plugins.hidePanel')}
+            onClick={() => useStore.getState().setPanel(undefined)}
           >
-            <SquareArrowOutUpLeft />
+            <X />
           </button>
-        )}
-        <button
-          className="icon"
-          title={t('plugins.hidePanel')}
-          aria-label={t('plugins.hidePanel')}
-          onClick={() => useStore.getState().setPanel(undefined)}
-        >
-          <X />
-        </button>
+        </span>
       </div>
       <div className="panel-body">
-        <PluginBoundary plugin={t(panel.title)} resetKey={panel.id}>
-          <Body />
-        </PluginBoundary>
+        <PanelActionsSlot.Provider value={slot}>
+          <PluginBoundary plugin={t(panel.title)} resetKey={panel.id}>
+            <Body />
+          </PluginBoundary>
+        </PanelActionsSlot.Provider>
       </div>
     </aside>
   );

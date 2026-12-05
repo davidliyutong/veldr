@@ -52,7 +52,8 @@ import {
   updateBody,
 } from './model';
 import { Navigator } from './Navigator';
-import { EmptyState, ErrorNote, FailedState, KindIcon, LoadingState, ToolLabel } from './parts';
+import { ErrorNote, KindIcon, ToolLabel } from './parts';
+import { Badge, EmptyState, ErrorState, LoadingState } from '../../ui';
 import { RowEditorDialog } from './RowEditorDialog';
 import { RowsGrid, StatusRow } from './RowsGrid';
 import { connIdOf, sqlitePathOf } from './view';
@@ -62,10 +63,10 @@ import './databases.css';
 const SIDEBAR_PREF = 'databases.sidebar';
 
 /** A badge of the toolbar, hidden where the pane is narrow. */
-const Badge = ({ title, children }: { title?: string; children: ReactNode }) => (
-  <span className="tag db-hide-narrow" title={title}>
+const ToolBadge = ({ title, children }: { title?: string; children: ReactNode }) => (
+  <Badge className="db-hide-narrow" title={title}>
     {children}
-  </span>
+  </Badge>
 );
 
 export function DatabasePane({ m, pane, view }: PaneViewProps) {
@@ -527,13 +528,13 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
               </span>
             )}
             {hasSource && selectedObj && isReadOnly && !isSqlite && (
-              <Badge>
+              <ToolBadge>
                 <Lock />
                 {t('databases.badge.readOnly')}
-              </Badge>
+              </ToolBadge>
             )}
             {hasSource && selectedObj && !isReadOnly && rowsResult && !hasKey && (
-              <Badge title={t('databases.rows.noPrimaryKey')}>{t('databases.badge.noKey')}</Badge>
+              <ToolBadge title={t('databases.rows.noPrimaryKey')}>{t('databases.badge.noKey')}</ToolBadge>
             )}
             <span className="spacer" />
             {isSqlite && !viewOnly && (
@@ -587,23 +588,29 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
 
           {!hasSource ? (
             connectionsError ? (
-              <FailedState text={connectionsError} onRetry={() => void loadConnections()} />
+              <ErrorState onRetry={() => void loadConnections()}>{connectionsError}</ErrorState>
             ) : (
-              <EmptyState icon={<Database />} text={t('databases.selectPrompt')}>
-                {!viewOnly && connections.length === 0 && (
-                  <button type="button" className="primary" onClick={() => setConnForm(emptyForm())}>
-                    {t('databases.newConnection')}
-                  </button>
-                )}
+              <EmptyState
+                icon={<Database />}
+                action={
+                  !viewOnly &&
+                  connections.length === 0 && (
+                    <button type="button" className="primary" onClick={() => setConnForm(emptyForm())}>
+                      {t('databases.newConnection')}
+                    </button>
+                  )
+                }
+              >
+                {t('databases.selectPrompt')}
               </EmptyState>
             )
           ) : !selectedObj ? (
             schemaError ? (
-              <FailedState text={schemaError} onRetry={reload} />
+              <ErrorState onRetry={reload}>{schemaError}</ErrorState>
             ) : schemaLoading ? (
-              <LoadingState />
+              <LoadingState>{t('databases.rows.loading')}</LoadingState>
             ) : (
-              <EmptyState icon={<Table2 />} text={t('databases.selectTable')} />
+              <EmptyState icon={<Table2 />}>{t('databases.selectTable')}</EmptyState>
             )
           ) : (
             <>

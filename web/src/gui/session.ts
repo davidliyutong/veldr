@@ -300,7 +300,7 @@ export class GuiSession {
     let entry = this.layers.get(l.id);
     if (!entry) {
       const el = document.createElement('canvas');
-      el.className = 'gui-layer';
+      el.dataset.layer = String(l.id);
       this.stage.appendChild(el);
       entry = { layer: l, el };
       this.layers.set(l.id, entry);

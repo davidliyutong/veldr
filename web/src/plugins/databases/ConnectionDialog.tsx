@@ -6,6 +6,7 @@ import type { FormEvent } from 'react';
 import { t } from '../../i18n';
 import { DEFAULT_PORTS, Engine, REMOTE_ENGINES, type RemoteEngine } from './api';
 import { DbDialog, SaveActions, SwitchField } from './Dialog';
+import { Select } from '../../ui';
 import type { ConnFormState } from './model';
 
 export function ConnectionDialog({
@@ -33,19 +34,12 @@ export function ConnectionDialog({
           </label>
           <label>
             <span>{t('databases.field.engine')}</span>
-            <select
+            <Select<RemoteEngine>
+              aria-label={t('databases.field.engine')}
               value={form.engine}
-              onChange={(e) => {
-                const engine = e.target.value as RemoteEngine;
-                set({ engine, port: String(DEFAULT_PORTS[engine]) });
-              }}
-            >
-              {REMOTE_ENGINES.map((e) => (
-                <option key={e} value={e}>
-                  {t(`databases.engine.${e}`)}
-                </option>
-              ))}
-            </select>
+              items={REMOTE_ENGINES.map((e) => ({ value: e, label: t(`databases.engine.${e}`) }))}
+              onChange={(engine) => set({ engine, port: String(DEFAULT_PORTS[engine]) })}
+            />
           </label>
           <label>
             <span>{t('databases.field.host')}</span>

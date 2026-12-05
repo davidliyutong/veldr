@@ -40,6 +40,8 @@ import { fmtDate, type Badge } from './shared';
 import { changed, runGit, useRepo } from './state';
 import { pushTag, pushTo, remoteOf } from './pickers';
 import { Detail } from './GraphDetail';
+import { RefBadge } from './RefBadge';
+import { EmptyState, ErrorState, LoadingState } from '../../ui';
 import './git.css';
 
 export { badgeRef };
@@ -552,9 +554,9 @@ export function GraphPane({ m, view }: PaneViewProps) {
           <RefreshCw />
         </button>
       </div>
-      {error && <div className="git-error small">{error}</div>}
-      {!loaded && !error && <div className="git-note muted">{t('git.loading')}</div>}
-      {loaded && !rows.length && <div className="git-note muted">{t('git.noCommits')}</div>}
+      {error && <ErrorState onRetry={() => void changed(m, repo, { all: true })}>{error}</ErrorState>}
+      {!loaded && !error && <LoadingState>{t('git.loading')}</LoadingState>}
+      {loaded && !rows.length && <EmptyState>{t('git.noCommits')}</EmptyState>}
       <div className="git-graph-list" ref={setList} onScroll={scroll.onScroll}>
         <div style={{ height: total, position: 'relative' }}>
           {visible.map((i) => {
@@ -578,22 +580,18 @@ export function GraphPane({ m, view }: PaneViewProps) {
                 <span className="git-graph-desc ellipsis">
                   {r.kind === 'commit' &&
                     visibleBadges.map((b) => (
-                      <span
+                      <RefBadge
                         key={b.kind + b.name}
-                        className={`git-badge ${b.kind}${b.current ? ' current' : ''}`}
-                        style={{ borderColor: laneColor(graph.rows[i].color) }}
+                        b={b}
+                        color={laneColor(graph.rows[i].color)}
                         onContextMenu={(e) => badgeMenu(e, b)}
                         onDoubleClick={(e) => (e.stopPropagation(), b.kind === 'branch' && !viewOnly && run('checkout', { name: b.name }))}
-                        title={b.name}
-                      >
-                        {b.kind === 'tag' ? <TagIcon /> : null}
-                        {b.name}
-                      </span>
+                      />
                     ))}
                   {overflowBadges.length > 0 && (
                     <button
                       type="button"
-                      className="git-badge git-ref-more"
+                      className="git-ref-more"
                       aria-label={t('git.refs.more', { n: allBadges.length })}
                       aria-haspopup="menu"
                       title={t('git.refs.moreTitle', { n: overflowBadges.length, refs: badgeSummary(overflowBadges) })}
@@ -603,7 +601,9 @@ export function GraphPane({ m, view }: PaneViewProps) {
                       +{overflowBadges.length}
                     </button>
                   )}
-                  {r.kind === 'stash' && <span className="git-badge stash">{`stash@{${r.s.index}}`}</span>}
+                  {r.kind === 'stash' && (
+                    <RefBadge b={{ kind: 'stash', name: `stash@{${r.s.index}}` }} color={laneColor(graph.rows[i].color)} />
+                  )}
                   <span className={r.kind === 'uncommitted' ? 'muted' : ''}>
                     {r.kind === 'commit'
                       ? r.c.subject
@@ -636,7 +636,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
             ];
           })}
         </div>
-        {loadingMore && <div className="git-note muted">{t('git.loading')}</div>}
+        {loadingMore && <LoadingState>{t('git.loading')}</LoadingState>}
       </div>
     </div>
   );

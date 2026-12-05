@@ -37,6 +37,7 @@ import { TreeRow } from '../../components/tree/TreeRow';
 import { FileIcon } from '../../fileIcons';
 import { PathInput } from '../../components/PathInput';
 import { FileExplorerService, serviceRegistry } from '../platform';
+import { EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
 import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
 import { cancelSearch, openMatch, runSearch, setSearch, useSearch } from './state';
 import './search.css';
@@ -156,7 +157,7 @@ export function SearchPanel() {
     if (i >= 0) el.scrollTop = revealTop(el.scrollTop, el.clientHeight, i * ROW_HEIGHT, (i + 1) * ROW_HEIGHT);
   }, [s.cursor, rows, ROW_HEIGHT]);
 
-  if (!m) return <div className="search-empty muted small">{t('search.noMachine')}</div>;
+  if (!m) return <EmptyState>{t('search.noMachine')}</EmptyState>;
 
   const now = () => {
     if (dir) void runSearch(m, dir, true);
@@ -268,8 +269,7 @@ export function SearchPanel() {
   const files = result?.files.length ?? 0;
   return (
     <div className="search-panel" ref={rootRef}>
-      <div className="search-toolbar">
-        <span className="spacer" />
+      <PanelActions>
         {s.busy ? (
           <button className="icon" title={t('search.cancel')} aria-label={t('search.cancel')} onClick={cancelSearch}>
             <X />
@@ -288,7 +288,7 @@ export function SearchPanel() {
         >
           {allCollapsed ? <ChevronsUpDown /> : <ChevronsDownUp />}
         </button>
-      </div>
+      </PanelActions>
       <div className={`search-field ${s.error ? 'error' : ''}`}>
         <input
           ref={input}
@@ -381,9 +381,9 @@ export function SearchPanel() {
       )}
       <div className="search-status small" aria-live="polite">
         {s.error ? (
-          <div className="search-error">{s.error}</div>
+          <ErrorState onRetry={s.query ? now : undefined}>{s.error}</ErrorState>
         ) : s.busy && !result ? (
-          <div className="muted">{t('search.searching')}</div>
+          <LoadingState>{t('search.searching')}</LoadingState>
         ) : !s.query ? (
           <div className="muted">{t(s.noIgnore ? 'search.hint.noIgnore' : 'search.hint')}</div>
         ) : result ? (
@@ -477,7 +477,8 @@ function SearchResultRow({
     const { name, folder } = splitPath(row.file.path);
     return (
       <TreeRow
-        className="search-row search-file"
+        className="search-row"
+        data-row="file"
         style={style}
         depth={0}
         expanded={row.open}

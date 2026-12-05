@@ -6,7 +6,7 @@
 // title route (the pencil, or F2 on a row) and deletes after a confirmation;
 // the list follows the hub's broadcasts; a viewer only lists and opens.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act, createElement, Fragment } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { actions } from '../actions';
 import { storage } from '../brand';
@@ -16,7 +16,7 @@ import { useTerms } from '../state/terms';
 import type * as L from '../term/layout';
 import type { WhiteboardSummary } from '../plugins/whiteboard/api';
 import { applyWhiteboardMessage, useWhiteboards } from '../plugins/whiteboard/state';
-import { PANEL_HERE_ONLY_KEY, WhiteboardsPanel } from '../plugins/whiteboard/WhiteboardsPanel';
+import { PANEL_HERE_ONLY_KEY, WhiteboardsActions, WhiteboardsPanel } from '../plugins/whiteboard/WhiteboardsPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -128,24 +128,26 @@ describe('whiteboards panel', () => {
     vi.unstubAllGlobals();
   });
 
+  // The panel with its header's actions (PanelDef.actions), as the sidebar draws them.
   async function render(): Promise<void> {
-    await act(async () => root.render(createElement(WhiteboardsPanel)));
+    await act(async () => root.render(createElement(Fragment, null, createElement(WhiteboardsActions), createElement(WhiteboardsPanel))));
     await settle();
   }
 
-  const rows = () => [...host.querySelectorAll<HTMLElement>('.whiteboard-row')];
-  const titles = () => rows().map((r) => r.querySelector('.whiteboard-row-title')?.textContent);
-  const rowOf = (id: string) => host.querySelector<HTMLElement>(`.whiteboard-row[data-board-id="${id}"]`)!;
+  const rows = () => [...host.querySelectorAll<HTMLElement>('[data-board-id]')];
+  const titles = () => rows().map((r) => r.querySelector('.ui-row-title .ellipsis')?.textContent);
+  const rowOf = (id: string) => host.querySelector<HTMLElement>(`[data-board-id="${id}"]`)!;
+  const hereOnly = () => host.querySelector<HTMLButtonElement>('.whiteboard-panel-scope [role="switch"]')!;
 
   it('lists every board, the latest changed first, with when and the workspaces it belongs to', async () => {
     await render();
-    expect(host.querySelector('.whiteboard-panel-title')?.textContent).toBe('Whiteboards');
+    expect(host.querySelector('[role="list"]')?.getAttribute('aria-label')).toBe('Whiteboards');
     expect(titles()).toEqual(['Alpha', 'Beta', 'Untitled Whiteboard']);
-    const metas = rows().map((r) => r.querySelector('.whiteboard-row-meta')?.textContent);
+    const metas = rows().map((r) => r.querySelector('.ui-row-meta')?.textContent);
     expect(metas[0]).toMatch(/minute.*· Frontend$/);
     expect(metas[1]).toMatch(/hour.*· GPU Box \/ Training \+1$/);
     expect(metas[2]).toMatch(/· No workspaces$/);
-    expect(rowOf('beta').querySelector('.whiteboard-row-main')?.getAttribute('title')).toBe('Beta · GPU Box / Training · Backend');
+    expect(rowOf('beta').querySelector('.ui-row-main')?.getAttribute('title')).toBe('Beta · GPU Box / Training · Backend');
   });
 
   it('filters by title and, by a switch this browser keeps, to the shown workspace', async () => {
@@ -156,12 +158,11 @@ describe('whiteboards panel', () => {
     typeInto(filter, 'untitled');
     expect(titles()).toEqual(['Untitled Whiteboard']);
     typeInto(filter, 'zzz');
-    expect(host.querySelector('.whiteboard-panel-empty')?.textContent).toBe('No whiteboards match.');
+    expect(host.querySelector('.empty-note')?.textContent).toBe('No whiteboards match.');
     press(filter, 'Escape');
     expect(titles()).toHaveLength(3);
 
-    const here = host.querySelector<HTMLInputElement>('.whiteboard-panel-scope input')!;
-    await act(async () => here.click());
+    await act(async () => hereOnly().click());
     expect(titles()).toEqual(['Alpha']);
     expect(storage.get(PANEL_HERE_ONLY_KEY)).toBe('1');
     // Another workspace shown: its boards.
@@ -176,13 +177,13 @@ describe('whiteboards panel', () => {
     act(() => root.unmount());
     root = createRoot(host);
     await render();
-    expect(host.querySelector<HTMLInputElement>('.whiteboard-panel-scope input')!.checked).toBe(true);
+    expect(hereOnly().getAttribute('aria-checked')).toBe('true');
   });
 
   it('opens a board in a tab of the shown workspace, its tab if it has one, and makes a new one bound to that workspace', async () => {
     const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:x');
     await render();
-    await act(async () => rowOf('beta').querySelector<HTMLButtonElement>('.whiteboard-row-main')!.click());
+    await act(async () => rowOf('beta').querySelector<HTMLButtonElement>('.ui-row-main')!.click());
     expect(openView).toHaveBeenCalledTimes(1);
     const [m, view, opts] = openView.mock.calls[0];
     expect([m, view]).toEqual(['local', { plugin: 'whiteboard', kind: 'board', boardId: 'beta' }]);
@@ -191,10 +192,10 @@ describe('whiteboards panel', () => {
     expect(opts?.reuse?.({ id: 'v', plugin: 'whiteboard', kind: 'board', boardId: 'alpha' })).toBe(false);
 
     // Arrow keys move between the rows.
-    const first = rowOf('alpha').querySelector<HTMLButtonElement>('.whiteboard-row-main')!;
+    const first = rowOf('alpha').querySelector<HTMLButtonElement>('.ui-row-main')!;
     first.focus();
     press(first, 'ArrowDown');
-    expect(document.activeElement).toBe(rowOf('beta').querySelector('.whiteboard-row-main'));
+    expect(document.activeElement).toBe(rowOf('beta').querySelector('.ui-row-main'));
 
     const created = { id: 'new1', title: '', version: 1, bytes: 2, createdAt: now, updatedAt: now, workspaces: [], data: { elements: [] } };
     vi.stubGlobal(
@@ -204,7 +205,7 @@ describe('whiteboards panel', () => {
         return jsonResponse(created, 201);
       }),
     );
-    await act(async () => host.querySelector<HTMLButtonElement>('.whiteboard-panel-toolbar button[aria-label="New Whiteboard"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="New Whiteboard"]')!.click());
     await settle();
     expect(calls.at(-1)).toEqual({
       method: 'POST',
@@ -229,7 +230,7 @@ describe('whiteboards panel', () => {
     expect(rowOf('alpha').querySelector('.whiteboard-row-rename')).toBeNull();
 
     // F2 on a row; Escape leaves the title as it was.
-    const beta = rowOf('beta').querySelector<HTMLButtonElement>('.whiteboard-row-main')!;
+    const beta = rowOf('beta').querySelector<HTMLButtonElement>('.ui-row-main')!;
     beta.focus();
     press(beta, 'F2');
     input = rowOf('beta').querySelector<HTMLInputElement>('.whiteboard-row-rename')!;
@@ -283,9 +284,9 @@ describe('whiteboards panel', () => {
     useStore.setState({ viewOnly: true });
     await render();
     expect(titles()).toHaveLength(3);
-    expect(host.querySelector('.whiteboard-panel-toolbar button')).toBeNull();
-    expect(host.querySelector('.whiteboard-row-actions')).toBeNull();
-    const beta = rowOf('beta').querySelector<HTMLButtonElement>('.whiteboard-row-main')!;
+    expect(host.querySelector('button[aria-label="New Whiteboard"]')).toBeNull();
+    expect(host.querySelector('[data-board-id] .ui-row-actions')).toBeNull();
+    const beta = rowOf('beta').querySelector<HTMLButtonElement>('.ui-row-main')!;
     beta.focus();
     press(beta, 'F2');
     expect(host.querySelector('.whiteboard-row-rename')).toBeNull();

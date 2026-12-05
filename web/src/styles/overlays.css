@@ -78,6 +78,10 @@
   padding: 0 6px 0 14px;
   border-bottom: 1px solid var(--line);
 }
+/* The ssh authentication terminal: as wide as a terminal wants. */
+.modal.dialog.auth-dialog {
+  width: min(820px, 94vw);
+}
 .auth-term {
   flex: none;
   height: 360px;

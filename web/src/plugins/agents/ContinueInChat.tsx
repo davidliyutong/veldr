@@ -59,7 +59,7 @@ export const ContinueInChat: HeaderActionsComponent = ({ m, terminal, leaf }) =>
   return (
     <button
       type="button"
-      className="agents-continue"
+      data-agents-continue=""
       aria-label={label}
       title={title}
       disabled={busy}

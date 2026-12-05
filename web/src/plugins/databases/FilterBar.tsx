@@ -4,6 +4,7 @@
 import { useState } from 'react';
 import { ListFilter, X } from 'lucide-react';
 import { t } from '../../i18n';
+import { Select } from '../../ui';
 import { FILTER_OPS, FilterOp, needsValue, parseCellInput, valueToInput, type DbColumn, type DbEngine, type RowFilter } from './api';
 
 export function FilterBar({
@@ -36,25 +37,20 @@ export function FilterBar({
   return (
     <form className="db-filter-bar" aria-label={t('databases.filter.label')} onSubmit={add}>
       <ListFilter className="db-filter-icon" aria-hidden />
-      <select
+      <Select
         className="db-filter-column"
         aria-label={t('databases.filter.column')}
-        value={column}
-        onChange={(e) => setColumn(e.target.value)}
-      >
-        {columns.map((c) => (
-          <option key={c.name} value={c.name}>
-            {c.name}
-          </option>
-        ))}
-      </select>
-      <select className="db-filter-op" aria-label={t('databases.filter.op')} value={op} onChange={(e) => setOp(e.target.value as FilterOp)}>
-        {FILTER_OPS.map((o) => (
-          <option key={o} value={o}>
-            {t(`databases.filter.op.${o}`)}
-          </option>
-        ))}
-      </select>
+        value={column || undefined}
+        items={columns.map((c) => ({ value: c.name, label: c.name }))}
+        onChange={setColumn}
+      />
+      <Select<FilterOp>
+        className="db-filter-op"
+        aria-label={t('databases.filter.op')}
+        value={op}
+        items={FILTER_OPS.map((o) => ({ value: o, label: t(`databases.filter.op.${o}`) }))}
+        onChange={setOp}
+      />
       {needsValue(op) && (
         <input
           className="input db-filter-value"
@@ -70,7 +66,7 @@ export function FilterBar({
       </button>
       {filters.map((f, i) => (
         <span key={`${f.column}:${f.op}:${i}`} className="db-chip">
-          <span className="db-chip-column">{f.column}</span>
+          <b>{f.column}</b>
           <span className="db-chip-op">{t(`databases.filter.op.${f.op}`)}</span>
           {needsValue(f.op) && <span className="db-chip-value">{valueToInput(f.value)}</span>}
           <button

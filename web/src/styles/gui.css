@@ -146,6 +146,17 @@ button.gui-note:hover {
 .transfers-title {
   font-weight: 600;
 }
+/* The transfers, each a row (.transfer) the arrows move between. */
+.transfers-rows {
+  display: flex;
+  flex-direction: column;
+}
+.transfer-item:focus-visible > .transfer {
+  background: var(--bg-3);
+}
+.transfer-name {
+  color: var(--fg);
+}
 .transfers-empty,
 .transfers-section {
   padding: 8px 10px 2px;
@@ -198,7 +209,7 @@ button.gui-note:hover {
 .transfer-bar {
   height: 4px;
   margin: 2px 0;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: var(--bg-3);
   overflow: hidden;
 }

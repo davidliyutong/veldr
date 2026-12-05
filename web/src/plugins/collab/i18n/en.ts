@@ -66,6 +66,8 @@ export const en = {
   'collab.config.content': 'File content',
   'collab.config.addFile': 'Add / Update File',
   'collab.config.removeFile': 'Remove',
+  'collab.config.removeFileNamed': 'Remove {path}',
+  'collab.config.fileCount': '{n} files',
   'collab.config.summary': 'Release summary',
   'collab.config.summaryPlaceholder': 'Describe config changes…',
   'collab.config.publish': 'Publish Version',

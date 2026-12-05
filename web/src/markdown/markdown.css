@@ -274,7 +274,7 @@
   padding: 0.14em 0.42em;
   background: var(--bg-2);
   border: 1px solid var(--ds-color-border);
-  border-radius: 0.32em;
+  border-radius: var(--radius-sm);
   /* A span broken over lines keeps its box on each line. */
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
@@ -294,14 +294,14 @@
 }
 .markdown mark {
   padding: 0.05em 0.28em;
-  border-radius: 0.25em;
+  border-radius: var(--radius-sm);
   color: var(--ds-color-foreground);
   background: color-mix(in srgb, var(--ds-color-warning) 24%, transparent);
 }
 .markdown ins {
   text-decoration: none;
   padding: 0.04em 0.2em;
-  border-radius: 0.2em;
+  border-radius: var(--radius-xs);
   background: color-mix(in srgb, var(--ds-git-added) 18%, transparent);
   border-bottom: 1px solid var(--ds-git-added);
 }

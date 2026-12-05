@@ -102,11 +102,6 @@
   cursor: default;
 }
 
-.whiteboard-btn.is-danger:hover:not(:disabled) {
-  color: var(--error);
-  border-color: var(--error);
-}
-
 .whiteboard-btn.is-primary {
   background: var(--accent);
   border-color: var(--accent);
@@ -184,20 +179,16 @@
 }
 
 .whiteboard-empty-title {
-  font-size: 15px;
+  font-size: var(--fs-xl);
   font-weight: 600;
+  color: var(--fg);
 }
 
 .whiteboard-empty-hint {
   max-width: 380px;
+  margin-top: 4px;
   font-size: var(--fs-sm);
   color: var(--fg-dim);
-}
-
-.whiteboard-empty-actions {
-  display: flex;
-  gap: 8px;
-  margin-top: 4px;
 }
 
 .whiteboard-popover-wrap {
@@ -234,13 +225,13 @@
 
 .whiteboard-popover-hint {
   padding: 0 6px 6px;
-  font-size: 11px;
+  font-size: var(--fs-sm);
   color: var(--fg-dim);
 }
 
 .whiteboard-popover-section {
   padding: 6px 6px 3px;
-  font-size: 11px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--fg-dim);
   text-transform: uppercase;
@@ -281,7 +272,7 @@
 
 .whiteboard-popover-item-meta {
   flex: none;
-  font-size: 11px;
+  font-size: var(--fs-sm);
   color: var(--fg-dim);
 }
 
@@ -337,7 +328,7 @@
 }
 
 .whiteboard-landing-title {
-  font-size: 17px;
+  font-size: var(--fs-xl);
   font-weight: 600;
 }
 
@@ -384,7 +375,7 @@
 
 .whiteboard-landing-section {
   padding: 4px 8px;
-  font-size: 11px;
+  font-size: var(--fs-sm);
   font-weight: 600;
   color: var(--fg-dim);
   text-transform: uppercase;
@@ -456,15 +447,6 @@
   color: var(--fg-dim);
 }
 
-.whiteboard-landing-error {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--fs-sm);
-  color: var(--error);
-}
-
 /* ---- the right sidebar's panel (WhiteboardsPanel.tsx) ---- */
 .whiteboard-panel {
   display: flex;
@@ -474,24 +456,10 @@
   overflow: auto;
 }
 
-.whiteboard-panel-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  height: var(--h-toolbar);
-  padding: 0 4px 0 12px;
-}
-
-.whiteboard-panel-title {
-  font-weight: 600;
-  font-size: var(--fs-md);
-}
-
 .whiteboard-panel-filter {
   display: flex;
   flex: none;
-  margin: 0 8px 4px;
+  margin: 6px 8px 4px;
   height: var(--ctl);
   padding: 0 6px;
   background: var(--field);
@@ -518,89 +486,24 @@
 .whiteboard-panel-scope {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex: none;
   padding: 2px 12px 6px;
   color: var(--fg-dim);
+}
+
+.whiteboard-panel-scope label {
   cursor: pointer;
 }
 
-.whiteboard-panel-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 8px 12px;
-}
-
 .whiteboard-rows {
-  display: flex;
-  flex-direction: column;
   flex: none;
-}
-
-.whiteboard-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  min-width: 0;
-}
-
-.whiteboard-row:hover,
-.whiteboard-row:focus-within {
-  background: var(--bg-3);
-}
-
-.whiteboard-row-main {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  min-width: 0;
-  height: auto;
-  padding: 5px 12px;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--fg);
-  text-align: left;
-}
-
-.whiteboard-row-main:hover {
-  background: transparent;
-}
-
-.whiteboard-row-icon {
-  flex: none;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  color: var(--fg-dim);
-}
-
-.whiteboard-row-text {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-}
-
-.whiteboard-row-actions {
-  display: none;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-  padding-right: 4px;
-}
-
-.whiteboard-row:hover .whiteboard-row-actions,
-.whiteboard-row:focus-within .whiteboard-row-actions {
-  display: inline-flex;
 }
 
 .whiteboard-row-rename {
   flex: 1;
   min-width: 0;
-  margin: 3px 8px;
+  margin: 3px 0 3px 4px;
   height: var(--ctl);
   padding: 0 6px;
   border: 1px solid var(--accent);

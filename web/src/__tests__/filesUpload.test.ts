@@ -18,7 +18,7 @@ import type { MachineState } from '../lib/machine';
 import { isItem, type MenuItem } from '../contextMenu';
 import { useDialog, type DialogRequest } from '../dialog';
 import { t } from '../i18n';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { innerFolders, readEntries, uploadInto, type Picked } from '../plugins/files/upload';
 import { menuFor, panelMenu, pasteFiles } from '../plugins/files/ops';
@@ -27,6 +27,7 @@ import { useTree } from '../plugins/files/tree';
 import { cancelUpload, uploadPlaced, useTransfers } from '../transfers';
 import { UploadCancelled } from '../lib/files';
 import { FakeHub, settle } from './fakeTerms';
+import { inPanel } from './inPanel';
 
 const file = (name: string, size = 3) => new File([new Uint8Array(size)], name);
 const pick = (rel: string, size = 3): Picked => ({ rel, file: file(rel.split('/').pop()!, size) });
@@ -459,7 +460,7 @@ describe('pasting locally copied files', () => {
     document.body.append(host);
     const root: Root = createRoot(host);
     try {
-      await act(async () => root.render(createElement(FilesPanel)));
+      await act(async () => root.render(inPanel(FilesPanel)));
       await act(async () => settle());
 
       // Focus the 'sub' folder row and paste a file.

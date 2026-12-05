@@ -27,7 +27,7 @@ The hub's route only reads: it is not mutating, so viewers search too and nothin
 
 ### Web UI
 
-`SearchPanel.tsx` searches after a pause in typing, at once on Enter, and each new search aborts the one in flight (`state.ts`), so only the last answer is shown. The folder comes from the explorer's `followedDir` and `recentDirectory`. Results are windowed tree rows (`components/tree/TreeRow`); the status line gives counts, why the search stopped early and the engine. Opening a line (`openMatch`) goes through `actions.openPath`, as a terminal's path does ([06](06-quick-look-and-files.md)): by default the explorer's editor at the line and column.
+`SearchPanel.tsx` searches after a pause in typing, at once on Enter, and each new search aborts the one in flight (`state.ts`), so only the last answer is shown. The folder comes from the explorer's `followedDir` and `recentDirectory`. Results are windowed tree rows (`components/tree/TreeRow`); the status line gives counts, why the search stopped early and the engine, and a failed search with Try Again. Refresh (Stop while a search runs) and Collapse All are in the panel's header ([27](27-plugins.md)). Opening a line (`openMatch`) goes through `actions.openPath`, as a terminal's path does ([06](06-quick-look-and-files.md)): by default the explorer's editor at the line and column.
 
 ## Alternatives considered
 

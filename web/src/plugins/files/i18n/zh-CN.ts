@@ -159,7 +159,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'files.error.offline': '机器未连接。',
   'files.error.transport': '机器没有响应。',
   'files.error.plugin_disabled': '文件资源管理器已关闭。',
-  'files.error.unknown_plugin': '机器上的 agent 比应用旧，请重新连接。',
+  'files.error.unknown_plugin': '这台机器的机器端程序比应用旧，请重新连接。',
   'files.error.reveal_failed': '文件管理器无法显示它。',
   'files.error.reveal_unavailable': '这台电脑没有可以显示它的文件管理器。',
   'files.error.local_only': '只有在应用所在电脑上的窗口才能在那里显示它的文件。',

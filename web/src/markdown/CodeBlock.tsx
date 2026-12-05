@@ -3,14 +3,11 @@
 // with blocks drawn otherwise (MermaidBlock.tsx), whose head carries more
 // tools and whose body is not always the code.
 
-import { memo, useEffect, useState, type ReactNode } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { memo, type ReactNode } from 'react';
 import { Code } from '../highlight/Code';
 import { languageByAlias } from '../highlight/languages';
 import { t } from '../i18n';
-
-/** How long the copy button shows that it copied. */
-const COPIED_MS = 1500;
+import { CopyButton } from '../ui/CopyButton';
 
 export interface CodeFrameProps {
   /** What the copy button copies: the block's source. */
@@ -20,6 +17,8 @@ export interface CodeFrameProps {
   copyable: boolean;
   /** Buttons before the copy button. */
   tools?: ReactNode;
+  /** What draws the block other than as code (data-kind: "mermaid"). */
+  kind?: string;
   className?: string;
   /** 1-based starting source line for scroll sync (parser-derived). */
   srcLine?: number;
@@ -28,37 +27,15 @@ export interface CodeFrameProps {
   children: ReactNode;
 }
 
-export function CodeFrame({ text, info, copyable, tools, className, srcLine, srcLineEnd, children }: CodeFrameProps) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const id = setTimeout(() => setCopied(false), COPIED_MS);
-    return () => clearTimeout(id);
-  }, [copied]);
-  const copy = () => {
-    void navigator.clipboard
-      ?.writeText(text)
-      .then(() => setCopied(true))
-      .catch(() => {});
-  };
+export function CodeFrame({ text, info, copyable, tools, kind, className, srcLine, srcLineEnd, children }: CodeFrameProps) {
   return (
-    <div className={className ? `md-code ${className}` : 'md-code'} data-src-line={srcLine} data-src-line-end={srcLineEnd}>
+    <div className={className ? `md-code ${className}` : 'md-code'} data-kind={kind} data-src-line={srcLine} data-src-line-end={srcLineEnd}>
       {(info || copyable || tools) && (
         <div className="md-code-head">
           <span className="md-code-lang">{info}</span>
           <span className="md-code-tools">
             {tools}
-            {copyable && (
-              <button
-                type="button"
-                className="icon md-code-copy"
-                title={copied ? t('markdown.copied') : t('markdown.copy')}
-                aria-label={t('markdown.copy')}
-                onClick={copy}
-              >
-                {copied ? <Check /> : <Copy />}
-              </button>
-            )}
+            {copyable && <CopyButton text={text} label={t('markdown.copy')} data-action="copy" />}
           </span>
         </div>
       )}

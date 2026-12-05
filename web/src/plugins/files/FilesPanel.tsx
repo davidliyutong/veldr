@@ -28,6 +28,7 @@ import { TreeRow } from '../../components/tree/TreeRow';
 import { TypeAhead, clickSelection, navigationKey, stepId } from '../../components/tree/selection';
 import { FileIcon } from '../../fileIcons';
 import { PathBar } from '../../components/PathBar';
+import { EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
 import { decorationsOf, useDecorationVersion, useShownDirs, useTreeNotes } from './decorations';
 import {
   baseName,
@@ -372,7 +373,7 @@ export function FilesPanel() {
     }
   }, [s.cursor, revealTick, revealTarget, rows, ROW_HEIGHT]);
 
-  if (!m || !s.root || s.m !== m) return <div className="files-empty muted small">{t('files.noMachine')}</div>;
+  if (!m || !s.root || s.m !== m) return <EmptyState>{t('files.noMachine')}</EmptyState>;
   const root = s.root;
   const rootDir = s.dirs[root];
   const rootError = shownError(rootDir);
@@ -648,22 +649,7 @@ export function FilesPanel() {
 
   return (
     <div className="files-panel">
-      <div className="files-toolbar">
-        <PathBar
-          className="files-crumbs"
-          path={root}
-          home={home}
-          label={t('files.breadcrumb')}
-          onGo={(p) => {
-            setFollow(false);
-            showRoot(m, p);
-          }}
-          crumb={(p) => ({
-            onDragOver: (ev) => onDragOver(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
-            onDrop: (ev) => onDrop(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
-          })}
-        />
-        <span className="spacer" />
+      <PanelActions>
         {!viewOnly && (
           <>
             <button
@@ -720,6 +706,22 @@ export function FilesPanel() {
         >
           <Ellipsis />
         </button>
+      </PanelActions>
+      <div className="files-crumbs-row">
+        <PathBar
+          className="files-crumbs"
+          path={root}
+          home={home}
+          label={t('files.breadcrumb')}
+          onGo={(p) => {
+            setFollow(false);
+            showRoot(m, p);
+          }}
+          crumb={(p) => ({
+            onDragOver: (ev) => onDragOver(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
+            onDrop: (ev) => onDrop(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
+          })}
+        />
       </div>
       <div className={`files-filter-field${filterError ? ' error' : ''}`}>
         <input
@@ -788,15 +790,11 @@ export function FilesPanel() {
         <div className="files-rows" style={{ height: rows.length * ROW_HEIGHT }}>
           {rows.slice(first, last).map((r, i) => drawRow(r, first + i))}
         </div>
-        {rootError && <div className="files-note error small">{rootError}</div>}
-        {filterError && (
-          <div className="files-note error small" role="alert">
-            {filterError}
-          </div>
-        )}
-        {!filterError && filterLoading && !rows.length && <div className="files-note muted small">{t('files.searching')}</div>}
+        {rootError && <ErrorState onRetry={refresh}>{rootError}</ErrorState>}
+        {filterError && <ErrorState>{filterError}</ErrorState>}
+        {!filterError && filterLoading && !rows.length && <LoadingState>{t('files.searching')}</LoadingState>}
         {!filterError && !filterLoading && !rows.length && (compiledFilter.active || rootDir?.entries) && (
-          <div className="files-note muted small">{t(compiledFilter.active ? 'files.noMatch' : 'files.emptyDir')}</div>
+          <EmptyState>{t(compiledFilter.active ? 'files.noMatch' : 'files.emptyDir')}</EmptyState>
         )}
         {filterTruncated && (
           <div className="files-note muted small">{t('files.filterTruncated', { n: activeSearch!.matches!.length })}</div>

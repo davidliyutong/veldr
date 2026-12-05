@@ -7,6 +7,7 @@ import type { ExcalidrawImperativeAPI, ExcalidrawInitialDataState, ExcalidrawPro
 import type { ThemeKind } from '../../appearance';
 import { locale, t, type Locale } from '../../i18n';
 import { saveHandlers } from '../saveKey';
+import { LoadingState } from '../../ui/States';
 import { ensureExcalidrawAssetPath } from './excalidrawAssets';
 import type { WhiteboardData } from './scene';
 
@@ -85,7 +86,7 @@ export function ExcalidrawCanvas({ boardKey, initialData, theme, readOnly, onSce
       <Suspense
         fallback={
           <div className="whiteboard-empty">
-            <span className="whiteboard-empty-hint">{t('whiteboard.status.loading')}</span>
+            <LoadingState>{t('whiteboard.status.loading')}</LoadingState>
           </div>
         }
       >

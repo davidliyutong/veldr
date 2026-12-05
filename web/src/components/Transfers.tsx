@@ -3,10 +3,11 @@
 // waiting (progress, speed, time left, cancel) and the finished ones
 // (preview, copy the path, forget). See transfers.ts.
 
-import { ArrowUpFromLine, Copy, Eye, X } from 'lucide-react';
+import { ArrowUpFromLine, Eye, X } from 'lucide-react';
 import { useStore } from '../state/store';
 import { actions } from '../actions';
 import { t } from '../i18n';
+import { CopyButton } from '../ui/CopyButton';
 import { formatSize } from '../lib/files';
 import { shortPath } from '../lib/machine';
 import {
@@ -83,19 +84,7 @@ function Row({ x }: { x: Transfer }) {
           >
             <Eye />
           </button>
-          <button
-            className="icon"
-            title={t('transfers.copyPath')}
-            aria-label={t('transfers.copyPath')}
-            onClick={() => {
-              void navigator.clipboard
-                ?.writeText(x.path!)
-                .then(() => useStore.getState().toast(t('transfers.copied', { path: x.path! })))
-                .catch(() => {});
-            }}
-          >
-            <Copy />
-          </button>
+          <CopyButton text={x.path!} label={t('transfers.copyPath')} />
         </>
       )}
       {finished && (

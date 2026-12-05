@@ -385,7 +385,6 @@ function linkifyProseString(
       <a
         key={`${keyPrefix}:${i}`}
         href="#"
-        className="md-file-link md-file-link-prose"
         title={loc}
         data-file-path={target.path}
         data-file-line={target.line}
@@ -573,11 +572,9 @@ function MdAnchor({ node: _node, href, title, id, className, children, ...rest }
   if (target !== undefined && onOpenPath) {
     const loc = formatPathLocation(target);
     const tip = title && title !== loc ? `${title} — ${loc}` : loc;
-    const cls = safeMeta.className ? `${safeMeta.className} md-file-link` : 'md-file-link';
     return (
       <a
         {...safeMeta}
-        className={cls}
         href="#"
         title={tip}
         data-file-path={target.path}
@@ -725,7 +722,7 @@ function MdCode({ node: _node, className, children }: ComponentProps<'code'> & {
         return (
           <a
             href="#"
-            className="md-file-link md-file-link-code"
+            className="md-file-link-code"
             title={formatPathLocation(target)}
             data-file-path={target.path}
             data-file-line={target.line}

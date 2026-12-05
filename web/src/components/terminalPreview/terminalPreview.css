@@ -121,49 +121,11 @@
   text-overflow: ellipsis;
 }
 
-.tp-bar-badge {
-  font-size: var(--fs-xs);
-  color: var(--fg-dim);
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--bg-2);
-  white-space: nowrap;
-}
-
 .tp-bar-actions {
   display: flex;
   align-items: center;
   gap: 4px;
   flex: none;
-}
-
-.tp-seg {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  overflow: hidden;
-}
-
-.tp-seg-btn {
-  border: none;
-  background: transparent;
-  color: var(--fg-dim);
-  font-size: var(--fs-xs);
-  padding: 3px 8px;
-  cursor: pointer;
-  line-height: 1.2;
-}
-
-.tp-seg-btn:hover {
-  color: var(--fg);
-  background: var(--bg-2);
-}
-
-.tp-seg-btn[aria-pressed='true'] {
-  color: var(--fg);
-  background: var(--bg-3);
-  font-weight: 600;
 }
 
 .tp-action-btn {
@@ -318,7 +280,7 @@
   font-size: var(--fs-xs);
 }
 
-.tp-picker-row .tp-bar-badge {
+.tp-picker-row .tp-picker-badge {
   grid-area: badge;
 }
 

@@ -21,6 +21,7 @@ import type {
   ViewSeenOptions,
 } from './api';
 import { isPluginSuspended, pluginHost, recordPluginError, safeInvoke, subscribeSuspendedPlugins, useSuspendedPlugins } from './platform';
+import { PanelPaneBody, PanelPaneHeader } from './panelHeader';
 
 let plugins: PluginDef[] = [];
 const pluginLoaders = new Map<string, () => Promise<PluginDef>>();
@@ -248,7 +249,7 @@ export function PluginOverlays() {
   if (!overlays.length) return null;
   return createElement(
     'span',
-    { className: 'plugin-overlays', style: { display: 'contents' } },
+    { 'data-plugin-overlays': '', style: { display: 'contents' } },
     overlays.map(({ plugin, overlay }) =>
       createElement(PluginBoundary, {
         key: `${plugin.id}:${overlay.id}`,
@@ -282,7 +283,7 @@ export function panelPlugin(panel: PanelDef): PluginDef | undefined {
 }
 
 /** The drawer of a plugin's panels as panes: the panel's component, in a
- * pane as in the sidebar. */
+ * pane as in the sidebar, its actions in the pane's header. */
 const panelViews = new WeakMap<PluginDef, PaneViewDef>();
 function panelView(p: PluginDef): PaneViewDef {
   let def = panelViews.get(p);
@@ -290,10 +291,19 @@ function panelView(p: PluginDef): PaneViewDef {
     def = {
       icon: p.panels![0].icon,
       title: (_m, v) => t(findPanel(p.id, v.panel)?.title ?? p.title),
-      component: ({ view }) => {
+      header: ({ pane, view }) => {
+        const panel = findPanel(view.plugin, view.panel);
+        return createElement(PanelPaneHeader, {
+          pane,
+          icon: panel?.icon ?? p.panels![0].icon,
+          title: t(panel?.title ?? p.title),
+          actions: panel?.actions,
+        });
+      },
+      component: ({ pane, view }) => {
         const panel = findPanel(view.plugin, view.panel);
         return panel
-          ? createElement('div', { className: 'panel-pane', 'data-panel': panel.id }, createElement(panel.component))
+          ? createElement(PanelPaneBody, { pane, id: panel.id }, createElement(panel.component))
           : createElement('div', { className: 'plugin-pane-off muted' }, t('plugins.panelUnknown'));
       },
     };

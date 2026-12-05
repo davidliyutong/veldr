@@ -28,19 +28,6 @@
 .db-pane .icon.danger:hover:not(:disabled) {
   color: var(--error);
 }
-.db-spin {
-  animation: db-spin 0.9s linear infinite;
-}
-@keyframes db-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .db-spin {
-    animation: none;
-  }
-}
 
 /* ---- sidebar ---- */
 .db-side {
@@ -351,19 +338,22 @@
   font-size: var(--fs-sm);
   overflow-wrap: anywhere;
 }
-.db-empty {
+/* What an empty place says, and why it could not be read: the kit's
+   states, in the middle of the pane, off its edges. */
+.db-main > .empty-note,
+.db-grid-wrap > .empty-note,
+.db-main > .ui-loading,
+.db-grid-wrap > .ui-loading {
   flex: 1;
   justify-content: center;
-  height: 100%;
 }
-.db-empty .db-spin {
-  color: var(--fg-dim);
+.db-main > .ui-loading,
+.db-grid-wrap > .ui-loading {
+  padding: 12px;
 }
-.empty-note > .lucide.db-empty-error {
-  color: var(--error);
-}
-.db-empty > span {
-  max-width: 36rem;
+.db-main > .ui-error,
+.db-grid-wrap > .ui-error {
+  margin: 12px;
   overflow-wrap: anywhere;
 }
 
@@ -428,7 +418,7 @@
   margin-right: 2px;
   color: var(--fg-mute);
 }
-.db-filter-bar select,
+.db-filter-bar .picker-button,
 .db-filter-bar .input {
   min-height: var(--ctl-sm);
   height: var(--ctl-sm);
@@ -460,6 +450,9 @@
 }
 .db-chip:first-of-type {
   margin-left: 6px;
+}
+.db-chip > b {
+  font-weight: 600;
 }
 .db-chip-op {
   color: var(--accent);
@@ -661,10 +654,6 @@
   align-items: center;
   gap: 6px;
 }
-.db-page-size select {
-  min-height: var(--ctl-sm);
-  height: var(--ctl-sm);
-}
 .db-page {
   min-width: 3.5em;
   text-align: center;
@@ -699,13 +688,8 @@
   display: flex;
   flex-direction: column;
 }
-.db-dialog > form {
+.db-dialog > .dialog-body {
   flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.db-dialog > form > .dialog-body {
   min-height: 0;
   overflow: auto;
 }
@@ -716,9 +700,6 @@
 }
 .modal.dialog.db-row-dialog {
   width: min(640px, 94vw);
-}
-.db-dialog select {
-  min-height: var(--h-toolbar);
 }
 .db-form-grid {
   display: grid;

@@ -1,6 +1,7 @@
 // Right-hand "Port Forwards" panel (`browser.forwards`), laid out as the
-// other panels are: a toolbar (Current machine / All machines, Refresh), the
-// forwards as a list in a box per Hub, and the add form at the bottom.
+// other panels are: in its header (PanelActions) This machine / All and
+// Refresh, then the forwards as a list in a box per Hub, and the add form
+// at the bottom.
 // - Defaults to current machine with a toggle to All machines.
 // - Grouped cleanly by Hub (`ForwardGroup[]`) so P5c multi-hub grouping slots
 //   in without changing row rendering.
@@ -8,15 +9,19 @@
 //   status, the auto/manual tag, label and connections, and its actions:
 //   copy URL, Open in Browser / Open in OS Browser for probed http(s) ports,
 //   then change local port (409 port_in_use handling), rename, convert to
-//   manual and stop; a failed action's error is shown in its row.
+//   manual and stop (asked first when it loses something: a kept forward's
+//   port and label, open connections); a failed action's error is shown in
+//   its row.
 // - Adding a forward from the panel grants that port on this client; its
 //   machine is chosen in the app's searchable list (components/Picker.tsx),
 //   each machine with its status, as the rows show it.
 // - Non-same-host clients (`available === false`) get a read-only view.
 
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Copy, ExternalLink, Globe, Lock, Network, Pencil, Pin, Plus, RefreshCw, Square, Wrench } from 'lucide-react';
+import { ArrowRight, ExternalLink, Globe, Lock, Network, Pencil, Pin, Plus, RefreshCw, Square, Wrench } from 'lucide-react';
 import { Picker, type PickerItem } from '../../components/Picker';
+import { confirmDialog } from '../../dialog';
+import { Badge, CopyButton, EmptyState, PanelActions, Segmented } from '../../ui';
 import { host, hostCaps } from '../../host';
 import { t } from '../../i18n';
 import { machineStatusLabel } from '../../lib/machine';
@@ -74,14 +79,8 @@ export function groupForwardsByHub(forwards: readonly Forward[], hubLabels?: Rea
 
 const isHttpProto = (p?: PortProtocol): p is 'http' | 'https' => p === 'http' || p === 'https';
 
-const copyToClipboard = async (text: string): Promise<boolean> => {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-};
+/** The address a forward is reached at on this computer. */
+const localUrl = (f: Forward, proto?: PortProtocol) => `${proto === 'https' ? 'https' : 'http'}://localhost:${f.local}`;
 
 type RowEdit = { kind: 'local'; key: string; value: string } | { kind: 'label'; key: string; value: string };
 /** A failed row action: shown in the row it belongs to. */
@@ -92,7 +91,6 @@ export function ForwardsPanel() {
   const machines = useStore((s) => s.machines);
   const order = useStore((s) => s.order);
   const viewOnly = useStore((s) => s.viewOnly);
-  const toast = useStore((s) => s.toast);
 
   const forwards = useForwards((s) => s.forwards);
   const available = useForwards((s) => s.available);
@@ -215,13 +213,6 @@ export function ForwardsPanel() {
   const groups = useMemo(() => groupForwardsByHub(visibleForwards, hubLabels), [visibleForwards, hubLabels]);
   const readOnly = available === false || viewOnly;
 
-  const handleCopy = async (f: Forward, proto?: PortProtocol) => {
-    const scheme = proto === 'https' ? 'https' : 'http';
-    const url = `${scheme}://localhost:${f.local}`;
-    await copyToClipboard(url);
-    toast(t('browser.forwardsPanel.copiedUrl', { url }));
-  };
-
   const handleOpenBrowser = (f: Forward, proto: 'http' | 'https') => {
     grantForward(f.m, f.port);
     void openBrowserTab(f.m, `${proto}://localhost:${f.port}/`);
@@ -246,6 +237,20 @@ export function ForwardsPanel() {
   };
 
   const handleStop = async (f: Forward) => {
+    // A kept forward loses its port and label, open connections close: asked
+    // first. An unused automatic one comes back when the port is used again.
+    if (f.mode === 'manual' || f.connections > 0) {
+      const ok = await confirmDialog({
+        title: t('browser.forwardsPanel.stopTitle', { port: f.port }),
+        message: t(f.connections > 0 ? 'browser.forwardsPanel.stopMessageConnections' : 'browser.forwardsPanel.stopMessage', {
+          mapping: `${machines[f.m]?.label ?? f.m}:${f.port} → localhost:${f.local}`,
+          n: f.connections,
+        }),
+        confirm: t('browser.forwardsPanel.stop'),
+        danger: true,
+      });
+      if (!ok) return;
+    }
     const k = forwardKey(f.m, f.port);
     setRowError(undefined);
     setBusyKey(k);
@@ -361,30 +366,17 @@ export function ForwardsPanel() {
 
   return (
     <div className="forwards-panel" data-testid="forwards-panel">
-      <div className="forwards-toolbar">
-        <div className="segmented sm forwards-scope" role="tablist" aria-label={t('browser.forwardsPanel.title')}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === 'current'}
-            className={scope === 'current' ? 'on' : ''}
-            data-testid="forwards-scope-current"
-            onClick={() => setScope('current')}
-          >
-            {t('browser.forwardsPanel.currentMachine')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === 'all'}
-            className={scope === 'all' ? 'on' : ''}
-            data-testid="forwards-scope-all"
-            onClick={() => setScope('all')}
-          >
-            {t('browser.forwardsPanel.allMachines')}
-          </button>
-        </div>
-        <span className="spacer" />
+      <PanelActions>
+        <Segmented<'current' | 'all'>
+          size="sm"
+          aria-label={t('browser.forwardsPanel.scope')}
+          options={[
+            { value: 'current', label: t('browser.forwardsPanel.scopeThis'), title: t('browser.forwardsPanel.currentMachine') },
+            { value: 'all', label: t('browser.forwardsPanel.scopeAll'), title: t('browser.forwardsPanel.allMachines') },
+          ]}
+          value={scope}
+          onChange={setScope}
+        />
         <button
           type="button"
           className="icon"
@@ -394,7 +386,7 @@ export function ForwardsPanel() {
         >
           <RefreshCw />
         </button>
-      </div>
+      </PanelActions>
 
       <div className="forwards-body">
         {available === false && (
@@ -405,14 +397,11 @@ export function ForwardsPanel() {
         )}
 
         {groups.length === 0 ? (
-          <div className="empty-note">
-            <Network />
-            <span>
-              {scope === 'current' && currentLabel
-                ? t('browser.forwardsPanel.emptyMachine', { machine: currentLabel })
-                : t('browser.forwardsPanel.empty')}
-            </span>
-          </div>
+          <EmptyState icon={<Network />}>
+            {scope === 'current' && currentLabel
+              ? t('browser.forwardsPanel.emptyMachine', { machine: currentLabel })
+              : t('browser.forwardsPanel.empty')}
+          </EmptyState>
         ) : (
           groups.map((group) => (
             <section key={group.hubId} className="forwards-group" data-hub={group.hubId} aria-label={group.hubLabel}>
@@ -447,10 +436,10 @@ export function ForwardsPanel() {
                           <span className="forward-mapping" title={`${mLabel}:${f.port} → localhost:${f.local}`}>
                             <span className="forward-machine">{mLabel}</span>:{f.port} → localhost:{f.local}
                           </span>
-                          <span className="tag forward-mode">
+                          <Badge className="forward-mode">
                             {isManual && <Pin aria-hidden />}
                             {t(isManual ? 'browser.forwardsPanel.modeManual' : 'browser.forwardsPanel.modeAuto')}
-                          </span>
+                          </Badge>
                         </div>
                         {(f.label || f.connections > 0) && (
                           <div className="forward-meta">
@@ -492,15 +481,7 @@ export function ForwardsPanel() {
                           </form>
                         ) : (
                           <div className="forward-actions">
-                            <button
-                              type="button"
-                              className="icon sm"
-                              title={t('browser.forwardsPanel.copyUrl')}
-                              aria-label={t('browser.forwardsPanel.copyUrl')}
-                              onClick={() => void handleCopy(f, proto)}
-                            >
-                              <Copy />
-                            </button>
+                            <CopyButton text={localUrl(f, proto)} label={t('browser.forwardsPanel.copyUrl')} />
                             {httpProto && (
                               <>
                                 <button

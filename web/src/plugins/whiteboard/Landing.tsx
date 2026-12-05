@@ -5,9 +5,10 @@
 // pane in place of the landing. Arrow keys, Home and End move between the
 // actions; Enter or Space picks one.
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { PenTool, Plus, RefreshCw } from 'lucide-react';
+import { PenTool, Plus } from 'lucide-react';
 import { relativeTime } from '../../conversation/format';
 import { locale, t } from '../../i18n';
+import { ErrorState, LoadingState } from '../../ui';
 import { whiteboardErrorText, type WhiteboardSummary } from './api';
 import { isBoundToWorkspace, loadWhiteboards, recentBoards, useWhiteboards, type RecentEntry } from './state';
 
@@ -109,15 +110,9 @@ export function WhiteboardLanding({ m, workspace, readOnly, focused, onOpen, onC
         </button>
       )}
       {error ? (
-        <div className="whiteboard-landing-error" role="alert">
-          <span>{error}</span>
-          <button type="button" className="whiteboard-btn" data-landing-item onClick={load}>
-            <RefreshCw />
-            <span>{t('whiteboard.retry')}</span>
-          </button>
-        </div>
+        <ErrorState onRetry={load}>{error}</ErrorState>
       ) : !loaded ? (
-        <div className="whiteboard-landing-empty">{t('whiteboard.status.loading')}</div>
+        <LoadingState>{t('whiteboard.status.loading')}</LoadingState>
       ) : entries.length === 0 ? (
         <div className="whiteboard-landing-empty">{t('whiteboard.boardsEmpty')}</div>
       ) : (

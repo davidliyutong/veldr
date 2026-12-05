@@ -11,6 +11,7 @@ import { t } from '../../i18n';
 import { Engine, ObjectKind, type DbColumn, type DbConnectionSummary, type DbObject, type DbSchemaResult } from './api';
 import { groupObjects, matchRanges, objectKey, qualifiedName, sameObject, type ObjectRef } from './model';
 import { EngineIcon, ErrorNote, KeyIcon, KindIcon } from './parts';
+import { Badge } from '../../ui';
 
 /** A tree's keyboard: the row it is on (the cursor), moved by the keys
  * the app's trees answer; Enter or Space opens it. */
@@ -110,9 +111,9 @@ function SqliteSource({ path, allowWrite }: { path: string; allowWrite: boolean 
     <div className="db-source">
       <div className="db-side-head">
         <span className="ellipsis">{t('databases.sqlite.file')}</span>
-        <span className={`tag${allowWrite ? ' warn' : ''}`}>
+        <Badge tone={allowWrite ? 'warning' : 'neutral'}>
           {allowWrite ? t('databases.sqlite.editable') : t('databases.sqlite.readOnly')}
-        </span>
+        </Badge>
       </div>
       <div className="db-source-file" title={path}>
         <EngineIcon engine={Engine.SQLite} />
@@ -359,7 +360,7 @@ function Objects(p: NavigatorProps & { sideRef: RefObject<HTMLElement | null> })
                             key={c.name}
                             depth={1}
                             data-id={id}
-                            className="db-col-row"
+                            data-column=""
                             cursor={keys.cursor === id}
                             icon={c.primaryKey ? <KeyIcon /> : <span className="db-col-icon" />}
                             label={c.name}

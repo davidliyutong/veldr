@@ -25,6 +25,7 @@ import * as L from '../../term/layout';
 import { askUnsaved } from '../../unsaved';
 import type { PaneViewProps } from '../api';
 import { saveHandlers } from '../saveKey';
+import { EmptyState, ErrorState, LoadingState } from '../../ui';
 import {
   normalizeTitle,
   whiteboardApi,
@@ -892,7 +893,7 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
           {loadState.kind === 'ready' && !readOnly && (
             <button
               type="button"
-              className="whiteboard-btn is-danger"
+              className="whiteboard-btn danger"
               title={t('whiteboard.deleteBoard')}
               aria-label={t('whiteboard.deleteBoard')}
               onClick={() => void handleDeleteBoard()}
@@ -963,31 +964,31 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
           />
         ) : loadState.kind === 'loading' ? (
           <div className="whiteboard-empty">
-            <span className="whiteboard-empty-hint">{t('whiteboard.status.loading')}</span>
+            <LoadingState>{t('whiteboard.status.loading')}</LoadingState>
           </div>
         ) : loadState.kind === 'not_found' ? (
           <div className="whiteboard-empty" data-whiteboard-not-found>
-            <div className="whiteboard-empty-title">{t('whiteboard.notFoundTitle')}</div>
-            <div className="whiteboard-empty-hint">{t('whiteboard.notFoundHint')}</div>
-            {!readOnly && (
-              <div className="whiteboard-empty-actions">
-                <button type="button" className="whiteboard-btn is-primary" onClick={() => void handleCreateHere()}>
-                  <Plus />
-                  <span>{t('whiteboard.newBoard')}</span>
-                </button>
-              </div>
-            )}
+            <EmptyState
+              icon={<PenTool />}
+              action={
+                !readOnly && (
+                  <button type="button" className="whiteboard-btn is-primary" onClick={() => void handleCreateHere()}>
+                    <Plus />
+                    <span>{t('whiteboard.newBoard')}</span>
+                  </button>
+                )
+              }
+            >
+              <div className="whiteboard-empty-title">{t('whiteboard.notFoundTitle')}</div>
+              <div className="whiteboard-empty-hint">{t('whiteboard.notFoundHint')}</div>
+            </EmptyState>
           </div>
         ) : loadState.kind === 'error' ? (
           <div className="whiteboard-empty">
-            <div className="whiteboard-empty-title">{t('whiteboard.status.error')}</div>
-            <div className="whiteboard-empty-hint">{loadState.message}</div>
-            <div className="whiteboard-empty-actions">
-              <button type="button" className="whiteboard-btn" onClick={() => setReloadTick((n) => n + 1)}>
-                <RefreshCw />
-                <span>{t('whiteboard.retry')}</span>
-              </button>
-            </div>
+            <ErrorState onRetry={() => setReloadTick((n) => n + 1)}>
+              <div className="whiteboard-empty-title">{t('whiteboard.status.error')}</div>
+              <div>{loadState.message}</div>
+            </ErrorState>
           </div>
         ) : (
           <WhiteboardLanding

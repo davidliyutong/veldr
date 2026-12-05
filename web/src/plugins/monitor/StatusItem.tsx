@@ -75,7 +75,7 @@ export function MonitorStatusItem() {
   if (!shown || !machineId || !machine) return null;
 
   return (
-    <span className="gui-menu-anchor monitor-status-anchor" {...hover.anchor}>
+    <span className="gui-menu-anchor" data-monitor-anchor="" {...hover.anchor}>
       <button
         ref={btn}
         className={`monitor-status-item level-${level}`}

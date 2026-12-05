@@ -7,7 +7,7 @@ Across several machines it is easy to lose sight of which host is busy, short of
 ## Goals / non-goals
 
 - **Dashboard**: a live card (CPU, memory, GPUs, network, disk, sensors), shown by holding ⌘ (Ctrl or Meta on Windows and Linux) over a machine in the sidebar, and from a status bar item (`monitor.statusBar`).
-- **Task Manager** (`view.panel.monitor`, also a pane or tab): a process tree or list with search, sorting by subtree totals, details and guarded signals (`monitor.confirmKill`).
+- **Task Manager** (`view.panel.monitor`, also a pane or tab): a process tree or list with search, sorting by subtree totals, details and guarded signals (`monitor.confirmKill`); tree or list, expand and collapse, pause and refresh are in the panel's header ([27](27-plugins.md)).
 - Polling every `monitor.refreshSeconds` only while one of them is visible; nothing runs on machines otherwise.
 - Non-goals: stored history, alerting.
 

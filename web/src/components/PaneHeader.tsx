@@ -43,7 +43,9 @@ function drawn(el: HTMLElement): boolean {
  * press it. Keys typed in the rename field are its own. */
 function onHeaderKey(e: React.KeyboardEvent<HTMLElement>, m: string, pane: string, onRename?: () => void) {
   const target = e.target as HTMLElement;
-  if (target.closest('input')) return;
+  // A control of the header took the key itself (a panel's tabs move
+  // between themselves with the arrows).
+  if (e.defaultPrevented || target.closest('input')) return;
   const header = e.currentTarget;
   const items = [...header.querySelectorAll<HTMLElement>('.pane-title.editable, button')].filter(drawn);
   const at = items.indexOf(target);

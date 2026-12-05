@@ -53,13 +53,14 @@ const AGENT_SVGS: Readonly<Record<string, string>> = {
   amp,
 };
 
-/** Maps an agent kind id (e.g. 'agy', 'claude', 'codex', 'kimi', 'grok', 'opencode')
- * to its canonical brand key (matching --usage-<key>). */
+/** Maps an agent kind id to its canonical brand key (matching
+ * --usage-<key>): its usage provider's (the kind "agy" is "antigravity")
+ * or its own when there is a mark of it; '' for a kind without one, drawn
+ * with the generic mark. */
 export function agentBrandKey(kind: string | undefined): string {
   if (!kind) return '';
   const fromUsage = usageProvider(kind);
   if (fromUsage && fromUsage in AGENT_SVGS) return fromUsage;
-  if (kind === 'agy') return 'antigravity';
   return kind in AGENT_SVGS ? kind : '';
 }
 

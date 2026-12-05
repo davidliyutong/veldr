@@ -167,6 +167,11 @@ body.resizing .sidebar-resizer::after {
 .machine-platform {
   font-weight: 400;
 }
+/* A machine's state and workspaces, under its head: never wider than the
+   sidebar, whatever a workspace's name. */
+.machine-body {
+  min-width: 0;
+}
 .machine-head:hover {
   background: var(--bg-2);
 }

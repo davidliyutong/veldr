@@ -7,6 +7,7 @@ import { X } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
 import { FileIcon } from '../../fileIcons';
 import { selectScope } from '../../selectionScope';
+import { ErrorState } from '../../ui';
 import { gitApi, errorText, type Shown } from './api';
 import { useGitAiHooks } from './aiHooks';
 import { openDiff, openStatusDiff, short } from './ops';
@@ -32,6 +33,8 @@ export function Detail({
   const [shown, setShown] = useState<Shown>();
   const [error, setError] = useState<string>();
   const [parent, setParent] = useState(1);
+  // Bumped by Try Again to read the commit again.
+  const [attempt, setAttempt] = useState(0);
   const BatchReviewAction = useGitAiHooks((s) => s.batchReviewAction);
   const rev = row.hash;
   useEffect(() => setParent(1), [rev]);
@@ -47,7 +50,7 @@ export function Detail({
     return () => {
       ac.abort();
     };
-  }, [m, repo, rev, compare, parent, row.kind]);
+  }, [m, repo, rev, compare, parent, row.kind, attempt]);
 
   if (row.kind === 'uncommitted') {
     return (
@@ -102,7 +105,7 @@ export function Detail({
           <X />
         </button>
       </div>
-      {error && <div className="git-error small">{error}</div>}
+      {error && <ErrorState onRetry={() => setAttempt((n) => n + 1)}>{error}</ErrorState>}
       <div className="git-detail-body">
         {c && !compare && (
           <div className="git-detail-meta small" {...selectScope}>

@@ -342,7 +342,7 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
           </button>
         )}
         {checked.size > 0 && (
-          <button type="button" className="ghost sm file-picker-clear" onClick={clearChecked}>
+          <button type="button" className="ghost sm" data-action="clear" onClick={clearChecked}>
             {t('conversation.filePicker.deselectAll')}
           </button>
         )}

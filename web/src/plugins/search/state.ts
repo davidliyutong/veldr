@@ -4,6 +4,7 @@
 // at a time: a new one cancels the one in flight (the machine stops it).
 import { create } from 'zustand';
 import { actions } from '../../actions';
+import { localOverridesChanged, registerLocalOverride } from '../../localOverrides';
 import { settingValue, useSettings } from '../../settings';
 import { errorText, search, type SearchParams, type SearchResult } from './api';
 import { paramsKey } from './model';
@@ -55,6 +56,17 @@ useSettings.subscribe((st, prev) => {
   const next = st.values[RESPECT_IGNORE_SETTING]?.value === false;
   const was = prev.values[RESPECT_IGNORE_SETTING]?.value === false;
   if (next !== was) setSearch({ noIgnore: next });
+});
+
+// The panel's button sets the setting over in this window: its row in
+// Settings says so, with a way back (localOverrides.ts).
+registerLocalOverride({
+  key: RESPECT_IGNORE_SETTING,
+  value: () => (useSearch.getState().noIgnore !== defaultNoIgnore() ? !useSearch.getState().noIgnore : undefined),
+  reset: () => setSearch({ noIgnore: defaultNoIgnore() }),
+});
+useSearch.subscribe((s, prev) => {
+  if (s.noIgnore !== prev.noIgnore) localOverridesChanged();
 });
 
 /** The params of a search of dir with the panel's query and options. */

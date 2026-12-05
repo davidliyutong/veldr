@@ -15,6 +15,7 @@ import type { PaneViewProps } from '../../api';
 import { keepEditor, loadRevealable, reveal } from '../ops';
 import { quickDiff } from '../quickDiff';
 import { SqliteNote } from '../SqliteNote';
+import { Badge, EmptyState, ErrorState, LoadingState, Segmented } from '../../../ui';
 import { PREVIEW_KEY, setWordWrap, type EditorStatus, type MarkdownMode } from './model';
 
 /** The editor bar: the file's state and the pane's tools, a pin for a
@@ -114,41 +115,24 @@ export function TextEditorToolbar({
           ●
         </span>
       )}
-      {locked && <span className="tag">{t('files.readOnly')}</span>}
+      {locked && <Badge>{t('files.readOnly')}</Badge>}
       <span className="spacer" />
       {isMarkdown && isTextReady && (
-        <div className="files-md-modes" role="group" aria-label={t('files.markdown.modes')}>
-          <button
-            type="button"
-            className={`icon ${mdMode === 'preview' ? 'on' : ''}`}
-            title={`${t('files.markdown.preview')} (${keyLabel(PREVIEW_KEY)})`}
-            aria-label={t('files.markdown.preview')}
-            aria-pressed={mdMode === 'preview'}
-            onClick={() => onSwitchMdMode('preview')}
-          >
-            <Eye />
-          </button>
-          <button
-            type="button"
-            className={`icon ${mdMode === 'split' ? 'on' : ''}`}
-            title={t('files.markdown.split')}
-            aria-label={t('files.markdown.split')}
-            aria-pressed={mdMode === 'split'}
-            onClick={() => onSwitchMdMode('split')}
-          >
-            <Columns2 />
-          </button>
-          <button
-            type="button"
-            className={`icon ${mdMode === 'source' ? 'on' : ''}`}
-            title={t('files.markdown.source')}
-            aria-label={t('files.markdown.source')}
-            aria-pressed={mdMode === 'source'}
-            onClick={() => onSwitchMdMode('source')}
-          >
-            <CodeIcon />
-          </button>
-        </div>
+        <Segmented<MarkdownMode>
+          size="sm"
+          aria-label={t('files.markdown.modes')}
+          value={mdMode}
+          onChange={onSwitchMdMode}
+          options={[
+            {
+              value: 'preview',
+              label: <Eye role="img" aria-label={t('files.markdown.preview')} />,
+              title: `${t('files.markdown.preview')} (${keyLabel(PREVIEW_KEY)})`,
+            },
+            { value: 'split', label: <Columns2 role="img" aria-label={t('files.markdown.split')} />, title: t('files.markdown.split') },
+            { value: 'source', label: <CodeIcon role="img" aria-label={t('files.markdown.source')} />, title: t('files.markdown.source') },
+          ]}
+        />
       )}
       {changed > 0 && openChanges && (
         <button
@@ -227,9 +211,8 @@ export function EditorStatusBanners({
     </button>
   );
   const note = (key: Parameters<typeof t>[0]) => (
-    <div className="files-editor-note muted">
-      <p>{t(key, { name })}</p>
-      {download}
+    <div className="files-editor-note" data-note={status.kind}>
+      <EmptyState action={download}>{t(key, { name })}</EmptyState>
     </div>
   );
 
@@ -267,15 +250,28 @@ export function EditorStatusBanners({
         ))}
       {status.kind === 'notUtf8' && note('files.notUtf8')}
       {status.kind === 'isDir' && (
-        <div className="files-editor-note muted">
-          <p>{t('files.isDir', { name })}</p>
-          <button className="btn" onClick={() => reveal(m, path)}>
-            <FolderTree /> {t('files.reveal')}
-          </button>
+        <div className="files-editor-note" data-note="isDir">
+          <EmptyState
+            action={
+              <button className="btn" onClick={() => reveal(m, path)}>
+                <FolderTree /> {t('files.reveal')}
+              </button>
+            }
+          >
+            {t('files.isDir', { name })}
+          </EmptyState>
         </div>
       )}
-      {status.kind === 'error' && <div className="files-editor-note error">{status.message}</div>}
-      {status.kind === 'loading' && <div className="files-editor-note muted">{t('files.loading')}</div>}
+      {status.kind === 'error' && (
+        <div className="files-editor-note" data-note="error">
+          <ErrorState onRetry={onReload}>{status.message}</ErrorState>
+        </div>
+      )}
+      {status.kind === 'loading' && (
+        <div className="files-editor-note" data-note="loading">
+          <LoadingState>{t('files.loading')}</LoadingState>
+        </div>
+      )}
     </>
   );
 }

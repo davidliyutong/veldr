@@ -6,7 +6,7 @@ import { TermPane, type TermLink } from '../vt/pane';
 import type { AttachOptions, StreamHandler } from '../term/connection';
 import { t } from '../i18n';
 import { openChannel } from '../lib/transport';
-import { useClosable } from '../dialogClose';
+import { Dialog } from '../ui/Dialog';
 
 /** A PTY on the hub host behind a WebSocket, as a terminal's stream: the
  * output in messages, input sent as it is. The PTY gets its size when it
@@ -48,7 +48,6 @@ export function AuthDialog() {
   const label = useStore((s) => (s.auth ? s.machines[s.auth]?.label : undefined));
   const status = useStore((s) => (s.auth ? s.machines[s.auth]?.status : undefined));
   const close = () => useStore.getState().openAuth(undefined);
-  useClosable(close, !!m);
   const hostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -93,28 +92,19 @@ export function AuthDialog() {
 
   if (!m) return null;
   return (
-    <div className="modal-backdrop" data-float="" onMouseDown={close}>
-      <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="modal-head">
-          {t('auth.title', { machine: label ?? '' })}
-          <span className="spacer" />
-          <button className="icon" onClick={close}>
-            ✕
-          </button>
-        </div>
-        <div className="muted small pad">{ended ? t('auth.ended') : t('auth.hint')}</div>
-        <div className="auth-term term-host" ref={hostRef}>
-          <canvas ref={canvasRef} className="term-canvas" />
-          <textarea
-            ref={inputRef}
-            className="term-input"
-            aria-label={t('surface.input')}
-            autoCapitalize="off"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </div>
+    <Dialog title={t('auth.title', { machine: label ?? '' })} onCancel={close} className="auth-dialog">
+      <div className="muted small pad">{ended ? t('auth.ended') : t('auth.hint')}</div>
+      <div className="auth-term term-host" ref={hostRef}>
+        <canvas ref={canvasRef} className="term-canvas" />
+        <textarea
+          ref={inputRef}
+          className="term-input"
+          aria-label={t('surface.input')}
+          autoCapitalize="off"
+          autoComplete="off"
+          spellCheck={false}
+        />
       </div>
-    </div>
+    </Dialog>
   );
 }

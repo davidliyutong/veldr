@@ -11,6 +11,7 @@ import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { setPluginSwitch, usePluginOn } from '../registry';
 import { DatabasesService, resolveService, serviceRegistry } from '../platform';
+import { EmptyState } from '../../ui';
 
 const DATABASES_PLUGIN_ID = DatabasesService.id;
 
@@ -28,23 +29,28 @@ export function SqliteNote({ m, pane, path, children }: { m: string; pane: strin
     else void resolveService(DatabasesService).then((loaded) => loaded?.showSqliteInPane(m, pane, path));
   };
   return (
-    <div className="files-editor-note muted">
-      <p>{t('files.sqlite', { name })}</p>
-      {!on && <p>{t('files.sqlite.pluginOff')}</p>}
-      <div className="files-editor-actions">
-        {on ? (
-          <button className="btn primary" onClick={openInViewer}>
-            <Database /> {t('files.openInDatabaseViewer')}
-          </button>
-        ) : (
-          !viewOnly && (
-            <button className="btn primary" onClick={() => void turnOn()}>
-              <Power /> {t('files.sqlite.turnOn')}
-            </button>
-          )
-        )}
-        {children}
-      </div>
+    <div className="files-editor-note" data-note="sqlite">
+      <EmptyState
+        action={
+          <div className="files-editor-actions">
+            {on ? (
+              <button className="btn primary" onClick={openInViewer}>
+                <Database /> {t('files.openInDatabaseViewer')}
+              </button>
+            ) : (
+              !viewOnly && (
+                <button className="btn primary" onClick={() => void turnOn()}>
+                  <Power /> {t('files.sqlite.turnOn')}
+                </button>
+              )
+            )}
+            {children}
+          </div>
+        }
+      >
+        <p>{t('files.sqlite', { name })}</p>
+        {!on && <p>{t('files.sqlite.pluginOff')}</p>}
+      </EmptyState>
     </div>
   );
 }

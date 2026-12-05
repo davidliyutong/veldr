@@ -28,17 +28,12 @@
   height: calc(var(--h-toolbar) - 8px);
   font-size: var(--fs-md);
 }
+/* Where the page is: a badge (ui Badge), cut short where the bar is narrow. */
 .browser-chip {
-  flex: none;
   max-width: 40%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 1px 8px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
+}
+.browser-chip > .ellipsis {
+  min-width: 0;
 }
 .browser-profile-btn {
   display: inline-flex;
@@ -333,25 +328,6 @@
   min-height: 0;
   container-type: inline-size;
 }
-/* The scope and Refresh: a toolbar as the other panels have. */
-.forwards-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  min-width: 0;
-  height: var(--h-toolbar);
-  padding: 0 4px 0 10px;
-}
-.forwards-scope {
-  flex-shrink: 1;
-  min-width: 0;
-}
-.forwards-scope button {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .forwards-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -359,7 +335,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 2px 10px 12px;
+  padding: 8px 10px 12px;
 }
 .forwards-group {
   display: flex;
@@ -428,15 +404,8 @@
 .forward-machine {
   font-weight: 600;
 }
-.tag.forward-mode {
-  flex: none;
-  height: 1.6em;
-  margin-top: calc((var(--forward-lh) - 1.6 * var(--fs-xs)) / 2);
-  font-size: var(--fs-xs);
-}
-.forward-mode .lucide {
-  width: 1em;
-  height: 1em;
+.forward-mode {
+  margin-top: calc((var(--forward-lh) - 1.45 * var(--fs-xs)) / 2);
 }
 /* The label and the connections. */
 .forward-meta {
@@ -473,9 +442,6 @@
   align-items: center;
   gap: 2px;
   margin-left: auto;
-}
-.forward-actions .icon.danger:hover:not(:disabled) {
-  color: var(--error);
 }
 .forward-edit {
   display: flex;
@@ -610,9 +576,6 @@
   display: inline-flex;
   flex: none;
 }
-img.web-app-icon {
-  border-radius: 3px;
-}
 .webapps-item-profile {
   position: absolute;
   right: -3px;
@@ -636,83 +599,161 @@ img.web-app-icon {
 }
 
 /* ---------- Browser & Web Apps settings page ---------- */
-.browser-settings-tabs {
+.browser-settings > [role='tablist'] {
   margin-bottom: 12px;
 }
 .webapps-settings {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 14px;
+  container-type: inline-size;
 }
 .webapps-settings-desc {
   margin: 0;
 }
-.webapps-section {
+/* The list on one side, the one chosen on the other; stacked when narrow. */
+.webapps-md {
+  display: grid;
+  grid-template-columns: minmax(15rem, 2fr) minmax(0, 3fr);
+  gap: 20px;
+  align-items: start;
+}
+@container (max-width: 40rem) {
+  .webapps-md {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.webapps-master {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 4px;
+  min-width: 0;
 }
-.webapps-section-head {
+.webapps-master .ui-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.webapps-search {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  padding: 1px 2px 1px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--field);
+  color: var(--fg-mute);
 }
-.webapps-section-head h3 {
-  margin: 0;
-  font-size: var(--fs-base);
+.webapps-search:focus-within {
+  border-color: var(--focus-ring);
+}
+.webapps-search > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.webapps-search input {
+  flex: 1;
+  min-width: 0;
+  height: 1.75rem;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
 }
 .webapps-count {
   font-size: var(--fs-xs);
-  margin-right: auto;
+  font-weight: 400;
 }
-.webapps-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.webapps-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--card);
-}
-.webapps-row-main {
-  flex: 1;
-  min-width: 0;
-}
-.webapps-row-title {
-  font-weight: 500;
-}
-.webapps-row-sub {
+.webapps-no-match {
+  margin: 4px 0;
   font-size: var(--fs-sm);
 }
-.webapps-row-actions {
+/* A row that is chosen as a whole: its name's button covers it. */
+.webapps-pickable {
+  position: relative;
+}
+.webapps-pickable[data-selected] {
+  border-color: var(--accent);
+  background: var(--bg-2);
+}
+.webapps-pickable:has(.webapps-pick:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+.webapps-pickable .ui-row-actions {
+  position: relative;
+  z-index: 1;
+}
+.webapps-pick {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.webapps-pick:focus-visible {
+  outline: none;
+}
+.webapps-pick::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.webapps-detail {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-1);
+}
+.webapps-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.webapps-detail-head {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.webapps-detail-title {
+  flex: 1;
+  min-width: 6rem;
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+.webapps-saving {
+  font-size: var(--fs-sm);
+}
+.webapps-users {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
 }
 .webapps-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  background: var(--bg-1);
+  gap: 12px;
 }
 .webapps-form-title {
   font-weight: 600;
-  font-size: var(--fs-md);
+  font-size: var(--fs-lg);
 }
 .webapps-field {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 4px;
   font-size: var(--fs-sm);
+}
+.webapps-field > input[type='text'] {
+  align-self: stretch;
 }
 .webapps-swatches {
   display: flex;
@@ -735,6 +776,7 @@ img.web-app-icon {
 .webapps-icon-choice {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .webapps-icon-preview {
@@ -748,6 +790,7 @@ img.web-app-icon {
 }
 .webapps-icon-grid {
   display: grid;
+  align-self: stretch;
   grid-template-columns: repeat(auto-fill, minmax(28px, 1fr));
   gap: 2px;
   max-height: 136px;
@@ -767,7 +810,4 @@ img.web-app-icon {
 .webapps-form-actions {
   display: flex;
   gap: 8px;
-}
-.webapps-empty-note {
-  font-size: var(--fs-sm);
 }

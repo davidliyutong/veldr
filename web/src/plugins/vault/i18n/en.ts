@@ -10,7 +10,6 @@ export const en = {
   'vault.load.invalid':
     'The vault’s file cannot be read: it is damaged or was edited by hand. Restore it, or move it away to start a new vault.',
   'vault.load.failed': 'The vault could not be loaded.',
-  'vault.retry': 'Retry',
   'vault.lock': 'Lock',
   'vault.unlock': 'Unlock',
   'vault.passphrase': 'Passphrase',

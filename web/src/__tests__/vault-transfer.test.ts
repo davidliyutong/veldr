@@ -211,23 +211,25 @@ describe('vault files and choices', () => {
 
     const rows = [...document.querySelectorAll<HTMLElement>('.vault-import-row')];
     expect(rows.map((r) => r.dataset.name)).toEqual(['NEW', 'A', 'B', 'bad-name']);
-    const select = (i: number) => rows[i].querySelector<HTMLSelectElement>('select')!;
+    const action = (i: number) => rows[i].querySelector<HTMLButtonElement>('.picker-button')!;
+    const label = (a: string) => t(`vault.import.action.${a}` as 'vault.import.action.skip');
+    const listed = () => [...document.querySelectorAll<HTMLElement>('.picker-row .picker-label')].map((e) => e.textContent);
+    const choose = async (button: HTMLButtonElement, a: string) => {
+      if (button.getAttribute('aria-expanded') !== 'true') await act(async () => button.click());
+      const row = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent === label(a))!;
+      await act(async () => row.click());
+    };
     // New names import, taken ones and invalid ones are skipped at first.
-    expect([0, 1, 2, 3].map((i) => select(i).value)).toEqual(['import', 'skip', 'skip', 'skip']);
-    expect([...select(3).options].map((o) => o.value)).toEqual(['skip', 'rename']);
+    expect([0, 1, 2, 3].map((i) => action(i).textContent)).toEqual(['import', 'skip', 'skip', 'skip'].map(label));
+    await act(async () => action(3).click());
+    expect(listed()).toEqual(['skip', 'rename'].map(label));
+    await choose(action(3), 'skip');
     expect(rows[0].textContent).toContain('GPU box');
     expect(rows[0].querySelector('[data-unknown]')?.textContent).toContain('old server');
     // Names that exist: overwrite them all; then rename one of them.
-    const bulk = document.querySelector<HTMLSelectElement>(`select[aria-label="${t('vault.import.existing')}"]`)!;
-    await act(async () => {
-      bulk.value = 'overwrite';
-      bulk.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect([1, 2].map((i) => select(i).value)).toEqual(['overwrite', 'overwrite']);
-    await act(async () => {
-      select(2).value = 'rename';
-      select(2).dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await choose(document.querySelector<HTMLButtonElement>(`.picker-button[aria-label="${t('vault.import.existing')}"]`)!, 'overwrite');
+    expect([1, 2].map((i) => action(i).textContent)).toEqual(['overwrite', 'overwrite'].map(label));
+    await choose(action(2), 'rename');
     // A taken name is refused before anything is sent.
     const as = rows[2].querySelector<HTMLInputElement>('input.input')!;
     await act(async () => type(as, 'C'));

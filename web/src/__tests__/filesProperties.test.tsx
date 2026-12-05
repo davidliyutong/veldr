@@ -269,7 +269,7 @@ describe('Properties dialog', () => {
       shown = showProperties('m', ['/a', '/b'], () => false);
     });
     expect(value('total')).toBe(t('files.props.counting'));
-    expect(dialog()?.getAttribute('aria-busy')).toBe('true');
+    expect(dialog()?.querySelector('.dialog-body')?.getAttribute('aria-busy')).toBe('true');
     await act(async () => dialog()!.querySelector<HTMLButtonElement>('.dialog-actions button')!.click());
     expect(calls[0].signal?.aborted).toBe(true);
     expect(dialog()).toBeNull();

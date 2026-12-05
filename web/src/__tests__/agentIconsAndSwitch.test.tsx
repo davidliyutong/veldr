@@ -342,7 +342,7 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
       root.render(createElement(ChatHeader, { m: 'm', pane: 'view:v1', view: VIEW, home: '/home/u' }));
     });
 
-    const btn = host.querySelector<HTMLButtonElement>('button.chat-action-terminal');
+    const btn = host.querySelector<HTMLButtonElement>('button[data-chat-action="terminal"]');
     expect(btn).not.toBeNull();
     expect(btn!.getAttribute('aria-label')).toBe('Continue in Terminal');
   });

@@ -30,11 +30,12 @@ Reads are `GET /api/m/{id}/p/git/<action>` (`summaries`, whose list of repositor
 
 `GitPanel.tsx`, laid out as VS Code's Source Control view.
 
+- Its actions are in the panel's header ([27](27-plugins.md), [52](52-ui-components.md)): collapse all, list or tree, the graph, Refresh and the menu, and a spinner while an action that is not shown in its row runs. The repository's name (when no picker names it) and a linked worktree's badge start the branch's row.
 - The repository is the focused pane's directory's, kept while a pane without one has the focus; a picker when repositories are nested, with a note when the search for them stopped at its bounds; never another machine's or workspace's. View state is kept per repository (`memory.ts`).
 - The picker's rows (`repoItems` in `pickers.tsx`) name each repository by its folder beside its path from the outermost one (that one's own, `~` for home, and the branch where the panel read it), the full path as the tooltip; the search matches name and path. The outermost comes first, the others under **Worktrees**, **Nested Repositories** and **Submodules** with an icon of their own, as `nestedKinds` or their own reading (git directory and common directory) say. A narrow list cuts the path first and at its start (`clipStart` of `components/Picker.tsx`, which never cuts a label before its description), so the end that tells `.worktrees/speedup` from `.worktrees/latent-pose` stays.
 - Sync, Pull, Push and Fetch never pick a remote silently. `git.autoFetch` is off by default because a fetch runs programs the repository's configuration names without a click.
 - Stage, unstage and discard update optimistically, serialized per repository and reconciled with `status`; Stage All names the changed paths when there are conflicts, so conflicts are not marked resolved. Discarding asks, then closes panes showing those files.
-- With the AI assistant on, the commit box's Generate writes a message from the staged changes in the format, language and size of Settings › AI assistant › Commit messages, optionally following the branch's recent commits ([43](43-ai-assistant.md)).
+- With the AI assistant on, the commit box's Generate writes a message from the staged changes in the format, language and size of Settings › AI Assistant › Commit messages, optionally following the branch's recent commits ([43](43-ai-assistant.md)).
 - Refresh (`state.ts`), without a watcher on the machine: while the repository is shown and the page visible, the page polls `watch`, reads `status` when a token moved and at least periodically (working tree edits move none); activity, including a terminal there ending a command or an agent turn, speeds it up, slow reads push it apart.
 
 ### Graph and diff panes

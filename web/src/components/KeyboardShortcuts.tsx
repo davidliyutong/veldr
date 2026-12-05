@@ -173,7 +173,7 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
   ];
 
   return (
-    <section className="settings-section keys-page">
+    <section className="settings-section">
       {embedded ? <h3>{t('settings.section.keyboard')}</h3> : <h2 className="settings-page-title">{t('settings.section.keyboard')}</h2>}
       {!embedded && (
         <div className="keys-toolbar">
@@ -236,7 +236,7 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
               }
               onContextMenu={(e) => openMenu(e, menu(c.id, keys))}
             >
-              <span className="keys-label ellipsis" role="cell">
+              <span className="ellipsis" role="cell">
                 {commandLabel(c.id)}
               </span>
               <span className="keys-keys" role="cell">

@@ -44,6 +44,7 @@ export const en = {
   // Task Manager
   'monitor.tm.search': 'Search PID, name, command, user…',
   'monitor.tm.clearSearch': 'Clear search',
+  'monitor.tm.view': 'View',
   'monitor.tm.treeView': 'Tree view',
   'monitor.tm.listView': 'Flat list',
   'monitor.tm.expandAll': 'Expand all',

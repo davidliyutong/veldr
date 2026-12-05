@@ -12,11 +12,13 @@ import { httpCode } from '../../lib/api';
 import { listDir, type RemoteStat } from '../../lib/files';
 import { baseName, crumbs, join, parentOf, relativePath, within } from '../../lib/paths';
 import { loadPref, savePref } from '../../state/store';
+import { localOverridesChanged, onLocalOverridesChanged } from '../../localOverrides';
 import { settingValue, useSettings } from '../../settings';
 import { selectAll, selectOnly, selectRange, selectToggle, type NavRow } from '../../components/tree/selection';
 import { errorText, filesApi, FilesError, type Entry, type FindMatch } from './api';
 import { attachTreeBridge, explorerRefreshed } from './decorations';
 import { followFile, isPushed } from './gone';
+import { FOLLOW_PREF, HIDDEN_PREF } from './overrides';
 
 /** A directory's listing; error is why the last listing failed (the
  * entries listed before are kept), failures how many failed in a row. */
@@ -102,11 +104,6 @@ export interface TreeState {
 export type SortOrder = 'default' | 'mixed' | 'filesFirst' | 'type' | 'modified';
 export const SORT_ORDERS: readonly SortOrder[] = ['default', 'mixed', 'filesFirst', 'type', 'modified'];
 
-/** The browser's keys of the switches it sets over the settings
- * (files.followFocus, files.showHidden). */
-const FOLLOW_PREF = 'files.follow';
-const HIDDEN_PREF = 'files.hidden';
-
 /** What the settings decide: the switches this browser did not set, the
  * names excluded and the order. */
 export function fromSettings(): Pick<TreeState, 'follow' | 'hidden' | 'exclude' | 'sort'> {
@@ -138,6 +135,15 @@ useSettings.subscribe((st, prev) => {
     const cur = useTree.getState();
     if (compileFilter(cur.filter, cur.filterRegex).active) scheduleFilterSearch(false);
   }
+});
+
+// This browser's switch dropped in Settings (overrides.ts): the setting's value again.
+onLocalOverridesChanged(() => {
+  const { follow, hidden } = fromSettings();
+  const cur = useTree.getState();
+  if (cur.follow === follow && cur.hidden === hidden) return;
+  set({ follow, hidden });
+  if (cur.hidden !== hidden && compileFilter(cur.filter, cur.filterRegex).active) scheduleFilterSearch(false);
 });
 
 // ---- paths (POSIX, as on machines) ----
@@ -834,11 +840,13 @@ export function collapseAll() {
 export function setFollow(follow: boolean) {
   savePref(FOLLOW_PREF, follow);
   set({ follow });
+  localOverridesChanged();
 }
 
 export function setHidden(hidden: boolean) {
   savePref(HIDDEN_PREF, hidden);
   set({ hidden });
+  localOverridesChanged();
   const s = useTree.getState();
   if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);
 }

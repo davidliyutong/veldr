@@ -194,40 +194,34 @@ describe('one user agent per profile', () => {
     expect(profileUserAgent(undefined, [chat])).toBe('standard');
   });
 
-  it('the settings form: the user agent is fixed for the Default profile and saved for every app of a profile', async () => {
+  it('the settings: the user agent is fixed for the Default profile and saved for every app of a profile', async () => {
     const calls = fakeBrowserApi();
     useWebApps.setState({ apps: [chat, mail, docs], profiles: [WORK], loaded: true, rev: 1, deletedProfiles: {} });
     const el = await render(createElement(WebAppsSettings, { viewOnly: false, visit: 1, section: () => null }));
 
-    // Edit Docs (Default profile): the user agent is Standard and cannot change.
-    const docsRow = el.querySelector('[data-testid="webapps-app-row-docs"]')!;
-    await act(async () => docsRow.querySelectorAll<HTMLButtonElement>('button')[1]!.click());
-    const ua = () => el.querySelector<HTMLSelectElement>('[data-testid="webapps-user-agent"]')!;
-    expect(ua().disabled).toBe(true);
-    expect(ua().value).toBe('standard');
+    // Docs (Default profile), chosen in the list: the user agent is Standard and cannot change.
+    await act(async () => el.querySelector<HTMLButtonElement>('[data-testid="webapps-select-app-docs"]')!.click());
+    const ua = (value: string) => el.querySelector<HTMLButtonElement>(`[data-testid="webapps-user-agent"] [data-value="${value}"]`)!;
+    expect(ua('standard').disabled).toBe(true);
+    expect(ua('standard').getAttribute('aria-checked')).toBe('true');
 
-    // Giving it the Work profile takes Work's user agent; saving keeps all of Work's apps on it.
-    const profileSelect = el.querySelectorAll<HTMLSelectElement>('[data-testid="webapps-app-form"] select')[0]!;
-    await act(async () => {
-      profileSelect.value = 'work';
-      profileSelect.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    expect(ua().disabled).toBe(false);
-    expect(ua().value).toBe('embedded');
-    await act(async () => {
-      ua().value = 'standard';
-      ua().dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    // Pick a symbol as its icon.
-    const iconSelect = el.querySelector<HTMLSelectElement>('[data-testid="webapps-icon-field"] select')!;
-    await act(async () => {
-      iconSelect.value = 'lucide';
-      iconSelect.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    await act(async () => el.querySelector<HTMLButtonElement>('[data-testid="webapps-icon-rocket"]')!.click());
-    await act(async () => el.querySelector<HTMLFormElement>('[data-testid="webapps-app-form"]')!.requestSubmit());
+    // Giving it the Work profile takes Work's user agent, saved at once for it.
+    await act(async () => el.querySelector<HTMLButtonElement>('[data-testid="webapps-app-profile"] .picker-button')!.click());
+    const work = Array.from(document.querySelectorAll<HTMLElement>('.picker [role=option]')).find((r) => r.textContent?.includes('Work'))!;
+    await act(async () => work.click());
     await flush();
-    const put = calls.find((c) => c.method === 'PUT' && c.url.endsWith('/api/web-apps'));
+    expect(ua('embedded').disabled).toBe(false);
+    expect(ua('embedded').getAttribute('aria-checked')).toBe('true');
+
+    // Standard for it is Standard for every app of Work.
+    await act(async () => ua('standard').click());
+    await flush();
+    // Pick a symbol as its icon.
+    await act(async () => el.querySelector<HTMLButtonElement>('[data-testid="webapps-icon-field"] [data-value="lucide"]')!.click());
+    await flush();
+    await act(async () => el.querySelector<HTMLButtonElement>('[data-testid="webapps-icon-rocket"]')!.click());
+    await flush();
+    const put = calls.filter((c) => c.method === 'PUT' && c.url.endsWith('/api/web-apps')).at(-1);
     expect((put?.body as { apps: WebApp[] }).apps).toEqual([
       { id: 'chat', name: 'Chat', url: 'https://chat.example.com/', profile: 'work' },
       { id: 'mail', name: 'Mail', url: 'https://mail.example.com/', profile: 'work' },

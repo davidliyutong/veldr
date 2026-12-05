@@ -858,7 +858,7 @@ describe('detached tab windows', () => {
     await flush();
 
     // Clicking Save without editing presets does NOT emit presets: [] (existing links preserved).
-    const saveBtn = host.querySelector<HTMLButtonElement>('.dialog-actions button.primary')!;
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('.dialog-actions button.primary')!;
     await act(async () => saveBtn.click());
     const saved = await resultPromise;
     expect(saved).toEqual({ cwd: '/tmp', label: 'demo' });
@@ -870,12 +870,12 @@ describe('detached tab windows', () => {
       resultPromise2 = editWorkspaceDialog('local', '/tmp', 'demo', 'ws1');
     });
     await flush();
-    const pickerBtn = host.querySelector<HTMLButtonElement>('.workspace-presets-field .picker-button')!;
+    const pickerBtn = document.body.querySelector<HTMLButtonElement>('.workspace-presets-field .picker-button')!;
     await act(async () => pickerBtn.click());
     const rows = document.body.querySelectorAll<HTMLElement>('.picker .picker-row');
     // Second row is 'Staging' (p2).
     await act(async () => rows[1].click());
-    const passInput = host.querySelector<HTMLInputElement>('input[data-field="workspace-preset-passphrase"]')!;
+    const passInput = document.body.querySelector<HTMLInputElement>('input[data-field="workspace-preset-passphrase"]')!;
     expect(passInput).not.toBeNull();
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(passInput, 'secret-pass');

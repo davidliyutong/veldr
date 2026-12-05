@@ -71,7 +71,8 @@ export const MermaidBlock = memo(function MermaidBlock({ text, info, pending, qu
   const toggle = image && (
     <button
       type="button"
-      className="icon md-mermaid-toggle"
+      className="icon sm"
+      data-action="toggle-source"
       title={diagram ? t('markdown.mermaid.showSource') : t('markdown.mermaid.showDiagram')}
       aria-label={diagram ? t('markdown.mermaid.showSource') : t('markdown.mermaid.showDiagram')}
       aria-pressed={!diagram}
@@ -81,7 +82,7 @@ export const MermaidBlock = memo(function MermaidBlock({ text, info, pending, qu
     </button>
   );
   return (
-    <CodeFrame text={text} info={info} copyable={copyable} tools={toggle} className="md-mermaid" srcLine={srcLine} srcLineEnd={srcLineEnd}>
+    <CodeFrame text={text} info={info} copyable={copyable} tools={toggle} kind="mermaid" srcLine={srcLine} srcLineEnd={srcLineEnd}>
       {diagram ? (
         <div className="md-mermaid-figure">
           <img

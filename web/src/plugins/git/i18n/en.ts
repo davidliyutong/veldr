@@ -284,6 +284,7 @@ export const en = {
   'git.diff.content.changed': 'Its contents changed.',
   'git.diff.content.same': 'Its contents did not change.',
   'git.diff.previewTooLarge': 'Too large to preview ({size}).',
+  'git.diff.versions': 'Version shown',
   'git.diff.fade': 'Fade from one version to the other',
   'git.diff.discardFile': 'Discard File',
   'git.error.git_missing': 'Git is not installed on the machine.',

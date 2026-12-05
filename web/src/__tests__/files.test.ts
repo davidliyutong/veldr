@@ -6,7 +6,7 @@
 // view-only pages.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
@@ -55,6 +55,7 @@ import { closeProperties, selectionText } from '../plugins/files/properties';
 import { decorationsOf, registerFileDecorations } from '../plugins/files/decorations';
 import { FakeHub, settle } from './fakeTerms';
 import type { RemoteStat } from '../lib/files';
+import { inPanel } from './inPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 // The explorer is on (Reveal in Explorer asks).
@@ -469,7 +470,7 @@ describe('FilesPanel', () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(FilesPanel)));
+    await act(async () => root.render(inPanel(FilesPanel)));
     await flush();
   });
   afterEach(async () => {
@@ -653,7 +654,7 @@ describe('FilesPanel', () => {
   });
 
   it('says nothing of a listing that failed once, and why one failed again or left nothing to show', async () => {
-    const note = () => host.querySelector('.files-note.error')?.textContent;
+    const note = () => host.querySelector('[role="alert"] .ui-error-body')?.textContent;
     await act(async () => poll());
     await flush();
     // The root changes (an archive unpacked into it) and its listing fails
@@ -1036,7 +1037,7 @@ describe('FilesPanel', () => {
     // 1) Unmount and remount on the same root (e.g. panel switch or pane-mounted explorer tab switch).
     await act(async () => root.unmount());
     root = createRoot(host);
-    await act(async () => root.render(createElement(FilesPanel)));
+    await act(async () => root.render(inPanel(FilesPanel)));
     await flush();
     expect(useTree.getState()).toMatchObject({
       expanded: { '/home/u/src/lib': true },
@@ -1223,7 +1224,7 @@ describe('FilesPanel', () => {
     answers.find = () => ({ status: 503, json: { error: 'offline', message: 'raw server offline prose' } });
     await act(async () => setFilter('main'));
     await vi.waitFor(() => {
-      expect(host.querySelector('.files-note.error')?.textContent).toBe(t('files.error.offline'));
+      expect(host.querySelector('[role="alert"] .ui-error-body')?.textContent).toBe(t('files.error.offline'));
     });
     expect(host.textContent).not.toContain('raw server offline prose');
 
@@ -1235,7 +1236,7 @@ describe('FilesPanel', () => {
       setFilter('(?=main)');
     });
     await vi.waitFor(() => {
-      expect(host.querySelector('.files-note.error')?.textContent).toBe(t('files.error.bad_regex'));
+      expect(host.querySelector('[role="alert"] .ui-error-body')?.textContent).toBe(t('files.error.bad_regex'));
     });
     expect(rows()).toEqual([]);
 

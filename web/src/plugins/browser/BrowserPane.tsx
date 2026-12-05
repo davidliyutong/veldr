@@ -29,6 +29,7 @@ import * as L from '../../term/layout';
 import { t } from '../../i18n';
 import { hostCaps } from '../../host';
 import { useDismiss } from '../../components/useDismiss';
+import { Badge } from '../../ui/Badge';
 import { isLoopbackName, safeWebUrl } from '../../lib/webUrl';
 import type { PaneViewProps } from '../api';
 import {
@@ -614,13 +615,13 @@ function Toolbar(props: {
         </button>
       )}
       {chip && (
-        <span
+        <Badge
           className="browser-chip"
           title={local !== undefined && local !== port ? t('browser.portNotice', { local, port }) : undefined}
           data-testid="browser-chip"
         >
-          {chipText}
-        </span>
+          <span className="ellipsis">{chipText}</span>
+        </Badge>
       )}
       <input
         ref={addressRef}

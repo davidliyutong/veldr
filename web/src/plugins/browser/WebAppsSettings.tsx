@@ -1,14 +1,19 @@
-// Settings Tab core page: "Web Apps & Profiles" (`GET/PUT /api/web-apps`).
-// Manages up to 64 identity profiles and 64 local Web Apps, plus the 4-step
-// delete-profile flow (confirm -> reassign Apps -> deletePartition -> show
-// deleted state on affected open tabs).
+// Settings › Browser › Web Apps & Profiles (`GET/PUT /api/web-apps`, desktop
+// only): a master–detail list. On one side the Web Apps and the identity
+// profiles (up to 64 each), filtered by a search; on the other the one
+// selected, edited in place: a text field saves when it is left (Enter;
+// Escape puts it back), a choice at once. Adding one fills a form first,
+// since an app needs its name and address together. Removing an app asks
+// first; deleting a profile runs its 4-step flow (confirm -> reassign its
+// apps -> deletePartition -> the deleted state on its open tabs).
 
-import { useEffect, useRef, useState } from 'react';
-import { ExternalLink, Pencil, Plus, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { ExternalLink, Plus, Search, Trash2, X } from 'lucide-react';
 import type { CorePageProps } from '../../components/settings/pages';
 import { confirmDialog } from '../../dialog';
 import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
+import { EmptyState, ErrorState, List, ListRow, LoadingState, Section, Segmented, Select, type SelectItem } from '../../ui';
 import { AppIcon, iconFromFile, WEB_APP_ICON_FILE_TYPES, WEB_APP_LUCIDE_ICONS } from './appIcons';
 import {
   DEFAULT_WEB_APP_USER_AGENT,
@@ -37,20 +42,22 @@ import {
 import './browser.css';
 
 interface ProfileDraft {
-  editingId?: string;
   name: string;
   color: string;
 }
 
 interface AppDraft {
-  editingId?: string;
   name: string;
   url: string;
+  /** '' is the Default profile. */
   profile: string;
   userAgent: WebAppUserAgent;
   /** Undefined: detected from the site (`auto`). */
   icon?: WebAppIcon;
 }
+
+/** What the detail side shows. */
+type Selected = { kind: 'app' | 'profile'; id: string } | { kind: 'newApp' | 'newProfile' };
 
 const USER_AGENT_LABELS = {
   standard: 'browser.webApps.userAgentStandard',
@@ -59,22 +66,174 @@ const USER_AGENT_LABELS = {
 
 type IconChoice = 'auto' | WebAppIcon['kind'];
 
-/** The draft's icon editor: detected, a curated symbol, or a picked image. */
-function IconField({ draft, setDraft, onError }: { draft: AppDraft; setDraft: (d: AppDraft) => void; onError: (msg: string) => void }) {
+const draftOf = (app: WebApp): AppDraft => ({
+  name: app.name,
+  url: app.url,
+  profile: app.profile ?? '',
+  userAgent: app.userAgent ?? DEFAULT_WEB_APP_USER_AGENT,
+  ...(app.icon ? { icon: app.icon } : {}),
+});
+
+/** Whether every word of the query is in one of the texts. */
+function matches(texts: readonly string[], query: string): boolean {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const text = texts.join(' ').toLowerCase();
+  return words.every((w) => text.includes(w));
+}
+
+/** Escape puts a field back, and goes no further (the settings' search keeps its query). */
+function stopEscape(e: KeyboardEvent) {
+  e.stopPropagation();
+  e.nativeEvent.stopImmediatePropagation();
+}
+
+/** A text field edited in place: saved when left or on Enter if it parses
+ * to a value other than the saved one; Escape puts the saved one back. */
+function InlineText({
+  value,
+  parse,
+  onCommit,
+  disabled,
+  label,
+  placeholder,
+  maxLength,
+  className,
+  testId,
+}: {
+  value: string;
+  /** The value to save, or why the text is not one. */
+  parse(text: string): { value: string } | { error: string };
+  onCommit(value: string): void;
+  disabled?: boolean;
+  label: string;
+  placeholder?: string;
+  maxLength?: number;
+  className?: string;
+  testId?: string;
+}) {
+  const [text, setText] = useState(value);
+  const [why, setWhy] = useState<string>();
+  const focused = useRef(false);
+  // The saved value replaces the text unless it is being edited.
+  useEffect(() => {
+    if (focused.current) return;
+    setText(value);
+    setWhy(undefined);
+  }, [value]);
+  const commit = () => {
+    const r = parse(text);
+    if ('error' in r) return setWhy(r.error);
+    setWhy(undefined);
+    if (r.value === value) setText(value);
+    else onCommit(r.value);
+  };
+  return (
+    <>
+      <input
+        type="text"
+        className={className}
+        value={text}
+        disabled={disabled}
+        aria-label={label}
+        aria-invalid={why ? true : undefined}
+        placeholder={placeholder}
+        maxLength={maxLength}
+        spellCheck={false}
+        data-testid={testId}
+        onFocus={() => (focused.current = true)}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={() => {
+          focused.current = false;
+          commit();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            commit();
+          } else if (e.key === 'Escape' && (text !== value || why)) {
+            stopEscape(e);
+            setText(value);
+            setWhy(undefined);
+          }
+        }}
+      />
+      {why && (
+        <span className="error webapps-hint" role="alert">
+          {why}
+        </span>
+      )}
+    </>
+  );
+}
+
+const nameOf = (text: string) => {
+  const name = validateWebAppName(text);
+  return name ? { value: name } : { error: t('browser.webApps.invalidName') };
+};
+const urlOf = (text: string) => {
+  const url = validateWebAppUrl(text);
+  return url ? { value: url } : { error: t('browser.webApps.invalidUrl') };
+};
+const colorOf = (text: string) => {
+  const color = text.trim();
+  return WEBAPPS_COLOR_RE.test(color) ? { value: color } : { error: t('browser.webApps.invalidColor') };
+};
+
+/** A profile's color dot (the Default profile's when none). */
+function ProfileDot({ profile }: { profile?: WebProfile }) {
+  return (
+    <span
+      className={`browser-profile-dot ${profile ? '' : 'is-default'}`}
+      style={profile ? { backgroundColor: profile.color } : undefined}
+      aria-hidden
+    />
+  );
+}
+
+/** An app's icon with its profile's color on its corner. */
+function AppMark({ app, profile }: { app: WebApp; profile?: WebProfile }) {
+  return (
+    <span className="webapps-item-mark" aria-hidden>
+      <AppIcon app={app} className="webapps-item-icon" />
+      <span
+        className={`browser-profile-dot webapps-item-profile ${profile ? '' : 'is-default'}`}
+        style={profile ? { backgroundColor: profile.color } : undefined}
+      />
+    </span>
+  );
+}
+
+/** An app's icon: detected, a curated symbol, or a picked image. */
+function IconField({
+  value,
+  id,
+  name,
+  url,
+  disabled,
+  onChange,
+  onError,
+}: {
+  value?: WebAppIcon;
+  id: string;
+  name: string;
+  url: string;
+  disabled?: boolean;
+  onChange(icon: WebAppIcon | undefined): void;
+  onError(msg: string): void;
+}) {
   const fileRef = useRef<HTMLInputElement>(null);
-  const choice: IconChoice = draft.icon?.kind ?? 'auto';
-  const preview: WebApp = { id: draft.editingId ?? '', name: draft.name, url: draft.url, ...(draft.icon ? { icon: draft.icon } : {}) };
+  const choice: IconChoice = value?.kind ?? 'auto';
+  const preview: WebApp = { id, name, url, ...(value ? { icon: value } : {}) };
   const choose = (next: IconChoice) => {
-    if (next === 'auto') setDraft({ ...draft, icon: undefined });
-    else if (next === 'lucide')
-      setDraft({ ...draft, icon: { kind: 'lucide', name: draft.icon?.kind === 'lucide' ? draft.icon.name : 'globe' } });
+    if (next === 'auto') onChange(undefined);
+    else if (next === 'lucide') onChange({ kind: 'lucide', name: value?.kind === 'lucide' ? value.name : 'globe' });
     else fileRef.current?.click();
   };
   const picked = async (file: File | undefined) => {
     if (!file) return;
     const res = await iconFromFile(file);
     if ('error' in res) onError(t(res.error === 'tooLarge' ? 'browser.webApps.iconTooLarge' : 'browser.webApps.iconBadType'));
-    else setDraft({ ...draft, icon: { kind: 'image', data: res.data } });
+    else onChange({ kind: 'image', data: res.data });
   };
   return (
     <div className="webapps-field" data-testid="webapps-icon-field">
@@ -83,12 +242,19 @@ function IconField({ draft, setDraft, onError }: { draft: AppDraft; setDraft: (d
         <span className="webapps-icon-preview" aria-hidden>
           <AppIcon app={preview} className="webapps-item-icon" />
         </span>
-        <select value={choice} aria-label={t('browser.webApps.appIcon')} onChange={(e) => choose(e.target.value as IconChoice)}>
-          <option value="auto">{t('browser.webApps.iconAuto')}</option>
-          <option value="lucide">{t('browser.webApps.iconLucide')}</option>
-          <option value="image">{t('browser.webApps.iconImage')}</option>
-        </select>
-        {choice === 'image' && (
+        <Segmented<IconChoice>
+          size="sm"
+          value={choice}
+          disabled={disabled}
+          aria-label={t('browser.webApps.appIcon')}
+          options={[
+            { value: 'auto', label: t('browser.webApps.iconAuto') },
+            { value: 'lucide', label: t('browser.webApps.iconLucide') },
+            { value: 'image', label: t('browser.webApps.iconImage') },
+          ]}
+          onChange={choose}
+        />
+        {choice === 'image' && !disabled && (
           <button type="button" className="sm" onClick={() => fileRef.current?.click()}>
             {t('browser.webApps.iconUpload')}
           </button>
@@ -106,19 +272,20 @@ function IconField({ draft, setDraft, onError }: { draft: AppDraft; setDraft: (d
         />
       </div>
       {choice === 'image' && <span className="muted webapps-hint">{t('browser.webApps.iconImageHint')}</span>}
-      {draft.icon?.kind === 'lucide' && (
+      {value?.kind === 'lucide' && (
         <div className="webapps-icon-grid" role="listbox" aria-label={t('browser.webApps.iconLucide')}>
-          {Object.entries(WEB_APP_LUCIDE_ICONS).map(([name, Icon]) => (
+          {Object.entries(WEB_APP_LUCIDE_ICONS).map(([icon, Icon]) => (
             <button
-              key={name}
+              key={icon}
               type="button"
               role="option"
-              aria-selected={draft.icon?.kind === 'lucide' && draft.icon.name === name}
-              className={`icon sm ${draft.icon?.kind === 'lucide' && draft.icon.name === name ? 'selected' : ''}`}
-              title={name}
-              aria-label={name}
-              data-testid={`webapps-icon-${name}`}
-              onClick={() => setDraft({ ...draft, icon: { kind: 'lucide', name } })}
+              aria-selected={value.name === icon}
+              className={`icon sm ${value.name === icon ? 'selected' : ''}`}
+              title={icon}
+              aria-label={icon}
+              disabled={disabled}
+              data-testid={`webapps-icon-${icon}`}
+              onClick={() => onChange({ kind: 'lucide', name: icon })}
             >
               <Icon />
             </button>
@@ -129,19 +296,186 @@ function IconField({ draft, setDraft, onError }: { draft: AppDraft; setDraft: (d
   );
 }
 
+/** An app's fields: in place (inline, each saved on its own) or in the
+ * form that adds one (draft, saved together). */
+function AppFields({
+  value,
+  editingId,
+  inline,
+  apps,
+  profiles,
+  disabled,
+  onChange,
+  onError,
+}: {
+  value: AppDraft;
+  editingId?: string;
+  inline: boolean;
+  apps: readonly WebApp[];
+  profiles: readonly WebProfile[];
+  disabled?: boolean;
+  onChange(patch: Partial<AppDraft>): void;
+  onError(msg: string): void;
+}) {
+  const profileItems: SelectItem[] = [
+    { value: '', label: t('browser.profile.default'), icon: <ProfileDot /> },
+    ...profiles.map((p) => ({ value: p.id, label: p.name, icon: <ProfileDot profile={p} /> })),
+  ];
+  const shared = value.profile ? apps.filter((a) => a.profile === value.profile && a.id !== editingId).map((a) => a.name) : [];
+  const text = (field: 'name' | 'url') => {
+    const label = t(field === 'name' ? 'browser.webApps.appName' : 'browser.webApps.appUrl');
+    const placeholder = t(field === 'name' ? 'browser.webApps.appNamePlaceholder' : 'browser.webApps.appUrlPlaceholder');
+    return inline ? (
+      <InlineText
+        value={value[field]}
+        parse={field === 'name' ? nameOf : urlOf}
+        onCommit={(v) => onChange({ [field]: v })}
+        disabled={disabled}
+        label={label}
+        placeholder={placeholder}
+        maxLength={field === 'name' ? 64 : undefined}
+        testId={`webapps-app-${field}`}
+      />
+    ) : (
+      <input
+        type="text"
+        autoFocus={field === 'name'}
+        value={value[field]}
+        aria-label={label}
+        placeholder={placeholder}
+        maxLength={field === 'name' ? 64 : undefined}
+        spellCheck={false}
+        data-testid={`webapps-app-${field}`}
+        onChange={(e) => onChange({ [field]: e.target.value })}
+      />
+    );
+  };
+  return (
+    <>
+      <label className="webapps-field">
+        <span>{t('browser.webApps.appName')}</span>
+        {text('name')}
+      </label>
+      <label className="webapps-field">
+        <span>{t('browser.webApps.appUrl')}</span>
+        {text('url')}
+      </label>
+      <div className="webapps-field" data-testid="webapps-app-profile">
+        <span>{t('browser.webApps.appProfile')}</span>
+        <Select
+          items={profileItems}
+          value={value.profile}
+          disabled={disabled}
+          aria-label={t('browser.webApps.appProfile')}
+          // An app joining a profile takes the user agent its other apps have.
+          onChange={(profile) => onChange({ profile, userAgent: profileUserAgent(profile || undefined, apps, editingId) })}
+        />
+      </div>
+      <div className="webapps-field" data-testid="webapps-user-agent">
+        <span>{t('browser.webApps.appUserAgent')}</span>
+        <Segmented<WebAppUserAgent>
+          size="sm"
+          value={value.profile ? value.userAgent : DEFAULT_WEB_APP_USER_AGENT}
+          disabled={disabled || !value.profile}
+          aria-label={t('browser.webApps.appUserAgent')}
+          options={WEB_APP_USER_AGENTS.map((ua) => ({ value: ua, label: t(USER_AGENT_LABELS[ua]) }))}
+          onChange={(userAgent) => onChange({ userAgent })}
+        />
+        <span className="muted webapps-hint">
+          {!value.profile
+            ? t('browser.webApps.userAgentDefaultHint')
+            : shared.length
+              ? t('browser.webApps.userAgentShared', { apps: shared.join(', ') })
+              : t('browser.webApps.userAgentHint')}
+        </span>
+      </div>
+      <IconField
+        value={value.icon}
+        id={editingId ?? ''}
+        name={value.name}
+        url={value.url}
+        disabled={disabled}
+        onChange={(icon) => onChange({ icon })}
+        onError={onError}
+      />
+    </>
+  );
+}
+
+/** A profile's color: its swatches and the color as text. */
+function ColorField({
+  value,
+  inline,
+  disabled,
+  onChange,
+}: {
+  value: string;
+  inline: boolean;
+  disabled?: boolean;
+  onChange(color: string): void;
+}) {
+  return (
+    <div className="webapps-field">
+      <span>{t('browser.webApps.profileColor')}</span>
+      <div className="webapps-swatches">
+        {PROFILE_COLORS.map((c) => (
+          <button
+            key={c}
+            type="button"
+            className={`webapps-swatch ${value === c ? 'selected' : ''}`}
+            style={{ backgroundColor: c }}
+            aria-label={c}
+            aria-pressed={value === c}
+            disabled={disabled}
+            onClick={() => onChange(c)}
+          />
+        ))}
+        {inline ? (
+          <InlineText
+            value={value}
+            parse={colorOf}
+            onCommit={onChange}
+            disabled={disabled}
+            label={t('browser.webApps.profileColor')}
+            className="webapps-color-input"
+          />
+        ) : (
+          <input
+            type="text"
+            className="webapps-color-input"
+            aria-label={t('browser.webApps.profileColor')}
+            spellCheck={false}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function WebAppsSettings({ viewOnly }: CorePageProps) {
   const apps = useWebApps((s) => s.apps);
   const profiles = useWebApps((s) => s.profiles);
   const loaded = useWebApps((s) => s.loaded);
 
-  const [profileDraft, setProfileDraft] = useState<ProfileDraft | undefined>();
-  const [appDraft, setAppDraft] = useState<AppDraft | undefined>();
+  const [failed, setFailed] = useState(false);
+  const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState<Selected>();
+  const [appDraft, setAppDraft] = useState<AppDraft>({ name: '', url: '', profile: '', userAgent: DEFAULT_WEB_APP_USER_AGENT });
+  const [profileDraft, setProfileDraft] = useState<ProfileDraft>({ name: '', color: PROFILE_COLORS[0]! });
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const load = useCallback(() => {
+    setFailed(false);
+    void loadWebApps().then((ok) => {
+      if (!ok && !useWebApps.getState().loaded) setFailed(true);
+    });
+  }, []);
   useEffect(() => {
-    if (!loaded) void loadWebApps();
-  }, [loaded]);
+    if (!loaded) load();
+  }, [loaded, load]);
 
   const persist = async (nextApps: WebApp[], nextProfiles: WebProfile[]) => {
     setError('');
@@ -157,89 +491,46 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
     }
   };
 
-  const saveProfile = async (ev: React.FormEvent) => {
-    ev.preventDefault();
-    if (!profileDraft) return;
-    setError('');
-    const name = validateWebAppName(profileDraft.name);
-    if (!name) {
-      setError(t('browser.webApps.invalidName'));
-      return;
-    }
-    const color = profileDraft.color.trim();
-    if (!WEBAPPS_COLOR_RE.test(color)) {
-      setError(t('browser.webApps.saveFailed', { error: 'invalid color' }));
-      return;
-    }
-    let nextProfiles: WebProfile[];
-    if (profileDraft.editingId) {
-      nextProfiles = profiles.map((p) => (p.id === profileDraft.editingId ? { ...p, name, color } : p));
-    } else {
-      if (profiles.length >= MAX_WEB_PROFILES) {
-        setError(t('browser.webApps.limitReached', { max: MAX_WEB_PROFILES }));
-        return;
-      }
-      const id = makeWebAppId(
-        'profile',
-        name,
-        profiles.map((p) => p.id),
-      );
-      nextProfiles = [...profiles, { id, name, color }];
-    }
-    if (await persist(apps, nextProfiles)) setProfileDraft(undefined);
-  };
-
-  const removeProfile = async (profileId: string) => {
-    setError('');
-    setSaving(true);
-    try {
-      await deleteProfileWithFlow(profileId);
-    } catch (e) {
-      setError(t('browser.webApps.saveFailed', { error: errorText(e) }));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const saveApp = async (ev: React.FormEvent) => {
-    ev.preventDefault();
-    if (!appDraft) return;
-    setError('');
-    const name = validateWebAppName(appDraft.name);
-    if (!name) {
-      setError(t('browser.webApps.invalidName'));
-      return;
-    }
-    const url = validateWebAppUrl(appDraft.url);
-    if (!url) {
-      setError(t('browser.webApps.invalidUrl'));
-      return;
-    }
-    const profile = appDraft.profile || undefined;
-    const fields = {
+  /** An app's fields as saved: the Default profile has no user agent of its own. */
+  const fieldsOf = (d: AppDraft): Omit<WebApp, 'id'> | undefined => {
+    const name = validateWebAppName(d.name);
+    if (!name) return void setError(t('browser.webApps.invalidName'));
+    const url = validateWebAppUrl(d.url);
+    if (!url) return void setError(t('browser.webApps.invalidUrl'));
+    const profile = d.profile || undefined;
+    return {
       name,
       url,
       ...(profile ? { profile } : {}),
-      ...(profile && appDraft.userAgent !== DEFAULT_WEB_APP_USER_AGENT ? { userAgent: appDraft.userAgent as 'embedded' } : {}),
-      ...(appDraft.icon ? { icon: appDraft.icon } : {}),
+      ...(profile && d.userAgent !== DEFAULT_WEB_APP_USER_AGENT ? { userAgent: d.userAgent as 'embedded' } : {}),
+      ...(d.icon ? { icon: d.icon } : {}),
     };
-    let nextApps: WebApp[];
-    if (appDraft.editingId) {
-      // The other apps of its profile take its user agent: a profile has one.
-      nextApps = withAppSaved(apps, { id: appDraft.editingId, ...fields });
-    } else {
-      if (apps.length >= MAX_WEB_APPS) {
-        setError(t('browser.webApps.limitReached', { max: MAX_WEB_APPS }));
-        return;
-      }
-      const id = makeWebAppId(
-        'app',
-        name,
-        apps.map((a) => a.id),
-      );
-      nextApps = withAppSaved(apps, { id, ...fields });
-    }
-    if (await persist(nextApps, profiles)) setAppDraft(undefined);
+  };
+
+  // The catalog as it is now: it may have changed while a save was under way.
+  const latest = () => useWebApps.getState();
+
+  /** Saves a change of an app (the other apps of its profile take its user agent). */
+  const updateApp = async (app: WebApp, patch: Partial<AppDraft>) => {
+    const fields = fieldsOf({ ...draftOf(app), ...patch });
+    if (!fields) return;
+    const { apps: now, profiles: nowProfiles } = latest();
+    await persist(withAppSaved(now, { id: app.id, ...fields }), nowProfiles);
+  };
+
+  const addApp = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    setError('');
+    const fields = fieldsOf(appDraft);
+    if (!fields) return;
+    const { apps: now, profiles: nowProfiles } = latest();
+    if (now.length >= MAX_WEB_APPS) return setError(t('browser.webApps.limitReached', { max: MAX_WEB_APPS }));
+    const id = makeWebAppId(
+      'app',
+      fields.name,
+      now.map((a) => a.id),
+    );
+    if (await persist(withAppSaved(now, { id, ...fields }), nowProfiles)) setSelected({ kind: 'app', id });
   };
 
   // Asked first, as the sidebar's Remove does.
@@ -251,13 +542,382 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
       danger: true,
     });
     if (!ok) return;
-    // The catalog as it is once answered: it may have changed meanwhile.
-    const latest = useWebApps.getState();
+    const { apps: now, profiles: nowProfiles } = latest();
+    if (
+      await persist(
+        now.filter((a) => a.id !== app.id),
+        nowProfiles,
+      )
+    )
+      setSelected(undefined);
+  };
+
+  const updateProfile = async (profile: WebProfile, patch: Partial<ProfileDraft>) => {
+    const { apps: now, profiles: nowProfiles } = latest();
     await persist(
-      latest.apps.filter((a) => a.id !== app.id),
-      latest.profiles,
+      now,
+      nowProfiles.map((p) => (p.id === profile.id ? { ...p, ...patch } : p)),
     );
   };
+
+  const addProfile = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    setError('');
+    const name = validateWebAppName(profileDraft.name);
+    if (!name) return setError(t('browser.webApps.invalidName'));
+    const color = profileDraft.color.trim();
+    if (!WEBAPPS_COLOR_RE.test(color)) return setError(t('browser.webApps.invalidColor'));
+    const { apps: now, profiles: nowProfiles } = latest();
+    if (nowProfiles.length >= MAX_WEB_PROFILES) return setError(t('browser.webApps.limitReached', { max: MAX_WEB_PROFILES }));
+    const id = makeWebAppId(
+      'profile',
+      name,
+      nowProfiles.map((p) => p.id),
+    );
+    if (await persist(now, [...nowProfiles, { id, name, color }])) setSelected({ kind: 'profile', id });
+  };
+
+  const removeProfile = async (profileId: string) => {
+    setError('');
+    setSaving(true);
+    try {
+      if (await deleteProfileWithFlow(profileId)) setSelected(undefined);
+    } catch (e) {
+      setError(t('browser.webApps.saveFailed', { error: errorText(e) }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const startApp = () => {
+    setError('');
+    setAppDraft({ name: '', url: '', profile: '', userAgent: DEFAULT_WEB_APP_USER_AGENT });
+    setSelected({ kind: 'newApp' });
+  };
+  const startProfile = () => {
+    setError('');
+    setProfileDraft({ name: '', color: PROFILE_COLORS[profiles.length % PROFILE_COLORS.length]! });
+    setSelected({ kind: 'newProfile' });
+  };
+  const select = (next: Selected) => {
+    setError('');
+    setSelected(next);
+  };
+
+  const q = query.trim();
+  const profileName = (id?: string) => resolveProfile(id, profiles)?.name ?? t('browser.profile.default');
+  const usersOf = (profile: string) => apps.filter((a) => a.profile === profile);
+  const shownApps = apps.filter((a) => matches([a.name, a.url, profileName(a.profile)], q));
+  const shownProfiles = profiles.filter((p) => matches([p.name, ...usersOf(p.id).map((a) => a.name)], q));
+  const defaultShown = matches([t('browser.profile.default'), t('browser.webApps.defaultProfileDesc')], q);
+  const selectedApp = selected?.kind === 'app' ? apps.find((a) => a.id === selected.id) : undefined;
+  const selectedProfile = selected?.kind === 'profile' ? profiles.find((p) => p.id === selected.id) : undefined;
+  const noMatch = <p className="muted webapps-no-match">{t('browser.webApps.noMatch', { query: q })}</p>;
+  const count = (n: number, max: number) => <span className="muted webapps-count">{t('browser.webApps.limitCount', { n, max })}</span>;
+  const savingNote = saving && (
+    <span className="muted webapps-saving" role="status">
+      {t('browser.webApps.saving')}
+    </span>
+  );
+
+  const master = (
+    <div className="webapps-master">
+      <label className="webapps-search">
+        <Search />
+        <input
+          value={query}
+          placeholder={t('browser.webApps.search')}
+          aria-label={t('browser.webApps.search')}
+          spellCheck={false}
+          data-testid="webapps-search"
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && query) {
+              stopEscape(e);
+              setQuery('');
+            }
+          }}
+        />
+        {query && (
+          <button type="button" className="icon sm" title={t('browser.webApps.clearSearch')} onClick={() => setQuery('')}>
+            <X />
+          </button>
+        )}
+      </label>
+
+      <Section
+        title={
+          <>
+            {t('browser.webApps.appsHeading')} {count(apps.length, MAX_WEB_APPS)}
+          </>
+        }
+        actions={
+          !viewOnly && (
+            <button
+              type="button"
+              className="sm"
+              disabled={saving || apps.length >= MAX_WEB_APPS}
+              data-testid="webapps-add-app"
+              onClick={startApp}
+            >
+              <Plus /> {t('browser.webApps.addApp')}
+            </button>
+          )
+        }
+      >
+        {apps.length === 0 ? (
+          <EmptyState>{t('browser.webApps.empty')}</EmptyState>
+        ) : shownApps.length === 0 ? (
+          noMatch
+        ) : (
+          <List label={t('browser.webApps.appsHeading')}>
+            {shownApps.map((app) => {
+              const on = selected?.kind === 'app' && selected.id === app.id;
+              return (
+                <ListRow
+                  key={app.id}
+                  className="webapps-pickable"
+                  data-testid={`webapps-app-row-${app.id}`}
+                  data-selected={on ? '' : undefined}
+                  icon={<AppMark app={app} profile={resolveProfile(app.profile, profiles)} />}
+                  title={
+                    <button
+                      type="button"
+                      className="webapps-pick"
+                      aria-pressed={on}
+                      data-testid={`webapps-select-app-${app.id}`}
+                      onClick={() => select({ kind: 'app', id: app.id })}
+                    >
+                      {app.name}
+                    </button>
+                  }
+                  meta={`${app.url} · ${profileName(app.profile)}`}
+                  actions={
+                    <button
+                      type="button"
+                      className="icon sm"
+                      title={t('browser.webApps.openApp')}
+                      aria-label={t('browser.webApps.openApp')}
+                      onClick={() => void openWebApp(app)}
+                    >
+                      <ExternalLink />
+                    </button>
+                  }
+                />
+              );
+            })}
+          </List>
+        )}
+      </Section>
+
+      <Section
+        title={
+          <>
+            {t('browser.webApps.profilesHeading')} {count(profiles.length, MAX_WEB_PROFILES)}
+          </>
+        }
+        actions={
+          !viewOnly && (
+            <button
+              type="button"
+              className="sm"
+              disabled={saving || profiles.length >= MAX_WEB_PROFILES}
+              data-testid="webapps-add-profile"
+              onClick={startProfile}
+            >
+              <Plus /> {t('browser.webApps.addProfile')}
+            </button>
+          )
+        }
+      >
+        {!defaultShown && shownProfiles.length === 0 ? (
+          noMatch
+        ) : (
+          <List label={t('browser.webApps.profilesHeading')}>
+            {defaultShown && (
+              <ListRow
+                data-testid="webapps-profile-row-default"
+                icon={<ProfileDot />}
+                title={t('browser.profile.default')}
+                meta={t('browser.webApps.defaultProfileDesc')}
+              />
+            )}
+            {shownProfiles.map((p) => {
+              const on = selected?.kind === 'profile' && selected.id === p.id;
+              const users = usersOf(p.id);
+              return (
+                <ListRow
+                  key={p.id}
+                  className="webapps-pickable"
+                  data-testid={`webapps-profile-row-${p.id}`}
+                  data-selected={on ? '' : undefined}
+                  icon={<ProfileDot profile={p} />}
+                  title={
+                    <button
+                      type="button"
+                      className="webapps-pick"
+                      aria-pressed={on}
+                      data-testid={`webapps-select-profile-${p.id}`}
+                      onClick={() => select({ kind: 'profile', id: p.id })}
+                    >
+                      {p.name}
+                    </button>
+                  }
+                  meta={users.length ? users.map((a) => a.name).join(', ') : t('browser.webApps.profileUnused')}
+                />
+              );
+            })}
+          </List>
+        )}
+      </Section>
+    </div>
+  );
+
+  let detail;
+  if (selected?.kind === 'newApp') {
+    detail = (
+      <form className="webapps-form" onSubmit={(e) => void addApp(e)} data-testid="webapps-app-form">
+        <div className="webapps-form-title">{t('browser.webApps.addApp')}</div>
+        <AppFields
+          value={appDraft}
+          inline={false}
+          apps={apps}
+          profiles={profiles}
+          onChange={(patch) => setAppDraft({ ...appDraft, ...patch })}
+          onError={setError}
+        />
+        <div className="webapps-form-actions">
+          <button type="submit" className="primary sm" disabled={saving}>
+            {t('browser.webApps.addApp')}
+          </button>
+          <button type="button" className="sm" onClick={() => setSelected(undefined)}>
+            {t('browser.webApps.cancel')}
+          </button>
+        </div>
+      </form>
+    );
+  } else if (selected?.kind === 'newProfile') {
+    detail = (
+      <form className="webapps-form" onSubmit={(e) => void addProfile(e)} data-testid="webapps-profile-form">
+        <div className="webapps-form-title">{t('browser.webApps.addProfile')}</div>
+        <label className="webapps-field">
+          <span>{t('browser.webApps.profileName')}</span>
+          <input
+            autoFocus
+            type="text"
+            maxLength={64}
+            placeholder={t('browser.webApps.profileNamePlaceholder')}
+            value={profileDraft.name}
+            onChange={(e) => setProfileDraft({ ...profileDraft, name: e.target.value })}
+          />
+        </label>
+        <ColorField value={profileDraft.color} inline={false} onChange={(color) => setProfileDraft({ ...profileDraft, color })} />
+        <div className="webapps-form-actions">
+          <button type="submit" className="primary sm" disabled={saving}>
+            {t('browser.webApps.addProfile')}
+          </button>
+          <button type="button" className="sm" onClick={() => setSelected(undefined)}>
+            {t('browser.webApps.cancel')}
+          </button>
+        </div>
+      </form>
+    );
+  } else if (selectedApp) {
+    const app = selectedApp;
+    detail = (
+      <div className="webapps-detail-body" data-testid="webapps-app-detail" data-app={app.id}>
+        <div className="webapps-detail-head">
+          <AppMark app={app} profile={resolveProfile(app.profile, profiles)} />
+          <h3 className="webapps-detail-title ellipsis">{app.name}</h3>
+          {savingNote}
+          <button type="button" className="sm" onClick={() => void openWebApp(app)}>
+            <ExternalLink /> {t('browser.webApps.openApp')}
+          </button>
+          {!viewOnly && (
+            <button
+              type="button"
+              className="sm danger"
+              data-testid={`webapps-delete-app-${app.id}`}
+              disabled={saving}
+              onClick={() => void removeApp(app)}
+            >
+              <Trash2 /> {t('browser.webApps.remove')}
+            </button>
+          )}
+        </div>
+        <AppFields
+          key={app.id}
+          value={draftOf(app)}
+          editingId={app.id}
+          inline
+          apps={apps}
+          profiles={profiles}
+          disabled={viewOnly}
+          onChange={(patch) => void updateApp(app, patch)}
+          onError={setError}
+        />
+      </div>
+    );
+  } else if (selectedProfile) {
+    const p = selectedProfile;
+    const users = usersOf(p.id);
+    detail = (
+      <div className="webapps-detail-body" data-testid="webapps-profile-detail" data-profile={p.id}>
+        <div className="webapps-detail-head">
+          <ProfileDot profile={p} />
+          <h3 className="webapps-detail-title ellipsis">{p.name}</h3>
+          {savingNote}
+          {!viewOnly && (
+            <button
+              type="button"
+              className="sm danger"
+              data-testid={`webapps-delete-profile-${p.id}`}
+              disabled={saving}
+              onClick={() => void removeProfile(p.id)}
+            >
+              <Trash2 /> {t('browser.webApps.deleteProfile')}
+            </button>
+          )}
+        </div>
+        <label className="webapps-field">
+          <span>{t('browser.webApps.profileName')}</span>
+          <InlineText
+            key={p.id}
+            value={p.name}
+            parse={nameOf}
+            onCommit={(name) => void updateProfile(p, { name })}
+            disabled={viewOnly}
+            label={t('browser.webApps.profileName')}
+            maxLength={64}
+            testId="webapps-profile-name"
+          />
+        </label>
+        <ColorField
+          key={`color:${p.id}`}
+          value={p.color}
+          inline
+          disabled={viewOnly}
+          onChange={(color) => void updateProfile(p, { color })}
+        />
+        <div className="webapps-field">
+          <span>{t('browser.webApps.profileApps')}</span>
+          {users.length ? (
+            <div className="webapps-users">
+              {users.map((a) => (
+                <button key={a.id} type="button" className="link" onClick={() => select({ kind: 'app', id: a.id })}>
+                  {a.name}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="muted webapps-hint">{t('browser.webApps.profileUnused')}</span>
+          )}
+        </div>
+      </div>
+    );
+  } else {
+    detail = <EmptyState>{t('browser.webApps.selectHint')}</EmptyState>;
+  }
 
   return (
     <div className="webapps-settings" data-testid="webapps-settings">
@@ -269,295 +929,20 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
         </div>
       )}
 
-      {/* Profiles section */}
-      <section className="webapps-section">
-        <div className="webapps-section-head">
-          <h3>{t('browser.webApps.profilesHeading')}</h3>
-          <span className="muted webapps-count">{t('browser.webApps.limitCount', { n: profiles.length, max: MAX_WEB_PROFILES })}</span>
-          {!viewOnly && (
-            <button
-              type="button"
-              className="sm"
-              disabled={saving || profiles.length >= MAX_WEB_PROFILES}
-              data-testid="webapps-add-profile"
-              onClick={() =>
-                setProfileDraft({
-                  name: '',
-                  color: PROFILE_COLORS[profiles.length % PROFILE_COLORS.length]!,
-                })
-              }
-            >
-              <Plus /> {t('browser.webApps.addProfile')}
-            </button>
-          )}
-        </div>
-
-        <div className="webapps-list">
-          <div className="webapps-row">
-            <span className="browser-profile-dot is-default" aria-hidden />
-            <div className="webapps-row-main">
-              <div className="webapps-row-title">{t('browser.profile.default')}</div>
-              <div className="muted webapps-row-sub">{t('browser.webApps.defaultProfileDesc')}</div>
-            </div>
+      {!loaded ? (
+        failed ? (
+          <ErrorState onRetry={load}>{t('browser.webApps.loadFailed')}</ErrorState>
+        ) : (
+          <LoadingState>{t('browser.webApps.loading')}</LoadingState>
+        )
+      ) : (
+        <div className="webapps-md">
+          {master}
+          <div className="webapps-detail" data-testid="webapps-detail">
+            {detail}
           </div>
-
-          {profiles.map((p) => (
-            <div key={p.id} className="webapps-row" data-testid={`webapps-profile-row-${p.id}`}>
-              <span className="browser-profile-dot" style={{ backgroundColor: p.color }} aria-hidden />
-              <div className="webapps-row-main">
-                <div className="webapps-row-title">{p.name}</div>
-                <div className="muted webapps-row-sub">{p.id}</div>
-              </div>
-              {!viewOnly && (
-                <div className="webapps-row-actions">
-                  <button
-                    type="button"
-                    className="icon sm"
-                    title={t('browser.webApps.editProfile')}
-                    aria-label={t('browser.webApps.editProfile')}
-                    disabled={saving}
-                    onClick={() => setProfileDraft({ editingId: p.id, name: p.name, color: p.color })}
-                  >
-                    <Pencil />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon sm danger"
-                    title={t('browser.webApps.deleteProfile')}
-                    aria-label={t('browser.webApps.deleteProfile')}
-                    data-testid={`webapps-delete-profile-${p.id}`}
-                    disabled={saving}
-                    onClick={() => void removeProfile(p.id)}
-                  >
-                    <Trash2 />
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
         </div>
-
-        {profileDraft && (
-          <form className="webapps-form" onSubmit={(e) => void saveProfile(e)} data-testid="webapps-profile-form">
-            <div className="webapps-form-title">
-              {t(profileDraft.editingId ? 'browser.webApps.editProfile' : 'browser.webApps.addProfile')}
-            </div>
-            <label className="webapps-field">
-              <span>{t('browser.webApps.profileName')}</span>
-              <input
-                autoFocus
-                type="text"
-                maxLength={64}
-                placeholder={t('browser.webApps.profileNamePlaceholder')}
-                value={profileDraft.name}
-                onChange={(e) => setProfileDraft({ ...profileDraft, name: e.target.value })}
-              />
-            </label>
-            <div className="webapps-field">
-              <span>{t('browser.webApps.profileColor')}</span>
-              <div className="webapps-swatches">
-                {PROFILE_COLORS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    className={`webapps-swatch ${profileDraft.color === c ? 'selected' : ''}`}
-                    style={{ backgroundColor: c }}
-                    aria-label={c}
-                    onClick={() => setProfileDraft({ ...profileDraft, color: c })}
-                  />
-                ))}
-                <input
-                  type="text"
-                  className="webapps-color-input"
-                  aria-label={t('browser.webApps.profileColor')}
-                  value={profileDraft.color}
-                  onChange={(e) => setProfileDraft({ ...profileDraft, color: e.target.value })}
-                />
-              </div>
-            </div>
-            <div className="webapps-form-actions">
-              <button type="submit" className="primary sm" disabled={saving}>
-                {t('browser.webApps.save')}
-              </button>
-              <button type="button" className="sm" onClick={() => setProfileDraft(undefined)}>
-                {t('browser.webApps.cancel')}
-              </button>
-            </div>
-          </form>
-        )}
-      </section>
-
-      {/* Web Apps section */}
-      <section className="webapps-section">
-        <div className="webapps-section-head">
-          <h3>{t('browser.webApps.appsHeading')}</h3>
-          <span className="muted webapps-count">{t('browser.webApps.limitCount', { n: apps.length, max: MAX_WEB_APPS })}</span>
-          {!viewOnly && (
-            <button
-              type="button"
-              className="sm"
-              disabled={saving || apps.length >= MAX_WEB_APPS}
-              data-testid="webapps-add-app"
-              onClick={() => setAppDraft({ name: '', url: '', profile: '', userAgent: DEFAULT_WEB_APP_USER_AGENT })}
-            >
-              <Plus /> {t('browser.webApps.addApp')}
-            </button>
-          )}
-        </div>
-
-        <div className="webapps-list">
-          {apps.length === 0 ? (
-            <div className="muted webapps-empty-note">{t('browser.webApps.empty')}</div>
-          ) : (
-            apps.map((app) => {
-              const profile = resolveProfile(app.profile, profiles);
-              return (
-                <div key={app.id} className="webapps-row" data-testid={`webapps-app-row-${app.id}`}>
-                  <span className="webapps-item-mark" aria-hidden>
-                    <AppIcon app={app} className="webapps-item-icon" />
-                    <span
-                      className={`browser-profile-dot webapps-item-profile ${profile ? '' : 'is-default'}`}
-                      style={profile ? { backgroundColor: profile.color } : undefined}
-                    />
-                  </span>
-                  <div className="webapps-row-main">
-                    <div className="webapps-row-title">{app.name}</div>
-                    <div className="muted webapps-row-sub ellipsis">
-                      {app.url} · {profile?.name ?? t('browser.profile.default')}
-                    </div>
-                  </div>
-                  <div className="webapps-row-actions">
-                    <button
-                      type="button"
-                      className="icon sm"
-                      title={t('browser.webApps.openApp')}
-                      aria-label={t('browser.webApps.openApp')}
-                      onClick={() => void openWebApp(app)}
-                    >
-                      <ExternalLink />
-                    </button>
-                    {!viewOnly && (
-                      <>
-                        <button
-                          type="button"
-                          className="icon sm"
-                          title={t('browser.webApps.editApp')}
-                          aria-label={t('browser.webApps.editApp')}
-                          disabled={saving}
-                          onClick={() =>
-                            setAppDraft({
-                              editingId: app.id,
-                              name: app.name,
-                              url: app.url,
-                              profile: app.profile ?? '',
-                              userAgent: app.userAgent ?? DEFAULT_WEB_APP_USER_AGENT,
-                              ...(app.icon ? { icon: app.icon } : {}),
-                            })
-                          }
-                        >
-                          <Pencil />
-                        </button>
-                        <button
-                          type="button"
-                          className="icon sm danger"
-                          title={t('browser.webApps.remove')}
-                          aria-label={t('browser.webApps.remove')}
-                          data-testid={`webapps-delete-app-${app.id}`}
-                          disabled={saving}
-                          onClick={() => void removeApp(app)}
-                        >
-                          <Trash2 />
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-
-        {appDraft && (
-          <form className="webapps-form" onSubmit={(e) => void saveApp(e)} data-testid="webapps-app-form">
-            <div className="webapps-form-title">{t(appDraft.editingId ? 'browser.webApps.editApp' : 'browser.webApps.addApp')}</div>
-            <label className="webapps-field">
-              <span>{t('browser.webApps.appName')}</span>
-              <input
-                autoFocus
-                type="text"
-                maxLength={64}
-                placeholder={t('browser.webApps.appNamePlaceholder')}
-                value={appDraft.name}
-                onChange={(e) => setAppDraft({ ...appDraft, name: e.target.value })}
-              />
-            </label>
-            <label className="webapps-field">
-              <span>{t('browser.webApps.appUrl')}</span>
-              <input
-                type="text"
-                placeholder={t('browser.webApps.appUrlPlaceholder')}
-                value={appDraft.url}
-                onChange={(e) => setAppDraft({ ...appDraft, url: e.target.value })}
-              />
-            </label>
-            <label className="webapps-field">
-              <span>{t('browser.webApps.appProfile')}</span>
-              <select
-                value={appDraft.profile}
-                onChange={(e) =>
-                  // An app joining a profile takes the user agent its other apps have.
-                  setAppDraft({
-                    ...appDraft,
-                    profile: e.target.value,
-                    userAgent: profileUserAgent(e.target.value || undefined, apps, appDraft.editingId),
-                  })
-                }
-              >
-                <option value="">{t('browser.profile.default')}</option>
-                {profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="webapps-field">
-              <span>{t('browser.webApps.appUserAgent')}</span>
-              <select
-                value={appDraft.profile ? appDraft.userAgent : DEFAULT_WEB_APP_USER_AGENT}
-                disabled={!appDraft.profile}
-                data-testid="webapps-user-agent"
-                onChange={(e) => setAppDraft({ ...appDraft, userAgent: e.target.value as WebAppUserAgent })}
-              >
-                {WEB_APP_USER_AGENTS.map((ua) => (
-                  <option key={ua} value={ua}>
-                    {t(USER_AGENT_LABELS[ua])}
-                  </option>
-                ))}
-              </select>
-              <span className="muted webapps-hint">
-                {appDraft.profile
-                  ? (() => {
-                      const shared = apps.filter((a) => a.profile === appDraft.profile && a.id !== appDraft.editingId).map((a) => a.name);
-                      return shared.length
-                        ? t('browser.webApps.userAgentShared', { apps: shared.join(', ') })
-                        : t('browser.webApps.userAgentHint');
-                    })()
-                  : t('browser.webApps.userAgentDefaultHint')}
-              </span>
-            </label>
-            <IconField draft={appDraft} setDraft={setAppDraft} onError={setError} />
-            <div className="webapps-form-actions">
-              <button type="submit" className="primary sm" disabled={saving}>
-                {t('browser.webApps.save')}
-              </button>
-              <button type="button" className="sm" onClick={() => setAppDraft(undefined)}>
-                {t('browser.webApps.cancel')}
-              </button>
-            </div>
-          </form>
-        )}
-      </section>
+      )}
     </div>
   );
 }

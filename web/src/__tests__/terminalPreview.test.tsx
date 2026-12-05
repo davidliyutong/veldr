@@ -1011,7 +1011,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(focusMock).toHaveBeenCalled();
 
     // Clicking the × dismiss button inside .tp-blocked-toast clears the notice locally even while still blocked.
-    const dismissBtn = host.querySelector<HTMLButtonElement>('.tp-blocked-toast .tp-blocked-dismiss')!;
+    const dismissBtn = host.querySelector<HTMLButtonElement>('.tp-blocked-toast [data-dismiss]')!;
     expect(dismissBtn).not.toBeNull();
     await act(async () => dismissBtn.click());
     expect(host.querySelector('[data-blocked-notice="true"]')).toBeNull();

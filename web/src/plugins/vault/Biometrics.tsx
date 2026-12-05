@@ -11,6 +11,7 @@
 // The passphrase is asked beside the control whose change needs it, when
 // that change is made, and dropped once it was sent: no field of the page
 // holds it between changes.
+import { Switch } from '../../ui';
 import { useState, useEffect, type ReactNode } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { confirmDialog } from '../../dialog';
@@ -238,13 +239,14 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
       <h4 className="settings-group">{t('vault.guard.title')}</h4>
       {switchable && prompt && (
         <div className="setting" data-switch="desktop">
-          <label className="setting-check">
-            <input
-              type="checkbox"
+          <div className="setting-head">
+            <span className="setting-title">{t('vault.guard.desktop', { way: wayName(prompt) })}</span>
+            <Switch
               checked={!!desktopOn || ask?.action === 'desktop-confirm'}
               disabled={off}
-              onChange={(e) => {
-                if (!e.target.checked) {
+              aria-label={t('vault.guard.desktop', { way: wayName(prompt) })}
+              onChange={(next) => {
+                if (!next) {
                   if (desktopOn) void remove(desktopOn, 'desktop');
                   else close();
                   return;
@@ -264,8 +266,7 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
                 );
               }}
             />
-            <span>{t('vault.guard.desktop', { way: wayName(prompt) })}</span>
-          </label>
+          </div>
           {desktopOn?.unlock === false && <div className="setting-desc">{approvalsOnly(desktopOn)}</div>}
           {asking('desktop')}
         </div>
@@ -374,22 +375,17 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
       <div className="setting" data-switch="verify">
         <div className="setting-head">
           <span className="setting-title">{t('vault.guard.verifyEach')}</span>
-        </div>
-        <label className="setting-check">
-          <input
-            type="checkbox"
+          <Switch
             checked={guard.verifyEachAllow}
             disabled={off}
-            onChange={(e) => {
-              // Read now: the box is controlled, and shows the old state
-              // again until the change was made. Ending the rule takes the
-              // passphrase with the request.
-              const on = e.target.checked;
-              change({ at: 'verify', confirm: t('vault.save'), fn: (typed) => setVerifyEachAllow(on, on ? undefined : typed) }, !on);
-            }}
+            aria-label={t('vault.guard.verifyEach')}
+            onChange={(on) =>
+              // Ending the rule takes the passphrase with the request.
+              change({ at: 'verify', confirm: t('vault.save'), fn: (typed) => setVerifyEachAllow(on, on ? undefined : typed) }, !on)
+            }
           />
-          <span>{t('vault.guard.verifyEachText')}</span>
-        </label>
+        </div>
+        <div className="setting-desc">{t('vault.guard.verifyEachText')}</div>
         {asking('verify')}
       </div>
       <Exemptions

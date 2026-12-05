@@ -1,0 +1,211 @@
+// @vitest-environment jsdom
+// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+//
+// Settings › Browser › Web Apps & Profiles as a master–detail list: a
+// loading state (not "none") until the catalog arrives, a failure with a
+// retry, the search filtering apps and profiles, the chosen one's details
+// edited in place (saved when a field is left, Escape putting it back,
+// refused text saving nothing), and adding one choosing it.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
+
+import { t } from '../i18n';
+import { useDialog } from '../dialog';
+import { resetWebApps, useWebApps, type WebApp, type WebProfile } from '../plugins/browser/webApps';
+import { WebAppsSettings } from '../plugins/browser/WebAppsSettings';
+import { click, createFakeDesktopHost, fakeBrowserApi, flush, json, type FakeDesktopHost } from './browserHarness';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const WORK: WebProfile = { id: 'work', name: 'Work', color: '#3b82f6' };
+const CONSOLE: WebApp = { id: 'console', name: 'Console', url: 'https://console.example.com/', profile: 'work' };
+const MAIL: WebApp = { id: 'mail', name: 'Mail', url: 'https://mail.example.com/' };
+
+let desktop: FakeDesktopHost | undefined;
+let root: Root | undefined;
+let host: HTMLDivElement | undefined;
+
+beforeEach(() => {
+  desktop = createFakeDesktopHost();
+  desktop.install();
+  resetWebApps();
+});
+
+afterEach(() => {
+  if (root) act(() => root!.unmount());
+  host?.remove();
+  root = undefined;
+  host = undefined;
+  desktop?.uninstall();
+  desktop = undefined;
+  useDialog.setState({ current: undefined });
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function mount() {
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+  await act(async () => root!.render(createElement(WebAppsSettings, { viewOnly: false, visit: 1, section: () => null })));
+  return host;
+}
+
+const seed = (apps: WebApp[] = [CONSOLE, MAIL], profiles: WebProfile[] = [WORK]) =>
+  useWebApps.setState({ apps, profiles, rev: 1, loaded: true, deletedProfiles: {} });
+
+const q = <T extends Element = HTMLElement>(sel: string) => host!.querySelector<T>(sel);
+
+/** Types text into a field as a user does. */
+async function type(input: HTMLInputElement, text: string) {
+  await act(async () => {
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+const leave = (input: HTMLInputElement) => act(async () => input.blur());
+const press = (input: HTMLInputElement, key: string) =>
+  act(async () => void input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })));
+
+const rows = () => Array.from(host!.querySelectorAll('[data-testid^="webapps-app-row-"]')).map((r) => r.getAttribute('data-testid'));
+
+describe('Web Apps settings: a master–detail list', () => {
+  it('shows that it is loading, not that there is none, until the catalog arrives', async () => {
+    let answer!: (r: Response) => void;
+    vi.stubGlobal('fetch', () => new Promise<Response>((r) => (answer = r)));
+    await mount();
+    expect(q('.ui-loading')?.textContent).toContain(t('browser.webApps.loading'));
+    expect(host!.textContent).not.toContain(t('browser.webApps.empty'));
+
+    await act(async () => answer(json({ version: 1, apps: [CONSOLE], profiles: [WORK], rev: 1 })));
+    await flush();
+    expect(q('.ui-loading')).toBeNull();
+    expect(rows()).toEqual(['webapps-app-row-console']);
+    // Nothing chosen yet: the details say how to choose.
+    expect(q('[data-testid="webapps-detail"]')?.textContent).toContain(t('browser.webApps.selectHint'));
+  });
+
+  it('says that loading failed, and loads again on retry', async () => {
+    let fail = true;
+    vi.stubGlobal('fetch', async () => {
+      if (fail) throw new Error('offline');
+      return json({ version: 1, apps: [], profiles: [], rev: 1 });
+    });
+    await mount();
+    await flush();
+    expect(q('[role="alert"]')?.textContent).toContain(t('browser.webApps.loadFailed'));
+
+    fail = false;
+    await click(q('[role="alert"] button'));
+    await flush();
+    // Loaded and empty: the empty state, not the failure.
+    expect(q('[role="alert"]')).toBeNull();
+    expect(host!.textContent).toContain(t('browser.webApps.empty'));
+  });
+
+  it('filters apps and profiles by the search, and says when nothing matches', async () => {
+    fakeBrowserApi();
+    seed();
+    await mount();
+    const search = q<HTMLInputElement>('[data-testid="webapps-search"]')!;
+
+    await type(search, 'mail');
+    expect(rows()).toEqual(['webapps-app-row-mail']);
+
+    // A profile's name finds its apps and the profile.
+    await type(search, 'work');
+    expect(rows()).toEqual(['webapps-app-row-console']);
+    expect(q('[data-testid="webapps-profile-row-work"]')).not.toBeNull();
+    expect(q('[data-testid="webapps-profile-row-default"]')).toBeNull();
+
+    await type(search, 'nothing-like-it');
+    expect(rows()).toEqual([]);
+    expect(host!.textContent).toContain(t('browser.webApps.noMatch', { query: 'nothing-like-it' }));
+
+    // Escape clears it.
+    await press(search, 'Escape');
+    expect(search.value).toBe('');
+    expect(rows()).toEqual(['webapps-app-row-console', 'webapps-app-row-mail']);
+  });
+
+  it('shows the chosen app and saves a field edited in place when it is left', async () => {
+    const calls = fakeBrowserApi();
+    seed();
+    await mount();
+    await click(q('[data-testid="webapps-select-app-console"]'));
+    expect(q('[data-testid="webapps-app-row-console"]')?.hasAttribute('data-selected')).toBe(true);
+    expect(q('[data-testid="webapps-app-detail"]')?.getAttribute('data-app')).toBe('console');
+    const name = q<HTMLInputElement>('[data-testid="webapps-app-name"]')!;
+    expect(name.value).toBe('Console');
+
+    // Escape puts the saved name back; nothing is saved.
+    await type(name, 'Scratch');
+    await press(name, 'Escape');
+    await leave(name);
+    expect(name.value).toBe('Console');
+    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0);
+
+    // Left with another name: saved.
+    await type(name, 'Cloud console');
+    await leave(name);
+    await flush();
+    const puts = calls.filter((c) => c.method === 'PUT');
+    expect(puts).toHaveLength(1);
+    expect((puts[0]!.body as { apps: WebApp[] }).apps[0]).toEqual({ ...CONSOLE, name: 'Cloud console' });
+    expect(q('[data-testid="webapps-select-app-console"]')?.textContent).toBe('Cloud console');
+
+    // An address that is not one says why and saves nothing.
+    const url = q<HTMLInputElement>('[data-testid="webapps-app-url"]')!;
+    await type(url, 'not a url');
+    await press(url, 'Enter');
+    expect(host!.textContent).toContain(t('browser.webApps.invalidUrl'));
+    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(1);
+  });
+
+  it('edits a profile in place and lists the apps using it', async () => {
+    const calls = fakeBrowserApi();
+    seed();
+    await mount();
+    await click(q('[data-testid="webapps-select-profile-work"]'));
+    expect(q('[data-testid="webapps-profile-detail"]')?.textContent).toContain('Console');
+
+    const name = q<HTMLInputElement>('[data-testid="webapps-profile-name"]')!;
+    await type(name, 'Office');
+    await press(name, 'Enter');
+    await flush();
+    const put = calls.filter((c) => c.method === 'PUT').at(-1);
+    expect((put?.body as { profiles: WebProfile[] }).profiles).toEqual([{ ...WORK, name: 'Office' }]);
+
+    // One of its apps opens from there.
+    const app = Array.from(host!.querySelectorAll<HTMLButtonElement>('[data-testid="webapps-profile-detail"] button.link')).find(
+      (b) => b.textContent === 'Console',
+    );
+    await click(app);
+    expect(q('[data-testid="webapps-app-detail"]')?.getAttribute('data-app')).toBe('console');
+  });
+
+  it('adds an app from its form and chooses it', async () => {
+    const calls = fakeBrowserApi({ putWebApps: (body) => json({ ...body, rev: 2 }) });
+    seed([], []);
+    await mount();
+    expect(host!.textContent).toContain(t('browser.webApps.empty'));
+
+    await click(q('[data-testid="webapps-add-app"]'));
+    const form = q<HTMLFormElement>('[data-testid="webapps-app-form"]')!;
+    await type(form.querySelector<HTMLInputElement>('[data-testid="webapps-app-name"]')!, 'Docs');
+    await type(form.querySelector<HTMLInputElement>('[data-testid="webapps-app-url"]')!, 'https://docs.example.com/');
+    await act(async () => form.requestSubmit());
+    await flush();
+
+    const put = calls.find((c) => c.method === 'PUT');
+    expect((put?.body as { apps: WebApp[] }).apps).toEqual([{ id: expect.any(String), name: 'Docs', url: 'https://docs.example.com/' }]);
+    expect(q('[data-testid="webapps-app-form"]')).toBeNull();
+    expect(q('[data-testid="webapps-app-detail"] h3')?.textContent).toBe('Docs');
+  });
+});

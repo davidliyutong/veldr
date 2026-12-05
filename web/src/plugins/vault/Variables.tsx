@@ -3,7 +3,6 @@
 // machines may read each, changes of several at once and the editor in a
 // dialog.
 import { useEffect, useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   ChevronDown,
   ChevronRight,
@@ -32,7 +31,8 @@ import { Picker, type PickerItem } from '../../components/Picker';
 import { FreshPassphrase } from './fields';
 import { openVaultExport, openVaultImport } from './dialogs';
 import { ways, widens, withFresh } from './proof';
-import { CopyButton, isComposing, machineItems, useBackdropDismiss } from './shared';
+import { machineItems } from './shared';
+import { Badge, CopyButton, Dialog, EmptyState, Switch } from '../../ui';
 
 const FILTER_ALL = '__all__';
 const FILTER_UNGROUPED = '__ungrouped__';
@@ -254,7 +254,7 @@ export function Variables({ session }: { session: boolean }) {
               </button>
               <button
                 type="button"
-                className="icon sm danger-text"
+                className="icon sm danger"
                 data-action="delete-group"
                 title={t('vault.group.delete')}
                 aria-label={t('vault.group.delete')}
@@ -267,10 +267,7 @@ export function Variables({ session }: { session: boolean }) {
         </div>
       )}
       {variables.length === 0 && groups.length === 0 ? (
-        <div className="empty-note">
-          <KeyRound />
-          {t('vault.empty')}
-        </div>
+        <EmptyState icon={<KeyRound />}>{t('vault.empty')}</EmptyState>
       ) : (
         <>
           {shown.length > 0 && (
@@ -319,7 +316,7 @@ export function Variables({ session }: { session: boolean }) {
                     <Monitor /> {t('vault.bulk.access')}
                   </button>
                   <button
-                    className="sm ghost danger-text"
+                    className="sm ghost danger"
                     data-bulk="delete"
                     disabled={!session}
                     title={session ? undefined : t('vault.needSession')}
@@ -342,7 +339,7 @@ export function Variables({ session }: { session: boolean }) {
           {bulkErr && <div className="callout error">{bulkErr}</div>}
           {showGroupedSections ? (
             groupedSections.length === 0 ? (
-              <div className="empty-note">{t('vault.noMatch')}</div>
+              <EmptyState>{t('vault.noMatch')}</EmptyState>
             ) : (
               <div className="vault-groups">
                 {groupedSections.map((sec) => {
@@ -358,7 +355,7 @@ export function Variables({ session }: { session: boolean }) {
                         >
                           {isCollapsed ? <ChevronRight /> : <ChevronDown />}
                           {sec.group && <Folder />}
-                          <span className="vault-group-title ellipsis" title={sec.description}>
+                          <span className="ellipsis" title={sec.description}>
                             {sec.title}
                           </span>
                           <span className="muted small">{sec.items.length}</span>
@@ -377,7 +374,7 @@ export function Variables({ session }: { session: boolean }) {
                             </button>
                             <button
                               type="button"
-                              className="icon sm danger-text"
+                              className="icon sm danger"
                               data-action="delete-group"
                               title={t('vault.group.delete')}
                               aria-label={t('vault.group.delete')}
@@ -411,7 +408,7 @@ export function Variables({ session }: { session: boolean }) {
               </div>
             )
           ) : shown.length === 0 ? (
-            <div className="empty-note">{query.trim() ? t('vault.noMatch') : t('vault.group.empty')}</div>
+            <EmptyState>{query.trim() ? t('vault.noMatch') : t('vault.group.empty')}</EmptyState>
           ) : (
             <ul className="vault-list">
               {shown.map((v) => (
@@ -475,26 +472,27 @@ async function eachVariable(names: string[], change: (name: string) => Promise<u
   return failed.length ? t('vault.bulk.failed', { failed: failed.join('; ') }) : '';
 }
 
-/** Who may read a variable without asking, as a chip. */
+/** Who may read a variable without asking, as a badge: asking each time
+ * (the safest), chosen machines, every machine (the widest). */
 function Access({ v }: { v: VaultVariable }) {
   const ms = useStore((s) => s.machines);
   if (v.machines.includes('*'))
     return (
-      <span className="vault-access all" title={t('vault.access.allTitle')}>
+      <Badge tone="warning" className="vault-access" data-access="all" title={t('vault.access.allTitle')}>
         <Monitor /> {t('vault.machines.all')}
-      </span>
+      </Badge>
     );
   if (!v.machines.length)
     return (
-      <span className="vault-access ask" title={t('vault.access.askTitle')}>
+      <Badge tone="success" className="vault-access" data-access="ask" title={t('vault.access.askTitle')}>
         <ShieldCheck /> {t('vault.machines.none')}
-      </span>
+      </Badge>
     );
   const names = v.machines.map((m) => ms[m]?.label ?? m);
   return (
-    <span className="vault-access some" title={names.join(', ')}>
+    <Badge tone="accent" className="vault-access" data-access="some" title={names.join(', ')}>
       <Monitor /> {names.length === 1 ? names[0] : t('vault.access.someCount', { n: names.length })}
-    </span>
+    </Badge>
   );
 }
 
@@ -568,8 +566,8 @@ function Row({
       <div className="vault-row-main">
         <div className="vault-row-head">
           <code className="vault-name ellipsis">{v.name}</code>
-          <CopyButton text={v.name} label={t('vault.copyName')} action="copy-name" />
-          {v.injectOnly && <span className="tag">{t('vault.injectOnly.badge')}</span>}
+          <CopyButton text={v.name} label={t('vault.copyName')} className="vault-copy" data-action="copy-name" />
+          {v.injectOnly && <Badge>{t('vault.injectOnly.badge')}</Badge>}
         </div>
         {v.description && <div className="vault-desc">{v.description}</div>}
         <Access v={v} />
@@ -627,7 +625,7 @@ function Row({
       {value !== undefined && (
         <div className="vault-value">
           <code {...selectScope}>{value}</code>
-          <CopyButton text={value} label={t('vault.copy')} />
+          <CopyButton text={value} label={t('vault.copy')} className="vault-copy" />
         </div>
       )}
       {err && <div className="callout error">{err}</div>}
@@ -699,7 +697,6 @@ function GroupPicker({ groups, value, onChange }: { groups: readonly VaultGroup[
   );
   return (
     <Picker
-      className="vault-group-picker"
       aria-label={t('vault.group')}
       label={t('vault.group')}
       placeholder={t('vault.group.search')}
@@ -713,7 +710,6 @@ function GroupPicker({ groups, value, onChange }: { groups: readonly VaultGroup[
 
 /** Creates or renames a group in a dialog. */
 function GroupEditor({ group, onDone }: { group?: VaultGroup; onDone(): void }) {
-  const backdrop = useBackdropDismiss(onDone);
   const [name, setName] = useState(group?.name ?? '');
   const [description, setDescription] = useState(group?.description ?? '');
   const [err, setErr] = useState('');
@@ -737,57 +733,39 @@ function GroupEditor({ group, onDone }: { group?: VaultGroup; onDone(): void }) 
     }
   };
 
-  return createPortal(
-    <div className="modal-backdrop" data-float="" {...backdrop}>
-      <form
-        className="modal dialog vault-editor"
-        role="dialog"
-        aria-label={group ? t('vault.group.editTitle') : t('vault.group.add')}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape' && !isComposing(e)) onDone();
-        }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void save();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{group ? t('vault.group.editTitle') : t('vault.group.add')}</span>
-          <span className="spacer" />
-          <button type="button" className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={onDone}>
-            <X />
-          </button>
-        </div>
-        <div className="dialog-body vault-fields">
-          <label className="vault-field">
-            <span>{t('vault.group.name')}</span>
-            <input className="input" value={name} autoFocus maxLength={128} onChange={(e) => setName(e.target.value)} />
-          </label>
-          <label className="vault-field">
-            <span>{t('vault.group.description')}</span>
-            <textarea className="input" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
-          </label>
-          {err && <div className="callout error">{err}</div>}
-        </div>
-        <div className="dialog-actions">
-          <span className="spacer" />
-          <button type="button" onClick={onDone}>
-            {t('dialog.cancel')}
-          </button>
-          <button className="primary" type="submit" disabled={busy || !nameOk}>
-            {t('vault.save')}
-          </button>
-        </div>
-      </form>
-    </div>,
-    document.body,
+  return (
+    <Dialog
+      title={group ? t('vault.group.editTitle') : t('vault.group.add')}
+      className="vault-editor"
+      onCancel={onDone}
+      onSubmit={() => void save()}
+    >
+      <div className="dialog-body vault-fields">
+        <label className="vault-field">
+          <span>{t('vault.group.name')}</span>
+          <input className="input" value={name} autoFocus maxLength={128} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <label className="vault-field">
+          <span>{t('vault.group.description')}</span>
+          <textarea className="input" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
+        </label>
+        {err && <div className="callout error">{err}</div>}
+      </div>
+      <div className="dialog-actions">
+        <span className="spacer" />
+        <button type="button" onClick={onDone}>
+          {t('dialog.cancel')}
+        </button>
+        <button className="primary" type="submit" disabled={busy || !nameOk}>
+          {t('vault.save')}
+        </button>
+      </div>
+    </Dialog>
   );
 }
 
 /** Moves several variables to a chosen group (or ungrouped) in one call. */
 function BulkGroup({ names, onDone }: { names: string[]; onDone(err?: string): void }) {
-  const backdrop = useBackdropDismiss(() => onDone());
   const groups = useVault((s) => s.groups);
   const presets = useVault((s) => s.presets);
   const workspaceLinks = useVault((s) => s.workspaceLinks);
@@ -838,65 +816,47 @@ function BulkGroup({ names, onDone }: { names: string[]; onDone(err?: string): v
     }
   };
 
-  return createPortal(
-    <div className="modal-backdrop" data-float="" {...backdrop}>
-      <form
-        className="modal dialog vault-editor"
-        role="dialog"
-        aria-label={t('vault.bulk.groupTitle', { n: names.length })}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape' && !isComposing(e)) onDone();
-        }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void save();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{t('vault.bulk.groupTitle', { n: names.length })}</span>
-          <span className="spacer" />
-          <button type="button" className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={() => onDone()}>
-            <X />
-          </button>
+  return (
+    <Dialog
+      title={t('vault.bulk.groupTitle', { n: names.length })}
+      className="vault-editor"
+      onCancel={() => onDone()}
+      onSubmit={() => void save()}
+    >
+      <div className="dialog-body vault-fields">
+        <div className="vault-chips">
+          {names.map((n) => (
+            <code key={n}>{n}</code>
+          ))}
         </div>
-        <div className="dialog-body vault-fields">
-          <div className="vault-chips">
-            {names.map((n) => (
-              <code key={n}>{n}</code>
-            ))}
+        <div className="vault-field">
+          <span>{t('vault.group')}</span>
+          <GroupPicker groups={groups} value={effectiveGroup} onChange={setGroup} />
+        </div>
+        {asking && (
+          <div className="vault-field" data-fresh="group-assign">
+            <small>{t('vault.fresh.groupAssign')}</small>
+            <FreshPassphrase value={pass} onChange={setPass} />
           </div>
-          <div className="vault-field">
-            <span>{t('vault.group')}</span>
-            <GroupPicker groups={groups} value={effectiveGroup} onChange={setGroup} />
-          </div>
-          {asking && (
-            <div className="vault-field" data-fresh="group-assign">
-              <small>{t('vault.fresh.groupAssign')}</small>
-              <FreshPassphrase value={pass} onChange={setPass} />
-            </div>
-          )}
-          {err && <div className="callout error">{err}</div>}
-        </div>
-        <div className="dialog-actions">
-          <span className="spacer" />
-          <button type="button" onClick={() => onDone()}>
-            {t('dialog.cancel')}
-          </button>
-          <button className="primary" type="submit" disabled={busy || names.length === 0 || (asking && !pass)}>
-            {t('vault.save')}
-          </button>
-        </div>
-      </form>
-    </div>,
-    document.body,
+        )}
+        {err && <div className="callout error">{err}</div>}
+      </div>
+      <div className="dialog-actions">
+        <span className="spacer" />
+        <button type="button" onClick={() => onDone()}>
+          {t('dialog.cancel')}
+        </button>
+        <button className="primary" type="submit" disabled={busy || names.length === 0 || (asking && !pass)}>
+          {t('vault.save')}
+        </button>
+      </div>
+    </Dialog>
   );
 }
 
 /** Changes who may read the variables named without asking, one call
  * each (their values are sealed again with their machines). */
 function BulkAccess({ names, onDone }: { names: string[]; onDone(err?: string): void }) {
-  const backdrop = useBackdropDismiss(() => onDone());
   const [mode, setMode] = useState<AccessMode>('ask');
   const [picked, setPicked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -940,60 +900,42 @@ function BulkAccess({ names, onDone }: { names: string[]; onDone(err?: string): 
     await loadVault();
     onDone(err);
   };
-  return createPortal(
-    <div className="modal-backdrop" data-float="" {...backdrop}>
-      <form
-        className="modal dialog vault-editor"
-        role="dialog"
-        aria-label={t('vault.bulk.accessTitle', { n: names.length })}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape' && !isComposing(e)) onDone();
-        }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void save();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{t('vault.bulk.accessTitle', { n: names.length })}</span>
-          <span className="spacer" />
-          <button type="button" className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={() => onDone()}>
-            <X />
-          </button>
+  return (
+    <Dialog
+      title={t('vault.bulk.accessTitle', { n: names.length })}
+      className="vault-editor"
+      onCancel={() => onDone()}
+      onSubmit={() => void save()}
+    >
+      <div className="dialog-body vault-fields">
+        <div className="vault-chips">
+          {names.map((n) => (
+            <code key={n}>{n}</code>
+          ))}
         </div>
-        <div className="dialog-body vault-fields">
-          <div className="vault-chips">
-            {names.map((n) => (
-              <code key={n}>{n}</code>
-            ))}
-          </div>
-          <AccessChooser mode={mode} picked={picked} onMode={setMode} onPicked={setPicked} />
-          {asking && <FreshPassphrase value={pass} onChange={setPass} />}
-        </div>
-        <div className="dialog-actions">
-          <span className="spacer" />
-          <button type="button" onClick={() => onDone()}>
-            {t('dialog.cancel')}
-          </button>
-          <button
-            className="primary"
-            type="submit"
-            disabled={busy || names.length === 0 || (mode === 'some' && !picked.length) || (asking && !pass)}
-          >
-            {t('vault.save')}
-          </button>
-        </div>
-      </form>
-    </div>,
-    document.body,
+        <AccessChooser mode={mode} picked={picked} onMode={setMode} onPicked={setPicked} />
+        {asking && <FreshPassphrase value={pass} onChange={setPass} />}
+      </div>
+      <div className="dialog-actions">
+        <span className="spacer" />
+        <button type="button" onClick={() => onDone()}>
+          {t('dialog.cancel')}
+        </button>
+        <button
+          className="primary"
+          type="submit"
+          disabled={busy || names.length === 0 || (mode === 'some' && !picked.length) || (asking && !pass)}
+        >
+          {t('vault.save')}
+        </button>
+      </div>
+    </Dialog>
   );
 }
 
 /** Adds or changes a variable, in a dialog: the value field only sets a new
  * value; optional group assignment; who may read it without asking; inject-only. */
 function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVariable; defaultGroup?: string; onDone(): void }) {
-  const backdrop = useBackdropDismiss(onDone);
   const groups = useVault((s) => s.groups);
   const presets = useVault((s) => s.presets);
   const workspaceLinks = useVault((s) => s.workspaceLinks);
@@ -1110,117 +1052,93 @@ function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVariable; 
       setBusy(false);
     }
   };
-  return createPortal(
-    <div className="modal-backdrop" data-float="" {...backdrop}>
-      <form
-        className="modal dialog vault-editor"
-        role="dialog"
-        aria-label={variable ? t('vault.editTitle', { name: variable.name }) : t('vault.addTitle')}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape' && !isComposing(e)) onDone();
-        }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void save();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{variable ? t('vault.editTitle', { name: variable.name }) : t('vault.addTitle')}</span>
-          <span className="spacer" />
-          <button type="button" className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={onDone}>
-            <X />
-          </button>
-        </div>
-        <div className="dialog-body vault-fields">
-          <label className="vault-field">
-            <span>{t('vault.name')}</span>
+  return (
+    <Dialog
+      title={variable ? t('vault.editTitle', { name: variable.name }) : t('vault.addTitle')}
+      className="vault-editor"
+      onCancel={onDone}
+      onSubmit={() => void save()}
+    >
+      <div className="dialog-body vault-fields">
+        <label className="vault-field">
+          <span>{t('vault.name')}</span>
+          <input
+            className="input mono"
+            value={name}
+            autoFocus={!variable}
+            spellCheck={false}
+            placeholder="API_KEY"
+            onChange={(e) => setName(e.target.value)}
+          />
+          {target && !nameOk && <small className="error">{t('vault.error.invalid_name')}</small>}
+        </label>
+        <label className="vault-field">
+          <span>{t('vault.description')}</span>
+          <textarea className="input" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
+        </label>
+        {groups.length > 0 && (
+          <div className="vault-field">
+            <span>{t('vault.group')}</span>
+            <GroupPicker groups={groups} value={effectiveGroup} onChange={setGroup} />
+          </div>
+        )}
+        <label className="vault-field">
+          <span>{variable ? t('vault.newValue') : t('vault.value')}</span>
+          <span className="vault-secret">
             <input
               className="input mono"
-              value={name}
-              autoFocus={!variable}
-              spellCheck={false}
-              placeholder="API_KEY"
-              onChange={(e) => setName(e.target.value)}
+              type={showValue ? 'text' : 'password'}
+              autoComplete="off"
+              name="value"
+              placeholder={variable ? t('vault.valueKeep') : ''}
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
             />
-            {target && !nameOk && <small className="error">{t('vault.error.invalid_name')}</small>}
-          </label>
-          <label className="vault-field">
-            <span>{t('vault.description')}</span>
-            <textarea className="input" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
-          </label>
-          {groups.length > 0 && (
-            <div className="vault-field">
-              <span>{t('vault.group')}</span>
-              <GroupPicker groups={groups} value={effectiveGroup} onChange={setGroup} />
-            </div>
-          )}
-          <label className="vault-field">
-            <span>{variable ? t('vault.newValue') : t('vault.value')}</span>
-            <span className="vault-secret">
-              <input
-                className="input mono"
-                type={showValue ? 'text' : 'password'}
-                autoComplete="off"
-                name="value"
-                placeholder={variable ? t('vault.valueKeep') : ''}
-                value={value}
-                onChange={(e) => setValue(e.target.value)}
-              />
-              <button
-                type="button"
-                className="icon sm"
-                title={showValue ? t('vault.hide') : t('vault.showTyped')}
-                aria-label={showValue ? t('vault.hide') : t('vault.showTyped')}
-                onClick={() => setShowValue(!showValue)}
-              >
-                {showValue ? <EyeOff /> : <Eye />}
-              </button>
-            </span>
-          </label>
-          <AccessChooser mode={mode} picked={picked} onMode={setMode} onPicked={setPicked} />
-          <div className="vault-field vault-switch-row">
-            <span className="vault-switch-text">
-              <b>{t('vault.injectOnly.title')}</b>
-              <small>{t('vault.injectOnly')}</small>
-            </span>
             <button
               type="button"
-              role="switch"
-              className="switch"
-              aria-checked={injectOnly}
-              aria-label={t('vault.injectOnly.title')}
-              onClick={() => setInjectOnly(!injectOnly)}
-            />
-          </div>
-          {asking && (
-            <div className="vault-field" data-fresh="change">
-              <small>{t('vault.fresh.change')}</small>
-              <FreshPassphrase value={pass} onChange={setPass} />
-            </div>
-          )}
-          {err && <div className="callout error">{err}</div>}
-        </div>
-        <div className="dialog-actions">
-          {variable && (
-            <button type="button" className="ghost danger-text" disabled={busy} onClick={() => void remove()}>
-              <Trash2 /> {t('vault.delete')}
+              className="icon sm"
+              title={showValue ? t('vault.hide') : t('vault.showTyped')}
+              aria-label={showValue ? t('vault.hide') : t('vault.showTyped')}
+              onClick={() => setShowValue(!showValue)}
+            >
+              {showValue ? <EyeOff /> : <Eye />}
             </button>
-          )}
-          <span className="spacer" />
-          <button type="button" onClick={onDone}>
-            {t('dialog.cancel')}
-          </button>
-          <button
-            className="primary"
-            type="submit"
-            disabled={busy || !nameOk || (!variable && !value) || (mode === 'some' && !picked.length) || (asking && !pass)}
-          >
-            {t('vault.save')}
-          </button>
+          </span>
+        </label>
+        <AccessChooser mode={mode} picked={picked} onMode={setMode} onPicked={setPicked} />
+        <div className="vault-field vault-switch-row">
+          <span className="vault-switch-text">
+            <b>{t('vault.injectOnly.title')}</b>
+            <small>{t('vault.injectOnly')}</small>
+          </span>
+          <Switch checked={injectOnly} aria-label={t('vault.injectOnly.title')} onChange={setInjectOnly} />
         </div>
-      </form>
-    </div>,
-    document.body,
+        {asking && (
+          <div className="vault-field" data-fresh="change">
+            <small>{t('vault.fresh.change')}</small>
+            <FreshPassphrase value={pass} onChange={setPass} />
+          </div>
+        )}
+        {err && <div className="callout error">{err}</div>}
+      </div>
+      <div className="dialog-actions">
+        {variable && (
+          <button type="button" className="ghost danger" disabled={busy} onClick={() => void remove()}>
+            <Trash2 /> {t('vault.delete')}
+          </button>
+        )}
+        <span className="spacer" />
+        <button type="button" onClick={onDone}>
+          {t('dialog.cancel')}
+        </button>
+        <button
+          className="primary"
+          type="submit"
+          disabled={busy || !nameOk || (!variable && !value) || (mode === 'some' && !picked.length) || (asking && !pass)}
+        >
+          {t('vault.save')}
+        </button>
+      </div>
+    </Dialog>
   );
 }

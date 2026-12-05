@@ -13,7 +13,7 @@
 // - Read-only banner and disabled mutations when `available === false`.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
@@ -22,6 +22,8 @@ import { t } from '../i18n';
 import { createDesktopHost, setHostForTest, type RemoteForward, type RemoteForwardsChangedEvent } from '../host';
 import { machineStatusLabel, type MachineState } from '../lib/machine';
 import { useStore } from '../state/store';
+import { useDialog } from '../dialog';
+import { inPanel } from './inPanel';
 import { ForwardsPanel, groupForwardsByHub } from '../plugins/browser/ForwardsPanel';
 import { forwardGranted, resetGrants, useForwards, type Forward } from '../plugins/browser/api';
 import { resetFrames } from '../plugins/browser/frames';
@@ -36,7 +38,7 @@ async function mountPanel() {
   hostEl = document.createElement('div');
   document.body.append(hostEl);
   root = createRoot(hostEl);
-  await act(async () => root!.render(createElement(ForwardsPanel)));
+  await act(async () => root!.render(inPanel(ForwardsPanel)));
   await flush();
   return hostEl;
 }
@@ -101,7 +103,7 @@ describe('Port Forwards right panel', () => {
     expect(el.textContent).toContain('Web UI');
     expect(el.textContent).toContain(t('browser.forwardsPanel.modeAuto'));
 
-    await click(el.querySelector('[data-testid="forwards-scope-all"]'));
+    await click(el.querySelector('[role="radio"][data-value="all"]'));
     expect(el.querySelector('[data-testid="forward-row-a-3000"]')).not.toBeNull();
     expect(el.querySelector('[data-testid="forward-row-b-5432"]')).not.toBeNull();
     expect(el.textContent).toContain('Box B:5432 → localhost:15432');
@@ -214,8 +216,12 @@ describe('Port Forwards right panel', () => {
     expect(row().textContent).toContain(t('browser.forwardsPanel.modeManual'));
     expect(row().querySelector(`[aria-label="${t('browser.forwardsPanel.toManual')}"]`)).toBeNull();
 
-    // 5. Stop forward.
+    // 5. Stop forward: a kept one asks first.
     await click(row().querySelector(`[aria-label="${t('browser.forwardsPanel.stop')}"]`));
+    const ask = useDialog.getState().current as { kind: string; message: string; resolve(ok: boolean): void };
+    expect(ask.kind).toBe('confirm');
+    expect(ask.message).toContain('localhost:4123');
+    await act(async () => ask.resolve(true));
     await flush();
     expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/m/a/p/browser/forwards/3000')).toBe(true);
     expect(forwardGranted('a', 3000)).toBe(false);
@@ -411,7 +417,7 @@ describe('Port Forwards right panel', () => {
     s.selectMachine('local');
 
     const el = await mountPanel();
-    await click(el.querySelector('[data-testid="forwards-scope-all"]'));
+    await click(el.querySelector('[role="radio"][data-value="all"]'));
     const headings = [...el.querySelectorAll('.forwards-group-head')].map((n) => n.textContent);
     expect(headings).toEqual(['GPU Cluster', 'Lab Server']);
     // Remote mode allows selecting the remote Hub's own `local` machine in Add Forward form.

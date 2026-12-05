@@ -2,8 +2,7 @@ import type { en } from './en';
 
 export const zhCN: Record<keyof typeof en, string> = {
   'whiteboard.title': '白板',
-  'whiteboard.description':
-    '在标签页中嵌入 Excalidraw 白板，内容保存在 Hub 的 SQLite 数据库中，字体与资源随应用打包，支持防抖自动保存、版本冲突检测和多工作区绑定。',
+  'whiteboard.description': '在标签页中打开 Excalidraw 白板，内容保存在服务器上，自动保存，不会覆盖别处的修改，可关联多个工作区。',
   'whiteboard.newTab': '白板',
   'whiteboard.untitled': '未命名白板',
   'whiteboard.deleted': '白板已删除',

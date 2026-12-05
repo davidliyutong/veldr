@@ -191,7 +191,8 @@ export function TransferTray<T extends { id: string }>(p: TrayProps<T>) {
   return (
     <span className="gui-menu-anchor" ref={ref} {...hover.anchor}>
       <button
-        className={`gui-tray transfers-tray ${busy ? 'attention' : ''}`}
+        className={`gui-tray ${busy ? 'attention' : ''}`}
+        data-transfers=""
         title={p.title}
         aria-label={p.title}
         aria-expanded={open}

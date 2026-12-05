@@ -45,6 +45,7 @@ import { changePatch, lineChangeOf, rangePatch, type Direction, type LineChange,
 import { refresh, repoKey, runGit, useGit, useRepo } from './state';
 import { useGitAiHooks, type GitDiffReviewContext } from './aiHooks';
 import { setDiffPref, toggleDiffWordWrap, useDiffPrefs } from './diffPrefs';
+import { EmptyState, ErrorState, LoadingState } from '../../ui';
 import './git.css';
 
 export function diffOf(view: Record<string, unknown>): DiffView {
@@ -981,7 +982,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
                 <Plus /> {t('git.diff.stageFile')}
               </button>
               {binary ? (
-                <button className="btn" onClick={discardFile}>
+                <button className="btn danger" onClick={discardFile}>
                   <Undo2 /> {t('git.diff.discardFile')}
                 </button>
               ) : (
@@ -989,7 +990,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
                   <button className="btn" disabled={!canRanges || d.untracked} onClick={() => void applyRanges('stage')}>
                     {t('git.diff.stageRanges')}
                   </button>
-                  <button className="btn" disabled={!canRanges || d.untracked} onClick={() => void applyRanges('discard')}>
+                  <button className="btn danger" disabled={!canRanges || d.untracked} onClick={() => void applyRanges('discard')}>
                     <Undo2 /> {t('git.diff.discardRanges.button')}
                   </button>
                 </>
@@ -1021,9 +1022,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       )}
       {status.kind === 'media' && <MediaDiff m={m} repo={d.repo} sides={status.sides} inline={inline} reload={mediaReload} />}
       {status.kind === 'binary' && <BinaryNote name={name} sides={status.sides} />}
-      {status.kind === 'tooLarge' && <div className="git-note muted">{t('git.diff.tooLarge', { name })}</div>}
-      {status.kind === 'error' && <div className="git-note error">{status.message}</div>}
-      {status.kind === 'loading' && <div className="git-note muted">{t('git.loading')}</div>}
+      {status.kind === 'tooLarge' && <EmptyState>{t('git.diff.tooLarge', { name })}</EmptyState>}
+      {status.kind === 'error' && <ErrorState onRetry={() => void show(false, true)}>{status.message}</ErrorState>}
+      {status.kind === 'loading' && <LoadingState>{t('git.loading')}</LoadingState>}
       <div ref={host} className="git-diff-host" hidden={status.kind !== 'ready'} />
       {DiffOverlay && <DiffOverlay ctx={reviewCtx} />}
     </div>

@@ -2,8 +2,7 @@
 // that can be linked to workspaces for automatic env injection when new
 // panes (terminals and chats) are created.
 import { useEffect, useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { AlertTriangle, Folder, Layers, Link2, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Folder, Layers, Link2, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
@@ -13,7 +12,7 @@ import { t } from '../../i18n';
 import { Picker, type PickerItem } from '../../components/Picker';
 import { errorText, loadVault, useVault, vaultApi, VaultCode, VaultError, type VaultPreset } from './api';
 import { FreshPassphrase } from './fields';
-import { isComposing, useBackdropDismiss } from './shared';
+import { Badge, Dialog, EmptyState, StatusBadge } from '../../ui';
 
 export function Presets({ session }: { session: boolean }) {
   const presets = useVault((s) => s.presets);
@@ -108,14 +107,11 @@ export function Presets({ session }: { session: boolean }) {
       </div>
       {err && <div className="callout error">{err}</div>}
       {presets.length === 0 ? (
-        <div className="empty-note">
-          <Layers />
-          {t('vault.preset.empty')}
-        </div>
+        <EmptyState icon={<Layers />}>{t('vault.preset.empty')}</EmptyState>
       ) : shown.length === 0 ? (
-        <div className="empty-note">{t('vault.preset.noMatch')}</div>
+        <EmptyState>{t('vault.preset.noMatch')}</EmptyState>
       ) : (
-        <ul className="vault-list vault-preset-list">
+        <ul className="vault-list">
           {shown.map((preset) => {
             const summary = resolvePresetSummary(preset, variables);
             const missingSet = new Set(summary.missing);
@@ -125,14 +121,15 @@ export function Presets({ session }: { session: boolean }) {
                 <div className="vault-preset-main">
                   <div className="vault-row-head">
                     <span className="vault-preset-name ellipsis">{preset.name}</span>
-                    <span className="tag">{t('vault.preset.varCount', { n: summary.resolved.length })}</span>
+                    <Badge>{t('vault.preset.varCount', { n: summary.resolved.length })}</Badge>
                     {summary.missing.length > 0 && (
-                      <span
-                        className="tag warn vault-missing-tag"
+                      <StatusBadge
+                        status="attention"
+                        data-missing=""
                         title={t('vault.preset.missingHint', { names: summary.missing.join(', ') })}
                       >
                         <AlertTriangle /> {summary.missing.length} {t('vault.preset.missing')}
-                      </span>
+                      </StatusBadge>
                     )}
                   </div>
                   {preset.description && <div className="vault-desc">{preset.description}</div>}
@@ -185,7 +182,7 @@ export function Presets({ session }: { session: boolean }) {
                     <Pencil />
                   </button>
                   <button
-                    className="icon sm danger-text"
+                    className="icon sm danger"
                     title={session ? t('vault.delete') : t('vault.needSession')}
                     aria-label={t('vault.delete')}
                     data-action="delete-preset"
@@ -208,7 +205,6 @@ export function Presets({ session }: { session: boolean }) {
 
 /** Creates or edits a preset: name, description, included groups and variables. */
 function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void }) {
-  const backdrop = useBackdropDismiss(onDone);
   const variables = useVault((s) => s.variables);
   const groups = useVault((s) => s.groups);
   const workspaceLinks = useVault((s) => s.workspaceLinks);
@@ -330,128 +326,110 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
     }
   };
 
-  return createPortal(
-    <div className="modal-backdrop" data-float="" {...backdrop}>
-      <form
-        className="modal dialog vault-editor"
-        role="dialog"
-        aria-label={preset ? t('vault.preset.editTitle', { name: preset.name }) : t('vault.preset.addTitle')}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape' && !isComposing(e)) onDone();
-        }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void save();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{preset ? t('vault.preset.editTitle', { name: preset.name }) : t('vault.preset.addTitle')}</span>
-          <span className="spacer" />
-          <button type="button" className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={onDone}>
-            <X />
-          </button>
-        </div>
-        <div className="dialog-body vault-fields">
-          <label className="vault-field">
-            <span>{t('vault.preset.name')}</span>
-            <input
-              className="input"
-              value={name}
-              autoFocus
-              maxLength={128}
-              placeholder={t('vault.preset.namePlaceholder')}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </label>
-          <label className="vault-field">
-            <span>{t('vault.preset.description')}</span>
-            <textarea className="input" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
-          </label>
-          {groups.length > 0 && (
-            <div className="vault-field">
-              <span>{t('vault.preset.groups')}</span>
-              <Picker
-                multiple
-                aria-label={t('vault.preset.groups')}
-                label={t('vault.preset.groups')}
-                noneLabel={t('vault.preset.groupsPick')}
-                placeholder={t('vault.group.search')}
-                emptyText={t('vault.group.noMatch')}
-                items={groupItems}
-                value={effectiveGroups}
-                onChange={setPickedGroups}
-              />
-            </div>
-          )}
+  return (
+    <Dialog
+      title={preset ? t('vault.preset.editTitle', { name: preset.name }) : t('vault.preset.addTitle')}
+      className="vault-editor"
+      onCancel={onDone}
+      onSubmit={() => void save()}
+    >
+      <div className="dialog-body vault-fields">
+        <label className="vault-field">
+          <span>{t('vault.preset.name')}</span>
+          <input
+            className="input"
+            value={name}
+            autoFocus
+            maxLength={128}
+            placeholder={t('vault.preset.namePlaceholder')}
+            onChange={(e) => setName(e.target.value)}
+          />
+        </label>
+        <label className="vault-field">
+          <span>{t('vault.preset.description')}</span>
+          <textarea className="input" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
+        </label>
+        {groups.length > 0 && (
           <div className="vault-field">
-            <span>{t('vault.preset.variables')}</span>
+            <span>{t('vault.preset.groups')}</span>
             <Picker
               multiple
-              aria-label={t('vault.preset.variables')}
-              label={t('vault.preset.variables')}
-              noneLabel={t('vault.preset.variablesPick')}
-              items={varItems}
-              value={pickedVars}
-              onChange={setPickedVars}
+              aria-label={t('vault.preset.groups')}
+              label={t('vault.preset.groups')}
+              noneLabel={t('vault.preset.groupsPick')}
+              placeholder={t('vault.group.search')}
+              emptyText={t('vault.group.noMatch')}
+              items={groupItems}
+              value={effectiveGroups}
+              onChange={setPickedGroups}
             />
           </div>
-          {summary.missing.length > 0 && (
-            <div className="callout warning vault-missing-banner">
-              <span>{t('vault.preset.missingHint', { names: summary.missing.join(', ') })}</span>
-              <button
-                type="button"
-                className="sm"
-                data-action="remove-missing"
-                onClick={() => setPickedVars((cur) => cur.filter((v) => !summary.missing.includes(v)))}
-              >
-                {t('vault.preset.removeMissing')}
-              </button>
-            </div>
-          )}
-          <div className="vault-field">
-            <small className="muted">
-              {summary.resolved.length ? t('vault.preset.resolved', { n: summary.resolved.length }) : t('vault.preset.resolvedNone')}
-            </small>
-            {summary.resolved.length > 0 && (
-              <div className="vault-chips">
-                {summary.resolved.map((n) => (
-                  <code key={n}>{n}</code>
-                ))}
-              </div>
-            )}
-          </div>
-          {asking && (
-            <div className="vault-field" data-fresh="preset">
-              <small>{t('vault.preset.freshWiden')}</small>
-              <FreshPassphrase value={pass} onChange={setPass} />
-            </div>
-          )}
-          {err && <div className="callout error">{err}</div>}
+        )}
+        <div className="vault-field">
+          <span>{t('vault.preset.variables')}</span>
+          <Picker
+            multiple
+            aria-label={t('vault.preset.variables')}
+            label={t('vault.preset.variables')}
+            noneLabel={t('vault.preset.variablesPick')}
+            items={varItems}
+            value={pickedVars}
+            onChange={setPickedVars}
+          />
         </div>
-        <div className="dialog-actions">
-          {preset && (
-            <button type="button" className="ghost danger-text" disabled={busy} onClick={() => void remove()}>
-              <Trash2 /> {t('vault.delete')}
+        {summary.missing.length > 0 && (
+          <div className="callout warning vault-missing-banner">
+            <span>{t('vault.preset.missingHint', { names: summary.missing.join(', ') })}</span>
+            <button
+              type="button"
+              className="sm"
+              data-action="remove-missing"
+              onClick={() => setPickedVars((cur) => cur.filter((v) => !summary.missing.includes(v)))}
+            >
+              {t('vault.preset.removeMissing')}
             </button>
+          </div>
+        )}
+        <div className="vault-field">
+          <small className="muted">
+            {summary.resolved.length ? t('vault.preset.resolved', { n: summary.resolved.length }) : t('vault.preset.resolvedNone')}
+          </small>
+          {summary.resolved.length > 0 && (
+            <div className="vault-chips">
+              {summary.resolved.map((n) => (
+                <code key={n}>{n}</code>
+              ))}
+            </div>
           )}
-          <span className="spacer" />
-          <button type="button" onClick={onDone}>
-            {t('dialog.cancel')}
-          </button>
-          <button className="primary" type="submit" disabled={busy || !nameOk || (asking && !pass)}>
-            {t('vault.save')}
-          </button>
         </div>
-      </form>
-    </div>,
-    document.body,
+        {asking && (
+          <div className="vault-field" data-fresh="preset">
+            <small>{t('vault.preset.freshWiden')}</small>
+            <FreshPassphrase value={pass} onChange={setPass} />
+          </div>
+        )}
+        {err && <div className="callout error">{err}</div>}
+      </div>
+      <div className="dialog-actions">
+        {preset && (
+          <button type="button" className="ghost danger" disabled={busy} onClick={() => void remove()}>
+            <Trash2 /> {t('vault.delete')}
+          </button>
+        )}
+        <span className="spacer" />
+        <button type="button" onClick={onDone}>
+          {t('dialog.cancel')}
+        </button>
+        <button className="primary" type="submit" disabled={busy || !nameOk || (asking && !pass)}>
+          {t('vault.save')}
+        </button>
+      </div>
+    </Dialog>
   );
 }
 
 /** Links or unlinks a preset across workspaces on all machines. */
 function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(): void }) {
-  const backdrop = useBackdropDismiss(onDone);
   const workspaceLinks = useVault((s) => s.workspaceLinks);
   const guard = useVault((s) => s.guard);
   const machines = useStore((s) => s.machines);
@@ -608,92 +586,75 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
     }
   };
 
-  return createPortal(
-    <div className="modal-backdrop" data-float="" {...backdrop}>
-      <form
-        className="modal dialog vault-editor"
-        role="dialog"
-        aria-label={t('vault.preset.linkTitle', { name: preset.name })}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape' && !isComposing(e)) onDone();
-        }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          void save();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{t('vault.preset.linkTitle', { name: preset.name })}</span>
-          <span className="spacer" />
-          <button type="button" className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={onDone}>
-            <X />
-          </button>
-        </div>
-        <div className="dialog-body vault-fields">
-          {rows.length === 0 ? (
-            <div className="empty-note">{t('vault.preset.linkEmpty')}</div>
-          ) : (
-            <>
-              <div className="vault-select-bar" data-selected={selected.size}>
-                <label className="vault-link-select-all">
-                  <input
-                    type="checkbox"
-                    checked={allSelected}
-                    ref={(el) => {
-                      if (el) el.indeterminate = someSelected && !allSelected;
-                    }}
-                    onChange={(e) => (e.target.checked ? selectAll() : clearAll())}
-                  />
-                  <span>{t('vault.preset.linkSelectAll')}</span>
-                </label>
-                <span className="spacer" />
-                {selected.size > 0 && (
-                  <button type="button" className="ghost sm" data-action="clear-links" onClick={clearAll}>
-                    {t('vault.preset.linkDeselectAll')}
-                  </button>
-                )}
-              </div>
-              <ul className="vault-link-list">
-                {rows.map((r) => {
-                  const key = workspaceKey(r.machine, r.workspace);
-                  const checked = selected.has(key);
-                  return (
-                    <li key={key}>
-                      <label className="vault-link-option">
-                        <input type="checkbox" checked={checked} onChange={() => toggle(key)} />
-                        <span className="vault-link-text">
-                          <b>
-                            {r.machineLabel} · {r.workspaceLabel}
-                          </b>
-                          {r.cwd && <small className="muted ellipsis">{r.cwd}</small>}
-                        </span>
-                      </label>
-                    </li>
-                  );
-                })}
-              </ul>
-            </>
-          )}
-          {asking && (
-            <div className="vault-field" data-fresh="link">
-              <small>{t('vault.preset.freshLink')}</small>
-              <FreshPassphrase value={pass} onChange={setPass} />
+  return (
+    <Dialog
+      title={t('vault.preset.linkTitle', { name: preset.name })}
+      className="vault-editor"
+      onCancel={onDone}
+      onSubmit={() => void save()}
+    >
+      <div className="dialog-body vault-fields">
+        {rows.length === 0 ? (
+          <EmptyState>{t('vault.preset.linkEmpty')}</EmptyState>
+        ) : (
+          <>
+            <div className="vault-select-bar" data-selected={selected.size}>
+              <label className="vault-link-select-all">
+                <input
+                  type="checkbox"
+                  checked={allSelected}
+                  ref={(el) => {
+                    if (el) el.indeterminate = someSelected && !allSelected;
+                  }}
+                  onChange={(e) => (e.target.checked ? selectAll() : clearAll())}
+                />
+                <span>{t('vault.preset.linkSelectAll')}</span>
+              </label>
+              <span className="spacer" />
+              {selected.size > 0 && (
+                <button type="button" className="ghost sm" data-action="clear-links" onClick={clearAll}>
+                  {t('vault.preset.linkDeselectAll')}
+                </button>
+              )}
             </div>
-          )}
-          {err && <div className="callout error">{err}</div>}
-        </div>
-        <div className="dialog-actions">
-          <span className="spacer" />
-          <button type="button" onClick={onDone}>
-            {t('dialog.cancel')}
-          </button>
-          <button className="primary" type="submit" disabled={busy || rows.length === 0 || (asking && !pass)}>
-            {t('vault.save')}
-          </button>
-        </div>
-      </form>
-    </div>,
-    document.body,
+            <ul className="vault-link-list">
+              {rows.map((r) => {
+                const key = workspaceKey(r.machine, r.workspace);
+                const checked = selected.has(key);
+                return (
+                  <li key={key}>
+                    <label className="vault-link-option">
+                      <input type="checkbox" checked={checked} onChange={() => toggle(key)} />
+                      <span className="vault-link-text">
+                        <b>
+                          {r.machineLabel} · {r.workspaceLabel}
+                        </b>
+                        {r.cwd && <small className="muted ellipsis">{r.cwd}</small>}
+                      </span>
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          </>
+        )}
+        {asking && (
+          <div className="vault-field" data-fresh="link">
+            <small>{t('vault.preset.freshLink')}</small>
+            <FreshPassphrase value={pass} onChange={setPass} />
+          </div>
+        )}
+        {err && <div className="callout error">{err}</div>}
+      </div>
+      <div className="dialog-actions">
+        <span className="spacer" />
+        <button type="button" onClick={onDone}>
+          {t('dialog.cancel')}
+        </button>
+        <button className="primary" type="submit" disabled={busy || rows.length === 0 || (asking && !pass)}>
+          {t('vault.save')}
+        </button>
+      </div>
+    </Dialog>
   );
 }

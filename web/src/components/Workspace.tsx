@@ -156,7 +156,7 @@ function onTabsKey(e: React.KeyboardEvent<HTMLElement>, m: string | undefined, w
 function SidebarToggle() {
   return (
     <button
-      className="icon sidebar-toggle"
+      className="icon"
       title={withKey(t('command.view.toggleSidebar'), 'view.toggleSidebar')}
       aria-label={t('command.view.toggleSidebar')}
       onClick={() => actions.toggleSidebar()}

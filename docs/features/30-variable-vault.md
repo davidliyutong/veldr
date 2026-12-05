@@ -113,7 +113,7 @@ The MCP server is the executable's `mcp` command (`backend/features/vault/machin
 
 ### Web UI (`web/src/plugins/vault`)
 
-The panel **Variable Vault** of the right sidebar (`view.panel.vault`): the gate (`Gate.tsx`; passphrase fields keep password managers away), variables with write-only values (`Variables.tsx`), presets and their workspaces (`Presets.tsx`, `web/src/state/workspacePresets.ts`), the access log (`AccessLog.tsx`) and per machine how to connect an MCP client (`SetupGuide.tsx`). Prompts (`Approvals.tsx`) and transfer dialogs (`Transfer.tsx`) open over every page; Biometrics in Settings (`Biometrics.tsx`) hold authenticators, Verify every Allow and exempt apps.
+The panel **Variable Vault** of the right sidebar (`view.panel.vault`): the gate (`Gate.tsx`; passphrase fields keep password managers away), then the tab chosen in the panel's header (icons with the variables' and presets' counts, [27](27-plugins.md)): variables with write-only values (`Variables.tsx`), presets and their workspaces (`Presets.tsx`, `web/src/state/workspacePresets.ts`), the access log (`AccessLog.tsx`) and per machine how to connect an MCP client (`SetupGuide.tsx`). Prompts (`Approvals.tsx`) and transfer dialogs (`Transfer.tsx`) open over every page; Biometrics in Settings (`Biometrics.tsx`) hold authenticators, Verify every Allow and exempt apps.
 
 ## Alternatives considered
 

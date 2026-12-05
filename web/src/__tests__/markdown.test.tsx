@@ -582,7 +582,7 @@ describe('Markdown', () => {
     expect(q('p code')?.textContent).toBe('inline');
     expect(q('p pre')).toBeNull();
     await act(async () => {
-      (q('.md-code-copy') as HTMLButtonElement).click();
+      (q('[data-action="copy"]') as HTMLButtonElement).click();
     });
     expect(writeText).toHaveBeenCalledWith('const x = 1;');
   });
@@ -693,7 +693,7 @@ describe('Markdown', () => {
       codeCopy: false,
     });
     expect(q('h1')?.getAttribute('id')).toBeNull();
-    expect(q('.md-code-copy')).toBeNull();
+    expect(q('[data-action="copy"]')).toBeNull();
 
     // Custom resolveLink / resolveImage hooks work and unsafe resolved images are rejected.
     const onOpenPath = vi.fn();
@@ -929,7 +929,7 @@ describe('Mermaid diagrams', () => {
     expect([doc.documentElement.getAttribute('width'), doc.documentElement.getAttribute('height')]).toEqual(['120.5', '80']);
     expect(doc.documentElement.hasAttribute('style')).toBe(false);
     // Nothing of the diagram in the page's DOM: no <svg> (but the icons), no <style>.
-    expect(host.querySelector('.md-mermaid svg:not(.lucide), .md-mermaid style')).toBeNull();
+    expect(host.querySelector('[data-kind="mermaid"] svg:not(.lucide), [data-kind="mermaid"] style')).toBeNull();
     expect(q('.md-code-lang')?.textContent).toBe('mermaid');
   });
 
@@ -939,16 +939,16 @@ describe('Mermaid diagrams', () => {
     const src = 'graph LR\n  C1 --> C2';
     await show({ text: fence(src) });
     await until(() => image());
-    const toggle = q('.md-mermaid-toggle') as HTMLButtonElement;
+    const toggle = q('[data-action="toggle-source"]') as HTMLButtonElement;
     expect(toggle.title).toBe(t('markdown.mermaid.showSource'));
     act(() => toggle.click());
     expect(image()).toBeNull();
-    expect(q('.md-mermaid pre')?.textContent).toBe(src);
-    expect((q('.md-mermaid-toggle') as HTMLButtonElement).title).toBe(t('markdown.mermaid.showDiagram'));
-    act(() => (q('.md-mermaid-toggle') as HTMLButtonElement).click());
+    expect(q('[data-kind="mermaid"] pre')?.textContent).toBe(src);
+    expect((q('[data-action="toggle-source"]') as HTMLButtonElement).title).toBe(t('markdown.mermaid.showDiagram'));
+    act(() => (q('[data-action="toggle-source"]') as HTMLButtonElement).click());
     expect(image()).not.toBeNull();
     await act(async () => {
-      (q('.md-mermaid .md-code-copy') as HTMLButtonElement).click();
+      (q('[data-kind="mermaid"] [data-action="copy"]') as HTMLButtonElement).click();
     });
     expect(writeText).toHaveBeenCalledWith(src);
     expect(mermaidRender).toHaveBeenCalledTimes(1);
@@ -971,9 +971,9 @@ describe('Mermaid diagrams', () => {
     const note = q('.md-mermaid-note')!;
     expect(note.textContent).toBe(t('markdown.mermaid.error'));
     expect(note.getAttribute('title')).toBe('Parse error on line 2:');
-    expect(q('.md-mermaid pre')?.textContent).toBe('graph TD\n  A-->');
+    expect(q('[data-kind="mermaid"] pre')?.textContent).toBe('graph TD\n  A-->');
     expect(image()).toBeNull();
-    expect(q('.md-mermaid-toggle')).toBeNull();
+    expect(q('[data-action="toggle-source"]')).toBeNull();
   });
 
   it('refuses a source over the bound without loading mermaid', async () => {
@@ -984,7 +984,7 @@ describe('Mermaid diagrams', () => {
     });
     expect(mermaidRender).not.toHaveBeenCalled();
     expect(q('.md-mermaid-note')?.textContent).toBe(t('markdown.mermaid.tooLarge', { max: MERMAID_MAX_SOURCE.toLocaleString() }));
-    expect(q('.md-mermaid pre')?.textContent).toBe(big.replace(/\n$/, ''));
+    expect(q('[data-kind="mermaid"] pre')?.textContent).toBe(big.replace(/\n$/, ''));
   });
 
   it('while the text arrives, shows the source until the fence closes, then draws once', async () => {
@@ -994,7 +994,7 @@ describe('Mermaid diagrams', () => {
         root.render(createElement(StreamMarkdown, { text, live, variant: 'compact' }));
       });
     await stream('Intro\n\n```mermaid\nflowchart LR');
-    await until(() => q('.md-mermaid pre'));
+    await until(() => q('[data-kind="mermaid"] pre'));
     await stream('Intro\n\n```mermaid\nflowchart LR\n  S1 -->');
     await stream('Intro\n\n```mermaid\n' + src + '\n``');
     await act(async () => {
@@ -1002,7 +1002,7 @@ describe('Mermaid diagrams', () => {
     });
     expect(mermaidRender).not.toHaveBeenCalled();
     expect(q('.md-mermaid-note')).toBeNull();
-    expect(q('.md-mermaid pre')?.textContent).toContain('S1 --> S2');
+    expect(q('[data-kind="mermaid"] pre')?.textContent).toContain('S1 --> S2');
 
     await stream('Intro\n\n```mermaid\n' + src + '\n```');
     await until(() => image());

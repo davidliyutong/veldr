@@ -18,6 +18,7 @@ import { mediaLimits, mediaType } from '../../lib/mediaCache';
 import { MediaView } from '../../components/PreviewPane';
 import { ScrollLink } from '../../components/PdfView';
 import { gitApi, type Blob, type Source } from './api';
+import { Badge, EmptyState, Segmented } from '../../ui';
 import { join, short } from './ops';
 
 /** Where a side of a diff is read from: a file of the repository (its path
@@ -100,7 +101,7 @@ function Head({ side }: { side: Shown }) {
     <>
       <span className="git-media-label ellipsis">{sideLabel(side.spec)}</span>
       <span className="muted small">{formatSize(side.blob.size)}</span>
-      {side.note && <span className={`git-media-note ${side.note}`}>{t(`git.diff.${side.note}`)}</span>}
+      {side.note && <Badge className={`git-media-note ${side.note}`}>{t(`git.diff.${side.note}`)}</Badge>}
     </>
   );
 }
@@ -110,7 +111,7 @@ function Head({ side }: { side: Shown }) {
 function Body({ m, repo, side, reload, scroll }: { m: string; repo: string; side: Shown; reload: number; scroll?: ScrollLink }) {
   const { spec, blob } = side;
   if (spec.source !== 'worktree' && blob.size > mediaLimits.file)
-    return <div className="git-note muted">{t('git.diff.previewTooLarge', { size: formatSize(blob.size) })}</div>;
+    return <EmptyState>{t('git.diff.previewTooLarge', { size: formatSize(blob.size) })}</EmptyState>;
   const src = spec.source === 'worktree' ? undefined : gitApi.rawUrl(m, repo, spec.path, spec.source, spec.parent);
   return <MediaView m={m} path={join(repo, spec.path)} src={src} reload={reload} pdf={scroll ? { scroll } : undefined} />;
 }
@@ -164,16 +165,13 @@ export function MediaDiff({ m, repo, sides, inline, reload }: { m: string; repo:
       <div className="git-media" data-layout="inline">
         <div className="git-media-side">
           <div className="git-media-head">
-            {shown.map((s) => (
-              <button
-                key={s.key}
-                className={`git-media-pick${s === side ? ' on' : ''}`}
-                aria-pressed={s === side}
-                onClick={() => setPick(s.key)}
-              >
-                <Head side={s} />
-              </button>
-            ))}
+            <Segmented<'old' | 'new'>
+              size="sm"
+              aria-label={t('git.diff.versions')}
+              value={side.key}
+              onChange={setPick}
+              options={shown.map((s) => ({ value: s.key, label: <Head side={s} /> }))}
+            />
           </div>
           <div className="git-media-body" data-side={side.key}>
             <Body key={side.key} m={m} repo={repo} side={side} reload={reload} scroll={scroll} />
@@ -205,7 +203,7 @@ export function BinaryNote({ name, sides }: { name: string; sides: Sides }) {
   const change = contentChange(sides.left, sides.right);
   const rows = [...(sides.leftSpec ? [{ spec: sides.leftSpec, blob: sides.left }] : []), { spec: sides.rightSpec, blob: sides.right }];
   return (
-    <div className="git-note git-binary">
+    <div className="git-binary">
       <div className="muted">{t('git.diff.binary', { name })}</div>
       <table className="git-binary-sizes">
         <tbody>

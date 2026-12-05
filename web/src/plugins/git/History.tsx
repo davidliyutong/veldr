@@ -10,6 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, GitBranch, GitCommitHorizontal, GitGraph, Tag as TagIcon } from 'lucide-react';
+import { RefBadge } from './RefBadge';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
 import { useSize } from '../../lib/sizes';
@@ -27,6 +28,7 @@ import { remoteOf } from './pickers';
 import { panelMemory, useKept } from './memory';
 import { repoKey, runGit, useGit } from './state';
 import { DragClass } from '../../drag';
+import { EmptyState, ErrorState, Segmented } from '../../ui';
 
 /** The commits of a page. */
 export const PAGE = 200;
@@ -288,7 +290,7 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
         {overflow.length > 0 && (
           <button
             type="button"
-            className="git-ref-more tag"
+            className="git-ref-more"
             aria-label={t('git.refs.more', { n: allBadges.length })}
             aria-haspopup="menu"
             title={t('git.refs.moreTitle', { n: overflow.length, refs: badgeSummary(overflow) })}
@@ -349,31 +351,25 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
       {open && (
         <div className="git-history-body" style={height ? { height } : undefined}>
           <div className="git-history-bar" role="toolbar" aria-label={t('git.history.filter')}>
-            <div className="segmented sm" role="group" aria-label={t('git.history.scope')}>
-              <button
-                type="button"
-                className={scope === 'all' ? 'on' : undefined}
-                aria-pressed={scope === 'all'}
-                title={t('git.history.allBranchesTitle')}
-                onClick={() => updateScope('all')}
-              >
-                {t('git.history.allBranches')}
-              </button>
-              <button
-                type="button"
-                className={scope === 'current' ? 'on' : undefined}
-                aria-pressed={scope === 'current'}
-                title={branch ? t('git.history.currentBranchName', { branch }) : t('git.history.currentBranchTitle')}
-                onClick={() => updateScope('current')}
-              >
-                {t('git.history.currentBranch')}
-              </button>
-            </div>
+            <Segmented<HistoryScope>
+              size="sm"
+              aria-label={t('git.history.scope')}
+              value={scope}
+              onChange={updateScope}
+              options={[
+                { value: 'all', label: t('git.history.allBranches'), title: t('git.history.allBranchesTitle') },
+                {
+                  value: 'current',
+                  label: t('git.history.currentBranch'),
+                  title: branch ? t('git.history.currentBranchName', { branch }) : t('git.history.currentBranchTitle'),
+                },
+              ]}
+            />
             <label className="small git-check git-history-remotes" title={t('git.history.remotesTitle')}>
               <input type="checkbox" checked={remotes} onChange={(e) => updateRemotes(e.target.checked)} /> {t('git.history.remotes')}
             </label>
           </div>
-          {error && <div className="callout error">{error}</div>}
+          {error && <ErrorState>{error}</ErrorState>}
           <div
             className="git-history-list"
             ref={setList}
@@ -383,7 +379,7 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
             }}
           >
             {loaded && !error && commits.length === 0 ? (
-              <div className="git-note muted small">{t('git.noCommits')}</div>
+              <EmptyState>{t('git.noCommits')}</EmptyState>
             ) : (
               <div style={{ position: 'relative', height: lines.length * rowH }}>
                 {lines.slice(first, last).map((l, k) => {
@@ -403,28 +399,5 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
         </div>
       )}
     </section>
-  );
-}
-
-/** A branch or tag at a commit, in its lane's color. */
-function RefBadge({
-  b,
-  color,
-  onContextMenu,
-}: {
-  b: Badge;
-  color: string;
-  onContextMenu?: (e: React.MouseEvent<HTMLSpanElement>) => void;
-}) {
-  return (
-    <span
-      className={`git-ref ${b.kind} ${b.current ? 'current' : ''}`}
-      style={{ '--ref': color } as React.CSSProperties}
-      title={b.name}
-      onContextMenu={onContextMenu}
-    >
-      {b.kind === 'tag' && <TagIcon />}
-      <span className="ellipsis">{b.name}</span>
-    </span>
   );
 }

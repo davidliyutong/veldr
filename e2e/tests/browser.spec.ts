@@ -250,9 +250,11 @@ test('browser pane: blank tab focuses address bar, Ports lazily probes and opens
   await manageBtn.click();
 
   await expect(app.getByTestId('forwards-panel')).toBeVisible();
-  await expect(app.getByTestId('forwards-scope-current')).toHaveAttribute('aria-selected', 'true');
-  await app.getByTestId('forwards-scope-all').click();
-  await expect(app.getByTestId('forwards-scope-all')).toHaveAttribute('aria-selected', 'true');
+  // The scope is the panel header's (This machine / All).
+  const scope = (v: string) => app.locator(`.panel[data-panel="browser.forwards"] [role="radio"][data-value="${v}"]`);
+  await expect(scope('current')).toHaveAttribute('aria-checked', 'true');
+  await scope('all').click();
+  await expect(scope('all')).toHaveAttribute('aria-checked', 'true');
 });
 
 test('desktop multi-identity 4-point acceptance (popup login, daily action, restart persistence, 2-profile isolation) and unknown ID placeholders', async ({}, info) => {

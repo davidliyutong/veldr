@@ -10,6 +10,7 @@ import { AlertTriangle, ListChecks } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { relativeTime } from '../../conversation/format';
 import { locale, t, type MessageKey } from '../../i18n';
+import { Badge } from '../../ui/Badge';
 import { ApiError, codeText, errorText } from '../../lib/api';
 import {
   chooseSession as chooseOnMachine,
@@ -144,7 +145,11 @@ export function SessionPicker({
                 >
                   <span className="tp-picker-title ellipsis">{c.title || t('agents.session.untitled', { id: shortSessionId(c.id) })}</span>
                   <span className="tp-picker-meta ellipsis">{meta.join(' · ')}</span>
-                  {c.id === current && <span className="tp-bar-badge">{t('agents.session.current')}</span>}
+                  {c.id === current && (
+                    <Badge tone="accent" className="tp-picker-badge">
+                      {t('agents.session.current')}
+                    </Badge>
+                  )}
                 </button>
               </li>
             );

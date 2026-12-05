@@ -7,6 +7,7 @@ import { zhCN as collabZhCN } from '../plugins/collab/i18n/zh-CN';
 import { CollabError, collabErrorText, collabMessage, loadCollab, publishManagedConfig, useCollab } from '../plugins/collab/api';
 import { actionText, CollabOverlays, reasonText } from '../plugins/collab/Approvals';
 import { CollabPanel } from '../plugins/collab/CollabPanel';
+import { inPanel } from './inPanel';
 import { duration } from '../components/TransferPanel';
 import { locale, t } from '../i18n';
 import { useRevealable } from '../plugins/files/ops';
@@ -352,11 +353,11 @@ describe('collab web plugin', () => {
     );
 
     await act(async () => {
-      root.render(createElement(CollabPanel));
+      root.render(inPanel(CollabPanel));
     });
 
     // 1. Toggle MCP ON in Workspaces tab.
-    const mcpToggle = host.querySelector('[data-workspace="hub_1/local/ws1"] [data-toggle="mcp"]') as HTMLButtonElement;
+    const mcpToggle = host.querySelector('[data-workspace="hub_1/local/ws1"] [data-toggle="mcp"] [role="switch"]') as HTMLButtonElement;
     expect(mcpToggle.getAttribute('role')).toBe('switch');
     expect(mcpToggle.getAttribute('aria-checked')).toBe('false');
     await act(async () => {
@@ -365,13 +366,15 @@ describe('collab web plugin', () => {
     expect(
       calls.some((c) => c.url === '/api/p/collab/workspaces/local/ws1' && (c.body as { mcpEnabled: boolean }).mcpEnabled === true),
     ).toBe(true);
-    expect(host.querySelector('[data-workspace="hub_1/local/ws1"] [data-toggle="mcp"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(host.querySelector('[data-workspace="hub_1/local/ws1"] [data-toggle="mcp"] [role="switch"]')?.getAttribute('aria-checked')).toBe(
+      'true',
+    );
 
     // 2. Switch to Agents & Wake tab and opt into auto-wake.
     await act(async () => {
-      (host.querySelector('[data-tab="agents"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="tab"][data-value="agents"]') as HTMLButtonElement).click();
     });
-    const wakeToggle = host.querySelector('[data-session="sess_1"] [data-toggle="wake"]') as HTMLButtonElement;
+    const wakeToggle = host.querySelector('[data-session="sess_1"] [data-toggle="wake"] [role="switch"]') as HTMLButtonElement;
     expect(wakeToggle.getAttribute('aria-checked')).toBe('false');
     await act(async () => {
       wakeToggle.click();
@@ -382,22 +385,22 @@ describe('collab web plugin', () => {
 
     // 3. Switch to Mailbox tab and verify message displays.
     await act(async () => {
-      (host.querySelector('[data-tab="mailbox"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="tab"][data-value="mailbox"]') as HTMLButtonElement).click();
     });
     expect(host.querySelector('[data-message="msg_1"]')?.textContent).toContain('Please verify API');
 
     // 4. Switch to Managed Config tab -> Publish -> Executable MCP confirmation box -> Confirm!
     await act(async () => {
-      (host.querySelector('[data-tab="config"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="tab"][data-value="config"]') as HTMLButtonElement).click();
     });
     await act(async () => {
       (host.querySelector('[data-publish-config]') as HTMLButtonElement).click();
     });
-    expect(host.querySelector('[data-exec-mcp-confirm]')).not.toBeNull();
-    expect(host.querySelector('[data-exec-mcp-confirm]')?.textContent).toContain('npx');
+    expect(document.querySelector('[data-exec-mcp-confirm]')).not.toBeNull();
+    expect(document.querySelector('[data-exec-mcp-confirm]')?.textContent).toContain('npx');
 
     await act(async () => {
-      (host.querySelector('[data-confirm-exec-mcp]') as HTMLButtonElement).click();
+      (document.querySelector('[data-confirm-exec-mcp]') as HTMLButtonElement).click();
     });
     expect(
       calls.some(
@@ -460,7 +463,7 @@ describe('collab web plugin', () => {
       }),
     );
     await act(async () => {
-      root.render(createElement(CollabPanel));
+      root.render(inPanel(CollabPanel));
     });
     const form = host.querySelector('[data-configure-workspace]')!;
     const apply = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
@@ -534,10 +537,10 @@ describe('collab web plugin', () => {
       }),
     );
     await act(async () => {
-      root.render(createElement(CollabPanel));
+      root.render(inPanel(CollabPanel));
     });
     await act(async () => {
-      (host.querySelector('[data-tab="config"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="tab"][data-value="config"]') as HTMLButtonElement).click();
     });
     await act(async () => {});
 
@@ -583,10 +586,10 @@ describe('collab web plugin', () => {
       }),
     );
     await act(async () => {
-      root.render(createElement(CollabPanel));
+      root.render(inPanel(CollabPanel));
     });
     await act(async () => {
-      (host.querySelector('[data-tab="config"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="tab"][data-value="config"]') as HTMLButtonElement).click();
     });
     expect(host.querySelector('[data-config-repository]')).toBeNull();
     expect(host.querySelector('[data-activation="gpu"] [data-reveal]')).toBeNull();
@@ -714,15 +717,17 @@ describe('collab web plugin', () => {
       }),
     );
     await act(async () => {
-      root.render(createElement(CollabPanel));
+      root.render(inPanel(CollabPanel));
     });
     await act(async () => {
-      (host.querySelector('[data-tab="mailbox"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="tab"][data-value="mailbox"]') as HTMLButtonElement).click();
     });
-    expect(host.querySelector('option')?.textContent).toBe(t('collab.mailbox.session', { session: 'sess_1', agent: 'Claude Code' }));
+    expect(host.querySelector('[data-field="session"] .picker-button')?.textContent).toBe(
+      t('collab.mailbox.session', { session: 'sess_1', agent: 'Claude Code' }),
+    );
 
     await act(async () => {
-      (host.querySelector('[data-tab="config"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="tab"][data-value="config"]') as HTMLButtonElement).click();
     });
     expect(host.querySelector('[data-release="v2-def"]')?.textContent).toContain(t('collab.config.noSummary'));
     const versions = new Intl.ListFormat(locale).format(['v1-abc', 'v2-def']);

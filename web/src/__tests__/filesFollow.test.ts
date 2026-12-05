@@ -7,7 +7,7 @@
 // workspace, an editor's focus keeps the tree where it is.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
@@ -20,6 +20,7 @@ import { setFollow, useTree } from '../plugins/files/tree';
 import { actions } from '../actions';
 import { noteFocus, resetHistory } from '../paneHistory';
 import { FakeHub, settle } from './fakeTerms';
+import { inPanel } from './inPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -106,7 +107,7 @@ describe('the explorer across workspaces and machines', () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(FilesPanel)));
+    await act(async () => root.render(inPanel(FilesPanel)));
     await flush();
   });
   afterEach(async () => {

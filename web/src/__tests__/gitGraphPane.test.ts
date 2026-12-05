@@ -141,7 +141,7 @@ describe('GraphPane', () => {
       'featurefeature work',
       'v1base',
     ]);
-    expect(r[1].querySelector('.git-badge.current')!.textContent).toBe('main');
+    expect(r[1].querySelector('.git-ref.current')!.textContent).toBe('main');
     // The merge opens a second lane.
     expect(r[1].querySelectorAll('path').length).toBeGreaterThanOrEqual(2);
   });
@@ -233,7 +233,7 @@ describe('GraphPane', () => {
 
   it('filters from a branch’s badge', async () => {
     const badgeMenu = async (name: string) => {
-      const badge = [...host.querySelectorAll<HTMLElement>('.git-badge')].find((b) => b.textContent === name)!;
+      const badge = [...host.querySelectorAll<HTMLElement>('.git-ref')].find((b) => b.textContent === name)!;
       await act(async () => badge.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 1, clientY: 1 })));
       return (useMenu.getState().menu?.entries ?? []).filter(isItem);
     };

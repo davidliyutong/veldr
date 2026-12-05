@@ -1,6 +1,6 @@
 // The browser plugin's page in Settings (PluginSettingsDef.layout):
 // consolidates general Browser settings and desktop Web Apps & Profiles into
-// one page with segmented tabs when `hostCaps().webApps` is available.
+// one page with tabs (the kit's Tabs) when `hostCaps().webApps` is available.
 // Deep links `openSettings({ page: 'webApps' | 'webapps' })` or
 // `openSettings({ page: 'browser', row: 'webApps' })` open directly on the
 // Web Apps & Profiles tab.
@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from 'react';
 import { hostCaps } from '../../host';
 import { t } from '../../i18n';
 import { useStore, type SettingsView } from '../../state/store';
+import { TabPanel, Tabs } from '../../ui';
 import type { PluginSettingsLayoutProps } from '../api';
 import { WEBAPPS_PAGE } from './webApps';
 import { WebAppsSettings } from './WebAppsSettings';
@@ -51,41 +52,31 @@ export function BrowserSettingsPage({ defs, rows, lead, footer, machine, visit, 
   return (
     <div className="browser-settings" data-testid="browser-settings">
       {lead}
-      <div className="segmented browser-settings-tabs" role="tablist" aria-label={t('browser.settings.tabs')}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'general'}
-          className={tab === 'general' ? 'on' : ''}
-          data-tab="general"
-          onClick={() => {
-            setTab('general');
-            if (wantsWebApps(useStore.getState().settingsTab?.view)) {
-              useStore.getState().setSettingsView({ page: 'browser', row: undefined });
-            }
-          }}
-        >
-          {t('browser.settings.tab.general')}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'webApps'}
-          className={tab === 'webApps' ? 'on' : ''}
-          data-tab="webApps"
-          onClick={() => setTab('webApps')}
-        >
-          {t('browser.settings.tab.webApps')}
-        </button>
-      </div>
-      {tab === 'webApps' ? (
-        <WebAppsSettings viewOnly={viewOnly} visit={visit} section={() => null} />
-      ) : (
-        <>
-          {rows(defs)}
-          {footer}
-        </>
-      )}
+      <Tabs<BrowserTab>
+        idBase="browser-settings"
+        aria-label={t('browser.settings.tabs')}
+        value={tab}
+        tabs={[
+          { value: 'general', label: t('browser.settings.tab.general') },
+          { value: 'webApps', label: t('browser.settings.tab.webApps') },
+        ]}
+        onChange={(next) => {
+          setTab(next);
+          if (next === 'general' && wantsWebApps(useStore.getState().settingsTab?.view)) {
+            useStore.getState().setSettingsView({ page: 'browser', row: undefined });
+          }
+        }}
+      />
+      <TabPanel idBase="browser-settings" value={tab}>
+        {tab === 'webApps' ? (
+          <WebAppsSettings viewOnly={viewOnly} visit={visit} section={() => null} />
+        ) : (
+          <>
+            {rows(defs)}
+            {footer}
+          </>
+        )}
+      </TabPanel>
     </div>
   );
 }

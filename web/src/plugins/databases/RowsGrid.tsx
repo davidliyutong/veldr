@@ -10,7 +10,8 @@ import { locale, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { formatCellValue, isBytesValue, isObjectIdValue, SortDir, type DbColumn, type QueryRowsResult, type RowSort } from './api';
 import { CellKind, cellKind, isNumericType, pageCount, rowRange } from './model';
-import { EmptyState, FailedState, KeyIcon, LoadingState, Spinner, ToolLabel } from './parts';
+import { KeyIcon, ToolLabel } from './parts';
+import { EmptyState, ErrorState, LoadingState, Select, Spinner } from '../../ui';
 
 /** Serializes a single cell value for clipboard copy. */
 export function formatCellCopy(v: unknown): string {
@@ -158,11 +159,11 @@ export function RowsGrid({
     return (
       <div className="db-grid-wrap">
         {loading ? (
-          <LoadingState />
+          <LoadingState>{t('databases.rows.loading')}</LoadingState>
         ) : error ? (
-          <FailedState text={error} onRetry={onRetry} />
+          <ErrorState onRetry={onRetry}>{error}</ErrorState>
         ) : (
-          <EmptyState icon={<Table2 />} text={t(filtered ? 'databases.rows.empty' : 'databases.rows.none')} />
+          <EmptyState icon={<Table2 />}>{t(filtered ? 'databases.rows.empty' : 'databases.rows.none')}</EmptyState>
         )}
       </div>
     );
@@ -209,7 +210,7 @@ export function RowsGrid({
                 className="db-gutter"
                 onContextMenu={(e) => openMenu(e, rowCellMenu({ row, columns, hasCell: false, canMutate, mutating, onEdit, onDelete }))}
               >
-                <span className="db-rownum">{n(first + r)}</span>
+                <span>{n(first + r)}</span>
                 {canMutate && (
                   <span className="db-row-actions">
                     <button
@@ -300,16 +301,15 @@ export function StatusRow({
         result && elapsed !== null && <span className="db-status-time">{t('databases.rows.elapsed', { ms: n(elapsed) })}</span>
       )}
       <span className="spacer" />
-      <label className="db-page-size">
+      <span className="db-page-size">
         <ToolLabel>{t('databases.rows.pageSize')}</ToolLabel>
-        <select aria-label={t('databases.rows.pageSize')} value={pageSize} onChange={(e) => onPageSize(Number(e.target.value))}>
-          {PAGE_SIZES.map((s) => (
-            <option key={s} value={s}>
-              {s}
-            </option>
-          ))}
-        </select>
-      </label>
+        <Select
+          aria-label={t('databases.rows.pageSize')}
+          value={String(pageSize)}
+          items={PAGE_SIZES.map((s) => ({ value: String(s), label: String(s) }))}
+          onChange={(v) => onPageSize(Number(v))}
+        />
+      </span>
       {result && <Pages result={result} loading={loading} onPage={onPage} />}
     </div>
   );

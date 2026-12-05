@@ -722,7 +722,7 @@ describe('DatabasePane navigation and editing', () => {
     // The hub's message is the log's.
     expect(grid.textContent).not.toContain('permission denied');
     expect(grid.textContent).not.toContain(t('databases.rows.none'));
-    expect(grid.querySelector('button')?.textContent).toBe(t('databases.refresh'));
+    expect(grid.querySelector('[role="alert"] button')?.textContent).toBe(t('ui.retry'));
   });
 
   it('says a failure of the query by its code', async () => {
@@ -745,7 +745,7 @@ describe('DatabasePane navigation and editing', () => {
     expect(host.querySelector('.db-side-error')?.textContent).toBe(t('error.credential_corrupt'));
     const reads = () => calls.filter((c) => c.url === '/api/p/databases/connections').length;
     const before = reads();
-    await act(async () => main.querySelector<HTMLButtonElement>('.db-empty button')!.click());
+    await act(async () => main.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
     await flush();
     expect(reads()).toBe(before + 1);
   });

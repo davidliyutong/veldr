@@ -2,12 +2,13 @@
 // changed first, with when and the workspaces it belongs to; a filter by
 // title and, by a switch this browser keeps, the boards of the shown
 // workspace only. A click opens the board in a tab of the shown workspace
-// (its tab there if it has one); + makes a new one bound to that workspace.
+// (its tab there if it has one); + in the panel's header (WhiteboardsActions)
+// makes a new one bound to that workspace.
 // Each can be renamed in place (the pencil, or F2 on its row), which leaves
 // its version and scene alone, or deleted. The list follows the hub's
 // broadcasts (state.ts applyWhiteboardMessage).
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Pencil, PenTool, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Pencil, PenTool, Plus, SearchX, Trash2 } from 'lucide-react';
 import { canOperateResource, useAccess } from '../../access';
 import { storage } from '../../brand';
 import { relativeTime } from '../../conversation/format';
@@ -15,6 +16,7 @@ import { locale, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
+import { EmptyState, ErrorState, List, ListRow, LoadingState, Switch } from '../../ui';
 import { normalizeTitle, WHITEBOARD_MAX_TITLE_CHARS, whiteboardErrorText, type WhiteboardSummary, type WorkspaceRef } from './api';
 import {
   deleteWhiteboard,
@@ -37,12 +39,41 @@ function readHereOnly(): boolean {
   return storage.get(PANEL_HERE_ONLY_KEY) === '1';
 }
 
+/** Whether the user may only look at the boards. */
+function useReadOnly(): boolean {
+  const viewOnly = useStore((s) => s.viewOnly);
+  const caps = useAccess((s) => s.capabilities);
+  return viewOnly || (caps !== null && !canOperateResource(caps, 'plugin', WHITEBOARD_PLUGIN));
+}
+
+/** The panel's header actions (PanelDef.actions): a new board, bound to the
+ * shown workspace. */
+export function WhiteboardsActions() {
+  const m = useStore((s) => s.machineId);
+  const readOnly = useReadOnly();
+  const workspace = useTerms((s) => {
+    const layout = m ? s.machines[m]?.layout : undefined;
+    return layout ? (L.selectedWorkspace(layout)?.id ?? '') : '';
+  });
+  if (readOnly) return null;
+  return (
+    <button
+      type="button"
+      className="icon"
+      disabled={!m}
+      aria-label={t('whiteboard.newBoard')}
+      title={t('whiteboard.newBoard')}
+      onClick={() => m && void openNewWhiteboard(m, workspace || undefined)}
+    >
+      <Plus />
+    </button>
+  );
+}
+
 export function WhiteboardsPanel() {
   const m = useStore((s) => s.machineId);
-  const viewOnly = useStore((s) => s.viewOnly);
   const machines = useStore((s) => s.machines);
-  const caps = useAccess((s) => s.capabilities);
-  const readOnly = viewOnly || (caps !== null && !canOperateResource(caps, 'plugin', WHITEBOARD_PLUGIN));
+  const readOnly = useReadOnly();
   const termMachines = useTerms((s) => s.machines);
   const boardsMap = useWhiteboards((s) => s.boards);
   const order = useWhiteboards((s) => s.order);
@@ -97,22 +128,6 @@ export function WhiteboardsPanel() {
   const now = Date.now();
   return (
     <div className="whiteboard-panel">
-      <div className="whiteboard-panel-toolbar">
-        <span className="whiteboard-panel-title ellipsis">{t('whiteboard.panel.title')}</span>
-        <span className="spacer" />
-        {!readOnly && (
-          <button
-            type="button"
-            className="icon"
-            disabled={!m}
-            aria-label={t('whiteboard.newBoard')}
-            title={t('whiteboard.newBoard')}
-            onClick={() => m && void openNewWhiteboard(m, workspace || undefined)}
-          >
-            <Plus />
-          </button>
-        )}
-      </div>
       <div className="whiteboard-panel-filter">
         <input
           type="search"
@@ -130,46 +145,42 @@ export function WhiteboardsPanel() {
           }}
         />
       </div>
-      <label className="whiteboard-panel-scope small">
-        <input type="checkbox" checked={hereOnly} disabled={!workspace} onChange={(e) => toggleHereOnly(e.target.checked)} />
-        <span>{t('whiteboard.panel.hereOnly')}</span>
-      </label>
+      <div className="whiteboard-panel-scope small">
+        <Switch id="whiteboard-here-only" checked={hereOnly} disabled={!workspace} onChange={toggleHereOnly} />
+        <label htmlFor="whiteboard-here-only">{t('whiteboard.panel.hereOnly')}</label>
+      </div>
       {error ? (
-        <div className="whiteboard-panel-empty muted small" role="alert">
-          <span>{error}</span>
-          <button type="button" className="ghost sm" onClick={load}>
-            <RefreshCw />
-            <span>{t('whiteboard.retry')}</span>
-          </button>
-        </div>
+        <ErrorState onRetry={load}>{error}</ErrorState>
       ) : !loaded ? (
-        <div className="whiteboard-panel-empty muted small">{t('whiteboard.status.loading')}</div>
+        <LoadingState>{t('whiteboard.status.loading')}</LoadingState>
       ) : boards.length === 0 ? (
-        <div className="whiteboard-panel-empty muted small">{t('whiteboard.boardsEmpty')}</div>
+        <EmptyState icon={<PenTool />}>{t('whiteboard.boardsEmpty')}</EmptyState>
       ) : shown.length === 0 ? (
-        <div className="whiteboard-panel-empty muted small">{t('whiteboard.panel.noMatch')}</div>
+        <EmptyState icon={<SearchX />}>{t('whiteboard.panel.noMatch')}</EmptyState>
       ) : (
-        <div ref={listRef} className="whiteboard-rows" role="list" aria-label={t('whiteboard.panel.title')} onKeyDown={onListKeyDown}>
-          {shown.map((b) => (
-            <BoardRow
-              key={b.id}
-              board={b}
-              now={now}
-              where={b.workspaces.map(wsLabel)}
-              readOnly={readOnly}
-              renaming={renaming === b.id}
-              onOpen={m ? () => void openExistingWhiteboard(m, b.id) : undefined}
-              onRename={() => setRenaming(b.id)}
-              onRenamed={(refocus) => {
-                setRenaming(undefined);
-                // Enter or Escape gives the row the keyboard back; a click elsewhere keeps it there.
-                if (refocus)
-                  requestAnimationFrame(() =>
-                    listRef.current?.querySelector<HTMLElement>(`[data-board-id="${CSS.escape(b.id)}"] ${ROW}`)?.focus(),
-                  );
-              }}
-            />
-          ))}
+        <div ref={listRef} className="whiteboard-rows" onKeyDown={onListKeyDown}>
+          <List flush label={t('whiteboard.panel.title')}>
+            {shown.map((b) => (
+              <BoardRow
+                key={b.id}
+                board={b}
+                now={now}
+                where={b.workspaces.map(wsLabel)}
+                readOnly={readOnly}
+                renaming={renaming === b.id}
+                onOpen={m ? () => void openExistingWhiteboard(m, b.id) : undefined}
+                onRename={() => setRenaming(b.id)}
+                onRenamed={(refocus) => {
+                  setRenaming(undefined);
+                  // Enter or Escape gives the row the keyboard back; a click elsewhere keeps it there.
+                  if (refocus)
+                    requestAnimationFrame(() =>
+                      listRef.current?.querySelector<HTMLElement>(`[data-board-id="${CSS.escape(b.id)}"] ${ROW}`)?.focus(),
+                    );
+                }}
+              />
+            ))}
+          </List>
         </div>
       )}
     </div>
@@ -201,54 +212,50 @@ function BoardRow({
   const when = relativeTime(board.updatedAt / 1000, now, locale);
   const place = where.length === 0 ? t('whiteboard.workspacesNone') : where.length === 1 ? where[0] : `${where[0]} +${where.length - 1}`;
   return (
-    <div className="whiteboard-row" role="listitem" data-board-id={board.id}>
-      {renaming ? (
-        <RenameField board={board} onDone={onRenamed} />
-      ) : (
-        <button
-          type="button"
-          className="whiteboard-row-main"
-          data-whiteboard-row
-          disabled={!onOpen}
-          title={[title, ...where].join(' · ')}
-          onClick={onOpen}
-          onKeyDown={(e) => {
-            if (e.key === 'F2' && !readOnly) {
-              e.preventDefault();
-              onRename();
-            }
-          }}
-        >
-          <PenTool className="whiteboard-row-icon" aria-hidden />
-          <span className="whiteboard-row-text">
-            <span className="whiteboard-row-title ellipsis">{title}</span>
-            <span className="whiteboard-row-meta ellipsis small muted">{[when, place].join(' · ')}</span>
-          </span>
-        </button>
-      )}
-      {!readOnly && !renaming && (
-        <span className="whiteboard-row-actions">
-          <button
-            type="button"
-            className="icon sm"
-            aria-label={t('whiteboard.panel.renameNamed', { title })}
-            title={t('whiteboard.panel.rename')}
-            onClick={onRename}
-          >
-            <Pencil />
-          </button>
-          <button
-            type="button"
-            className="icon sm"
-            aria-label={t('whiteboard.panel.deleteNamed', { title })}
-            title={t('whiteboard.deleteBoard')}
-            onClick={() => void deleteWhiteboard(board.id, board.title)}
-          >
-            <Trash2 />
-          </button>
-        </span>
-      )}
-    </div>
+    <ListRow
+      data-board-id={board.id}
+      hoverActions
+      icon={<PenTool />}
+      title={title}
+      meta={[when, place].join(' · ')}
+      editor={renaming ? <RenameField board={board} onDone={onRenamed} /> : undefined}
+      onOpen={onOpen ?? (() => {})}
+      openProps={{
+        'data-whiteboard-row': '',
+        disabled: !onOpen,
+        title: [title, ...where].join(' · '),
+        onKeyDown: (e) => {
+          if (e.key === 'F2' && !readOnly) {
+            e.preventDefault();
+            onRename();
+          }
+        },
+      }}
+      actions={
+        !readOnly && !renaming ? (
+          <>
+            <button
+              type="button"
+              className="icon sm"
+              aria-label={t('whiteboard.panel.renameNamed', { title })}
+              title={t('whiteboard.panel.rename')}
+              onClick={onRename}
+            >
+              <Pencil />
+            </button>
+            <button
+              type="button"
+              className="icon sm danger"
+              aria-label={t('whiteboard.panel.deleteNamed', { title })}
+              title={t('whiteboard.deleteBoard')}
+              onClick={() => void deleteWhiteboard(board.id, board.title)}
+            >
+              <Trash2 />
+            </button>
+          </>
+        ) : undefined
+      }
+    />
   );
 }
 

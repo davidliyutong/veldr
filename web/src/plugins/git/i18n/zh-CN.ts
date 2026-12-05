@@ -278,6 +278,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'git.diff.content.changed': '内容已更改。',
   'git.diff.content.same': '内容未更改。',
   'git.diff.previewTooLarge': '太大，无法预览（{size}）。',
+  'git.diff.versions': '显示的版本',
   'git.diff.fade': '在两个版本之间渐变',
   'git.diff.discardFile': '放弃文件更改',
   'git.error.git_missing': '机器上没有安装 Git。',

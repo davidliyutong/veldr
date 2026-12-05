@@ -5,21 +5,19 @@
   height: 100%;
   min-height: 0;
 }
-.files-empty {
-  padding: 12px;
-}
-/* The panel's tools: a toolbar like a pane's header. */
-.files-toolbar {
+/* The folder shown, as crumbs (its actions are in the panel's header). */
+.files-crumbs-row {
   display: flex;
   align-items: center;
-  gap: 2px;
   flex: none;
-  height: var(--h-toolbar);
-  padding: 0 4px 0 12px;
+  height: var(--h-row);
+  padding: 0 8px 0 12px;
+  margin-bottom: 4px;
   min-width: 0;
 }
 .files-crumbs {
   flex: 1 1 auto;
+  min-width: 0;
 }
 .files-filter-field {
   display: flex;
@@ -98,6 +96,10 @@
   min-width: 0;
 }
 /* Properties (PropertiesDialog.tsx). */
+/* The Properties dialog: label and value rows, narrower than a form. */
+.modal.files-props {
+  width: min(26rem, 94vw);
+}
 .files-props-head {
   display: flex;
   align-items: center;
@@ -156,8 +158,12 @@
   border-bottom: 1px solid var(--line);
   font-size: var(--fs-sm);
 }
+/* What an editor shows instead of a file (kit states, centered). */
 .files-editor-note {
   padding: 16px;
+}
+.files-editor-note p {
+  margin: 0;
 }
 .files-editor-note .btn {
   display: inline-flex;
@@ -231,20 +237,6 @@
 }
 .files-editor-host[hidden] {
   display: none;
-}
-.files-md-modes {
-  display: inline-flex;
-  align-items: center;
-  gap: 1px;
-  padding: 1px;
-  margin-right: 4px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg-1);
-}
-.files-md-modes .icon.on {
-  color: var(--fg);
-  background: var(--bg-3);
 }
 .files-md-preview {
   flex: 1;

@@ -202,7 +202,13 @@ export function appIconSource(
 
 /** An image icon is drawn at the size of the lucide icons it stands for,
  * whatever its own (inline: it may be drawn before the plugin's styles load). */
-const IMAGE_STYLE = { width: 'var(--ic-sm)', height: 'var(--ic-sm)', objectFit: 'contain', flex: 'none' } as const;
+const IMAGE_STYLE = {
+  width: 'var(--ic-sm)',
+  height: 'var(--ic-sm)',
+  objectFit: 'contain',
+  flex: 'none',
+  borderRadius: 'var(--radius-sm)',
+} as const;
 
 /** The icon component of an image, the same one for the same image (the app
  * compares a pane's icon components to know when to draw it again). */
@@ -213,9 +219,7 @@ function imageIcon(src: string): IconComponent {
   let C = imageIcons.get(src);
   if (!C) {
     if (imageIcons.size >= MAX_IMAGE_ICONS) imageIcons.delete(imageIcons.keys().next().value!);
-    C = ({ className }: { className?: string }) => (
-      <img src={src} alt="" draggable={false} style={IMAGE_STYLE} className={`web-app-icon ${className ?? ''}`.trim()} />
-    );
+    C = ({ className }: { className?: string }) => <img src={src} alt="" draggable={false} style={IMAGE_STYLE} className={className} />;
     imageIcons.set(src, C);
   }
   return C;
@@ -232,16 +236,7 @@ export function AppIcon({ app, className }: { app: WebApp; className?: string })
   const detected = useAppIcons((s) => s.icons[app.id]);
   const s = appIconSource(app, detected ? { [app.id]: detected } : {});
   if ('src' in s)
-    return (
-      <img
-        src={s.src}
-        alt=""
-        draggable={false}
-        style={IMAGE_STYLE}
-        className={`web-app-icon ${className ?? ''}`.trim()}
-        data-testid={`webapp-icon-${app.id}`}
-      />
-    );
+    return <img src={s.src} alt="" draggable={false} style={IMAGE_STYLE} className={className} data-testid={`webapp-icon-${app.id}`} />;
   const Icon = s.Icon;
   return <Icon className={className} />;
 }

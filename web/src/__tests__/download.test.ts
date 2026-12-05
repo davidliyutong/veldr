@@ -164,7 +164,8 @@ describe('download chooser', () => {
     let done = false;
     act(() => void dialog.downloadDialog('gpu', dir).then(() => (done = true)));
     await flush();
-    return { host, closed: () => done };
+    // Dialogs lie over the window: a portal to the body.
+    return { host: document.body, closed: () => done };
   };
   const rows = (host: HTMLElement) => [...host.querySelectorAll('.download-row:not(.download-all)')].map((r) => r.textContent);
   const check = (host: HTMLElement, name: string) =>
@@ -478,7 +479,7 @@ describe('downloads panel', () => {
     act(() => root!.render(createElement(Downloads.DownloadsTray)));
     // An archive of unknown size leaves out the percentage.
     expect(host.querySelector('.gui-count')?.textContent).toBe('2');
-    act(() => host.querySelector<HTMLButtonElement>('.transfers-tray')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-transfers]')!.click());
     expect([...host.querySelectorAll('.transfer-name')].map((x) => x.textContent)).toEqual(['a.txt', 'dir']);
     expect(host.querySelectorAll('.transfer-bar.indeterminate')).toHaveLength(1);
     expect(host.querySelector('.transfer-bar:not(.indeterminate) > div')?.getAttribute('style')).toContain('width: 25%');

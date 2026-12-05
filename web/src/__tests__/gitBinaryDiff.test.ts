@@ -278,12 +278,12 @@ describe('binary diffs', () => {
     expect(sides()).toEqual(['new']);
     expect(host.querySelectorAll('.pdf-stub')).toHaveLength(1);
     const pick = (label: string) =>
-      [...host.querySelectorAll<HTMLButtonElement>('.git-media-pick')].find((b) => b.textContent!.startsWith(label))!;
-    expect(pick(t('git.diff.side.worktree')).getAttribute('aria-pressed')).toBe('true');
+      [...host.querySelectorAll<HTMLButtonElement>('.git-media-head [role="radio"]')].find((b) => b.textContent!.startsWith(label))!;
+    expect(pick(t('git.diff.side.worktree')).getAttribute('aria-checked')).toBe('true');
     await act(async () => pick(t('git.diff.side.index')).click());
     await flush();
     expect(sides()).toEqual(['old']);
-    expect(pick(t('git.diff.side.index')).getAttribute('aria-pressed')).toBe('true');
+    expect(pick(t('git.diff.side.index')).getAttribute('aria-checked')).toBe('true');
     // Back side by side.
     await act(async () => button(t('git.diff.sideBySide'))!.click());
     await flush();

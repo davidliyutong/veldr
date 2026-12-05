@@ -5,7 +5,7 @@
 // explorer's decorations, the list of repositories, and view only.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
@@ -30,6 +30,11 @@ import { kindOfInfo, repoItems } from '../plugins/git/pickers';
 import { pickerRows } from '../components/Picker';
 import type { StatusFile } from '../plugins/git/api';
 import { settle } from './fakeTerms';
+import { inPanel } from './inPanel';
+
+/** The repository the panel shows (its name, which the picker shows when
+ * there are several). */
+const shownRepo = (host: HTMLElement) => host.querySelector<HTMLElement>('.git-branch')?.dataset.repo?.split('/').pop();
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -350,7 +355,7 @@ describe('GitPanel', () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
   });
   afterEach(async () => {
@@ -547,12 +552,12 @@ describe('GitPanel', () => {
     logs.length = 0;
     await act(async () => root.unmount());
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
     await flush();
 
     const hSec = () => section(t('git.group.recent'));
-    expect(button(t('git.history.allBranches'), hSec())!.getAttribute('aria-pressed')).toBe('true');
+    expect(button(t('git.history.allBranches'), hSec())!.getAttribute('aria-checked')).toBe('true');
     expect(hSec().querySelector<HTMLInputElement>('.git-history-remotes input')!.checked).toBe(true);
     // All branches + Remotes includes origin/feature commit and remote badge across pages.
     expect(logs.every((q) => q.get('remotes') === '1' && q.getAll('branch').length === 0)).toBe(true);
@@ -577,7 +582,7 @@ describe('GitPanel', () => {
     await flush();
     await flush();
     expect(localStorage.getItem(HISTORY_SCOPE_KEY)).toBe('"current"');
-    expect(button(t('git.history.currentBranch'), hSec())!.getAttribute('aria-pressed')).toBe('true');
+    expect(button(t('git.history.currentBranch'), hSec())!.getAttribute('aria-checked')).toBe('true');
     expect(logs.length).toBeGreaterThanOrEqual(2);
     expect(logs.every((q) => q.getAll('branch').join(',') === 'HEAD' && q.get('remotes') === null)).toBe(true);
     expect(logs.map((q) => q.get('skip'))).toContain('1');
@@ -604,9 +609,9 @@ describe('GitPanel', () => {
     // Persistence survives remount.
     await act(async () => root.unmount());
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
-    expect(button(t('git.history.currentBranch'), section(t('git.group.recent')))!.getAttribute('aria-pressed')).toBe('true');
+    expect(button(t('git.history.currentBranch'), section(t('git.group.recent')))!.getAttribute('aria-checked')).toBe('true');
     expect(section(t('git.group.recent')).querySelector<HTMLInputElement>('.git-history-remotes input')!.checked).toBe(false);
   });
 
@@ -627,7 +632,7 @@ describe('GitPanel', () => {
     useGit.setState({ repos: {} });
     await act(async () => root.unmount());
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
     // The second page of [h1, h0] is on its way; a commit arrives and the
     // list is read again.
@@ -659,7 +664,7 @@ describe('GitPanel', () => {
     const row = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent?.startsWith('u'))!;
     await act(async () => row.click());
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('u');
+    expect(shownRepo(host)).toBe('u');
     expect(amend().checked).toBe(false);
   });
 
@@ -877,7 +882,7 @@ describe('GitPanel', () => {
     vi.useFakeTimers();
     try {
       root = createRoot(host);
-      await act(async () => root.render(createElement(GitPanel)));
+      await act(async () => root.render(inPanel(GitPanel)));
       await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
       expect(posts).toEqual([]);
       await act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
@@ -913,7 +918,7 @@ describe('GitPanel', () => {
     expect(button(t('git.openRepo'), subRow)).toBeDefined();
     await act(async () => button(t('git.openRepo'), subRow)!.click());
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('sub');
+    expect(shownRepo(host)).toBe('sub');
     expect(host.querySelector('.git-branch')!.textContent).toContain('sub-branch');
     // Staging acts against the selected nested repository.
     await act(async () => button(t('git.stage'), rowOf(t('git.group.changes'), 'sub.txt'))!.click());
@@ -924,16 +929,16 @@ describe('GitPanel', () => {
     const parentRow = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent?.startsWith('repo'))!;
     await act(async () => parentRow.click());
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('repo');
+    expect(shownRepo(host)).toBe('repo');
     // Keyboard Space on submodule row does not open a diff; Enter opens the submodule repository.
     const list = host.querySelector<HTMLElement>('.git-groups')!;
     await act(async () => rowOf(t('git.group.changes'), 'sub').click());
     await key(list, ' ');
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('repo');
+    expect(shownRepo(host)).toBe('repo');
     await key(list, 'Enter');
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('sub');
+    expect(shownRepo(host)).toBe('sub');
   });
 
   it('says how long ago a commit was', () => {
@@ -1062,7 +1067,7 @@ describe('GitPanel', () => {
       // Remount keeps both the prefill and the ability to restore when unchecked.
       await act(async () => root.unmount());
       root = createRoot(host);
-      await act(async () => root.render(createElement(GitPanel)));
+      await act(async () => root.render(inPanel(GitPanel)));
       await flush();
       expect(amend().checked).toBe(true);
       expect(box().value).toBe('Second commit');
@@ -1094,7 +1099,7 @@ describe('GitPanel', () => {
 
       showImpl = async (q) => commitResp(q.get('rev')!, 'Recovered amend message');
       root = createRoot(host);
-      await act(async () => root.render(createElement(GitPanel)));
+      await act(async () => root.render(inPanel(GitPanel)));
       await flush();
       expect(amend().checked).toBe(true);
       expect(box().value).toBe('Recovered amend message');
@@ -1250,7 +1255,7 @@ describe('GitPanel', () => {
       expect(groupsEl.scrollTop).toBe(144);
     });
 
-    it('renders the busy indicator inside the toolbar for non-inline actions without shifting layout', async () => {
+    it('shows that a non-inline action runs in the panel header, beside its actions', async () => {
       let releasePost!: () => void;
       postImpl = async () => {
         await new Promise<void>((r) => (releasePost = r));
@@ -1259,7 +1264,8 @@ describe('GitPanel', () => {
       await act(async () => button(t('git.pull'))!.click());
       const busyEl = host.querySelector('.git-busy');
       expect(busyEl).not.toBeNull();
-      expect(busyEl!.closest('.git-toolbar')).not.toBeNull();
+      expect(busyEl!.closest('[data-panel-actions]')).not.toBeNull();
+      expect(busyEl!.getAttribute('aria-label')).toMatch(/…$/);
       await act(async () => releasePost());
       await flush();
       expect(host.querySelector('.git-busy')).toBeNull();
@@ -1317,7 +1323,7 @@ describe('GitPanel', () => {
       );
     await act(async () => root.unmount());
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
 
     const history = section(t('git.group.recent'));
@@ -1347,7 +1353,7 @@ describe('GitPanel', () => {
     // Repo picker is visible with the external sibling worktree grouped under Worktrees.
     const pickerBtn = host.querySelector<HTMLButtonElement>('.git-repo-pick')!;
     expect(pickerBtn).not.toBeNull();
-    expect(host.querySelector('.git-worktree-badge')).toBeNull();
+    expect(host.querySelector('[data-worktree]')).toBeNull();
 
     await act(async () => pickerBtn.click());
     expect([...document.querySelectorAll('.picker-group')].map((g) => g.textContent)).toContain(t('git.repos.worktrees'));
@@ -1356,7 +1362,7 @@ describe('GitPanel', () => {
     await act(async () => sibRow.click());
     await flush();
 
-    expect(host.querySelector('.git-title')!.textContent).toBe('repo-side');
-    expect(host.querySelector('.git-worktree-badge')!.textContent).toBe(t('git.worktree.badge'));
+    expect(shownRepo(host)).toBe('repo-side');
+    expect(host.querySelector('[data-worktree]')!.textContent).toBe(t('git.worktree.badge'));
   });
 });

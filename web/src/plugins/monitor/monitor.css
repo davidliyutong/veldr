@@ -6,20 +6,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.monitor-spin {
-  animation: monitor-spin 0.9s linear infinite;
-}
-@keyframes monitor-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .monitor-spin {
-    animation: none;
-  }
-}
-
 .level-warn {
   color: var(--warning);
 }
@@ -155,9 +141,6 @@
   padding: 10px 2px;
   font-size: var(--fs-sm);
 }
-.monitor-error {
-  color: var(--error);
-}
 
 .monitor-sections {
   display: flex;
@@ -213,13 +196,13 @@
 .monitor-meter {
   flex: 1;
   height: 6px;
-  border-radius: 3px;
+  border-radius: var(--radius-xs);
   background: var(--bg-3);
   overflow: hidden;
 }
 .monitor-meter.small {
   height: 4px;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
 }
 .monitor-meter > i {
   display: block;
@@ -275,15 +258,6 @@
   flex: 1;
   min-width: 0;
   font-weight: 500;
-}
-.monitor-chip {
-  flex: none;
-  padding: 0 4px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-3);
-  color: var(--fg-dim);
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
 }
 .monitor-gpu-metric {
   display: grid;
@@ -400,14 +374,6 @@
   overflow: hidden;
   font-size: var(--fs-md);
 }
-.monitor-tm-empty {
-  padding: 20px 12px;
-  text-align: center;
-  font-size: var(--fs-sm);
-}
-.monitor-tm-err {
-  padding: 4px 10px;
-}
 
 .monitor-tm-summary {
   display: flex;
@@ -433,32 +399,19 @@
   align-items: center;
   gap: 4px;
 }
-.monitor-pill {
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-3);
-  color: var(--fg-dim);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-}
-.monitor-pill.level-warn {
-  color: var(--warning);
-}
-.monitor-pill.level-hot {
-  color: var(--error);
-}
 
 .monitor-tm-toolbar {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  align-items: center;
+  gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
 }
 .monitor-search-box {
   position: relative;
   display: flex;
+  flex: 1;
+  min-width: 0;
   align-items: center;
 }
 .monitor-search-icon {
@@ -483,32 +436,8 @@
   min-width: 0;
   min-height: 0;
 }
-.monitor-tm-controls {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.monitor-seg {
-  display: inline-flex;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-}
-.monitor-seg > button {
-  border: none;
-  border-radius: 0;
-  width: 24px;
-  height: 22px;
-  min-width: 0;
-  min-height: 0;
-}
-.monitor-seg > button.active,
-.monitor-tm-controls > button.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
 .monitor-tm-count {
-  margin-left: auto;
+  flex: none;
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -588,7 +517,7 @@
   color: var(--fg);
 }
 .monitor-sort-arrow {
-  font-size: 9px;
+  font-size: var(--fs-xs);
   color: var(--accent);
 }
 
@@ -649,15 +578,6 @@
 .monitor-proc-name {
   flex: 0 1 auto;
   min-width: 0;
-}
-.monitor-child-badge {
-  flex: none;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: var(--bg-3);
-  color: var(--fg-dim);
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
 }
 
 .monitor-proc-actions {

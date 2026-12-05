@@ -16,17 +16,9 @@
   font-size: var(--fs-sm);
   line-height: 1.45;
 }
-/* Why the vault did not load, with a retry. */
-.callout.vault-load-error {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-:not(.vault) > .callout.vault-load-error {
+/* Why the vault did not load (ErrorState), with a retry. */
+:not(.vault) > .vault-load-error {
   margin: 2px 10px;
-}
-.vault-load-error > span {
-  flex: 1;
 }
 
 /* ---- the gate ---- */
@@ -75,7 +67,7 @@
 }
 .vault-strength i {
   height: 3px;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: var(--bg-3);
 }
 .vault-strength.s1 i:nth-child(-n + 1) {
@@ -122,30 +114,32 @@
   margin-left: auto;
 }
 /* ---- tabs and tools ---- */
-.vault-tabs {
+/* The tab shown, its parts spaced as the panel's. */
+.vault > .tab-panel {
   display: flex;
-  min-width: 0;
+  flex-direction: column;
+  gap: 10px;
 }
-.vault-tabs button {
-  flex: 1 1 0;
-  min-width: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 0 6px;
+/* The tabs in the panel's header: icons, with their counts; their names
+   are their tooltips and what assistive technology reads. */
+.vault-tabs .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  vertical-align: middle;
+}
+.vault-tab-name {
+  position: absolute;
+  width: 1px;
+  height: 1px;
   overflow: hidden;
-  font-size: var(--fs-sm);
-}
-.vault-tabs button > .lucide {
-  flex: none;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .vault-toolbar {
   display: flex;
   align-items: center;
   gap: 6px;
 }
-.vault-toolbar select,
 .vault-toolbar .picker-button {
   flex: 1;
   min-width: 0;
@@ -259,35 +253,16 @@
 .vault-row-actions:focus-within {
   opacity: 1;
 }
-/* Who may read without asking. */
+/* Who may read without asking (a Badge): its machines' names cut short. */
 .vault-access {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
   max-width: 100%;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: var(--fs-sm);
-  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.vault-access .lucide {
-  width: 0.9em;
-  height: 0.9em;
-  flex: none;
-}
-.vault-access.ask {
-  color: var(--done);
-  background: color-mix(in srgb, var(--done) 12%, transparent);
-}
-.vault-access.some {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-.vault-access.all {
-  color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 14%, transparent);
+/* Badges' icons keep the badge's size, not the panel's. */
+.vault .ui-badge > .lucide {
+  width: 1.1em;
+  height: 1.1em;
 }
 .vault-value {
   grid-column: 2 / -1;
@@ -405,7 +380,7 @@
   font-size: var(--fs-sm);
   line-height: 1.4;
 }
-.vault-editor .dialog-actions .danger-text .lucide {
+.vault-editor .dialog-actions .danger .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
@@ -475,31 +450,6 @@
 .vault-entry-who {
   font-size: var(--fs-sm);
 }
-/* An outcome: allowed by the list, approved by the user, refused, listed. */
-.vault-outcome {
-  padding: 0 6px;
-  border-radius: 999px;
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  line-height: 1.6;
-}
-.vault-outcome.ok {
-  color: var(--done);
-  background: color-mix(in srgb, var(--done) 14%, transparent);
-}
-.vault-outcome.asked {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-.vault-outcome.refused {
-  color: var(--error);
-  background: color-mix(in srgb, var(--error) 14%, transparent);
-}
-.vault-outcome.info {
-  color: var(--fg-dim);
-  background: var(--bg-3);
-}
-
 /* ---- connecting a CLI ---- */
 .vault-setup {
   display: flex;
@@ -703,14 +653,6 @@
   gap: 6px;
   min-width: 0;
 }
-.vault-import-head .tag.warn {
-  color: var(--warning);
-  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
-}
-.vault-import-head .tag.danger {
-  color: var(--error);
-  border-color: color-mix(in srgb, var(--error) 40%, transparent);
-}
 .vault-import-access {
   font-size: var(--fs-sm);
 }
@@ -862,13 +804,6 @@
 .vault-chips code.missing {
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 14%, transparent);
-}
-.vault-missing-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  color: var(--warning);
-  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
 }
 .vault-missing-banner {
   display: flex;

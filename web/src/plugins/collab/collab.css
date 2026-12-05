@@ -10,57 +10,28 @@
 }
 .collab-overlays .lucide,
 .collab-row-icon,
-.collab-file > .lucide,
-.collab-confirm-head > .lucide {
+.collab-file > .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
   flex: none;
 }
 
-/* ---- the tabs and Refresh ---- */
-.collab-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  min-width: 0;
-  height: var(--h-toolbar);
-  padding: 0 4px 0 10px;
-}
-.collab-tabs {
-  flex-shrink: 1;
-  min-width: 0;
-}
-.collab-tabs button {
+/* ---- the tabs (in the panel's header) ---- */
+.collab-tab {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
 }
-.collab-tab-label {
-  min-width: 0;
+/* Only the shown tab keeps its label in sight; the others have it as their
+   tooltip and their name. */
+[role='tab']:not(.on) > .collab-tab > .collab-tab-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
   overflow: hidden;
-  text-overflow: ellipsis;
-}
-/* Where the four labels do not fit, only the shown tab keeps its own (the
-   others have it as their tooltip). */
-@container (max-width: 30rem) {
-  .collab-tabs button:not(.on) .collab-tab-label {
-    display: none;
-  }
-}
-.collab-refresh .spin {
-  animation: collab-spin 1s linear infinite;
-}
-@keyframes collab-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .collab-refresh .spin {
-    animation: none;
-  }
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 /* ---- a tab ---- */
@@ -71,7 +42,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 2px 10px 16px;
+  padding: 8px 10px 16px;
 }
 .collab-section {
   display: flex;
@@ -132,19 +103,11 @@
 .collab-row-head .collab-row-sub {
   flex: 1 1 auto;
 }
-.collab-row-head .tag {
-  flex: none;
-  font-size: var(--fs-xs);
-}
 /* The agent's icon says its kind where the panel is too narrow for both. */
 @container (max-width: 19rem) {
-  .collab-row-head .tag.collab-kind {
+  .collab-row-head .collab-kind {
     display: none;
   }
-}
-.collab-row-head .tag .lucide {
-  width: 1em;
-  height: 1em;
 }
 .collab-row-icon {
   color: var(--fg-dim);
@@ -170,9 +133,10 @@
 /* A setting of a row or a form: its name, its control at the end. */
 .collab-setting {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   min-width: 0;
   min-height: var(--ctl-sm);
   font-size: var(--fs-md);
@@ -180,19 +144,13 @@
 .collab-setting-label {
   min-width: 0;
 }
-.collab-setting select {
-  flex: 0 1 auto;
-  min-width: 0;
-  min-height: var(--ctl-sm);
-  font-size: var(--fs-sm);
+.collab-switch {
+  display: inline-flex;
+  flex: none;
 }
 /* A message: unread ones are marked with the accent. */
-.collab-message.unread .collab-row-icon,
-.collab-message.unread .tag.collab-read {
+.collab-message.unread .collab-row-icon {
   color: var(--accent);
-}
-.collab-message.unread .tag.collab-read {
-  border-color: var(--accent);
 }
 .collab-message-body {
   margin: 0;
@@ -232,8 +190,7 @@
   font-size: var(--fs-sm);
   color: var(--fg-dim);
 }
-.collab-field .input,
-.collab-field select {
+.collab-field .input {
   font-size: var(--fs-md);
 }
 /* A choice of a form (the machine, the workspace): as wide as its field. */
@@ -285,37 +242,15 @@
   flex: 1;
   font-family: var(--mono);
 }
-/* Executable MCP servers to confirm before publishing: a warning. */
-.collab-confirm {
+/* Executable MCP servers to confirm before publishing: a dialog. */
+.modal.dialog.collab-confirm {
+  width: min(560px, 94vw);
+}
+.collab-confirm-body {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-lg);
-  background: var(--bg-2);
-  box-shadow: inset 3px 0 0 var(--warning);
+  gap: 10px;
   font-size: var(--fs-md);
-}
-.collab-confirm-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  line-height: 1.4;
-}
-.collab-confirm-head .lucide {
-  margin-top: 1px;
-  color: var(--warning);
-}
-/* Where the panel is narrow, the long confirmation goes above Cancel. */
-@container (max-width: 26rem) {
-  .collab-confirm .collab-actions {
-    flex-direction: column-reverse;
-    align-items: stretch;
-  }
-  .collab-confirm .collab-actions button {
-    justify-content: center;
-  }
 }
 .collab-exec-list {
   list-style: none;

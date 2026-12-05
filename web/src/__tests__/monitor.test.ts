@@ -31,6 +31,7 @@ import type { Metrics, ProcessInfo, ProcessesReply } from '../plugins/monitor/ap
 import { fetchMetrics, fetchProcesses, useMonitor } from '../plugins/monitor/state';
 import { MachineHoverMonitor, MonitorStatusItem } from '../plugins/monitor/StatusItem';
 import { TaskManagerPanel } from '../plugins/monitor/TaskManagerPanel';
+import { inPanel } from './inPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -330,7 +331,7 @@ describe('monitor UI components', () => {
     expect(pop!.textContent).toContain('420 GiB');
 
     // Sensors: grouped by chip, the hottest in the head, a level near the high threshold.
-    const sensors = pop!.querySelector('.monitor-sensors');
+    const sensors = pop!.querySelector('[data-sensors]');
     expect(sensors).not.toBeNull();
     expect(sensors!.querySelector('.monitor-sec-head .monitor-sec-val')!.textContent).toBe('79°C');
     expect(sensors!.querySelector('.monitor-sec-head .monitor-sec-val')!.className).toContain('level-warn');
@@ -357,7 +358,7 @@ describe('monitor UI components', () => {
     });
     const pop = host.querySelector('.monitor-popover');
     expect(pop!.textContent).toContain('GPU Server');
-    expect(pop!.querySelector('.monitor-sensors')).toBeNull();
+    expect(pop!.querySelector('[data-sensors]')).toBeNull();
   });
 
   it('opens the same dashboard on Cmd+hover over a left-sidebar machine row and closes on Cmd release', async () => {
@@ -505,7 +506,7 @@ describe('monitor UI components', () => {
 
   it('renders Task Manager in tree view, filters processes, switches to flat list, and signals a process', async () => {
     await act(async () => {
-      root.render(createElement(TaskManagerPanel));
+      root.render(inPanel(TaskManagerPanel));
     });
 
     // Tree view renders all 5 processes.
@@ -525,7 +526,7 @@ describe('monitor UI components', () => {
     expect(host.querySelectorAll('.monitor-proc-row.ancestor').length).toBe(3);
 
     // Switch to Flat List: shows only the 1 matching process.
-    const listBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Flat list"]')!;
+    const listBtn = host.querySelector<HTMLButtonElement>('[role="radio"][title="Flat list"]')!;
     await act(async () => {
       listBtn.click();
     });
@@ -576,7 +577,7 @@ describe('monitor UI components', () => {
     expect(signals[0]?.aborted).toBe(false);
 
     // TaskManagerPanel: clicking Pause must not trigger another /processes fetch.
-    await act(async () => root.render(createElement(TaskManagerPanel)));
+    await act(async () => root.render(inPanel(TaskManagerPanel)));
     expect(procCalls).toBe(1);
     const pauseBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Pause updates"]')!;
     await act(async () => pauseBtn.click());
@@ -611,7 +612,7 @@ describe('monitor UI components', () => {
     try {
       // Mount StatusItem + TaskManagerPanel simultaneously for the same machine.
       await act(async () => {
-        root.render(createElement('div', null, createElement(MonitorStatusItem), createElement(TaskManagerPanel)));
+        root.render(createElement('div', null, createElement(MonitorStatusItem), inPanel(TaskManagerPanel)));
       });
       expect(metricsCalls).toBe(1);
       expect(procCalls).toBe(1);

@@ -69,6 +69,11 @@
 .tab:hover {
   background: var(--bg-2);
 }
+/* The settings tab (Workspace.tsx SettingsTabItem): the page's own, after
+   the layout's; its short label is never cut. */
+.settings-tab {
+  flex: none;
+}
 /* The active tab: its own background, an outline and a bar under it, so
    it stands out of the bar by more than its color. */
 .tab.active {
@@ -383,7 +388,7 @@
   position: absolute;
   right: 1px;
   width: 6px;
-  border-radius: 3px;
+  border-radius: 999px;
   background: var(--line-2);
 }
 /* The formula under the pointer (MathPopover). */
@@ -468,7 +473,7 @@
      The popover scrolls formulas larger than it, and its padding holds
      the struts. */
   flex: none;
-  font-size: 1.25em;
+  font-size: var(--fs-xl);
   line-height: 1.4;
 }
 .math-render .katex-display {
@@ -717,8 +722,9 @@
   display: none;
 }
 /* Narrow panes drop the folder, then the agent, the VS Code buttons and
- * the plugins' (the menu's button takes their place), the split buttons,
- * zoom and the title, in this order; the menu's button and close stay. */
+ * the plugins' (the menu's button takes their place), the split buttons
+ * (and a panel's title, its actions staying), zoom and the title, in this
+ * order; the menu's button and close stay. */
 @container (max-width: 30rem) {
   .pane-header .pane-cwd {
     display: none;
@@ -743,7 +749,8 @@
 }
 @container (max-width: 18rem) {
   .pane-header .pane-actions .split,
-  .pane-header .chat-state {
+  .pane-header .chat-state,
+  .pane-header:has(.panel-actions) .pane-title {
     display: none;
   }
   .pane-header .chat-state ~ .pane-actions {

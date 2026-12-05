@@ -44,6 +44,8 @@ import { appIconComponent } from './browser/appIcons';
 import { onWebAppsChange, resolveApp, useBrowserTabIndicator } from './browser/webApps';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './browser/view';
 import { EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './files/view';
+// The explorer's switches this browser sets over the settings, which their rows say before the panel loads.
+import './files/overrides';
 import { WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PANEL, WHITEBOARD_PANEL_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './whiteboard/view';
 import { vaultMessage } from './vault/api';
 import { collabMessage } from './collab/api';
@@ -105,7 +107,11 @@ const browserPlugin = lazyPlugin(
     title: 'browser.title',
     description: 'browser.description',
     icon: Globe,
-    settings: { section: 'browser', hasLayout: true },
+    settings: {
+      section: 'browser',
+      hasLayout: true,
+      items: [{ label: 'browser.webApps.settingsTitle', row: 'webApps', keywords: ['webapps', 'pwa'], visible: () => hostCaps().webApps }],
+    },
     panels: [{ id: FORWARDS_PANEL, title: 'browser.forwardsPanel.title', icon: Network, command: BrowserCommand.Forwards }],
     sidebar: [{ id: WEBAPPS_SIDEBAR, visible: () => hostCaps().webApps }],
     paneViews: {
@@ -210,7 +216,7 @@ const monitorPlugin = lazyPlugin(
     settings: { section: 'monitor' },
     panels: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, command: 'view.panel.monitor' }],
     overlays: [{ id: 'monitor.hover' }],
-    statusWidgets: [{ id: 'monitor', title: 'monitor.title' }],
+    statusWidgets: [{ id: 'monitor', title: 'monitor.title', setting: 'monitor.statusBar' }],
     newTabItems: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity }],
   },
   () => import('./monitor').then((m) => m.monitorPlugin),
@@ -226,7 +232,7 @@ const usagePlugin = lazyPlugin(
     panels: [{ id: 'usage', title: 'usage.title', icon: Gauge, command: 'view.panel.usage' }],
     statusWidgets: [
       { id: 'usage.session', title: 'usage.session.title' },
-      { id: 'usage', title: 'usage.title' },
+      { id: 'usage', title: 'usage.title', setting: 'usage.statusBar' },
     ],
     receivesMessages: true,
   },
@@ -240,7 +246,15 @@ const vaultPlugin = lazyPlugin(
     description: 'plugins.vault.description',
     icon: KeyRound,
     activationEvents: ['onStartupFinished'],
-    settings: { section: 'vault', hasExtra: true },
+    settings: {
+      section: 'vault',
+      hasExtra: true,
+      items: [
+        { label: 'vault.guard.title', keywords: ['Touch ID', 'Windows Hello', 'WebAuthn', 'passkey'] },
+        { label: 'vault.import.title' },
+        { label: 'vault.export.title' },
+      ],
+    },
     panels: [{ id: 'vault', title: 'plugins.vault.title', icon: KeyRound, command: 'view.panel.vault' }],
     overlays: [{ id: 'vault.approvals' }, { id: 'vault.dialogs' }],
     onMessage: vaultMessage,
@@ -255,7 +269,13 @@ const chatPlugin = lazyPlugin(
     description: 'chat.description',
     icon: BotMessageSquare,
     activationEvents: ['onStartupFinished', 'onService:chat.import'],
-    settings: { section: 'chat', hasLayout: true, hasExtra: true },
+    settings: {
+      section: 'chat',
+      hasLayout: true,
+      hasExtra: true,
+      extraInMachineScope: true,
+      items: [{ label: 'chat.manage.trustedTitle' }, { label: 'chat.manage.hostsTitle' }],
+    },
     panels: [{ id: 'chat', title: 'chat.panel.chats', icon: MessagesSquare }],
     paneViews: {
       chat: {
@@ -280,11 +300,34 @@ const historyPlugin = lazyPlugin(
     description: 'history.description',
     icon: History,
     activationEvents: ['onStartupFinished'],
-    settings: { section: 'history', hasExtra: true },
+    settings: { section: 'history', hasExtra: true, items: [{ label: 'history.settings.saved' }] },
     overlays: [{ id: 'history.follower' }],
   },
   () => import('./history').then((m) => m.historyPlugin),
 );
+
+// An agent's page in Settings › AI gathers what the features do with it:
+// its chats (whether offered and why not, start model, permission mode),
+// how AI usage reads its subscription, and how AI assistant tasks run it
+// (with the opt-in switch of an agent whose sign-in is shared).
+registerProviderPanel({
+  id: 'chat.agent',
+  type: 'agent',
+  component: lazy(() => import('./chat/AgentPanel').then((m) => ({ default: m.ChatAgentPanel }))),
+  // Its row says when no connected machine has the agent.
+  rowStatus: lazy(() => import('./chat/AgentReach').then((m) => ({ default: m.ChatAgentReach }))),
+});
+registerProviderPanel({
+  id: 'usage.agent',
+  type: 'agent',
+  component: lazy(() => import('./usage/AgentPanel').then((m) => ({ default: m.UsageAgentPanel }))),
+});
+
+registerProviderPanel({
+  id: 'ai.agent',
+  type: 'agent',
+  component: lazy(() => import('./ai/AgentPanel').then((m) => ({ default: m.AiAgentPanel }))),
+});
 
 // The local engine's page in Settings › AI lists its models, downloaded by the AI assistant.
 registerProviderPanel({

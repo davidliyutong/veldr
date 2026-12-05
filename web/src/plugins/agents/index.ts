@@ -29,6 +29,7 @@ export const agentsPlugin: PluginDef = {
   title: 'agents.title',
   description: 'agents.description',
   icon: Bot,
+  domain: 'ai',
   headerActions: [PreviewToggle, ContinueInChat],
   commands: {
     [PREVIEW_CYCLE_COMMAND]: {

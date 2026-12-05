@@ -70,6 +70,7 @@ import { changed, forgetRepos, repoKey, runGit, useGit, useRepo, useReposOf, typ
 import { lastShown, panelMemory, pickedRepo, useKept } from './memory';
 import { Remotes } from './Remotes';
 import { Stashes } from './Stashes';
+import { Badge, EmptyState, ErrorState, LoadingState, PanelActions, Spinner } from '../../ui';
 import './git.css';
 
 export type Group = 'merge' | 'staged' | 'changes' | 'untracked';
@@ -333,17 +334,22 @@ export function GitPanel() {
   const root = allRoots && allRoots.length ? (picked && allRoots.includes(picked) ? picked : allRoots[0]) : undefined;
   const st = useRepo(m ?? undefined, root);
 
-  if (!m) return <div className="git-empty muted small">{t('git.noMachine')}</div>;
-  if (allRoots === undefined) return <div className="git-empty muted small">{t('git.loading')}</div>;
+  if (!m) return <EmptyState>{t('git.noMachine')}</EmptyState>;
+  if (allRoots === undefined) return <LoadingState>{t('git.loading')}</LoadingState>;
+  if (!root && error) return <ErrorState onRetry={forgetRepos}>{error}</ErrorState>;
   if (!root)
     return (
-      <div className="git-empty muted small">
-        {error ?? t('git.noRepo')}
+      <EmptyState
+        icon={<FolderGit2 />}
+        action={
+          <button className="btn git-look-again" onClick={forgetRepos}>
+            <RefreshCw /> {t('git.refresh')}
+          </button>
+        }
+      >
+        {t('git.noRepo')}
         {shownDir && <div className="git-dir ellipsis">{shownDir}</div>}
-        <button className="btn git-look-again" onClick={forgetRepos}>
-          <RefreshCw /> {t('git.refresh')}
-        </button>
-      </div>
+      </EmptyState>
     );
   return (
     <div className="git-panel">
@@ -363,7 +369,7 @@ export function GitPanel() {
           onChange={setPicked}
         />
       )}
-      {cutShort && <div className="git-repos-cut muted small">{t('git.reposTruncated', { n: cutShort.nested?.length ?? 0 })}</div>}
+      {cutShort && <div className="git-cut muted small">{t('git.reposTruncated', { n: cutShort.nested?.length ?? 0 })}</div>}
       {/* Its own state (the amend box, the history, the stashes) per repository. */}
       <RepoView
         key={`${m}\u0000${root}`}
@@ -902,7 +908,12 @@ function RepoView({
     const act = (files: () => GroupedFile[]) => (
       <>
         {!viewOnly && (group === 'changes' || group === 'untracked') && (
-          <button className="icon" title={t('git.discard')} aria-label={t('git.discard')} onClick={() => discardFiles(files(), group)}>
+          <button
+            className="icon danger"
+            title={t('git.discard')}
+            aria-label={t('git.discard')}
+            onClick={() => discardFiles(files(), group)}
+          >
             <Undo2 />
           </button>
         )}
@@ -998,7 +1009,7 @@ function RepoView({
         {reviewBtn}
         {(group === 'changes' || group === 'untracked') && (
           <button
-            className="icon sm"
+            className="icon sm danger"
             title={t('git.discardAll')}
             aria-label={t('git.discardAll')}
             onClick={() => discardFiles(files, group)}
@@ -1042,20 +1053,8 @@ function RepoView({
 
   return (
     <>
-      <div className="git-toolbar">
-        <span className="git-title ellipsis" title={root}>
-          {baseName(root)}
-        </span>
-        {isLinkedWorktree && (
-          <span
-            className="git-worktree-badge"
-            title={mainWorktreePath ? t('git.worktree.badgeTitle', { main: baseName(mainWorktreePath) }) : t('git.worktree.badge')}
-          >
-            <GitFork />
-            <span>{t('git.worktree.badge')}</span>
-          </span>
-        )}
-        <span className="spacer" />
+      <PanelActions>
+        {busy && <Spinner className="git-busy" label={t('git.running', { action: busy })} />}
         {tree && (
           <button className="icon" title={t('git.collapseAll')} aria-label={t('git.collapseAll')} onClick={collapseAll}>
             <ChevronsDownUp />
@@ -1083,16 +1082,23 @@ function RepoView({
         <button className="icon" title={t('git.more')} aria-label={t('git.more')} onClick={moreMenu}>
           <Ellipsis />
         </button>
-        {busy && (
-          <div
-            className="git-busy"
-            role="status"
-            aria-label={t('git.running', { action: busy })}
-            title={t('git.running', { action: busy })}
-          />
+      </PanelActions>
+      <div className="git-branch" data-repo={root}>
+        {/* The repository's name, unless the picker above names it. */}
+        {!onOpenRepo && (
+          <span className="git-title ellipsis" title={root}>
+            {baseName(root)}
+          </span>
         )}
-      </div>
-      <div className="git-branch">
+        {isLinkedWorktree && (
+          <Badge
+            title={mainWorktreePath ? t('git.worktree.badgeTitle', { main: baseName(mainWorktreePath) }) : t('git.worktree.badge')}
+            data-worktree=""
+          >
+            <GitFork />
+            {t('git.worktree.badge')}
+          </Badge>
+        )}
         <GitBranch />
         <button
           className="git-branch-pick ellipsis"
@@ -1152,7 +1158,7 @@ function RepoView({
         )}
       </div>
       {status?.state && <StateBanner m={m} root={root} state={status.state} />}
-      {st?.error && <div className="git-error small">{st.error}</div>}
+      {st?.error && <ErrorState onRetry={() => void changed(m, root, { all: true })}>{st.error}</ErrorState>}
       {!viewOnly && (
         <div className="git-commit">
           <textarea
@@ -1216,7 +1222,7 @@ function RepoView({
           view.onScroll(e);
         }}
       >
-        {status?.truncated && <div className="git-error small">{t('git.truncated')}</div>}
+        {status?.truncated && <div className="git-cut muted small">{t('git.truncated')}</div>}
         {GROUPS.filter(shown).map((g) => (
           <ChangeSection
             key={g}

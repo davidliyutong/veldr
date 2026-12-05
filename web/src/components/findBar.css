@@ -26,7 +26,7 @@
 .preview-find-mark {
   background: color-mix(in srgb, var(--warning) 35%, transparent);
   color: inherit;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   padding: 0;
 }
 

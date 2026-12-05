@@ -63,6 +63,8 @@ import { DragClass } from '../../drag';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import { AgentIcon } from '../AgentIcon';
+import { Badge } from '../../ui/Badge';
+import { Segmented } from '../../ui/Segmented';
 import { cyclePreview, hasCurtain, PREVIEW_CYCLE_COMMAND, takeSendFocus } from './cycle';
 import { animateSpring, resolveSnapTarget, SNAP_CLOSE_THRESHOLD } from './spring';
 import { SessionPicker } from './SessionPicker';
@@ -498,7 +500,8 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
           <span>{t('agents.preview.blockedHidden', { agent: agentTitle })}</span>
           <button
             type="button"
-            className="icon sm tp-blocked-dismiss"
+            className="icon sm"
+            data-dismiss=""
             tabIndex={-1}
             aria-label={t('toast.dismiss')}
             title={t('toast.dismiss')}
@@ -535,7 +538,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
             <div className="tp-bar-left">
               <AgentIcon kind={agent} />
               <span className="tp-bar-title">{agentTitle}</span>
-              <span className="tp-bar-badge">{t('agents.preview.badge')}</span>
+              <Badge>{t('agents.preview.badge')}</Badge>
               {correctable && !picking && (
                 <button
                   type="button"
@@ -565,20 +568,13 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                   <span>{t('agents.switchToChat.label')}</span>
                 </button>
               )}
-              <div className="tp-seg" role="group" aria-label={t('agents.preview.modes')}>
-                {Object.values(CurtainMode).map((form) => (
-                  <button
-                    key={form}
-                    type="button"
-                    className="tp-seg-btn"
-                    tabIndex={-1}
-                    aria-pressed={mode === form}
-                    onClick={() => selectMode(form)}
-                  >
-                    {t(MODE_LABELS[form])}
-                  </button>
-                ))}
-              </div>
+              <Segmented<CurtainMode>
+                size="sm"
+                aria-label={t('agents.preview.modes')}
+                options={Object.values(CurtainMode).map((form) => ({ value: form, label: t(MODE_LABELS[form]) }))}
+                value={mode}
+                onChange={selectMode}
+              />
             </div>
           </header>
 

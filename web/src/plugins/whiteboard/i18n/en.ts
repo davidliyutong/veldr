@@ -4,7 +4,7 @@
 export const en = {
   'whiteboard.title': 'Whiteboard',
   'whiteboard.description':
-    'An embedded Excalidraw whiteboard in a tab, stored in the hub’s SQLite database with offline bundled fonts, debounced autosave, version checks, and multi-workspace bindings.',
+    'Excalidraw whiteboards in tabs, kept on the server, saved as you draw without overwriting changes made elsewhere, and linked to any workspaces.',
   'whiteboard.newTab': 'Whiteboard',
   'whiteboard.untitled': 'Untitled Whiteboard',
   'whiteboard.deleted': 'Whiteboard deleted',

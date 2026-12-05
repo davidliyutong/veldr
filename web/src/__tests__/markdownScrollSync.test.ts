@@ -132,7 +132,7 @@ describe('Markdown source-line attributes & sanitize security invariant', () => 
     expect(attr(host.querySelector('p'))).toEqual(['8', '9']);
     expect(attr(host.querySelector('.md-alert-note'))).toEqual(['11', '12']);
     expect(attr(host.querySelector('blockquote'))).toEqual(['14', '14']);
-    expect(attr(host.querySelector('.md-code:not(.md-mermaid)'))).toEqual(['16', '18']);
+    expect(attr(host.querySelector('.md-code:not([data-kind="mermaid"])'))).toEqual(['16', '18']);
     expect(attr(host.querySelector('ul'))).toEqual(['20', '21']);
     expect([...host.querySelectorAll('li')].map((li) => attr(li))).toEqual([
       ['20', '20'],
@@ -145,8 +145,8 @@ describe('Markdown source-line attributes & sanitize security invariant', () => 
     ]);
     expect(attr(host.querySelector('hr'))).toEqual(['27', '27']);
     expect(attr(host.querySelector('.md-math-display'))).toEqual(['29', '31']);
-    await vi.waitFor(() => expect(host.querySelector('.md-mermaid')).not.toBeNull(), { timeout: 5000 });
-    expect(attr(host.querySelector('.md-mermaid'))).toEqual(['33', '36']);
+    await vi.waitFor(() => expect(host.querySelector('[data-kind="mermaid"]')).not.toBeNull(), { timeout: 5000 });
+    expect(attr(host.querySelector('[data-kind="mermaid"]'))).toEqual(['33', '36']);
   });
 
   it('security invariant: strips forged raw HTML data-src-line attributes and only emits parser-derived lines', async () => {

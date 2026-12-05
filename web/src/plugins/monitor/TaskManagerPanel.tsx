@@ -10,7 +10,6 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
-  Copy,
   List,
   ListTree,
   Pause,
@@ -31,6 +30,7 @@ import { useScrollView, visibleRange, revealTop } from '../../lib/windowed';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
 import { useFindTarget } from '../../findTarget';
+import { Badge, CopyButton, EmptyState, ErrorState, LoadingState, PanelActions, Segmented, Spinner, type Tone } from '../../ui';
 import { errorText, type ProcessInfo, type SignalName } from './api';
 import {
   buildFlatProcessList,
@@ -48,6 +48,9 @@ import {
 import { fetchMetrics, fetchProcesses, sendProcessSignal, subscribeMetrics, subscribeProcesses, useMonitor } from './state';
 
 const ROW_HEIGHT = 26;
+
+/** A metric's level as a badge's tone: high is a warning, near full a danger. */
+const LEVEL_TONE: Record<ReturnType<typeof metricLevel>, Tone> = { ok: 'neutral', warn: 'warning', hot: 'danger' };
 
 function refreshMs(val: unknown): number {
   const sec = typeof val === 'number' && Number.isFinite(val) ? val : 2;
@@ -337,7 +340,11 @@ export function TaskManagerPanel() {
   const matchedCount = useMemo(() => rows.filter((r) => !r.ancestorOnly).length, [rows]);
 
   if (!m || !machine) {
-    return <div className="monitor-tm monitor-tm-empty muted">{t('monitor.noMachine')}</div>;
+    return (
+      <div className="monitor-tm">
+        <EmptyState>{t('monitor.noMachine')}</EmptyState>
+      </div>
+    );
   }
 
   return (
@@ -353,22 +360,66 @@ export function TaskManagerPanel() {
         )}
         {metrics && (
           <div className="monitor-tm-pills">
-            <span className={`monitor-pill level-${metricLevel(metrics.cpu.usagePct)}`}>
+            <Badge tone={LEVEL_TONE[metricLevel(metrics.cpu.usagePct)]} data-metric="cpu">
               {t('monitor.cpu')} {formatPct(metrics.cpu.usagePct)}
-            </span>
-            <span className={`monitor-pill level-${metricLevel(metrics.memory.usedPct)}`}>
+            </Badge>
+            <Badge tone={LEVEL_TONE[metricLevel(metrics.memory.usedPct)]} data-metric="memory">
               {t('monitor.memory')} {formatPct(metrics.memory.usedPct)}
-            </span>
+            </Badge>
             {gpuPeak !== undefined && (
-              <span className={`monitor-pill level-${metricLevel(gpuPeak)}`}>
+              <Badge tone={LEVEL_TONE[metricLevel(gpuPeak)]} data-metric="gpu">
                 {t('monitor.gpu')} {formatPct(gpuPeak)}
-              </span>
+              </Badge>
             )}
           </div>
         )}
       </div>
 
-      {/* Search + View mode + Controls */}
+      <PanelActions>
+        <Segmented<'tree' | 'list'>
+          size="sm"
+          aria-label={t('monitor.tm.view')}
+          value={viewMode}
+          onChange={setViewMode}
+          options={[
+            { value: 'tree', label: <ListTree aria-label={t('monitor.tm.treeView')} role="img" />, title: t('monitor.tm.treeView') },
+            { value: 'list', label: <List aria-label={t('monitor.tm.listView')} role="img" />, title: t('monitor.tm.listView') },
+          ]}
+        />
+        {viewMode === 'tree' && !query.trim() && (
+          <>
+            <button className="icon" title={t('monitor.tm.expandAll')} aria-label={t('monitor.tm.expandAll')} onClick={expandAll}>
+              <ChevronsUpDown />
+            </button>
+            <button className="icon" title={t('monitor.tm.collapseAll')} aria-label={t('monitor.tm.collapseAll')} onClick={collapseAll}>
+              <ChevronsDownUp />
+            </button>
+          </>
+        )}
+        <button
+          className={`icon ${paused ? 'on' : ''}`}
+          title={paused ? t('monitor.resume') : t('monitor.pause')}
+          aria-label={paused ? t('monitor.resume') : t('monitor.pause')}
+          aria-pressed={paused}
+          onClick={() => setPaused((p) => !p)}
+        >
+          {paused ? <Play /> : <Pause />}
+        </button>
+        <button
+          className="icon"
+          title={t('monitor.refresh')}
+          aria-label={t('monitor.refresh')}
+          aria-busy={!!st?.processesLoading}
+          onClick={() => {
+            void fetchMetrics(m);
+            void fetchProcesses(m);
+          }}
+        >
+          {st?.processesLoading ? <Spinner /> : <RefreshCw />}
+        </button>
+      </PanelActions>
+
+      {/* Search, and how many it shows */}
       <div className="monitor-tm-toolbar">
         <div className="monitor-search-box">
           <Search className="monitor-search-icon" />
@@ -398,72 +449,15 @@ export function TaskManagerPanel() {
             </button>
           )}
         </div>
-
-        <div className="monitor-tm-controls">
-          <div className="monitor-seg" role="group" aria-label={t('monitor.tm.treeView')}>
-            <button
-              className={`icon ${viewMode === 'tree' ? 'active' : ''}`}
-              title={t('monitor.tm.treeView')}
-              aria-label={t('monitor.tm.treeView')}
-              aria-pressed={viewMode === 'tree'}
-              onClick={() => setViewMode('tree')}
-            >
-              <ListTree />
-            </button>
-            <button
-              className={`icon ${viewMode === 'list' ? 'active' : ''}`}
-              title={t('monitor.tm.listView')}
-              aria-label={t('monitor.tm.listView')}
-              aria-pressed={viewMode === 'list'}
-              onClick={() => setViewMode('list')}
-            >
-              <List />
-            </button>
-          </div>
-
-          {viewMode === 'tree' && !query.trim() && (
-            <>
-              <button className="icon" title={t('monitor.tm.expandAll')} aria-label={t('monitor.tm.expandAll')} onClick={expandAll}>
-                <ChevronsUpDown />
-              </button>
-              <button className="icon" title={t('monitor.tm.collapseAll')} aria-label={t('monitor.tm.collapseAll')} onClick={collapseAll}>
-                <ChevronsDownUp />
-              </button>
-            </>
-          )}
-
-          <button
-            className={`icon ${paused ? 'active' : ''}`}
-            title={paused ? t('monitor.resume') : t('monitor.pause')}
-            aria-label={paused ? t('monitor.resume') : t('monitor.pause')}
-            aria-pressed={paused}
-            onClick={() => setPaused((p) => !p)}
-          >
-            {paused ? <Play /> : <Pause />}
-          </button>
-
-          <button
-            className="icon"
-            title={t('monitor.refresh')}
-            aria-label={t('monitor.refresh')}
-            onClick={() => {
-              void fetchMetrics(m);
-              void fetchProcesses(m);
-            }}
-          >
-            <RefreshCw className={st?.processesLoading ? 'monitor-spin' : undefined} />
-          </button>
-
-          <span className="monitor-tm-count muted">
-            {query.trim()
-              ? t('monitor.tm.procsFiltered', { shown: matchedCount, total: processes.length })
-              : t('monitor.tm.procs', { n: processes.length })}
-          </span>
-        </div>
+        <span className="monitor-tm-count muted">
+          {query.trim()
+            ? t('monitor.tm.procsFiltered', { shown: matchedCount, total: processes.length })
+            : t('monitor.tm.procs', { n: processes.length })}
+        </span>
       </div>
 
       {machine.status !== 'ready' ? (
-        <div className="monitor-tm-empty muted">{t('monitor.offline', { status: t(`machine.${machine.status}` as MessageKey) })}</div>
+        <EmptyState>{t('monitor.offline', { status: t(`machine.${machine.status}` as MessageKey) })}</EmptyState>
       ) : (
         <>
           {/* Sortable column headers */}
@@ -500,7 +494,7 @@ export function TaskManagerPanel() {
             />
           </div>
 
-          {st?.processesError && <div className="monitor-error small monitor-tm-err">{st.processesError}</div>}
+          {st?.processesError && <ErrorState onRetry={() => void fetchProcesses(m)}>{st.processesError}</ErrorState>}
 
           {/* Windowed process list / tree */}
           <div
@@ -513,9 +507,9 @@ export function TaskManagerPanel() {
             onKeyDown={onListKeyDown}
           >
             {!procReply && st?.processesLoading ? (
-              <div className="monitor-tm-empty muted">{t('monitor.loadingProcs')}</div>
+              <LoadingState>{t('monitor.loadingProcs')}</LoadingState>
             ) : rows.length === 0 ? (
-              <div className="monitor-tm-empty muted">{t('monitor.tm.empty')}</div>
+              <EmptyState>{t('monitor.tm.empty')}</EmptyState>
             ) : (
               <div className="tree" style={{ height: totalHeight }}>
                 {rows.slice(first, last).map((row, i) => {
@@ -572,9 +566,7 @@ export function TaskManagerPanel() {
                           <Highlight text={proc.name} ranges={row.nameRanges} />
                         </span>
                         {viewMode === 'tree' && row.hasChildren && !row.expanded && (
-                          <span className="monitor-child-badge" title={t('monitor.tm.children', { n: row.descendantCount })}>
-                            +{row.descendantCount}
-                          </span>
+                          <Badge title={t('monitor.tm.children', { n: row.descendantCount })}>+{row.descendantCount}</Badge>
                         )}
                       </div>
 
@@ -623,14 +615,7 @@ export function TaskManagerPanel() {
                 <b className="ellipsis">{selectedProc.name}</b>
                 <span className="muted monitor-nums">{t('monitor.tm.detailPid', { pid: selectedProc.pid, ppid: selectedProc.ppid })}</span>
                 <span className="spacer" />
-                <button
-                  className="icon"
-                  title={t('monitor.tm.copyCommand')}
-                  aria-label={t('monitor.tm.copyCommand')}
-                  onClick={() => copyValue(selectedProc.command || selectedProc.name, selectedProc.name)}
-                >
-                  <Copy />
-                </button>
+                <CopyButton text={selectedProc.command || selectedProc.name} label={t('monitor.tm.copyCommand')} />
                 {!viewOnly && selectedProc.pid > 1 && (
                   <>
                     <button className="sm" onClick={() => void runSignal(selectedProc, 'TERM')}>

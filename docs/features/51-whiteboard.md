@@ -8,7 +8,7 @@ Sketches of an architecture, a plan or a bug belong next to the terminals and ag
 
 - Excalidraw whiteboards in tabs, stored in the hub's SQLite database ([38](38-sqlite-state.md)), saved as the user draws and with Cmd/Ctrl+S, without a write lost to another client's save.
 - A board belongs to any number of workspaces on any machines; it outlives them.
-- A new whiteboard tab offers a new board or a recent one; a sidebar panel lists, opens, renames and deletes every board of the hub.
+- A new whiteboard tab offers a new board or a recent one; a sidebar panel lists, opens, renames and deletes every board of the hub, and its header makes a new one.
 - Offline: Excalidraw's fonts and assets are the app's own, no CDN.
 - Non-goals: drawing together live (a second client's save is a conflict, not a merge); boards on machines or in files (Excalidraw's own save and export still write `.excalidraw` and image files the user asks for); history of versions.
 

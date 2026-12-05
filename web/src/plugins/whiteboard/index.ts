@@ -11,7 +11,7 @@ import { NewTabGroup, type PluginDef } from '../api';
 import { applyWhiteboardMessage, boardTitleOf, openWhiteboardLanding, useWhiteboards } from './state';
 import { boardIdOf, WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PANEL, WHITEBOARD_PANEL_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './view';
 import { WhiteboardPane } from './WhiteboardPane';
-import { WhiteboardsPanel } from './WhiteboardsPanel';
+import { WhiteboardsActions, WhiteboardsPanel } from './WhiteboardsPanel';
 
 export const whiteboardPlugin: PluginDef = {
   id: WHITEBOARD_PLUGIN,
@@ -25,6 +25,7 @@ export const whiteboardPlugin: PluginDef = {
       icon: PenTool,
       command: WHITEBOARD_PANEL_COMMAND,
       component: WhiteboardsPanel,
+      actions: WhiteboardsActions,
     },
   ],
   paneViews: {

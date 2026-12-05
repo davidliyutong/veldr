@@ -108,7 +108,7 @@ export class PluginBoundary extends Component<PluginBoundaryProps, State> {
           : `${t('plugins.suspended', vars)} ${t('plugins.resume')}`;
         return (
           <button
-            className="plugin-error-item plugin-suspended"
+            className="plugin-error-item"
             data-plugin-suspended={this.props.pluginId}
             title={label}
             aria-label={label}
@@ -119,7 +119,7 @@ export class PluginBoundary extends Component<PluginBoundaryProps, State> {
         );
       }
       return (
-        <div className="plugin-error plugin-suspended" role="alert" data-plugin-suspended={this.props.pluginId}>
+        <div className="plugin-error" role="alert" data-plugin-suspended={this.props.pluginId}>
           <p>{t('plugins.suspended', vars)}</p>
           {lastErr && <p className="muted small">{t('plugins.crashed', vars)}</p>}
           <button className="btn" onClick={this.resume}>

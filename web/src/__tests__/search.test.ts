@@ -7,7 +7,7 @@
 // its line and column, whether or not VS Code is on.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
@@ -29,6 +29,7 @@ import { SearchPanel, DEBOUNCE_MS } from '../plugins/search/SearchPanel';
 import { joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRow } from '../plugins/search/model';
 import { openMatch, paramsFor, RESPECT_IGNORE_SETTING, runSearch, setSearch, useSearch } from '../plugins/search/state';
 import type { SearchParams, SearchResult } from '../plugins/search/api';
+import { inPanel } from './inPanel';
 
 definePlugins([filesPlugin, searchPlugin, vscodePlugin]);
 
@@ -172,7 +173,7 @@ describe('the panel', () => {
 
   it('searches the focused terminal’s folder and marks the matches', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    await act(async () => root.render(createElement(SearchPanel)));
+    await act(async () => root.render(inPanel(SearchPanel)));
     const input = host.querySelector<HTMLInputElement>('.search-field input')!;
     expect(host.querySelector<HTMLInputElement>('.search-dir')!.value).toBe('~/w1');
     await act(async () => {
@@ -187,7 +188,7 @@ describe('the panel', () => {
     vi.useRealTimers();
     await act(async () => settle());
     expect(requests.map((r) => r.p)).toEqual([{ dir: '/home/u/w1', query: 'needle' }]);
-    const files = [...host.querySelectorAll('.search-file .tree-label')].map((e) => e.textContent);
+    const files = [...host.querySelectorAll('[data-row="file"] .tree-label')].map((e) => e.textContent);
     expect(files).toEqual(['a.go', 'b.md']);
     const marks = [...host.querySelectorAll('.search-match')][0].querySelectorAll('mark.match');
     expect([...marks].map((m) => m.textContent)).toEqual(['Needle', 'needle']);
@@ -197,7 +198,7 @@ describe('the panel', () => {
 
   it('toggles noIgnore, bypasses cache, re-runs immediately and updates engine status', async () => {
     setSearch({ query: 'needle' });
-    await act(async () => root.render(createElement(SearchPanel)));
+    await act(async () => root.render(inPanel(SearchPanel)));
     await act(async () => settle());
     expect(requests.map((r) => r.p)).toEqual([{ dir: '/home/u/w1', query: 'needle' }]);
     const btn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('search.noIgnore')}"]`)!;
@@ -226,7 +227,7 @@ describe('the panel', () => {
         data: { ...result, truncated: true, reason: 'long_line', skippedLongLines: 2 },
       },
     });
-    await act(async () => root.render(createElement(SearchPanel)));
+    await act(async () => root.render(inPanel(SearchPanel)));
     const warnings = [...host.querySelectorAll('.search-warning')].map((el) => el.textContent);
     expect(warnings).toEqual([t('search.truncated.long_line', { n: 2 })]);
   });
@@ -292,7 +293,7 @@ describe('the panel', () => {
         data: result,
       },
     });
-    await act(async () => root.render(createElement(SearchPanel)));
+    await act(async () => root.render(inPanel(SearchPanel)));
 
     // FindTarget focuses and selects query input when focus is inside the search panel.
     const resultsEl = host.querySelector<HTMLElement>('.search-results')!;
@@ -303,7 +304,7 @@ describe('the panel', () => {
     expect(document.activeElement).toBe(host.querySelector('.search-field input'));
 
     // Right-click a file row: Open, Copy Path, Add to Exclude (no Copy Line).
-    const fileRow = host.querySelector<HTMLElement>('.search-file')!;
+    const fileRow = host.querySelector<HTMLElement>('[data-row="file"]')!;
     await act(async () => fileRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 })));
     let items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
     expect(items.map((i) => i.label)).toEqual([t('search.menu.open'), t('search.menu.copyPath'), t('search.menu.exclude')]);

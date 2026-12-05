@@ -828,7 +828,7 @@ describe('vault authenticators', () => {
       guard = guardOf({ desktop: true });
       await renderSettings();
       await passSession();
-      const sw = section()!.querySelector<HTMLInputElement>('[data-switch="desktop"] input')!;
+      const sw = section()!.querySelector<HTMLButtonElement>('[data-switch="desktop"] [role="switch"]')!;
       expect(section()!.textContent).toContain(t('vault.guard.desktop', { way: t('vault.way.touchid') }));
       await act(async () => sw.click());
       await act(async () => type(host.querySelector<HTMLInputElement>('[data-field="guard-passphrase"]')!, PASS));
@@ -843,7 +843,7 @@ describe('vault authenticators', () => {
       });
       expect(desk.enroll).toHaveBeenCalledWith(NONCE);
       expect(prove).not.toHaveBeenCalled();
-      expect(section()!.querySelector<HTMLInputElement>('[data-switch="desktop"] input')!.checked).toBe(true);
+      expect(section()!.querySelector('[data-switch="desktop"] [role="switch"]')!.getAttribute('aria-checked') === 'true').toBe(true);
       // The switch stands for it: it is not listed again, and the app's page,
       // which has no WebAuthn, shows nothing of browsers without credentials.
       expect(section()!.querySelector('[data-auth]')).toBeNull();
@@ -876,7 +876,7 @@ describe('vault authenticators', () => {
       });
       await renderSettings();
       await passSession();
-      expect(section()!.querySelector<HTMLInputElement>('[data-switch="desktop"] input')!.checked).toBe(true);
+      expect(section()!.querySelector('[data-switch="desktop"] [role="switch"]')!.getAttribute('aria-checked') === 'true').toBe(true);
       expect(section()!.querySelector('[data-switch="desktop"] [data-note="approvals-only"]')?.textContent).toBe(
         t('vault.guard.approvalsOnly'),
       );
@@ -885,13 +885,13 @@ describe('vault authenticators', () => {
     it('sets the rule that every Allow is verified', async () => {
       await renderSettings();
       await passSession();
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       expect(calls.find((c) => c.url.endsWith('/guard'))).toMatchObject({
         method: 'POST',
         token: PASS_TOKEN,
         body: { verifyEachAllow: true },
       });
-      expect(section()!.querySelector<HTMLInputElement>('[data-switch="verify"] input')!.checked).toBe(true);
+      expect(section()!.querySelector('[data-switch="verify"] [role="switch"]')!.getAttribute('aria-checked') === 'true').toBe(true);
     });
 
     it('asks for the passphrase before a change in a session that biometrics opened', async () => {
@@ -903,13 +903,13 @@ describe('vault authenticators', () => {
       await flush();
       await click('[data-action="proof-session"]');
       expect(useVault.getState()).toMatchObject({ session: true, sessionProof: true });
-      const box = () => section()!.querySelector<HTMLInputElement>('[data-switch="verify"] input')!;
+      const box = () => section()!.querySelector<HTMLButtonElement>('[data-switch="verify"] [role="switch"]')!;
       const field = () => host.querySelector<HTMLInputElement>('[data-field="guard-passphrase"]');
       // No field holds a passphrase until a change is made: it is asked
       // beside the control then.
       expect(field()).toBeNull();
       expect(box().disabled).toBe(false);
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       expect(calls.some((c) => c.url.endsWith('/guard'))).toBe(false);
       expect(section()!.querySelector('[data-switch="verify"] [data-form="guard-ask"]')).not.toBeNull();
       await act(async () => type(field()!, PASS));
@@ -941,13 +941,13 @@ describe('vault authenticators', () => {
       guard = guardOf({ verifyEachAllow: true });
       await renderSettings();
       await passSession();
-      const box = () => section()!.querySelector<HTMLInputElement>('[data-switch="verify"] input')!;
+      const box = () => section()!.querySelector<HTMLButtonElement>('[data-switch="verify"] [role="switch"]')!;
       const field = () => host.querySelector<HTMLInputElement>('[data-field="guard-passphrase"]');
       // The rule being on puts no passphrase field on the page.
       expect(field()).toBeNull();
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       expect(calls.some((c) => c.url.endsWith('/guard'))).toBe(false);
-      expect(box().checked).toBe(true);
+      expect(box().getAttribute('aria-checked')).toBe('true');
       // Asked beside the switch; Cancel leaves the rule and takes the field.
       const asked = () => section()!.querySelector('[data-switch="verify"] [data-form="guard-ask"]');
       expect(asked()).not.toBeNull();
@@ -956,7 +956,7 @@ describe('vault authenticators', () => {
       await act(async () => asked()!.querySelector<HTMLButtonElement>('button[type="button"]')!.click());
       expect(field()).toBeNull();
       expect(calls.some((c) => c.url.endsWith('/guard'))).toBe(false);
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       // What was typed before is not kept.
       expect(field()!.value).toBe('');
       await act(async () => type(field()!, 'wrong one'));
@@ -964,13 +964,13 @@ describe('vault authenticators', () => {
       await flush();
       expect(section()!.querySelector('.callout.error')?.textContent).toBe(t('vault.error.wrong_passphrase'));
       expect(field()!.value).toBe('');
-      expect(box().checked).toBe(true);
+      expect(box().getAttribute('aria-checked')).toBe('true');
       await act(async () => type(field()!, PASS));
       await click('[data-action="ask-confirm"]');
       expect(calls.filter((c) => c.url.endsWith('/guard')).pop()?.body).toEqual({ verifyEachAllow: false, passphrase: PASS });
-      expect(box().checked).toBe(false);
+      expect(box().getAttribute('aria-checked')).toBe('false');
       expect(field()).toBeNull();
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       expect(calls.filter((c) => c.url.endsWith('/guard')).pop()?.body).toEqual({ verifyEachAllow: true });
       expect(field()).toBeNull();
     });

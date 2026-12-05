@@ -285,7 +285,8 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     extraRoot = createRoot(extraHost);
     await act(async () => extraRoot!.render(createElement(WebAppsSettings, { viewOnly: false, visit: 1, section: () => null })));
 
-    // Trigger delete on profile 'work'.
+    // Choose profile 'work' in the list, then delete it from its details.
+    await click(extraHost.querySelector('[data-testid="webapps-select-profile-work"]'));
     await click(extraHost.querySelector('[data-testid="webapps-delete-profile-work"]'));
 
     // Step 1: confirmation dialog lists affected App ('Console') and affected open tab.
@@ -354,6 +355,9 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     extraRoot = createRoot(extraHost);
     await act(async () => extraRoot!.render(createElement(WebAppsSettings, { viewOnly: false, visit: 1, section: () => null })));
     const remove = () => extraHost!.querySelector<HTMLButtonElement>('[data-testid="webapps-delete-app-console"]');
+    // Removed from the app's details, once chosen in the list.
+    expect(remove()).toBeNull();
+    await click(extraHost.querySelector('[data-testid="webapps-select-app-console"]'));
 
     // Cancelled: nothing saved, the App stays.
     await click(remove());
@@ -382,6 +386,7 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     expect(savedDocs).toHaveLength(1);
     expect(savedDocs[0].apps).toEqual([]);
     expect(savedDocs[0].profiles).toEqual([WORK, PERSONAL]);
+    expect(extraHost.querySelector('[data-testid="webapps-app-detail"]')).toBeNull();
   });
 
   it('enforces 64/64 limits for profiles and Web Apps', async () => {
@@ -440,11 +445,11 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
       });
       await flush();
       expect(extraHost.querySelector('.settings-nav button.on')?.getAttribute('data-page')).toBe('browser');
-      expect(extraHost.querySelector('[data-tab="webApps"]')?.getAttribute('aria-selected')).toBe('true');
+      expect(extraHost.querySelector('[role="tab"][data-value="webApps"]')?.getAttribute('aria-selected')).toBe('true');
       expect(extraHost.querySelector('[data-testid="webapps-settings"]')).not.toBeNull();
 
       // Switching to General tab shows Browser settings rows.
-      await click(extraHost.querySelector('[data-tab="general"]'));
+      await click(extraHost.querySelector('[role="tab"][data-value="general"]'));
       expect(extraHost.querySelector('[data-key="browser.openLinks"]')).not.toBeNull();
       expect(extraHost.querySelector('[data-testid="webapps-settings"]')).toBeNull();
 
@@ -465,7 +470,7 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
           }),
         ),
       );
-      expect(extraHost.querySelector('[data-tab="webApps"]')).toBeNull();
+      expect(extraHost.querySelector('[role="tab"][data-value="webApps"]')).toBeNull();
       expect(extraHost.querySelector('[data-testid="general-rows"]')).not.toBeNull();
     } finally {
       definePlugins(savedPlugins);
