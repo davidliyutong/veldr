@@ -80,7 +80,7 @@ describe('key sequences', () => {
 
   it('runs strokes against every platform’s defaults: no key waits for another', () => {
     const defaults = registry.keybindings as Record<Platform, Binding[]>;
-    for (const p of ['mac', 'mac-browser', 'windows', 'windows-browser', 'linux', 'linux-browser'] as Platform[]) {
+    for (const p of ['mac', 'windows', 'linux'] as Platform[]) {
       expect(defaults[p].length, p).toBeGreaterThan(0);
       for (const b of defaults[p]) expect(b.key, `${p} ${b.command}`).not.toContain(' ');
     }
@@ -138,7 +138,7 @@ describe('key sequences', () => {
       expect(feedStroke(bindings, '', stroke, 'shell'), stroke).toEqual({ result: { kind: 'none' }, pending: '' });
     }
     // Its default is Option/Alt held alone, shown as such.
-    expect(keysOf(registry.keybindings['linux-browser'] as Binding[], 'ai.pushToTalk')).toEqual(['alt']);
+    expect(keysOf(registry.keybindings['linux'] as Binding[], 'ai.pushToTalk')).toEqual(['alt']);
     expect(keyHint('ai.pushToTalk')).toBe(`Hold ${keyLabel('alt')}`);
   });
 });
@@ -169,19 +169,16 @@ describe('keybindings', () => {
     resetFindTargets();
     useStore.setState({ machineId: undefined, settingsTab: undefined });
     useTerms.setState({ machines: {} });
-    useKeys.setState({ effective: registry.keybindings['linux-browser'] as Binding[], user: [] });
+    useKeys.setState({ effective: registry.keybindings['linux'] as Binding[], user: [] });
   });
 
   it('takes its platform’s defaults', () => {
-    expect(platform('mac', true)).toBe('mac');
-    expect(platform('mac', false)).toBe('mac-browser');
-    expect(platform('windows', true)).toBe('windows');
-    expect(platform('windows', false)).toBe('windows-browser');
-    expect(platform('linux', true)).toBe('linux');
-    expect(platform('linux', false)).toBe('linux-browser');
-    expect(platform(true, true)).toBe('mac');
-    expect(platform(false, false)).toBe('linux-browser');
-    // jsdom: desktop on Linux by default.
+    expect(platform('mac')).toBe('mac');
+    expect(platform('windows')).toBe('windows');
+    expect(platform('linux')).toBe('linux');
+    expect(platform(true)).toBe('mac');
+    expect(platform(false)).toBe('linux');
+    // jsdom: Linux by default.
     expect(keyHint('app.keyboardShortcuts')).toBe('Ctrl+?');
     expect(keyHint('find.open')).toBe('Ctrl+Shift+F');
     expect(keyHint('pane.leave')).toBe('Ctrl+B');
@@ -189,7 +186,7 @@ describe('keybindings', () => {
     expect(keyHint('app.commandPalette')).toBe('Ctrl+Shift+P');
     expect(withKey('Find', 'find.open')).toBe('Find (Ctrl+Shift+F)');
     // Unbound commands show no key.
-    useKeys.setState({ effective: registry.keybindings['linux-browser'] as Binding[] });
+    useKeys.setState({ effective: (registry.keybindings['linux'] as Binding[]).filter((b) => b.command !== 'tab.new') });
     expect(keyHint('tab.new')).toBe('');
     expect(withKey('New tab', 'tab.new')).toBe('New tab');
   });
@@ -199,7 +196,7 @@ describe('keybindings', () => {
     const leaveSpy = vi.spyOn(commands['pane.leave'], 'run').mockImplementation(() => {});
     const key = (init: KeyboardEventInit) => new KeyboardEvent('keydown', { cancelable: true, ...init });
     try {
-      for (const p of ['mac', 'mac-browser', 'windows', 'windows-browser', 'linux', 'linux-browser'] as Platform[]) {
+      for (const p of ['mac', 'windows', 'linux'] as Platform[]) {
         useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
         const leaveEv = key({ key: 'b', code: 'KeyB', ctrlKey: true });
         expect(handleKey(leaveEv, 'terminal'), `${p} ctrl+b`).toBe(true);
@@ -338,20 +335,6 @@ describe('keybindings', () => {
       }
       expect(spies[1]).toHaveBeenCalledTimes(3);
 
-      // Browsers keep Cmd+1..9 and Alt+1..9 for browser tabs.
-      for (const p of ['mac-browser', 'windows-browser', 'linux-browser'] as Platform[]) {
-        useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
-        const ev = new KeyboardEvent('keydown', {
-          key: '1',
-          code: 'Digit1',
-          metaKey: p === 'mac-browser',
-          altKey: p !== 'mac-browser',
-          cancelable: true,
-        });
-        expect(handleEditorKey(ev), `${p}`).toBe(false);
-        expect(ev.defaultPrevented, `${p}`).toBe(false);
-      }
-
       // Dialogs keep focus undisturbed.
       useKeys.setState({ effective: registry.keybindings.mac as Binding[] });
       const backdrop = document.createElement('div');
@@ -400,21 +383,8 @@ describe('keybindings', () => {
     }
   });
 
-  it('enables zoom commands on desktop and respects browser keybinding profiles', () => {
-    for (const p of ['mac-browser', 'windows-browser', 'linux-browser'] as Platform[]) {
-      useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
-      for (const init of [
-        { key: '=', code: 'Equal', metaKey: true },
-        { key: '+', code: 'Equal', metaKey: true, shiftKey: true },
-        { key: '-', code: 'Minus', ctrlKey: true },
-        { key: '0', code: 'Digit0', ctrlKey: true },
-      ]) {
-        const ev = new KeyboardEvent('keydown', { cancelable: true, ...init });
-        expect(handleKey(ev, 'terminal'), `${p} ${init.code}`).toBe(false);
-        expect(ev.defaultPrevented).toBe(false);
-      }
-    }
-    // Desktop host supports zoom commands (zoomReset is disabled at 100%).
+  it('enables zoom commands', () => {
+    // Zoom commands are enabled (zoomReset is disabled at 100%).
     for (const id of ['view.zoomIn', 'view.zoomOut']) expect(commandEnabled(id), id).toBe(true);
     expect(commandEnabled('view.zoomReset')).toBe(false);
   });

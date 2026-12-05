@@ -610,7 +610,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
       features: describedFeatures(),
       payloads: payloadsOf({ files: { get: async () => null } }),
       controlDir: '',
-      localOnly: true,
+      localMachineOnly: true,
       // Select zero local/SSH machine nodes so the Hub stays strictly self-contained and offline.
       only: ['__none__'],
       guard: new Guard({ allowedOrigins: [HUB_ORIGIN], logger: discard }),

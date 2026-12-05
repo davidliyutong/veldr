@@ -257,7 +257,7 @@ export async function bootApp(
     start: {
       instance,
       nodeInstance: nodeInstance(instance),
-      localOnly: instance !== 'desktop',
+      localMachineOnly: instance !== 'desktop',
       origin,
       verifyKey: key,
       payload: devPath('DESKTOP_PAYLOAD'),

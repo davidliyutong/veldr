@@ -108,7 +108,7 @@ export interface Section {
 }
 
 /** The kind of client reported by the hub. */
-export type Client = 'browser' | 'desktop';
+export type Client = 'remote' | 'desktop';
 
 interface SettingsStore {
   loaded: boolean;
@@ -311,7 +311,7 @@ export async function loadSettings(): Promise<boolean> {
       level: j.level === 'admin' || j.level === 'operate' ? j.level : 'view',
       file: j.file ?? '',
       uiFile: j.file ?? '',
-      client: j.client === 'desktop' ? 'desktop' : 'browser',
+      client: j.client === 'desktop' ? 'desktop' : 'remote',
     });
     applySettings(j);
     return true;

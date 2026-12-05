@@ -20,7 +20,7 @@ import { createHub, type Hub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { agentDialer, memoryAudit, running, sshSpec, testMachines, waitFor } from '#kernel/testing.ts';
+import { agentDialer, memoryAudit, running, sshSpec, TEST_HOST, testMachines, testPeer, waitFor } from '#kernel/testing.ts';
 import { chatFeature, type ChatFeature } from './hub.ts';
 import { parseRequest } from './machine/host/requests.ts';
 import type { ChatSwitchboard } from './switchboard.ts';
@@ -592,7 +592,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
       buffered: 0,
       close: () => {},
     },
-    { client: 'browser', level: o.level ?? 'admin', who: {} },
+    { client: 'remote', level: o.level ?? 'admin', who: {} },
   );
   const stopMachines = running(machines);
   await waitFor('machine gpu', () => machines.get('gpu')!.ready);
@@ -600,14 +600,12 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   const stops: Array<() => Promise<void>> = [];
   const pages: TestPage[] = [];
   const request: Rig['request'] = (method, path, r = {}) => {
-    const headers = new Headers({ Host: '127.0.0.1:7780' });
+    const headers = new Headers({ Host: TEST_HOST });
     if (r.origin) headers.set('Origin', r.origin);
-    return hub.fetch(new Request(`http://127.0.0.1:7780${path}`, { method, headers, body: r.body }), {
-      remote: '127.0.0.1',
-      desktop: false,
-      user: r.user,
-      upgrade: r.upgrade,
-    });
+    return hub.fetch(
+      new Request(`https://${TEST_HOST}${path}`, { method, headers, body: r.body }),
+      testPeer({ user: r.user, upgrade: r.upgrade }),
+    );
   };
   const r: Rig = {
     hub: hub,

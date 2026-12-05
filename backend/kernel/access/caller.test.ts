@@ -13,7 +13,7 @@ describe('Caller', () => {
       { subject: 'alice', tag: 'machine:b,plugin:chat', level: 'view' },
       { subject: 'bob', tag: 'plugin:chat', level: 'view' },
     ]);
-    const c = new Caller(access, alice, 'browser', 'desktop');
+    const c = new Caller(access, alice, 'remote', 'desktop');
     expect([c.machineLevel('a', 'terminal'), c.machineLevel('b', 'terminal'), c.machineLevel('z', 'terminal')]).toEqual([
       'operate',
       undefined,
@@ -22,10 +22,10 @@ describe('Caller', () => {
     // A plugin's grant counts on its routes of every machine, as the HTTP
     // front has it; a conjunction needs both.
     expect([c.machineLevel('a', 'chat', 'chat'), c.machineLevel('b', 'chat', 'chat')]).toEqual(['operate', 'view']);
-    const bob = new Caller(access, { user: 'bob' }, 'browser', 'desktop');
+    const bob = new Caller(access, { user: 'bob' }, 'remote', 'desktop');
     expect([bob.machineLevel('z', 'chat', 'chat'), bob.machineLevel('z', 'terminal')]).toEqual(['view', undefined]);
     // A phone may use terminals and chats, not files, whatever its level.
-    const phone = new Caller(access, alice, 'browser', 'mobile');
+    const phone = new Caller(access, alice, 'remote', 'mobile');
     expect([phone.machineLevel('a', 'terminal'), phone.machineLevel('a', 'files')]).toEqual(['operate', undefined]);
     // The desktop app's own windows are admin.
     expect(new Caller(access, {}, 'desktop', 'desktop').machineLevel('z', 'terminal')).toBe('admin');
@@ -33,7 +33,7 @@ describe('Caller', () => {
 
   test('current after each change, which it is told of', () => {
     const access = new Access([{ subject: 'alice', tag: 'machine:a', level: 'operate' }]);
-    const c = new Caller(access, alice, 'browser', 'desktop');
+    const c = new Caller(access, alice, 'remote', 'desktop');
     let told = 0;
     const off = c.onChange(() => told++);
     expect(c.machineLevel('a', 'terminal')).toBe('operate');

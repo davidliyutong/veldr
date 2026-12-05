@@ -66,12 +66,12 @@ async function parseJson<S extends z.ZodType>(c: Ctx, schema: S, limit = MAX_SMA
 /** Resolves whether a request may reach a connected Desktop browser bridge:
  * built-in desktop app (`client === 'desktop'`) or a paired remote desktop
  * hublink session (`env.deviceId` with `deviceClass === 'desktop'`). Every
- * other client remains `'browser'`. (A node-relayed agent call arrives over
+ * other client remains `'remote'`. (A node-relayed agent call arrives over
  * the node's connection instead: serveNodeMcp.) */
 function effectiveBrowserClient(c: Ctx): Client {
   if (c.var.client === 'desktop') return 'desktop';
   if (c.env.deviceId && c.var.deviceClass === 'desktop') return 'desktop';
-  return 'browser';
+  return 'remote';
 }
 
 /** Who an HTTP request comes from, as its authenticated transport names it:
@@ -391,7 +391,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         listNodes,
         pushConfigToNode,
         fetchSessionConfigEnv,
-        isPluginEnabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
+        isPluginEnabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('remote'),
         defaultMcpEnabled: () => readBool(COLLAB_MCP_DEFAULT, false),
         defaultManagedConfigEnabled: () => readBool(COLLAB_MANAGED_CONFIG_DEFAULT, false),
         approvalTimeoutMs: () => readInt(COLLAB_APPROVAL_TIMEOUT, 60) * 1000,
@@ -411,7 +411,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       // React to settings changes: disabling plugin or default MCP cancels pending wakes/approvals immediately.
       const unsubSettings = ctx.settings.onChange((changes) => {
         for (const ch of changes) {
-          if (ch.key === 'plugins.collab.enabled' && !ctx.enabledFor('desktop') && !ctx.enabledFor('browser')) {
+          if (ch.key === 'plugins.collab.enabled' && !ctx.enabledFor('desktop') && !ctx.enabledFor('remote')) {
             service.disableAll();
           } else if (ch.key === COLLAB_MCP_DEFAULT && !readBool(COLLAB_MCP_DEFAULT, false)) {
             service.handleDefaultMcpDisabled();

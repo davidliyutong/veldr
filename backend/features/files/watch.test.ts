@@ -200,13 +200,13 @@ describe('the page channel', () => {
       const connect = (caller?: Caller) => {
         const sent: Array<Record<string, unknown>> = [];
         const ch: Channel = { send: (d) => void sent.push(JSON.parse(String(d))), buffered: 0, close() {} };
-        const handlers = h.tc.hub.pages.connect(ch, { client: 'browser', level: 'admin', who: { remote: '127.0.0.1' }, caller });
+        const handlers = h.tc.hub.pages.connect(ch, { client: 'remote', level: 'admin', who: { remote: '127.0.0.1' }, caller });
         return { sent, send: (msg: object) => handlers.message(JSON.stringify(msg)), close: () => handlers.close?.(1000, '') };
       };
       const plain = connect();
       plain.send({ t: 'files.watch', m, paths: ['/srv/a.pdf'] });
       expect(plain.sent.filter((x) => x.t === 'plugin').map((x) => x.data)).toEqual([{ t: 'watch', path: '/srv/a.pdf', state: 'denied' }]);
-      const p = connect(new Caller(h.tc.access, { remote: '127.0.0.1' }, 'browser', 'desktop'));
+      const p = connect(new Caller(h.tc.access, { remote: '127.0.0.1' }, 'remote', 'desktop'));
       p.send({ t: 'files.watch', m, paths: ['/srv/a.pdf'] });
       await waitFor('the change', () => p.sent.some((x) => x.t === 'plugin' && (x.data as WatchMessage).t === 'change'));
       expect(p.sent.filter((x) => x.t === 'plugin')).toEqual([

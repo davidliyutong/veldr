@@ -23,7 +23,7 @@ afterEach(() => {
 describe('the agents plugin', () => {
   it('is its switch, on by default', () => {
     expect(agentsPlugin.id).toBe('agents');
-    expect(enableSetting(agentsPlugin, 'browser')).toBe('plugins.agents.enabled');
+    expect(enableSetting(agentsPlugin, 'remote')).toBe('plugins.agents.enabled');
     expect(enableSetting(agentsPlugin, 'desktop')).toBe('plugins.agents.enabled');
     useSettings.setState({ values: {} });
     expect(pluginOn(agentsPlugin)).toBe(true);

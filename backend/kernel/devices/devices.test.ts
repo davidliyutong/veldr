@@ -174,11 +174,11 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
   test('ensureOwnerRecovery restores disabled owner and missing global admin grant', () => {
     const access = new Access([]);
     access.createUser({ id: 'owner', name: 'Owner', disabled: true });
-    expect(access.levelOf({ user: 'owner' }, 'browser', [])).toBeUndefined();
+    expect(access.levelOf({ user: 'owner' }, 'remote', [])).toBeUndefined();
 
     ensureOwnerRecovery(access);
     expect(access.getUser('owner')?.disabled).toBe(false);
-    expect(access.levelOf({ user: 'owner' }, 'browser', [])).toBe('admin');
+    expect(access.levelOf({ user: 'owner' }, 'remote', [])).toBe('admin');
   });
 
   test('GET /api/devices and DELETE /api/devices/:did enforce admin & device class and audit', async () => {

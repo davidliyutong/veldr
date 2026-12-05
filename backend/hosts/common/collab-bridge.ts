@@ -453,7 +453,7 @@ export function buildCollabDesktopBrowserBridge(
     });
   };
 
-  const isPlainWebUi = (ctx: BrowserCaller): boolean => ctx.client === 'browser' && !ctx.viaNode;
+  const isPlainWebUi = (ctx: BrowserCaller): boolean => ctx.client === 'remote' && !ctx.viaNode;
 
   return {
     attachTransport: (channel, owner) => attachTransport(channel, owner),

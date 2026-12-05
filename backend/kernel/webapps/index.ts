@@ -26,4 +26,4 @@ export {
   type WebProfile,
 } from './store.ts';
 export { webAppsRoutes, WEBAPPS_MAX_BODY, WEBAPPS_ROUTE_OWNER, type WebAppsRoutesDeps } from './routes.ts';
-export { isHubAddress, isLoopbackHostname, MAX_WEB_URL_LEN, safeWebUrl, type HubAddressContext } from './url.ts';
+export { isHubAddress, MAX_WEB_URL_LEN, safeWebUrl, type HubAddressContext } from './url.ts';

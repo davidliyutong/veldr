@@ -9,14 +9,17 @@ import type { Machine } from '../machines/machine.ts';
 
 /** The kind of client reaching the hub: `'desktop'` is strictly the built-in
  * desktop app hub's own windows (always `admin`, in-process stdio bridge);
- * remote clients arriving over authenticated hublink sessions evaluate grants
- * from `backend/kernel/access`. */
-export type Client = 'desktop' | 'browser';
+ * `'remote'` is every other caller, the paired devices arriving over
+ * authenticated hublink sessions, whose grants come from
+ * `backend/kernel/access`. */
+export type Client = 'desktop' | 'remote';
 
 /** What the host knows of a request's connection. */
 export interface Peer {
-  /** The connection's remote address (an IP); undefined for a request that
-   * did not come over a network (the desktop app's built-in hub windows). */
+  /** The connection's remote address (an IP), for the audit log, the vault's
+   * access log and rate limits; undefined for a request that did not come
+   * over a network (the desktop app's built-in hub windows). No guard or
+   * authorization decision rests on it. */
   remote?: string;
   /** The request comes from the desktop app's built-in hub windows: the app's
    * main process vouches for it over the private stdio bridge. Always false on
@@ -47,8 +50,8 @@ export interface Vars {
   hubLevel: Level | undefined;
   /** Resource tags evaluated for this request. */
   resourceTags: readonly string[];
-  /** True for the built-in desktop hub's local windows (and direct local
-   * loopback callers in tests); always false for remote hublink sessions. */
+  /** True for the built-in desktop hub's own windows only (they run on the
+   * hub's host); false for every other caller, hublink sessions included. */
   sameHost: boolean;
   /** The request's origin when explicitly trusted by this hub; "" otherwise. */
   trustedOrigin: string;

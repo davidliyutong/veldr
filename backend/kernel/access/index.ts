@@ -258,7 +258,7 @@ export class Access {
   /** Unified authorization policy check combining user disabled status,
    * tag-based grant level, requiredLevel and device-class operation policy. */
   evaluate(input: PolicyCheckInput): PolicyDecision {
-    const client: Client = input.client ?? 'browser';
+    const client: Client = input.client ?? 'remote';
     const deviceClass: DeviceClass = client === 'desktop' ? 'desktop' : (input.deviceClass ?? 'desktop');
     const who: Who = typeof input.user === 'string' ? (input.user ? { user: input.user } : {}) : (input.user ?? {});
 

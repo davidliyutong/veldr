@@ -2,7 +2,7 @@
 // requests and WebSockets through a fake agent's stream to a fake
 // code-server, and what makes code-server idle.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { sleep, waitFor } from '#kernel/testing.ts';
+import { sleep, TEST_HOST, TEST_ORIGIN, waitFor } from '#kernel/testing.ts';
 import { belowCode, portProxyPath, requestHeaders, responseHeaders } from './proxy.ts';
 import { vscodeHub, type VSCodeHub } from './testdata/hub.ts';
 import { Activity } from './work.ts';
@@ -159,26 +159,26 @@ describe('through a hub', () => {
     expect(vc.audit.records().find((r) => r.event === 'code_server.open')).toMatchObject({
       machine: 'local',
       folder: '/srv',
-      client: 'browser',
+      client: 'remote',
     });
     // Other requests wait for it.
     const early = await vc.request('GET', '/m/local/code/static/x.js');
     if (early.status !== 200) expect([early.status, ((await early.json()) as { error: string }).error]).toEqual([503, 'starting']);
     await ready(vc);
     const res = await vc.request('GET', '/m/local/code/echo?x=1', {
-      headers: { Cookie: 'vscode-tkn=1', Origin: 'http://127.0.0.1:7780' },
+      headers: { Cookie: 'vscode-tkn=1', Origin: TEST_ORIGIN },
     });
     expect(res.status).toBe(200);
     expect(res.headers.get('X-Frame-Options')).toBe('SAMEORIGIN');
     const got = (await res.json()) as { path: string; headers: Record<string, string> };
     expect(got.path).toBe('/echo?x=1');
     expect(got.headers).toMatchObject({
-      host: '127.0.0.1:7780',
+      host: TEST_HOST,
       cookie: 'vscode-tkn=1',
-      origin: 'http://127.0.0.1:7780',
+      origin: TEST_ORIGIN,
       'x-forwarded-for': '127.0.0.1',
-      'x-forwarded-host': '127.0.0.1:7780',
-      'x-forwarded-proto': 'http',
+      'x-forwarded-host': TEST_HOST,
+      'x-forwarded-proto': 'https',
     });
   });
 
@@ -211,11 +211,11 @@ describe('through a hub', () => {
   test('a WebSocket', async () => {
     await ready(vc);
     const ws = await vc.websocket('/m/local/code/stable?reconnectionToken=1', {
-      headers: { Origin: 'http://127.0.0.1:7780', Cookie: 'a=1' },
+      headers: { Origin: TEST_ORIGIN, Cookie: 'a=1' },
     });
     expect(ws.res.status).toBe(200);
     const upgrade = vc.cs.requests.find((r) => r.path === '/stable?reconnectionToken=1')!;
-    expect(upgrade.headers).toMatchObject({ host: '127.0.0.1:7780', origin: 'http://127.0.0.1:7780', cookie: 'a=1' });
+    expect(upgrade.headers).toMatchObject({ host: TEST_HOST, origin: TEST_ORIGIN, cookie: 'a=1' });
     ws.ch!.send('hello');
     ws.ch!.send(new Uint8Array([1, 2, 3]));
     await waitFor('echoes', () => ws.got.length === 2);

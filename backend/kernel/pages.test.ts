@@ -11,7 +11,7 @@ function connect(pages: Pages, level: Level = 'admin') {
   let closed: [number, string] | undefined;
   let page!: Page;
   pages.onOpen((p) => void (page ??= p));
-  a.adopt((ch) => pages.connect(ch, { client: 'browser', level, who: { remote: '127.0.0.1' } }));
+  a.adopt((ch) => pages.connect(ch, { client: 'remote', level, who: { remote: '127.0.0.1' } }));
   b.adopt(() => ({
     message: (m: Message) => void received.push(JSON.parse(m as string)),
     close: (code, reason) => void (closed = [code, reason]),
@@ -47,7 +47,7 @@ describe('pages', () => {
   test('sound page', () => {
     const pages = new Pages({ logger: () => {}, audit: memoryAudit().audit });
     expect(pages.soundPage()).toBeUndefined();
-    const info = { client: 'browser' as const, level: 'admin' as const, who: {} };
+    const info = { client: 'remote' as const, level: 'admin' as const, who: {} };
     let a!: Page;
     let b!: Page;
     pages.onOpen((p) => void (a ? (b = p) : (a = p)));
@@ -136,7 +136,7 @@ describe('pages', () => {
     const pages = new Pages({ logger: () => {}, audit: memoryAudit().audit, maxBuffered: 10 });
     const slow = heldChannel(11);
     const fast = heldChannel(0);
-    pages.connect(slow, { client: 'browser', level: 'admin', who: {} });
+    pages.connect(slow, { client: 'remote', level: 'admin', who: {} });
     pages.connect(fast, { client: 'desktop', level: 'admin', who: {} });
     pages.broadcast({ t: 'x' });
     pages.broadcast({ t: 'y' });

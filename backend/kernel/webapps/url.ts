@@ -1,7 +1,10 @@
 // Safe web URL validation for UI-side Web Apps definitions
 // (docs/features/32-browser-and-ports.md): allows http(s) URLs without
-// embedded credentials, and refuses any address that leads to the hub's
-// own origin or loopback/desktop host.
+// embedded credentials, and refuses any address that leads to the app's own
+// origin: the desktop app's `<slug>.localhost` or a name below it, under any
+// scheme and port, or an origin the request names. No hub has a loopback
+// address of its own (none listens on TCP for pages), so loopback addresses
+// are other programs' and allowed.
 import { SLUG } from '#shared/lib/brand.ts';
 
 export const MAX_WEB_URL_LEN = 2048;
@@ -15,33 +18,15 @@ function normalizeHost(hostname: string): string {
   return hostname.toLowerCase().replace(/\.+$/, '');
 }
 
-/** Whether a parsed URL.hostname is a loopback host (matching web/src/lib/webUrl.ts). */
-export function isLoopbackHostname(hostname: string): boolean {
-  const h = normalizeHost(hostname);
-  return (
-    h === 'localhost' ||
-    h.endsWith('.localhost') ||
-    /^127(?:\.\d{1,3}){3}$/.test(h) ||
-    h === '[::1]' ||
-    /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(h)
-  );
-}
-
-/** Whether a parsed URL.hostname is an unspecified bind address that local OS
- * stacks route to loopback (0.0.0.0, [::], [::ffff:0:0]). */
-function isUnspecifiedHostname(hostname: string): boolean {
-  const h = normalizeHost(hostname);
-  return h === '0.0.0.0' || h === '[::]' || h === '[::ffff:0:0]';
-}
-
 function effectivePort(u: { protocol: string; port: string }): string {
   return u.port || (u.protocol === 'https:' ? '443' : '80');
 }
 
 export interface HubAddressContext {
-  /** Known hub origins (e.g. "https://<slug>.localhost", "http://127.0.0.1:7780"). */
+  /** Known origins of the app (e.g. "https://<slug>.localhost", a remote
+   * window's "https://<hub>.hub.<slug>.localhost"). */
   origins?: readonly (string | undefined)[];
-  /** The request's Host header (e.g. "<slug>.localhost" or "127.0.0.1:7780"). */
+  /** The request's Host header (e.g. "<slug>.localhost"). */
   host?: string;
 }
 
@@ -69,19 +54,7 @@ function parseHubAddresses(ctx?: HubAddressContext): ParsedHubAddr[] {
   if (ctx?.host) {
     try {
       const u = new URL(`http://${ctx.host}`);
-      if (u.hostname) {
-        const hostname = normalizeHost(u.hostname);
-        if (u.port) {
-          out.push({ hostname, port: u.port });
-        } else if (hostname.endsWith('.localhost')) {
-          out.push({ hostname });
-        } else if (isLoopbackHostname(hostname)) {
-          out.push({ hostname, port: '80' });
-          out.push({ hostname, port: '443' });
-        } else {
-          out.push({ hostname });
-        }
-      }
+      if (u.hostname) out.push({ hostname: normalizeHost(u.hostname), ...(u.port ? { port: u.port } : {}) });
     } catch {
       // ignore unparseable Host header
     }
@@ -108,16 +81,6 @@ export function isHubAddress(u: URL, ctx?: HubAddressContext): boolean {
     }
     // Host match when no protocol is known (Host header).
     if (!hub.protocol && targetHost === hub.hostname && (!hub.port || targetPort === hub.port)) {
-      return true;
-    }
-    // Loopback hub on port P: refuse any loopback or unspecified address on port P
-    // under either http or https (matches web/src/lib/webUrl.ts isOwnAddress).
-    if (
-      hub.port &&
-      isLoopbackHostname(hub.hostname) &&
-      (isLoopbackHostname(targetHost) || isUnspecifiedHostname(targetHost)) &&
-      targetPort === hub.port
-    ) {
       return true;
     }
   }

@@ -15,7 +15,19 @@ import { Settings } from '#kernel/config/settings/index.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { agentDialer, checkGuarded, localSpec, memoryAudit, running, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import {
+  agentDialer,
+  checkGuarded,
+  localSpec,
+  memoryAudit,
+  running,
+  sshSpec,
+  TEST_HOST,
+  testHub,
+  testMachines,
+  testPeer,
+  waitFor,
+} from '#kernel/testing.ts';
 import { browserFeature, LISTENING_CACHE_TTL_MS, PROBE_CACHE_TTL_MS, type BrowserOptions } from './hub.ts';
 import { Forwards, listenLoopback, MAX_FORWARDS, MAX_LABEL_LEN, sanitizeLabel, temporary, type Listening } from './forwards.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -110,7 +122,7 @@ async function setup(
   const events: Array<Record<string, unknown>> = [];
   hub.pages.connect(
     { send: (d) => void events.push(JSON.parse(d as string) as Record<string, unknown>), buffered: 0, close() {} },
-    { client: 'browser', level: 'admin', who: {} },
+    { client: 'remote', level: 'admin', who: {} },
   );
   audit.lines.length = 0;
   // The hub's services run only where a test asks; the machines always.
@@ -119,12 +131,11 @@ async function setup(
   await waitFor('x ready', () => machines.get('x')!.ready);
   return {
     async request(method, path, r = {}) {
+      // The desktop app's window, on the hub's host; with remote, a paired
+      // device over hublink from that address.
       const res = await hub.fetch(
-        new Request(`http://127.0.0.1:7780${path}`, { method, headers: { Host: '127.0.0.1:7780' }, body: r.body }),
-        {
-          remote: r.remote ?? '127.0.0.1',
-          desktop: false,
-        },
+        new Request(`https://${TEST_HOST}${path}`, { method, headers: { Host: TEST_HOST }, body: r.body }),
+        testPeer(r.remote === undefined ? { desktop: true } : { remote: r.remote }),
       );
       const text = await res.text();
       return { status: res.status, body: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
@@ -794,9 +805,9 @@ test('PUT auth level, refusals, and audit without raw label', async () => {
   });
   expect(t.audit.text()).not.toContain(secretLabel);
 
-  // Viewer cannot call PUT (403 forbidden).
+  // A viewer (a paired device; the desktop app's windows are admin) cannot call PUT (403 forbidden).
   const viewer = await setup({ level: 'view' });
-  r = await viewer.request('PUT', `/api/m/x/p/browser/forwards/${port}`, { body: '{}' });
+  r = await viewer.request('PUT', `/api/m/x/p/browser/forwards/${port}`, { body: '{}', remote: '10.0.0.5' });
   expect([r.status, r.body.error]).toEqual([403, 'forbidden']);
 });
 

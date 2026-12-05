@@ -99,7 +99,7 @@ export const usageFeature = (o: UsageOptions = {}) =>
         },
         known: (m) => ctx.machines.get(m) !== undefined,
         disabled: (m) => ctx.machines.get(m)?.state().status === 'disabled',
-        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
+        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('remote'),
         broadcast: (s) => ctx.broadcast(s),
         log: ctx.logger,
         store,

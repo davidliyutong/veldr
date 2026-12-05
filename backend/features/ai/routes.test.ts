@@ -12,7 +12,19 @@ import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
-import { agentDialer, checkGuarded, localSpec, memoryAudit, running, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
+import {
+  agentDialer,
+  checkGuarded,
+  localSpec,
+  memoryAudit,
+  running,
+  TEST_HOST,
+  TEST_ORIGIN,
+  testMachines,
+  testPeer,
+  waitFor,
+  type TestHub,
+} from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import type { Channel, ChannelHandlers } from '#kernel/channel.ts';
 import { aiFeature, type AiOptions } from './hub.ts';
@@ -150,12 +162,12 @@ function makeAiHub(o: {
     audit,
     close: stop,
     request(method, path, r = {}) {
-      const host = r.host ?? '127.0.0.1:7780';
+      const host = r.host ?? TEST_HOST;
       const headers = new Headers(r.headers);
       headers.set('Host', host);
       if (r.origin) headers.set('Origin', r.origin);
-      const req = new Request(`http://${host}${path}`, { method, headers, body: r.body });
-      return hub.fetch(req, { remote: r.remote ?? '127.0.0.1', desktop: r.desktop ?? false, user: r.user, upgrade: r.upgrade });
+      const req = new Request(`https://${host}${path}`, { method, headers, body: r.body });
+      return hub.fetch(req, testPeer(r));
     },
   };
 }
@@ -999,13 +1011,13 @@ describe('AI feature routes & security guardrails', () => {
 
       // Client disconnect -> 499 cancelled & upstream aborted.
       const ac = new AbortController();
-      const req = new Request('http://127.0.0.1:7780/api/p/ai/run', {
+      const req = new Request(`${TEST_ORIGIN}/api/p/ai/run`, {
         method: 'POST',
-        headers: { Host: '127.0.0.1:7780' },
+        headers: { Host: TEST_HOST },
         body: JSON.stringify({ task: 'translate', text: 'hello', targetLanguage: 'zh-CN' }),
         signal: ac.signal,
       });
-      const pending = h.hub.fetch(req, { remote: '127.0.0.1', desktop: false });
+      const pending = h.hub.fetch(req, testPeer());
       await waitStarted;
       ac.abort();
       const res = await pending;

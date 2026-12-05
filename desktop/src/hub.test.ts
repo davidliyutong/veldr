@@ -117,7 +117,7 @@ test('the key of the system prompts: 32 random bytes as hex, for one launch', ()
 const START: HubStart = {
   instance: 'e2e-x',
   nodeInstance: 'e2e-x',
-  localOnly: true,
+  localMachineOnly: true,
   origin: APP_ORIGIN,
   verifyKey: 'k'.repeat(64),
   payload: '/p',

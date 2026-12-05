@@ -112,7 +112,7 @@ export const historyFeature = (o: HistoryOptions = {}) =>
           });
         },
         settings: ctx.settings,
-        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
+        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('remote'),
         switchKey: `plugins.${ctx.id}.enabled`,
         audit: ctx.audit,
         logger: ctx.logger,

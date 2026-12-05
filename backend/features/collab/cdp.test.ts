@@ -197,7 +197,7 @@ function makeMockCdpBridge(onAct?: (req: BrowserCdpActionRequest, signal?: Abort
   const bridge: BrowserCdpBridge = {
     async act(req, ctx) {
       calls.push(req);
-      if (ctx.client === 'browser') {
+      if (ctx.client === 'remote') {
         return { status: 'unsupported', code: 'unsupported', viewId: req.viewId, action: req.action };
       }
       if (takenOver.has(req.viewId)) {
@@ -207,17 +207,17 @@ function makeMockCdpBridge(onAct?: (req: BrowserCdpActionRequest, signal?: Abort
       return { status: 'ok', viewId: req.viewId, action: req.action, data: { ok: true } };
     },
     async takeOver(viewId, ctx) {
-      if (ctx.client === 'browser') return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
+      if (ctx.client === 'remote') return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       takenOver.add(viewId);
       return { status: 'ok', viewId, takenOver: true, reason: ctx.reason ?? 'explicit', takenOverAt: Date.now() };
     },
     async reauthorize(viewId, ctx) {
-      if (ctx.client === 'browser') return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
+      if (ctx.client === 'remote') return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       takenOver.delete(viewId);
       return { status: 'ok', viewId, takenOver: false };
     },
     async takeoverStatus(viewId, ctx) {
-      if (ctx.client === 'browser') return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
+      if (ctx.client === 'remote') return { status: 'unsupported', code: 'unsupported', viewId, takenOver: false };
       return { status: 'ok', viewId, takenOver: takenOver.has(viewId) };
     },
     onTakeoverEvent(fn) {
@@ -484,7 +484,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       's1',
       'browser_act',
       { viewId: 'bv_off', action: 'snapshot', approvalId: ap2.id },
-      { client: 'browser', principal: DESKTOP_PRINCIPAL },
+      { client: 'remote', principal: DESKTOP_PRINCIPAL },
     );
     expect(webuiRes).toMatchObject({ status: 'unsupported', code: 'unsupported', viewId: 'bv_off', action: 'snapshot' });
 

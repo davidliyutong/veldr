@@ -566,7 +566,7 @@ describe('hubs UI components & remote settings split', () => {
       viewOnly: false,
       level: 'operate',
       file: '',
-      client: 'browser',
+      client: 'remote',
     });
 
     // 1. Even with defs === [], a /ws backend push containing BOTH ui and backend

@@ -492,7 +492,7 @@ export class HublinkServer {
         const tags = [...new Set([...this.opts.access.tagsFor('machine', fw.machineId), ...this.opts.access.tagsFor('plugin', 'browser')])];
         const dec = this.opts.access.evaluate({
           user: who,
-          client: 'browser',
+          client: 'remote',
           deviceClass: fw.deviceClass,
           resourceTags: tags,
           requiredLevel: 'operate',

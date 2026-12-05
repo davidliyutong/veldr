@@ -204,7 +204,7 @@ export async function serve(argv: string[]): Promise<void> {
     flags: settingValues,
     payloads,
     controlDir,
-    localOnly: false,
+    localMachineOnly: false,
     ssh: f.ssh,
     only: f.machine,
     guard,

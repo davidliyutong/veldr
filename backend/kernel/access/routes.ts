@@ -415,7 +415,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
       }
       // What the device will be allowed: its user's level on the hub, and
       // whether that is admin by the grant of every user (`*` on `*`).
-      const level = access.levelOf({ user: view.user }, 'browser', []) ?? null;
+      const level = access.levelOf({ user: view.user }, 'remote', []) ?? null;
       const defaultGrant = access.listGrants().some((g) => g.subject === ANY && g.tag === ANY && g.level === 'admin');
       Object.assign(c.var.audit, { code_id: view.id, target_user: view.user, device_class: view.deviceClass });
       return c.json(

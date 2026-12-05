@@ -281,16 +281,18 @@ function accessOf(settingsFile: string, logger: Logger): Access {
   try {
     return Access.open(db);
   } catch (e) {
-    logger(`grants: ${(e as Error).message}; browsers have no access until the hub can read them`);
+    logger(`grants: ${(e as Error).message}; paired devices have no access until the hub can read them`);
     return new Access([]);
   }
 }
 
-/** --local-only and --machine: which machines this run connects. */
-export function selectSpecs(specs: Spec[], localOnly: boolean, extraSSH: readonly string[], only: readonly string[]): Spec[] {
+/** Which machines this run connects: the local machine and this run's ssh
+ * targets only (localMachineOnly, the desktop app's development instances),
+ * and only those --machine names. */
+export function selectSpecs(specs: Spec[], localMachineOnly: boolean, extraSSH: readonly string[], only: readonly string[]): Spec[] {
   return specs.filter((s, i) => {
     const named = (list: readonly string[]) => list.some((v) => v === s.id || v === s.label || v === s.target);
-    if (localOnly && i !== 0 && !named(extraSSH)) return false;
+    if (localMachineOnly && i !== 0 && !named(extraSSH)) return false;
     return only.length === 0 || named(only);
   });
 }
@@ -306,7 +308,7 @@ export interface ComposeOptions {
   payloads: Payloads;
   controlDir: string;
   /** Connects the local machine only, and the ssh targets of ssh. */
-  localOnly: boolean;
+  localMachineOnly: boolean;
   /** ssh targets connected besides the stored machines (--ssh). */
   ssh?: readonly string[];
   /** Connects only the machines named (--machine). */
@@ -391,7 +393,7 @@ export function composeHub(o: ComposeOptions): Composed {
       logger(`machine ${s.id}: its ssh target is refused (invalid_target); it is shown in error and never connected`);
   const ssh = o.ssh ?? [];
   const extra = ssh.map((t) => ({ id: t, label: t, target: t, enabled: true }));
-  const specs = selectSpecs(loadSpecs(registry.specs(), extra, hostname()), o.localOnly, ssh, o.only ?? []);
+  const specs = selectSpecs(loadSpecs(registry.specs(), extra, hostname()), o.localMachineOnly, ssh, o.only ?? []);
 
   const builds = payloads.machine.bind(payloads);
   const downloadFailures = new DownloadFailures();

@@ -259,7 +259,7 @@ describe('route, WebSocket and /ws event ownership', () => {
       ]);
       expect(legacy.body.level).toBe('view');
       expect(legacy.body.ssh_login).toBe(false);
-      expect(legacy.body.client).toBe('browser');
+      expect(legacy.body.client).toBe('remote');
     } finally {
       stop();
     }

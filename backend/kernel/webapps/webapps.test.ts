@@ -35,18 +35,22 @@ function tempFile(name = 'web-apps.json'): string {
 
 describe('safeWebUrl', () => {
   const desktopOrigin = `https://${SLUG}.localhost`;
-  const cliCtx = { host: '127.0.0.1:7780', origins: ['http://127.0.0.1:7780'] };
   const desktopCtx = { host: `${SLUG}.localhost`, origins: [desktopOrigin] };
+  const remoteCtx = { host: `${SLUG}.localhost`, origins: [`https://hub1.hub.${SLUG}.localhost`] };
 
-  test('accepts safe http(s) URLs including non-hub loopback ports', () => {
+  test('accepts safe http(s) URLs, loopback ones included: no hub has a loopback address', () => {
     for (const url of [
       'https://example.com/',
       'https://github.com/org/repo?tab=issues#top',
       'http://localhost:3000/dashboard',
       'http://127.0.0.1:5173/',
+      'http://127.0.0.1:7780/',
+      'http://[::1]:7780/',
+      'http://localhost/',
     ]) {
       expect(safeWebUrl(url, desktopCtx)).toBe(new URL(url).href);
-      expect(safeWebUrl(url, cliCtx)).toBe(new URL(url).href);
+      expect(safeWebUrl(url, remoteCtx)).toBe(new URL(url).href);
+      expect(safeWebUrl(url)).toBe(new URL(url).href);
     }
   });
 
@@ -77,7 +81,7 @@ describe('safeWebUrl', () => {
     }
   });
 
-  test('rejects URLs pointing to the hub origin or loopback address', () => {
+  test("rejects URLs pointing to the app's origin, the hub's own", () => {
     for (const own of [
       `https://${SLUG}.localhost/`,
       `http://${SLUG}.localhost/api/settings`,
@@ -87,23 +91,11 @@ describe('safeWebUrl', () => {
       `https://hub1.hub.${SLUG}.localhost/`,
       `https://m1.code.hub1.${SLUG}.localhost/`,
     ]) {
-      expect([own, safeWebUrl(own, desktopCtx)]).toEqual([own, undefined]);
+      for (const ctx of [desktopCtx, remoteCtx, undefined]) expect([own, safeWebUrl(own, ctx)]).toEqual([own, undefined]);
     }
-
-    for (const ownCli of [
-      'http://127.0.0.1:7780/',
-      'https://127.0.0.1:7780/api/settings',
-      'http://localhost:7780/',
-      'http://localhost.:7780/',
-      'http://[::1]:7780/',
-      'http://0.0.0.0:7780/',
-      'http://[::]:7780/',
-      'http://[::ffff:127.0.0.1]:7780/',
-      'http://2130706433:7780/',
-      'http://sub.localhost:7780/',
-    ]) {
-      expect([ownCli, safeWebUrl(ownCli, cliCtx)]).toEqual([ownCli, undefined]);
-    }
+    // An origin the request names is the app's own too.
+    expect(safeWebUrl('https://ide.example.com/x', { origins: ['https://ide.example.com'] })).toBeUndefined();
+    expect(safeWebUrl('http://ide.example.com/x', { origins: ['https://ide.example.com'] })).toBe('http://ide.example.com/x');
   });
 });
 
@@ -361,20 +353,20 @@ describe('/api/web-apps routes', () => {
     });
     const pages = new Pages({ logger: discard, audit: audit.audit });
     const desktopEvents: Array<Record<string, unknown>> = [];
-    const browserEvents: Array<Record<string, unknown>> = [];
+    const remoteEvents: Array<Record<string, unknown>> = [];
     pages.connect(
       { send: (d) => void desktopEvents.push(JSON.parse(d as string) as Record<string, unknown>), buffered: 0, close() {} },
       { client: 'desktop', level: 'admin', who: {} },
     );
     pages.connect(
-      { send: (d) => void browserEvents.push(JSON.parse(d as string) as Record<string, unknown>), buffered: 0, close() {} },
-      { client: 'browser', level: 'admin', who: {} },
+      { send: (d) => void remoteEvents.push(JSON.parse(d as string) as Record<string, unknown>), buffered: 0, close() {} },
+      { client: 'remote', level: 'admin', who: {} },
     );
     const stop = webAppsRoutes(http, { webApps, pages });
     const req = async (method: string, opts: { desktop?: boolean; body?: unknown; host?: string; origin?: string } = {}) => {
       const desktop = opts.desktop ?? true;
-      const host = opts.host ?? (desktop ? `${SLUG}.localhost` : '127.0.0.1:7780');
-      const origin = opts.origin ?? (desktop ? desktopOrigin : `http://${host}`);
+      const host = opts.host ?? `${SLUG}.localhost`;
+      const origin = opts.origin ?? desktopOrigin;
       const headers: Record<string, string> = { Host: host, Origin: origin };
       let body: string | undefined;
       if (opts.body !== undefined) {
@@ -384,14 +376,14 @@ describe('/api/web-apps routes', () => {
       const res = await http.app.request(
         '/api/web-apps',
         { method, headers, body },
-        { desktop, remote: desktop ? undefined : '127.0.0.1' },
+        desktop ? { desktop } : { desktop, remote: '127.0.0.1', deviceId: 'dev-1' },
       );
       return { status: res.status, body: (await res.json()) as Record<string, unknown> };
     };
-    return { file, webApps, audit, desktopEvents, browserEvents, req, stop };
+    return { file, webApps, audit, desktopEvents, remoteEvents, req, stop };
   }
 
-  test('owner is ui and browser clients always receive 404', async () => {
+  test('owner is ui and remote clients always receive 404', async () => {
     expect(WEBAPPS_ROUTE_OWNER).toBe('ui');
     for (const level of ['admin', 'view'] as const) {
       const s = setupRoutes({ level });
@@ -428,7 +420,7 @@ describe('/api/web-apps routes', () => {
 
     // Broadcast goes ONLY to desktop windows with {t:'webApps', rev}.
     expect(s.desktopEvents).toEqual([{ t: 'webApps', rev: 1 }]);
-    expect(s.browserEvents).toEqual([]);
+    expect(s.remoteEvents).toEqual([]);
 
     // Audit records webapps.set with counts ONLY and MUST NOT log any URL.
     const putAudit = s.audit.records().filter((a) => a.event === 'webapps.set');

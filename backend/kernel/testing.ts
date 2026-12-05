@@ -4,6 +4,7 @@
 // records, a hub over machines that do not connect, and the walk over a
 // hub's routes that checks the guards of those that change state.
 import { duplexPair } from 'node:stream';
+import { SLUG } from '#shared/lib/brand.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op, readLine, writeLine, type Header, type Info, type Reply } from '#shared/proto/agentproto/index.ts';
@@ -209,18 +210,36 @@ export interface TestHubOptions {
   settings?: Record<string, boolean>;
 }
 
+/** The Host and Origin of a remote desktop window's requests over hublink
+ * in the tests (`https://<slug>.localhost`): the origin the guard lets a
+ * paired session use besides the hub's allowed ones. */
+export const TEST_HOST = `${SLUG}.localhost`;
+export const TEST_ORIGIN = `https://${TEST_HOST}`;
+
+/** How a test request reaches the hub: by default as a paired device over an
+ * authenticated hublink session (deviceId, its address, its user's grants;
+ * never on the hub's host), or, with desktop, as the desktop app's built-in
+ * hub window (in process, always admin, on the hub's host). */
 export interface RequestOptions {
   body?: string;
   origin?: string;
-  /** The Host header (127.0.0.1:7780). */
+  /** The Host header (TEST_HOST). */
   host?: string;
-  /** The peer's address (127.0.0.1). */
+  /** The peer's address (127.0.0.1; none for desktop). */
   remote?: string;
   /** Authenticated peer user (paired hublink session). */
   user?: string;
+  /** The paired device of the hublink session (test-device). */
+  deviceId?: string;
   desktop?: boolean;
   headers?: Record<string, string>;
   upgrade?: Peer['upgrade'];
+}
+
+/** The Peer a test request comes from (RequestOptions). */
+export function testPeer(r: RequestOptions = {}): Peer {
+  if (r.desktop) return { desktop: true, upgrade: r.upgrade };
+  return { remote: r.remote ?? '127.0.0.1', desktop: false, deviceId: r.deviceId ?? 'test-device', user: r.user, upgrade: r.upgrade };
 }
 
 export interface TestHub {
@@ -262,12 +281,12 @@ export function testHub(o: TestHubOptions): TestHub & {
     moved,
     setSetting: (key, value) => store.set(key, '', value),
     request(method, path, r = {}) {
-      const host = r.host ?? '127.0.0.1:7780';
+      const host = r.host ?? TEST_HOST;
       const headers = new Headers(r.headers);
       headers.set('Host', host);
       if (r.origin) headers.set('Origin', r.origin);
-      const req = new Request(`http://${host}${path}`, { method, headers, body: r.body });
-      return hub.fetch(req, { remote: r.remote ?? '127.0.0.1', desktop: r.desktop ?? false, user: r.user, upgrade: r.upgrade });
+      const req = new Request(`https://${host}${path}`, { method, headers, body: r.body });
+      return hub.fetch(req, testPeer(r));
     },
   };
 }
@@ -313,7 +332,7 @@ export async function checkGuarded(
       if (res.status !== 403 || !text.includes('origin not allowed')) problems.push(`${route} from ${origin}: ${res.status} ${text}`);
     }
     if (o.viewAllowed?.includes(route)) continue;
-    const res = await viewer.request(method, path, { origin: 'http://127.0.0.1:7780', body });
+    const res = await viewer.request(method, path, { origin: TEST_ORIGIN, body });
     const text = await res.text();
     if (res.status !== 403 || !text.includes('"error":"forbidden"')) problems.push(`${route} for a viewer: ${res.status} ${text}`);
   }

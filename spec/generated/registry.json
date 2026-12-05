@@ -1339,33 +1339,6 @@
         "when": "terminal"
       }
     ],
-    "linux-browser": [
-      {
-        "key": "ctrl+shift+slash",
-        "command": "app.keyboardShortcuts",
-        "when": "terminal"
-      },
-      {
-        "key": "alt",
-        "command": "ai.pushToTalk",
-        "when": "always"
-      },
-      {
-        "key": "ctrl+b",
-        "command": "pane.leave",
-        "when": "editor"
-      },
-      {
-        "key": "ctrl+alt+f",
-        "command": "view.panel.search",
-        "when": "terminal"
-      },
-      {
-        "key": "ctrl+shift+f",
-        "command": "find.open",
-        "when": "terminal"
-      }
-    ],
     "mac": [
       {
         "key": "cmd+shift+p",
@@ -1623,33 +1596,6 @@
         "when": "terminal"
       }
     ],
-    "mac-browser": [
-      {
-        "key": "cmd+k",
-        "command": "app.commandPalette",
-        "when": "terminal"
-      },
-      {
-        "key": "cmd+slash",
-        "command": "app.keyboardShortcuts",
-        "when": "terminal"
-      },
-      {
-        "key": "alt",
-        "command": "ai.pushToTalk",
-        "when": "always"
-      },
-      {
-        "key": "ctrl+b",
-        "command": "pane.leave",
-        "when": "editor"
-      },
-      {
-        "key": "cmd+f",
-        "command": "find.open",
-        "when": "terminal"
-      }
-    ],
     "windows": [
       {
         "key": "ctrl+shift+p",
@@ -1874,33 +1820,6 @@
       {
         "key": "ctrl+shift+j",
         "command": "code.open",
-        "when": "terminal"
-      }
-    ],
-    "windows-browser": [
-      {
-        "key": "ctrl+shift+slash",
-        "command": "app.keyboardShortcuts",
-        "when": "terminal"
-      },
-      {
-        "key": "alt",
-        "command": "ai.pushToTalk",
-        "when": "always"
-      },
-      {
-        "key": "ctrl+b",
-        "command": "pane.leave",
-        "when": "editor"
-      },
-      {
-        "key": "ctrl+alt+f",
-        "command": "view.panel.search",
-        "when": "terminal"
-      },
-      {
-        "key": "ctrl+shift+f",
-        "command": "find.open",
         "when": "terminal"
       }
     ]

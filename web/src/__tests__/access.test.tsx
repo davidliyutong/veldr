@@ -88,7 +88,7 @@ describe('web/src/access.ts capability helpers', () => {
     const caps: CallerCapabilities = {
       rev: 3,
       user: 'alice',
-      client: 'browser',
+      client: 'remote',
       deviceClass: 'mobile',
       level: 'view',
       canAdmin: false,
@@ -127,7 +127,7 @@ describe('web/src/access.ts capability helpers', () => {
   });
 
   it('populates store from /api/config (both full capabilities and legacy level-only)', async () => {
-    applyConfigCapabilities({ level: 'view', client: 'browser', user: 'bob' });
+    applyConfigCapabilities({ level: 'view', client: 'remote', user: 'bob' });
     expect(useAccess.getState().capabilities).toMatchObject({
       user: 'bob',
       level: 'view',
@@ -138,7 +138,7 @@ describe('web/src/access.ts capability helpers', () => {
     const fullCaps: CallerCapabilities = {
       rev: 5,
       user: 'alice',
-      client: 'browser',
+      client: 'remote',
       deviceClass: 'desktop',
       level: 'admin',
       canAdmin: true,
@@ -163,7 +163,7 @@ describe('Remote Access: users and access', () => {
     const caps: CallerCapabilities = {
       rev: 1,
       user: 'alice',
-      client: 'browser',
+      client: 'remote',
       deviceClass: 'desktop',
       level: 'view',
       canAdmin: false,
@@ -416,12 +416,12 @@ describe('Remote Access: users and access', () => {
     });
     applyConfigCapabilities({
       level: 'view',
-      client: 'browser',
+      client: 'remote',
       user: 'alice',
       capabilities: {
         rev: 2,
         user: 'alice',
-        client: 'browser',
+        client: 'remote',
         deviceClass: 'desktop',
         level: 'view',
         canAdmin: false,

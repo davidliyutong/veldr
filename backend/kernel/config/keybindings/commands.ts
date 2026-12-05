@@ -11,10 +11,8 @@ export const WHENS = ['terminal', 'editor', 'vscode', 'dialog', 'always'] as con
 export type When = (typeof WHENS)[number];
 
 /** Platforms the default bindings differ by: the desktop app on macOS,
- * Windows and Linux, and browsers on each. Browsers keep Cmd+T, Cmd+W and
- * similar keys for themselves, so most direct shortcuts exist only in the
- * desktop app. */
-export const PLATFORMS = ['mac', 'windows', 'linux', 'mac-browser', 'windows-browser', 'linux-browser'] as const;
+ * Windows and Linux. */
+export const PLATFORMS = ['mac', 'windows', 'linux'] as const;
 export type Platform = (typeof PLATFORMS)[number];
 
 /** Groups commands on the keyboard shortcuts page. */
@@ -55,9 +53,6 @@ const macApp: Platform[] = ['mac'];
 const winApp: Platform[] = ['windows'];
 const linuxApp: Platform[] = ['linux'];
 const winLinuxApp: Platform[] = ['windows', 'linux'];
-const macBrowser: Platform[] = ['mac-browser'];
-const macAll: Platform[] = ['mac', 'mac-browser'];
-const winLinuxAll: Platform[] = ['windows', 'windows-browser', 'linux', 'linux-browser'];
 
 const on = (platforms: readonly Platform[], key: string): Default => ({ key, platforms });
 
@@ -90,8 +85,8 @@ const always = (id: string, section: string, ...defaults: Default[]): Command =>
  * from the menus, the command palette or its button, and the user can bind
  * any key or chord to it. */
 export const COMMANDS: readonly Command[] = [
-  cmd('app.commandPalette', 'app', on(macApp, 'cmd+shift+p'), on(winLinuxApp, 'ctrl+shift+p'), on(macBrowser, 'cmd+k')),
-  cmd('app.keyboardShortcuts', 'app', on(macAll, 'cmd+slash'), on(winLinuxAll, 'ctrl+shift+slash')),
+  cmd('app.commandPalette', 'app', on(macApp, 'cmd+shift+p'), on(winLinuxApp, 'ctrl+shift+p')),
+  cmd('app.keyboardShortcuts', 'app', on(macApp, 'cmd+slash'), on(winLinuxApp, 'ctrl+shift+slash')),
   cmd('app.settings', 'app', on(macApp, 'cmd+comma'), on(winLinuxApp, 'ctrl+comma')),
   cmd('app.agentAttention', 'app', on(macApp, 'cmd+shift+a'), on(winLinuxApp, 'ctrl+shift+a')),
   cmd('app.addMachine', 'app'),
@@ -238,7 +233,7 @@ export const COMMANDS: readonly Command[] = [
   // The Project Search plugin's panel (web/src/plugins/search); as VS
   // Code's search view on macOS. Other systems keep Ctrl+Shift+F for Find
   // and bind Search to Ctrl+Alt+F.
-  cmd('view.panel.search', 'view', on(macApp, 'cmd+shift+f'), on(winLinuxAll, 'ctrl+alt+f')),
+  cmd('view.panel.search', 'view', on(macApp, 'cmd+shift+f'), on(winLinuxApp, 'ctrl+alt+f')),
   // The Agent Collaboration plugin's panel (web/src/plugins/collab).
   cmd('view.panel.collab', 'view'),
   // The whiteboard plugin's panel of every board (web/src/plugins/whiteboard).
@@ -246,7 +241,7 @@ export const COMMANDS: readonly Command[] = [
   // The Browser plugin's Port Forwards right-hand panel (web/src/plugins/browser).
   cmd('browser.forwards', 'view'),
 
-  cmd('find.open', 'find', on(macAll, 'cmd+f'), on(winLinuxAll, 'ctrl+shift+f')),
+  cmd('find.open', 'find', on(macApp, 'cmd+f'), on(winLinuxApp, 'ctrl+shift+f')),
   cmd('find.next', 'find', on(macApp, 'cmd+g')),
   cmd('find.previous', 'find', on(macApp, 'cmd+shift+g')),
 

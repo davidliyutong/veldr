@@ -802,7 +802,7 @@ describe('machines', () => {
     const dial = agentDialer();
     const path = tempFile();
     const reg = Registry.open(path);
-    // Stored, but left out of this run (--local-only).
+    // Stored, but left out of this run (the local machine only).
     reg.put(sshSpec('off', 'u@elsewhere', 'elsewhere'));
     const mg = testMachines([localSpec()], { registry: reg, dial });
     let removed = false;

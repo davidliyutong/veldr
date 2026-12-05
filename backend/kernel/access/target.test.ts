@@ -30,15 +30,13 @@ describe('request categories', () => {
     expect(unclassified).toEqual([]);
   });
 
-  test('mobile clients reach the shell, the attention inbox, chats and the terminal protocol only', () => {
+  test('mobile clients reach the attention inbox, chats and the terminal protocol only', () => {
     const mobile = targets()
       .filter((t) => deviceClassAllows('mobile', t.target.operation))
       .map((t) => t.route)
       .sort();
     expect(mobile).toEqual(
       [
-        'GET /*',
-        'HEAD /*',
         'GET /ws',
         'GET /api/ui/ws',
         'GET /api/config',

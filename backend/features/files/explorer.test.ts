@@ -43,23 +43,26 @@ test('switched off, the explorer answers plugin_disabled; the transfers stay', a
   expect(await res.json()).toEqual({ error: 'offline', message: 'machine not connected' });
 });
 
-// Reveal in Finder only for the hub's own machine and a client on the
-// hub's host: anything else is refused before the machine is asked.
+// Reveal in Finder only for the hub's own machine and the desktop app's
+// window on the hub's host: anything else, a paired device from a loopback
+// address too, is refused before the machine is asked.
 test('reveal gate', async () => {
-  const run = async (tc: ReturnType<typeof hub>, m: string, remote: string) => {
-    const res = await tc.request('POST', `/api/m/${m}/p/files/reveal`, { body: '{"path":"/tmp"}', remote });
+  const run = async (tc: ReturnType<typeof hub>, m: string, from: 'desktop' | string) => {
+    const peer = from === 'desktop' ? { desktop: true } : { remote: from };
+    const res = await tc.request('POST', `/api/m/${m}/p/files/reveal`, { body: '{"path":"/tmp"}', ...peer });
     const body = (await res.json()) as { error: string };
-    const avail = (await (await tc.request('GET', `/api/m/${m}/p/files/reveal`, { remote })).json()) as { available: boolean };
+    const avail = (await (await tc.request('GET', `/api/m/${m}/p/files/reveal`, peer)).json()) as { available: boolean };
     const rec = tc.audit.records().at(-1)!;
     expect([rec.event, rec.path, rec.plugin, rec.error]).toEqual(['files.reveal', '/tmp', 'files', body.error]);
     return [res.status, body.error, avail.available];
   };
   const tc = hub();
-  expect(await run(tc, 'far', '127.0.0.1')).toEqual([400, 'remote_machine', false]);
+  expect(await run(tc, 'far', 'desktop')).toEqual([400, 'remote_machine', false]);
   expect(await run(tc, 'local', '10.0.0.5')).toEqual([403, 'local_only', false]);
+  expect(await run(tc, 'local', '127.0.0.1')).toEqual([403, 'local_only', false]);
   // Past the gate, the local machine's agent is asked (here not connected).
-  expect(await run(tc, 'local', '127.0.0.1')).toEqual([409, 'offline', true]);
-  expect(await run(hub({ platform: 'win32' }), 'local', '127.0.0.1')).toEqual([400, 'reveal_unavailable', false]);
+  expect(await run(tc, 'local', 'desktop')).toEqual([409, 'offline', true]);
+  expect(await run(hub({ platform: 'win32' }), 'local', 'desktop')).toEqual([400, 'reveal_unavailable', false]);
 });
 
 // The stat's paths are a JSON body: 1 to MAX_STAT of them.

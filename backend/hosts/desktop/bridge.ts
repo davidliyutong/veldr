@@ -118,8 +118,8 @@ export interface HubStart {
    * host holds the hub's files (settings, machines, vault, database),
    * shared with every hub of the namespace. */
   nodeInstance: string;
-  /** Connects the local machine only (development). */
-  localOnly: boolean;
+  /** Connects the local machine only (development instances). */
+  localMachineOnly: boolean;
   /** The app's origin, https://<slug>.localhost: the one origin the
    * hub's guard allows besides its own. */
   origin: string;

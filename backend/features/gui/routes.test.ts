@@ -13,7 +13,10 @@ import {
   running,
   sleep,
   sshSpec,
+  TEST_HOST,
+  TEST_ORIGIN,
   testMachines,
+  testPeer,
   waitFor,
   type RequestOptions,
   type TestHub,
@@ -46,15 +49,11 @@ function guiHub(o: { level?: Level; machines?: Machines; gui?: GUIOptions } = {}
     features: [terminals, gui],
   });
   const request = (method: string, path: string, r: RequestOptions = {}) => {
-    const host = r.host ?? '127.0.0.1:7780';
+    const host = r.host ?? TEST_HOST;
     const headers = new Headers(r.headers);
     headers.set('Host', host);
     if (r.origin) headers.set('Origin', r.origin);
-    return hub.fetch(new Request(`http://${host}${path}`, { method, headers, body: r.body }), {
-      remote: r.remote ?? '127.0.0.1',
-      desktop: false,
-      upgrade: r.upgrade,
-    });
+    return hub.fetch(new Request(`https://${host}${path}`, { method, headers, body: r.body }), testPeer(r));
   };
   const t: TestHub & { mgr: () => NonNullable<ReturnType<typeof gui.manager>>; settings: Record<string, boolean> } = {
     hub: hub,
@@ -94,7 +93,8 @@ describe('routes', () => {
     for (const [origin, status] of [
       ['null', 403],
       ['https://evil.example', 403],
-      ['http://127.0.0.1:7780', 204],
+      ['http://127.0.0.1:7780', 403],
+      [TEST_ORIGIN, 204],
     ] as const) {
       const res = await t.request('POST', '/m/m1/gui/7/close', { origin });
       expect([origin, res.status]).toEqual([origin, status]);
@@ -104,7 +104,7 @@ describe('routes', () => {
     const bad = await t.request('POST', '/m/m1/gui/4294967296/close');
     expect([bad.status, ((await bad.json()) as { error: string }).error]).toEqual([400, 'bad_window']);
     const viewer = guiHub({ level: 'view' });
-    const res = await viewer.request('POST', '/m/m1/gui/7/close', { origin: 'http://127.0.0.1:7780' });
+    const res = await viewer.request('POST', '/m/m1/gui/7/close', { origin: TEST_ORIGIN });
     expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
   });
 
@@ -130,7 +130,7 @@ describe('routes', () => {
     t.mgr().display(t.machines.get('m1')!);
     const { a, b } = channelPair();
     const got: unknown[] = [];
-    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: 'admin', who: {} }));
+    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: 'admin', who: {} }));
     b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));
     await waitFor('the states', () => got.length > 0);
     expect(got).toEqual([{ t: 'gui', state: { m: 'm1', phase: 'starting', windows: [] } }]);
@@ -192,7 +192,7 @@ describe('browser windows', () => {
     const { t, agent } = await withWindow();
     const w = await openWindow(t, '/m/m1/gui/7/ws');
     await agent.command(0);
-    expect((await t.request('POST', '/m/m1/gui/7/close', { origin: 'http://127.0.0.1:7780' })).status).toBe(204);
+    expect((await t.request('POST', '/m/m1/gui/7/close', { origin: TEST_ORIGIN })).status).toBe(204);
     w.close();
     expect(await agent.command(3)).toEqual({ cmd: 'close', id: 7 });
   });
@@ -235,7 +235,7 @@ describe('enable', () => {
     const machines = testMachines([sshSpec('m1')], { dial: agentDialer({ serve: disp.serve }) });
     const t = guiHub({ machines, gui: { shells: () => shells } });
     const post = async (body?: string) => {
-      const res = await t.request('POST', '/api/m/m1/gui/enable', { origin: 'http://127.0.0.1:7780', body });
+      const res = await t.request('POST', '/api/m/m1/gui/enable', { origin: TEST_ORIGIN, body });
       return [res.status, ((await res.json()) as { error: string }).error];
     };
     expect(await post('{}')).toEqual([409, 'no_terminals']);
@@ -261,7 +261,7 @@ describe('enable', () => {
     stops.push(running(t.hub));
     await disp.attached();
     await waitFor('the display', () => t.mgr().states()[0]?.phase === 'ready');
-    const res = await t.request('POST', '/api/m/m1/gui/enable', { origin: 'http://127.0.0.1:7780', body: '{"terminals":["t1"]}' });
+    const res = await t.request('POST', '/api/m/m1/gui/enable', { origin: TEST_ORIGIN, body: '{"terminals":["t1"]}' });
     expect([res.status, await res.json()]).toEqual([
       200,
       { enabled: 1, already: 0, busy: [], typed: ['t1'], failed: [], command: " export DISPLAY=':20' XAUTHORITY='/h/xauth'" },
@@ -271,7 +271,7 @@ describe('enable', () => {
 
     // The agent cannot be asked: transport, audited with the error.
     disp.failing.set('shells', 'boom');
-    const failed = await t.request('POST', '/api/m/m1/gui/enable', { origin: 'http://127.0.0.1:7780' });
+    const failed = await t.request('POST', '/api/m/m1/gui/enable', { origin: TEST_ORIGIN });
     expect([failed.status, ((await failed.json()) as { error: string }).error]).toEqual([502, 'transport']);
     expect(
       t.audit

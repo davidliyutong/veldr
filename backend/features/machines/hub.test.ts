@@ -16,6 +16,7 @@ import {
   running,
   sleep,
   sshSpec,
+  TEST_ORIGIN,
   testHub,
   testMachines,
   waitFor,
@@ -412,7 +413,7 @@ Host EXTRA2 other
   let res = await get(f.rw);
   expect([res.status, await res.text()]).toEqual([200, '[]']);
   current = home;
-  res = await get(f.rw, 'http://127.0.0.1:7780');
+  res = await get(f.rw, TEST_ORIGIN);
   const body = await res.text();
   // gpu is u@gpu's host and extra a target: both are machines already.
   expect([res.status, JSON.parse(body)]).toEqual([
@@ -565,7 +566,7 @@ describe('pages', () => {
     const connect = () => {
       const { a, b } = channelPair();
       const got: Array<Record<string, unknown>> = [];
-      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: 'admin', who: {} }));
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: 'admin', who: {} }));
       b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));
       return { got, send: (m: object) => b.send(JSON.stringify(m)), close: () => b.close() };
     };
@@ -617,7 +618,7 @@ describe('pages', () => {
     };
     const page = (viewer: boolean) => {
       const { a, b } = channelPair();
-      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
       b.adopt(() => ({ message: () => {} }));
       return (msg: object) => b.send(JSON.stringify(msg));
     };
@@ -649,7 +650,7 @@ describe('pages', () => {
     await waitFor('auto-retrying', () => dials >= 1 && m.state().status === 'error' && m.state().retrying === true);
     const page = (viewer: boolean) => {
       const { a, b } = channelPair();
-      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
       b.adopt(() => ({ message: () => {} }));
       return (msg: object) => b.send(JSON.stringify(msg));
     };

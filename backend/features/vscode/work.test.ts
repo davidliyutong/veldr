@@ -7,7 +7,7 @@ import type { Client } from '#kernel/http/env.ts';
 import { Work } from './work.ts';
 
 function switches() {
-  const on: Record<Client, boolean> = { desktop: true, browser: true };
+  const on: Record<Client, boolean> = { desktop: true, remote: true };
   const logs: string[] = [];
   return {
     on,
@@ -25,19 +25,19 @@ function switches() {
 test("a switch turned off ends its client's work, and the last one the preparations", () => {
   const { on, logs, work } = switches();
   const desktop = work.signal('desktop', true)!;
-  const browser = work.signal('browser', true)!;
-  const prep = work.signal('browser', false)!;
+  const remote = work.signal('remote', true)!;
+  const prep = work.signal('remote', false)!;
   work.follow();
-  expect([desktop.aborted, browser.aborted, prep.aborted]).toEqual([false, false, false]);
-  on.browser = false;
+  expect([desktop.aborted, remote.aborted, prep.aborted]).toEqual([false, false, false]);
+  on.remote = false;
   work.follow();
-  expect([desktop.aborted, browser.aborted, prep.aborted]).toEqual([false, true, false]);
-  expect((browser.reason as Error).message).toBe('VS Code turned off');
+  expect([desktop.aborted, remote.aborted, prep.aborted]).toEqual([false, true, false]);
+  expect((remote.reason as Error).message).toBe('VS Code turned off');
   on.desktop = false;
   work.follow();
   expect([desktop.aborted, prep.aborted]).toEqual([true, true]);
   expect(logs).toEqual([
-    'VS Code turned off for browser clients: their connections end',
+    'VS Code turned off for remote clients: their connections end',
     'VS Code turned off for desktop clients: their connections end',
     'VS Code turned off: its preparations end',
   ]);
@@ -54,13 +54,13 @@ test("a switch turned off ends its client's work, and the last one the preparati
 test("work is taken only while its client's switch is on", () => {
   const { on, work } = switches();
   on.desktop = false;
-  on.browser = false;
+  on.remote = false;
   expect([work.signal('desktop', true), work.signal('desktop', false)]).toEqual([undefined, undefined]);
   on.desktop = true;
   const own = work.signal('desktop', true)!;
   const prep = work.signal('desktop', false)!;
   expect([own.aborted, prep.aborted]).toEqual([false, false]);
-  expect([work.signal('browser', true), work.signal('browser', false)]).toEqual([undefined, undefined]);
+  expect([work.signal('remote', true), work.signal('remote', false)]).toEqual([undefined, undefined]);
   // Turned off, before the change is followed: nothing more is taken.
   on.desktop = false;
   expect([work.signal('desktop', true), work.signal('desktop', false)]).toEqual([undefined, undefined]);
@@ -71,7 +71,7 @@ test("work is taken only while its client's switch is on", () => {
 // The hub stops: all work ends, whatever the switches.
 test('stopAll ends every signal', () => {
   const { logs, work } = switches();
-  const s = [work.signal('desktop', true)!, work.signal('browser', true)!, work.signal('desktop', false)!];
+  const s = [work.signal('desktop', true)!, work.signal('remote', true)!, work.signal('desktop', false)!];
   work.stopAll();
   expect(s.map((x) => x.aborted)).toEqual([true, true, true]);
   expect(logs).toEqual([]);

@@ -132,7 +132,7 @@ describe('registry', () => {
       '| `extra.on` | `true`, `false` | `true` | `--extra-on` | – | `backend` |',
       '| `extra.mode` | `a`, `b` | `"a"` | – | – | `ui` |',
       '`--extra-on`',
-      '| `tab.new` | `terminal` | `cmd+t` | – | `ctrl+t` | – | `ctrl+t` | – |',
+      '| `tab.new` | `terminal` | `cmd+t` | `ctrl+t` | `ctrl+t` |',
       '<!-- end of make tokens: settings -->\nmiddle\n',
       '\nend\n',
     ]) {

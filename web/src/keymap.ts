@@ -13,7 +13,7 @@ import { actions } from './actions';
 import * as L from './term/layout';
 import { hasMessage, t } from './i18n';
 import { gestureOf, keyLabel, strokeOf } from './keys';
-import { platform, useKeys, type Binding, type When } from './keybindings';
+import { useKeys, type Binding, type When } from './keybindings';
 import { fullDiskAccessAvailable } from './fullDiskAccess';
 import type { CommandDef } from './plugins/api';
 import { commandOfOffPlugin, pluginCommand } from './plugins/registry';
@@ -408,19 +408,14 @@ export function bindingLabel(seq: string): string {
   return t(g.double ? 'keys.gesture.double' : 'keys.gesture.hold', { key: keyLabel(g.modifier) });
 }
 
-/** The key shown for a command: in the desktop app its direct shortcut when
- * it has one, else its first key ("cmd+t", "ctrl+k c", "Hold ⌥"); "" when
- * it has none. */
+/** The key shown for a command: its direct shortcut when it has one, else
+ * its first key ("cmd+t", "ctrl+k c", "Hold ⌥"); "" when it has none. */
 export function keyHint(command: string): string {
   const keys = useKeys
     .getState()
     .effective.filter((b) => b.command === command)
     .map((b) => b.key);
-  const direct =
-    platform() === 'mac' || platform() === 'windows' || platform() === 'linux'
-      ? keys.find((k) => !k.includes(' ') || gestureOf(k))
-      : undefined;
-  const key = direct ?? keys[0];
+  const key = keys.find((k) => !k.includes(' ') || gestureOf(k)) ?? keys[0];
   return key ? bindingLabel(key) : '';
 }
 

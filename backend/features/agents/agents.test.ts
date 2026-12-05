@@ -8,7 +8,7 @@ import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { enableSetting } from '#kernel/feature.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { agentDialer, checkGuarded, running, sshSpec, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
+import { agentDialer, checkGuarded, running, sshSpec, TEST_ORIGIN, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
 import { agentsFeature, MAX_CWD, MAX_RESOLVING, queryOf } from './hub.ts';
 import { agentsProtocol, RESOLVE_MS } from './protocol.ts';
 
@@ -79,7 +79,7 @@ const code = (body: string) => (JSON.parse(body) as { error?: string }).error;
 // The feature has no settings of its own: its switch is plugins.agents.enabled, on by default.
 test('switch', () => {
   const f = agentsFeature();
-  expect([f.id, f.settings, enableSetting(f, 'browser'), enableSetting(f, 'desktop')]).toEqual([
+  expect([f.id, f.settings, enableSetting(f, 'remote'), enableSetting(f, 'desktop')]).toEqual([
     'agents',
     undefined,
     'plugins.agents.enabled',
@@ -174,7 +174,7 @@ test('candidates and choose', async () => {
     { kind: 'codex', candidates: [offered] },
   ]);
 
-  const origin = 'http://127.0.0.1:7780';
+  const origin = TEST_ORIGIN;
   const choose = (body: unknown) =>
     tc.request('POST', '/api/m/box/p/agents/choose', {
       origin,

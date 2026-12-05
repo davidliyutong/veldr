@@ -8,7 +8,6 @@
 import { create } from 'zustand';
 import registry from '../../spec/generated/registry.json';
 import { canOperate } from './access';
-import { isDesktopHost } from './host';
 import { ApiError, ClientCode, codeText, jsonBody, jsonInit, request } from './lib/api';
 import { SETTINGS_ERRORS, settingsFailure } from './settings';
 
@@ -44,16 +43,15 @@ export interface KeyProblem {
 /** A rule of the user's file, as written there. */
 export type UserRule = { key?: string; command?: string; when?: string } & Record<string, unknown>;
 
-export type Platform = 'mac' | 'windows' | 'linux' | 'mac-browser' | 'windows-browser' | 'linux-browser';
+export type Platform = 'mac' | 'windows' | 'linux';
 
 export { isMac, isWindows, osPlatform, type OS } from './keys';
 import { osPlatform, type OS } from './keys';
 
-/** The platform whose bindings apply: the desktop app or a browser, on
- * macOS, Windows or Linux. Browsers keep Cmd+T and the like for themselves. */
-export function platform(os: OS | boolean = osPlatform, app = isDesktopHost()): Platform {
-  const kind: OS = typeof os === 'boolean' ? (os ? 'mac' : 'linux') : os;
-  return app ? kind : `${kind}-browser`;
+/** The platform whose bindings apply: the desktop app on macOS, Windows or
+ * Linux. */
+export function platform(os: OS | boolean = osPlatform): Platform {
+  return typeof os === 'boolean' ? (os ? 'mac' : 'linux') : os;
 }
 
 interface KeyStore {

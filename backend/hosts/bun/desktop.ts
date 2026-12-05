@@ -79,7 +79,7 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
     features,
     payloads,
     controlDir,
-    localOnly: s.localOnly,
+    localMachineOnly: s.localMachineOnly,
     // The app's windows are its clients over stdio: its origin is the one
     // the guard lets in. Paired devices come over hublink once published.
     guard: new Guard({ allowedOrigins: [s.origin], logger }),
