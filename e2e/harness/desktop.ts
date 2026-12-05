@@ -348,10 +348,20 @@ export class Desktop {
     if (this.activeHubId === hubId && !this.win.isClosed()) return this.win;
     const expectedUrl = hubId === 'local' ? `${ORIGIN}/` : `${remoteOriginFor(hubId)}/`;
     const nextWinPromise = this.app.waitForEvent('window', { timeout: 30_000 });
-    const switched = await this.win.evaluate(async (id) => {
-      const sh = (window as unknown as { desktopShell: { hubs: { switchWindowHub(hubId: string): Promise<boolean> } } }).desktopShell;
-      return await sh.hubs.switchWindowHub(id);
-    }, hubId);
+    // Awaited below; never an unhandled rejection when this switch fails first.
+    nextWinPromise.catch(() => {});
+    let switched: boolean;
+    try {
+      switched = await this.win.evaluate(async (id) => {
+        const sh = (window as unknown as { desktopShell: { hubs: { switchWindowHub(hubId: string): Promise<boolean> } } }).desktopShell;
+        return await sh.hubs.switchWindowHub(id);
+      }, hubId);
+    } catch (e) {
+      // The shell destroys the replaced window right after it answers: its
+      // answer may not come back. The new window says the switch happened.
+      if (!this.win.isClosed()) throw e;
+      switched = true;
+    }
     if (!switched) throw new Error(`switchWindowHub(${hubId}) returned false\napp log:\n${this.logs()}`);
     const nextWin = await nextWinPromise;
     this.win = nextWin;
