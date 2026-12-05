@@ -19,6 +19,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, FileJson } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { canOperateResource, useAccess } from '../access';
+import { confirmDialog } from '../dialog';
 import { SETTINGS_FIND_KEY, useFindTarget } from '../findTarget';
 import { hostCaps } from '../host';
 import { t } from '../i18n';
@@ -42,6 +43,7 @@ import {
   valueLabel,
 } from './settings/helpers';
 import { MachineSettingsOverview } from './settings/MachineSettingsOverview';
+import { MACHINES_PAGE, MachinesLinks } from './settings/MachinesArea';
 import { groupSettingsPages, KEYS_PAGE, MACHINE_PAGE, pageOf, PLUGINS_PAGE, settingsPages, useCorePages } from './settings/pages';
 import { Performance } from './settings/Performance';
 import { PluginHeader, PluginsPage } from './settings/PluginsPage';
@@ -117,7 +119,8 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const fileProblems = st.problems.filter((p) => !p.key || !st.defs.some((d) => d.key === p.key));
 
   const go = (id: string, row?: string) => {
-    setView({ query: '', page: id, ...(row !== undefined ? { row } : {}) });
+    // A row asked for before is not asked for on another visit.
+    setView({ query: '', page: id, row });
     // A page with pages of its own (a plugin's layout, a core page) starts over.
     setVisit((v) => v + 1);
   };
@@ -128,7 +131,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const chooseScope = (id: string) => {
     const m = machines.find((x) => x.id === id);
     const keep = !m || page === MACHINE_PAGE || st.defs.some((d) => d.section === page && machineScoped(d, m));
-    setView({ machine: id || undefined, page: keep ? page : MACHINE_PAGE });
+    setView({ machine: id || undefined, page: keep ? page : MACHINE_PAGE, row: undefined });
   };
   /** The rows of a section, as its page shows them. */
   const sectionRows = (id: string) => (
@@ -196,7 +199,6 @@ function SettingsBody({ view }: { view: SettingsView }) {
               <SettingsSearchResults
                 query={query}
                 pages={pages}
-                sections={sections}
                 allSections={st.sections}
                 allDefs={st.defs}
                 defs={defs}
@@ -234,22 +236,23 @@ function SettingsBody({ view }: { view: SettingsView }) {
                 visit={visit}
                 onSaved={current === 'deps' ? (k) => k.startsWith('deps.') && setDepsRev((n) => n + 1) : undefined}
                 header={
-                  currentPlugin && (
+                  (currentPlugin && (
                     <PluginHeader
                       p={currentPlugin}
                       viewOnly={viewOnly}
                       withSwitch={!machine && !defs.some((d) => d.section === current && d.key === enableSetting(currentPlugin, st.client))}
                     />
-                  )
+                  )) ||
+                  (current === MACHINES_PAGE && !machine && <MachinesLinks here="all" />)
                 }
                 footer={
-                  (CurrentExtra && !machine && currentPlugin && (
+                  (CurrentExtra && currentPlugin && (!machine || currentPlugin.settings?.extraInMachineScope) && (
                     <PluginSettingsBoundary
                       plugin={t(currentPlugin.title)}
                       pluginId={currentPlugin.id}
-                      resetKey={`extra:${current}:${visit}`}
+                      resetKey={`extra:${current}:${machine?.id ?? ''}:${visit}`}
                     >
-                      <CurrentExtra viewOnly={viewOnly} />
+                      <CurrentExtra viewOnly={viewOnly} machine={machine?.id} />
                     </PluginSettingsBoundary>
                   )) ||
                   (current === 'performance' && !machine && <Performance />) ||
@@ -276,7 +279,16 @@ function RemoveUnknown() {
         type="button"
         className="sm"
         disabled={busy}
-        onClick={() => {
+        onClick={async () => {
+          if (
+            !(await confirmDialog({
+              title: t('settings.removeUnknownTitle'),
+              message: t('settings.removeUnknownMessage'),
+              confirm: t('settings.removeUnknown'),
+              danger: true,
+            }))
+          )
+            return;
           setBusy(true);
           void removeUnknownSettings().then((e) => {
             setBusy(false);

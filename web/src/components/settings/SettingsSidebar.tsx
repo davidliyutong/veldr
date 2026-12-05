@@ -5,17 +5,19 @@ import { t } from '../../i18n';
 import type { MachineState } from '../../lib/machine';
 import type { PluginDef } from '../../plugins/api';
 import { pluginSwitch } from '../../plugins/registry';
-import type { Client, SettingDef, SettingState } from '../../settings';
+import { useSettings, type Client, type SettingDef, type SettingState } from '../../settings';
 import { Picker, type PickerItem } from '../Picker';
 import { resolveNavLabel, resolvePageLabel, type PageLabelContext } from './helpers';
 import { KEYS_PAGE, MACHINE_PAGE, type DomainGroup, type Page } from './pages';
 
 /** A machine as the scope's list shows it: its state, name and address. */
-function machineItem(m: MachineState): PickerItem {
+function machineItem(m: MachineState, own: number): PickerItem {
+  const where = m.kind === 'local' ? (m.info?.hostname ?? t('settings.scope.thisComputer')) : (m.target ?? m.platform);
   return {
     value: m.id,
     label: m.label,
-    description: m.kind === 'local' ? (m.info?.hostname ?? t('settings.scope.thisComputer')) : (m.target ?? m.platform),
+    // How many settings it has values of its own for.
+    description: own ? `${where ?? ''} · ${t('settings.diff.count', { n: own })}` : where,
     icon: <span className={`mstatus ms-${m.status}`} aria-hidden />,
     keywords: [m.platform, m.target].filter(Boolean).join(' '),
   };
@@ -30,6 +32,9 @@ export interface SettingsScopeBarProps {
 
 /** Scope switcher beside the search bar: User settings or a specific machine's overrides. */
 export function SettingsScopeBar({ scope, machine, scopeMachines, onChooseScope }: SettingsScopeBarProps) {
+  const values = useSettings((s) => s.values);
+  const ownCounts: Record<string, number> = {};
+  for (const v of Object.values(values)) for (const m of Object.keys(v.machines ?? {})) ownCounts[m] = (ownCounts[m] ?? 0) + 1;
   return (
     <div className="settings-scopes" role="group" aria-label={t('settings.scope')}>
       <button aria-pressed={!scope} className={!scope ? 'on' : ''} title={t('settings.scope.userHint')} onClick={() => onChooseScope('')}>
@@ -38,7 +43,7 @@ export function SettingsScopeBar({ scope, machine, scopeMachines, onChooseScope 
       {scopeMachines.length > 0 && (
         <Picker
           className={`settings-scope-machine ${scope ? 'on' : ''}`}
-          items={scopeMachines.map(machineItem)}
+          items={scopeMachines.map((m) => machineItem(m, ownCounts[m.id] ?? 0))}
           value={machine?.id}
           noneLabel={t('settings.scope.machine')}
           placeholder={t('settings.scope.findMachine')}
@@ -140,7 +145,7 @@ export function SettingsSidebar({
         />
       </div>
       <nav className="settings-nav" aria-label={t('settings.sections')}>
-        {machine && renderNavButton({ id: MACHINE_PAGE })}
+        {machine && renderNavButton({ id: MACHINE_PAGE, domain: 'general', order: 0 })}
         {navGroups.map((g) => (
           <div key={g.id} className="settings-nav-group" data-domain={g.id}>
             <div className="settings-nav-heading">{t(g.labelKey)}</div>

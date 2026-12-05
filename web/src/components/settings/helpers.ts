@@ -8,32 +8,119 @@ import { isMac } from '../../keybindings';
 import type { MachineState } from '../../lib/machine';
 import { materialsAvailable } from '../../materials';
 import type { PluginDef } from '../../plugins/api';
-import type { Section, SettingDef, SettingProblem, SettingValue } from '../../settings';
+import { agentKind } from '../../conversation/kinds';
+import {
+  builtinDefaults,
+  builtinSettingHints,
+  useSettings,
+  type Requirement,
+  type Section,
+  type SettingDef,
+  type SettingEntity,
+  type SettingProblem,
+  type SettingValue,
+} from '../../settings';
 import { ZOOM_KEY } from '../../zoom';
 import { schemeLabel } from './Colors';
 import { KEYS_PAGE, MACHINE_PAGE, sectionOwnerPlugin, type CorePage } from './pages';
 
-/** Lists longer than this are searchable pickers rather than segmented
- * controls or native selects. */
-export const SEGMENTS = 4;
+/** A setting's definition: the hub's, else what the build knows of it. */
+function defOf(key: string): Partial<SettingDef> | undefined {
+  const d = useSettings.getState().defs.find((x) => x.key === key);
+  const h = builtinSettingHints[key];
+  return d && h ? { ...h, ...d } : (d ?? h);
+}
+
+/** The name of the member of a family a setting is about ("Kimi Code"). */
+export function entityName(e: SettingEntity): string {
+  if (e.kind === 'agent') return agentKind(e.id)?.title ?? e.id;
+  return maybe(`usage.provider.${e.id}`) ?? e.id;
+}
+
+/** Where a setting's words are: its own key, or for a member of a family
+ * the family's ($agent), said with the member's name. */
+function wordsOf(key: string): { base: string; vars?: Record<string, string> } {
+  const e = defOf(key)?.entity;
+  if (e && key.endsWith(`.${e.id}`))
+    return { base: `settings.${key.slice(0, -e.id.length - 1)}.$` + e.kind, vars: { name: entityName(e) } };
+  return { base: `settings.${key}` };
+}
 
 export function settingLabel(key: string): string {
-  const k = `settings.${key}`;
-  return hasMessage(k) ? t(k) : key;
+  const w = wordsOf(key);
+  return hasMessage(w.base) ? t(w.base, w.vars) : key;
 }
 
 /** A translation that may not exist. */
-export function maybe(k: string): string | undefined {
-  return hasMessage(k) ? t(k) : undefined;
+export function maybe(k: string, vars?: Record<string, string | number>): string | undefined {
+  return hasMessage(k) ? t(k, vars) : undefined;
 }
 
+/** A setting's description: a member's own where it says more than its
+ * family's (DeepSeek's balance, not limits), else its words'. */
 export function desc(key: string): string | undefined {
-  return maybe(`settings.${key}.desc`);
+  const w = wordsOf(key);
+  return (w.vars ? maybe(`settings.${key}.desc`) : undefined) ?? maybe(`${w.base}.desc`, w.vars);
 }
 
-export function optionLabel(key: string, option: string): string {
-  const k = `settings.${key}.${option}`;
-  return hasMessage(k) ? t(k) : option;
+/** A setting's value where it applies: the machine's own, else the user's,
+ * else the default. */
+export function effectiveValue(key: string, machine?: string): SettingValue | undefined {
+  const v = useSettings.getState().values[key];
+  return (machine ? v?.machines?.[machine] : undefined) ?? v?.value ?? builtinDefaults[key];
+}
+
+/** An option's words: "Follow default (Ask before changes)" for one that
+ * follows another setting (with that setting's value where it applies),
+ * else its vocabulary's word, else its own. */
+export function optionLabel(key: string, option: string, machine?: string): string {
+  const d = defOf(key);
+  if (option === 'inherit' && d?.inheritsFrom) {
+    const v = effectiveValue(d.inheritsFrom, machine);
+    return t('settings.followValue', { value: v === undefined ? '' : optionLabel(d.inheritsFrom, String(v), machine) });
+  }
+  if (d?.vocab) {
+    const word = maybe(`vocab.${d.vocab}.${option}`);
+    if (word) return word;
+  }
+  return maybe(`${wordsOf(key).base}.${option}`) ?? option;
+}
+
+/** What an option means, when its vocabulary says (a line under it in a
+ * list), and what the agent of the setting calls it. */
+export function optionDetail(key: string, option: string): { description?: string; detail?: string } {
+  const d = defOf(key);
+  return {
+    description: maybe(`settings.${key}.${option}.detail`),
+    detail: d?.vocab ? maybe(`vocab.${d.vocab}.${option}.desc`) : undefined,
+  };
+}
+
+/** How an enum is chosen: its control, else side by side when it has at
+ * most three values, else from a list. The count of all its values decides,
+ * whatever the language, so settings of one vocabulary look alike. */
+export function enumControl(d: Pick<SettingDef, 'control' | 'enum'>): 'segmented' | 'select' {
+  return d.control ?? ((d.enum?.length ?? 0) <= 3 ? 'segmented' : 'select');
+}
+
+/** The first of requirements that the settings (where they apply on the
+ * machine, if one) do not meet. */
+export function unmet(requirements: readonly Requirement[] | undefined, machine?: string): Requirement | undefined {
+  return requirements?.find((r) => {
+    const v = effectiveValue(r.key, machine);
+    return !r.values.some((x) => JSON.stringify(x) === JSON.stringify(v));
+  });
+}
+
+/** What a requirement asks, in words: "Turn on “Allow full access” first." */
+export function requirementText(r: Requirement): string {
+  const other = defOf(r.key);
+  const setting = settingLabel(r.key);
+  if (other?.type === 'bool' && r.values.length === 1 && r.values[0] === true) return t('settings.requires.on', { setting });
+  return t('settings.requires.value', {
+    setting,
+    value: r.values.map((v) => valueLabel({ key: r.key, type: other?.type ?? 'string' }, v)).join(' / '),
+  });
 }
 
 export function sectionLabel(id: string): string {
@@ -54,10 +141,14 @@ export function matchesText(fields: readonly (string | undefined)[], q: string):
   return words.every((w) => text.includes(w));
 }
 
-/** Whether a setting matches a search: its label, description, key or options. */
+/** Whether a setting matches a search: its label, description, options and
+ * its key's own name, and its whole key when the query names one (has a
+ * dot). A page's name finds the page (its link among the results), not
+ * every setting on it through their keys. */
 export function matchesSearch(d: Pick<SettingDef, 'key' | 'enum'> & { section?: string }, q: string): boolean {
   const options = (d.enum ?? []).map((o) => (d.key.startsWith('terminal.colorScheme.') ? schemeLabel(o) : optionLabel(d.key, o)));
-  return matchesText([settingLabel(d.key), desc(d.key), d.key, d.section ? sectionLabel(d.section) : undefined, ...options], q);
+  const name = d.key.slice(d.key.lastIndexOf('.') + 1);
+  return matchesText([settingLabel(d.key), desc(d.key), q.includes('.') ? d.key : name, ...options], q);
 }
 
 /** A problem of the settings file as shown. */
@@ -93,9 +184,9 @@ export function formatNumber(n: number | undefined): string {
 }
 
 /** How a value is shown: On/Off, an option's label, or the value. */
-export function valueLabel(d: Pick<SettingDef, 'key' | 'type'>, v: SettingValue): string {
+export function valueLabel(d: Pick<SettingDef, 'key' | 'type'>, v: SettingValue, machine?: string): string {
   if (d.type === 'bool') return t(v ? 'settings.on' : 'settings.off');
-  if (d.type === 'enum') return optionLabel(d.key, String(v));
+  if (d.type === 'enum') return optionLabel(d.key, String(v), machine);
   return Array.isArray(v) ? v.join(', ') : String(v);
 }
 

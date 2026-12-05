@@ -1,20 +1,23 @@
-// The pages of the settings tab's navigation (SettingsPage.tsx), organized
-// into 6 logical domains:
-//   1. general  (General & Appearance)
-//   2. terminal (Terminal)
-//   3. ai       (AI & Agents)
-//   4. plugins  (Plugins & Tools)
-//   5. remote   (Remote Access & Security)
-//   6. system   (System & Maintenance)
-// A core page is the app's own page (not a section's rows nor a plugin's):
-// registerCorePage adds one, which SettingsPage shows when it is chosen.
+// The pages of the settings tab's navigation (SettingsPage.tsx), in the
+// domains the hub's sections name (Section.domain, backend
+// settings/define.ts DOMAINS: General & Appearance, Terminal, AI & Agents,
+// Plugins & Tools, Remote Access & Security, System & Maintenance), each
+// page at its order there: a section's page where its section says, a
+// core page where it says itself (registerCorePage), the keyboard
+// shortcuts in General & Appearance. A core page is the app's own page
+// (not a section's rows nor a plugin's): registerCorePage adds one, which
+// SettingsPage shows when it is chosen. What a page shows besides rows (a
+// plugin's extra, a core page's lists) names its items for the search
+// (SettingsItem).
 
 import type { ComponentType, ReactNode } from 'react';
 import { create } from 'zustand';
-import type { Section, SettingDef } from '../../settings';
+import { builtinSectionPlacement, SETTINGS_DOMAINS, type Section, type SettingDef, type SettingsDomainId } from '../../settings';
 import type { SettingsView } from '../../state/store';
-import type { PluginDef, SettingControlProps } from '../../plugins/api';
+import type { PluginDef, SettingControlProps, SettingsItem } from '../../plugins/api';
 import { pluginSection, sectionPlugin } from '../../plugins/registry';
+
+export { SETTINGS_DOMAINS, type SettingsDomainId, type SettingsItem };
 
 export const KEYS_PAGE = 'keys';
 export const MACHINE_PAGE = 'machine';
@@ -23,9 +26,9 @@ export const PLUGINS_PAGE = 'plugins';
 /** The page the user's settings open at. */
 export const FIRST_PAGE = 'appearance';
 
-export type SettingsDomainId = 'general' | 'terminal' | 'ai' | 'plugins' | 'remote' | 'system';
-
-export const SETTINGS_DOMAINS: readonly SettingsDomainId[] = ['general', 'terminal', 'ai', 'plugins', 'remote', 'system'] as const;
+/** Where the keyboard shortcuts are: after Panes and Tabs (20), before
+ * Notifications (50). */
+const KEYS_PLACEMENT = { domain: 'general', order: 30 } as const;
 
 export const DOMAIN_LABEL_KEYS: Record<SettingsDomainId, `settings.domain.${SettingsDomainId}`> = {
   general: 'settings.domain.general',
@@ -75,7 +78,10 @@ export interface CorePageProps {
 /** A top-level page of the app's own, in the user's scope. */
 export interface CorePage {
   id: string;
-  /** Its place among the hub's sections that are not advanced (Section.order). */
+  /** Its domain (absent: the domain of the first section it shows, else
+   * general). */
+  domain?: SettingsDomainId;
+  /** Its place among the pages of its domain (Section.order). */
   order: number;
   /** Its name in the navigation and its title. */
   label(): string;
@@ -85,6 +91,8 @@ export interface CorePage {
   sections?: readonly string[];
   /** Optional dynamic visibility predicate (defaults to true). */
   visible?(): boolean;
+  /** What it shows, for the search. */
+  items?: readonly SettingsItem[];
 }
 
 /** The core pages registered, in the order of registration. */
@@ -112,102 +120,77 @@ export function registerCoreControl(c: CoreControl): () => void {
   return () => useCoreControls.setState((s) => ({ list: s.list.filter((x) => x !== c) }));
 }
 
-/** A page of the navigation: a section, a core page, or one of its own. */
+/** What the app's own parts of sections' pages show (the dependencies'
+ * doctor), by page, for the search. */
+export const usePageItems = create<{ byPage: Readonly<Record<string, readonly SettingsItem[]>> }>(() => ({ byPage: {} }));
+
+/** Says what the app's own part of a section's page shows. */
+export function registerPageItems(page: string, items: readonly SettingsItem[]): void {
+  usePageItems.setState((s) => ({ byPage: { ...s.byPage, [page]: [...(s.byPage[page] ?? []), ...items] } }));
+}
+
+/** What a page shows besides its rows, as the search finds it: a core
+ * page's items, its plugin's (PluginSettingsDef.items), the app's own. */
+export function itemsOfPage(page: Page, plugins: readonly PluginDef[]): SettingsItem[] {
+  const plugin = page.plugin ? plugins.find((p) => p.id === page.plugin)?.settings : undefined;
+  const all = [
+    ...(page.core?.items ?? []),
+    ...(plugin?.section === page.id ? (plugin.items ?? []) : []),
+    ...(usePageItems.getState().byPage[page.id] ?? []),
+  ];
+  return all.filter((i) => i.visible?.() ?? true);
+}
+
+/** A page of the navigation: a section, a core page, or one of its own,
+ * in its domain at its order. */
 export interface Page {
   id: string;
-  advanced?: boolean;
+  domain: SettingsDomainId;
+  order: number;
   /** The plugin whose settings it has. */
   plugin?: string;
   /** The core page it is. */
   core?: CorePage;
 }
 
-/** Canonical domain and within-domain order for built-in settings page IDs. */
-const PAGE_PLACEMENT: Readonly<Record<string, { domain: SettingsDomainId; order: number }>> = {
-  // 1. General & Appearance
-  [MACHINE_PAGE]: { domain: 'general', order: 0 },
-  appearance: { domain: 'general', order: 10 },
-  colors: { domain: 'general', order: 20 },
-  [KEYS_PAGE]: { domain: 'general', order: 30 },
-  notifications: { domain: 'general', order: 40 },
-
-  // 2. Terminal
-  terminal: { domain: 'terminal', order: 10 },
-  layout: { domain: 'terminal', order: 20 },
-
-  // 3. AI & Agents
-  aiproviders: { domain: 'ai', order: 10 },
-  providers: { domain: 'ai', order: 10 },
-  ai: { domain: 'ai', order: 20 },
-  agents: { domain: 'ai', order: 30 },
-  chat: { domain: 'ai', order: 40 },
-  usage: { domain: 'ai', order: 50 },
-
-  // 4. Plugins & Tools
-  [PLUGINS_PAGE]: { domain: 'plugins', order: 10 },
-  files: { domain: 'plugins', order: 20 },
-  git: { domain: 'plugins', order: 30 },
-  search: { domain: 'plugins', order: 40 },
-  browser: { domain: 'plugins', order: 50 },
-  codeServer: { domain: 'plugins', order: 60 },
-  vscode: { domain: 'plugins', order: 60 },
-  gui: { domain: 'plugins', order: 70 },
-  databases: { domain: 'plugins', order: 80 },
-  whiteboard: { domain: 'plugins', order: 90 },
-  collab: { domain: 'plugins', order: 100 },
-  vault: { domain: 'plugins', order: 110 },
-  history: { domain: 'plugins', order: 120 },
-  monitor: { domain: 'plugins', order: 130 },
-  transfers: { domain: 'plugins', order: 140 },
-
-  // 5. Remote Access & Security
-  remote: { domain: 'remote', order: 10 },
-  hubs: { domain: 'remote', order: 20 },
-  devices: { domain: 'remote', order: 30 },
-  access: { domain: 'remote', order: 40 },
-  audit: { domain: 'remote', order: 50 },
-  security: { domain: 'remote', order: 60 },
-
-  // 6. System & Maintenance
-  performance: { domain: 'system', order: 10 },
-  deps: { domain: 'system', order: 20 },
-  machines: { domain: 'system', order: 30 },
-};
-
-const AI_PLUGINS = new Set(['ai', 'agents', 'chat', 'usage']);
-
-/** Returns the logical Settings domain that owns `page`. */
-export function domainOfPage(page: Pick<Page, 'id' | 'advanced' | 'plugin'>): SettingsDomainId {
-  const direct = PAGE_PLACEMENT[page.id];
-  if (direct) return direct.domain;
-  if (page.plugin) return AI_PLUGINS.has(page.plugin) ? 'ai' : 'plugins';
-  if (page.advanced) return 'system';
-  return 'general';
+/** Where a section's page is: where the hub says (Section.domain), else
+ * where the build's registry says (a section the hub does not have: a
+ * plugin's page for its extra alone), else among the plugins for a
+ * plugin's page and in General otherwise, last. */
+function placement(id: string, sections: readonly Section[], plugin?: string): { domain: SettingsDomainId; order: number } {
+  const s = sections.find((x) => x.id === id);
+  if (s?.domain) return { domain: s.domain, order: s.order };
+  const built = builtinSectionPlacement[id];
+  if (built) return built;
+  return { domain: plugin || s?.plugin ? 'plugins' : 'general', order: s?.order ?? Number.MAX_SAFE_INTEGER };
 }
 
-function pageRankInDomain(page: Page, index: number): number {
-  const direct = PAGE_PLACEMENT[page.id];
-  return direct ? direct.order : 1000 + index;
+/** The domain of a section's page (placement). */
+export const sectionDomain = (id: string, sections: readonly Section[], plugin?: string): SettingsDomainId =>
+  placement(id, sections, plugin).domain;
+
+/** A section's page in its place. */
+function sectionPage(id: string, sections: readonly Section[], plugin?: string): Page {
+  return { id, ...placement(id, sections, plugin), ...(plugin ? { plugin } : {}) };
 }
 
-/** Groups settings pages into the 6 logical domains, omitting empty domains and
- * sorting pages deterministically within each domain while keeping every input page. */
+/** A core page in its place: where it says, else where its first section is. */
+function corePage(p: CorePage, sections: readonly Section[]): Page {
+  const first = p.sections?.[0];
+  return { id: p.id, domain: p.domain ?? (first ? sectionDomain(first, sections) : 'general'), order: p.order, core: p };
+}
+
+/** Groups pages into their domains in the domains' order, omitting empty
+ * ones, each domain's pages by order (in their given order where equal). */
 export function groupSettingsPages(pages: readonly Page[]): DomainGroup[] {
-  const buckets = new Map<SettingsDomainId, { page: Page; rank: number; index: number }[]>();
-  for (let i = 0; i < pages.length; i++) {
-    const page = pages[i]!;
-    const domain = domainOfPage(page);
-    const entry = { page, rank: pageRankInDomain(page, i), index: i };
-    const list = buckets.get(domain);
-    if (list) list.push(entry);
-    else buckets.set(domain, [entry]);
-  }
   const groups: DomainGroup[] = [];
   for (const id of SETTINGS_DOMAINS) {
-    const entries = buckets.get(id);
-    if (!entries?.length) continue;
-    entries.sort((a, b) => a.rank - b.rank || a.index - b.index);
-    groups.push({ id, labelKey: DOMAIN_LABEL_KEYS[id], pages: entries.map((e) => e.page) });
+    const list = pages
+      .map((page, index) => ({ page, index }))
+      .filter((x) => x.page.domain === id)
+      .sort((a, b) => a.page.order - b.page.order || a.index - b.index)
+      .map((x) => x.page);
+    if (list.length) groups.push({ id, labelKey: DOMAIN_LABEL_KEYS[id], pages: list });
   }
   return groups;
 }
@@ -261,25 +244,27 @@ function pluginPages(
   const out: Page[] = [];
   for (const s of shown) {
     const plugin = sectionOwnerPlugin(s.id, all, plugins);
-    if (plugin) out.push({ id: s.id, plugin, ...(s.advanced ? { advanced: true } : {}) });
+    if (plugin) out.push(sectionPage(s.id, all, plugin));
   }
   if (user) {
     for (const p of plugins) {
       const id = p.settings?.section;
       const keep = !!id && (!!p.settings?.extra || (p.id === 'browser' && webApps));
-      if (keep && !out.some((x) => x.id === id)) out.push({ id, plugin: p.id });
+      if (keep && !out.some((x) => x.id === id)) out.push(sectionPage(id, all, p.id));
     }
   }
-  const rank = (p: Page) => {
-    const i = plugins.findIndex((x) => x.id === p.plugin);
-    return i < 0 ? plugins.length : i;
-  };
-  return out.sort((a, b) => rank(a) - rank(b));
+  return out;
 }
 
-/** The navigation's pages of a scope, ordered by the 6 Settings domains.
- * shown: the sections with settings shown in it; all: every section the hub has;
- * machine: a machine's scope; webApps: whether desktop Web Apps settings are available. */
+/** The plugins and their switches: where the hub's section of the
+ * switches is, else first of Plugins & Tools. */
+const pluginsPage = (all: readonly Section[]): Page =>
+  all.some((s) => s.id === PLUGINS_PAGE) ? sectionPage(PLUGINS_PAGE, all) : { id: PLUGINS_PAGE, domain: 'plugins', order: 0 };
+
+/** The navigation's pages of a scope, in their domains' order (a machine's
+ * overview first in its scope). shown: the sections with settings shown in
+ * it; all: every section the hub has; machine: a machine's scope; webApps:
+ * whether desktop Web Apps settings are available. */
 export function settingsPages(o: {
   shown: readonly Section[];
   all: readonly Section[];
@@ -291,19 +276,13 @@ export function settingsPages(o: {
   const core = o.machine ? [] : o.core.filter((p) => p.visible?.() ?? true);
   const claimed = new Set(core.flatMap((p) => p.sections ?? []));
   const shown = o.shown.filter((s) => !claimed.has(s.id));
-  const own = (s: Section) => !s.advanced && s.id !== PLUGINS_PAGE && !sectionOwnerPlugin(s.id, o.all, o.plugins);
-  const main: { page: Page; order: number }[] = shown.filter(own).map((s) => ({ page: { id: s.id }, order: s.order }));
-  for (const p of [...core].sort((a, b) => a.order - b.order)) {
-    const at = main.findIndex((x) => !x.page.core && x.order > p.order);
-    main.splice(at < 0 ? main.length : at, 0, { page: { id: p.id, core: p }, order: p.order });
-  }
+  const own = (s: Section) => s.id !== PLUGINS_PAGE && !sectionOwnerPlugin(s.id, o.all, o.plugins);
   const raw: Page[] = [
-    ...main.map((x) => x.page),
-    ...(o.machine ? [] : [{ id: PLUGINS_PAGE }]),
+    ...shown.filter(own).map((s) => sectionPage(s.id, o.all)),
+    ...core.map((p) => corePage(p, o.all)),
+    ...(o.machine ? [] : [pluginsPage(o.all), { id: KEYS_PAGE, ...KEYS_PLACEMENT }]),
     ...pluginPages(shown, o.all, o.plugins, !o.machine, o.webApps ?? false),
-    ...(o.machine ? [] : [{ id: KEYS_PAGE }]),
-    ...shown.filter((s) => s.advanced && !sectionOwnerPlugin(s.id, o.all, o.plugins)).map((s) => ({ id: s.id, advanced: true })),
   ];
   const grouped = groupSettingsPages(raw).flatMap((g) => g.pages);
-  return o.machine ? [{ id: MACHINE_PAGE }, ...grouped] : grouped;
+  return o.machine ? [{ id: MACHINE_PAGE, domain: 'general', order: 0 }, ...grouped] : grouped;
 }

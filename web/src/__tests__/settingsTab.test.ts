@@ -129,10 +129,10 @@ beforeEach(async () => {
     loaded: true,
     defs,
     sections: [
-      { id: 'terminal', order: 30 },
-      { id: 'notifications', order: 50 },
-      { id: 'codeServer', order: 60, advanced: true },
-      { id: 'gui', order: 70, advanced: true },
+      { id: 'terminal', order: 30, domain: 'terminal' },
+      { id: 'notifications', order: 50, domain: 'general' },
+      { id: 'codeServer', order: 65, domain: 'plugins' },
+      { id: 'gui', order: 66, domain: 'plugins' },
     ],
     values: state(),
     problems: [],
@@ -379,23 +379,23 @@ describe('settings page', () => {
     expect(qa('.settings-nav button').map((b) => b.textContent)).toEqual(['Overview', 'VS Code', 'Program Windows']);
     expect(q('.settings-body')?.textContent).toContain('u@gpu');
     await act(async () => byText('.settings-nav button', 'VS Code').click());
-    const select = q<HTMLSelectElement>('.setting[data-key="codeServer.install"] select')!;
-    expect(select.options[0].textContent).toBe('Same as User (Upload from this computer)');
-    await act(async () => {
-      select.value = 'existing';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    // The same control as the user's, showing the value it follows, marked so.
+    const row = () => q('.setting[data-key="codeServer.install"]')!;
+    expect(row().querySelector('select')).toBeNull();
+    expect(row().querySelector('[role=radiogroup]')?.classList.contains('inherited')).toBe(true);
+    expect(row().querySelector('.setting-head')?.textContent).toContain('From User settings');
+    expect(row().querySelector('[role=radio][aria-checked=true]')?.getAttribute('data-value')).toBe('push');
+    await act(async () => row().querySelector<HTMLButtonElement>('[role=radio][data-value=existing]')!.click());
     expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: 'codeServer.install', value: 'existing', machine: 'gpu' } });
-    // Back to the user's value: the machine's own is removed.
-    await act(async () => {
-      select.value = '';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    // Shown at once as the machine's own, with a way back to the user's.
+    expect(row().querySelector('[role=radiogroup]')?.classList.contains('inherited')).toBe(false);
+    expect(row().querySelector('.setting-head')?.textContent).toContain('Set for this machine');
+    await act(async () => byText('.setting[data-key="codeServer.install"] .setting-foot button', 'Use the User setting').click());
     expect(requests.at(-1)).toMatchObject({ method: 'DELETE', url: '/api/settings?key=codeServer.install&machine=gpu' });
-    // On, Off and a few options stay a native select.
-    expect(q('.setting[data-key="gui.enabled"] select')).toBeNull();
+    // On and Off is a switch here as everywhere, its description shown.
     await act(async () => byText('.settings-nav button', 'Program Windows').click());
-    expect(q<HTMLSelectElement>('.setting[data-key="gui.enabled"] select')!.options).toHaveLength(3);
+    expect(q('.setting[data-key="gui.enabled"] select')).toBeNull();
+    expect(q('.setting[data-key="gui.enabled"] [role=switch]')).not.toBeNull();
     // The local machine has no program windows of its own.
     expect(machineScoped(defs[5], machines[0])).toBe(false);
     expect(machineScoped(defs[4], machines[0])).toBe(true);
@@ -519,16 +519,13 @@ describe('settings page', () => {
       ],
     });
     await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
-    // Local owner badge for UI-owned terminal.fontSize.
-    const uiBadge = q('.setting[data-key="terminal.fontSize"] .setting-scope-badge');
-    expect(uiBadge?.getAttribute('data-owner')).toBe('ui');
-    expect(uiBadge?.textContent).toBe('Local');
-
-    // Hub owner badge for backend-owned codeServer.install.
+    // One line says where the page's settings are saved: its rows carry no
+    // badge of their own.
+    expect(q('[data-page-owner]')?.textContent).toBe('These settings are saved on this computer.');
+    expect(q('.setting[data-key="terminal.fontSize"] [data-owner]')).toBeNull();
     await act(async () => byText('.settings-nav button', 'VS Code').click());
-    const hubBadge = q('.setting[data-key="codeServer.install"] .setting-scope-badge');
-    expect(hubBadge?.getAttribute('data-owner')).toBe('backend');
-    expect(hubBadge?.textContent).toBe('Hub');
+    expect(q('[data-page-owner]')?.textContent).toBe('These settings are saved on the Hub and shared by every device connected to it.');
+    expect(q('.setting[data-key="codeServer.install"] [data-owner]')).toBeNull();
 
     // Dual remote settings file buttons in the header.
     expect(q('[data-file="ui"]')?.textContent).toBe('UI settings.json');
@@ -643,14 +640,6 @@ describe('settings page', () => {
         'ai-runtime': { version: '0.1.0', source: 'compiled' },
         'model-catalog': { version: 'abi-1', sha256: 'b'.repeat(64), source: 'compiled' },
       },
-      fallback: {
-        enabled: true,
-        preferred: '',
-        available: true,
-        recommended: 'sub_kimi',
-        candidates: ['sub_kimi'],
-        outcome: 'priority_selected',
-      },
     };
     const depsDoctor = {
       generatedAt: '2026-12-05T00:00:00Z',
@@ -667,7 +656,6 @@ describe('settings page', () => {
         keyId: 'release-2026-v1',
         active: true,
       },
-      fallback: depsStatus.fallback,
       dependencies: [
         {
           id: 'code-server',
@@ -707,27 +695,28 @@ describe('settings page', () => {
           order: 10,
         },
         {
-          key: 'deps.fallbackToAcp',
+          key: 'deps.autoCheck',
           type: 'bool',
-          default: true,
+          default: false,
           owner: 'backend',
+          admin: true,
           scope: 'app',
           section: 'deps',
-          group: 'depsFallback',
-          order: 20,
+          group: 'depsChannel',
+          order: 12,
         },
       ],
-      sections: [...s.sections, { id: 'deps', order: 96, advanced: true }],
+      sections: [...s.sections, { id: 'deps', order: 92, domain: 'system' }],
     }));
 
     await act(async () => useStore.getState().openSettings({ page: 'deps' }));
     expect(q('[data-domain="system"] [data-page="deps"]')?.textContent).toBe('Dependencies');
     expect(q('.setting[data-key="deps.channel"]')).not.toBeNull();
-    expect(q('.setting[data-key="deps.fallbackToAcp"]')).not.toBeNull();
+    expect(q('.setting[data-key="deps.autoCheck"]')).not.toBeNull();
     await vi.waitFor(() => expect(q('[data-deps-panel]')).not.toBeNull());
     expect(q('[data-deps-manifest-seq]')?.textContent).toBe('#7');
     expect(q('[data-dep-row="code-server"]')).not.toBeNull();
-    expect(q('[data-deps-fallback-recommended]')?.textContent).toBe('sub_kimi');
+    expect(q('[data-deps-fallback-section]')).toBeNull();
     expect(q<HTMLButtonElement>('[data-deps-check-btn]')!.disabled).toBe(false);
   });
 });
@@ -787,16 +776,18 @@ describe('long lists of options', () => {
     expect(document.activeElement).toBe(q(`.setting[data-key="${many.key}"] .picker-button`));
   });
 
-  it("offers a machine's own value of many options in a list that starts with the user's", async () => {
+  it("offers a machine's own value of many options in the same list as the user's", async () => {
     await act(async () => useStore.getState().openSettings({ machine: 'gpu', page: 'codeServer' }));
-    const button = q<HTMLButtonElement>(`.setting[data-key="${modes.key}"] .picker-button`)!;
-    expect(button.textContent).toBe('Same as User (a)');
-    await act(async () => button.click());
-    expect(pickerRows().map((r) => r.textContent)).toEqual(['Same as User (a)', 'a', 'b', 'c', 'd', 'e']);
+    const button = () => q<HTMLButtonElement>(`.setting[data-key="${modes.key}"] .picker-button`)!;
+    // The user's value it follows, marked so; no extra "Same as User" row.
+    expect(button().textContent).toBe('a');
+    expect(button().classList.contains('inherited')).toBe(true);
+    await act(async () => button().click());
+    expect(pickerRows().map((r) => r.textContent)).toEqual(['a', 'b', 'c', 'd', 'e']);
     await pickRow('d');
     expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: modes.key, value: 'd', machine: 'gpu' } });
-    await act(async () => q<HTMLButtonElement>(`.setting[data-key="${modes.key}"] .picker-button`)!.click());
-    await pickRow('Same as User (a)');
+    expect(button().classList.contains('inherited')).toBe(false);
+    await act(async () => byText(`.setting[data-key="${modes.key}"] .setting-foot button`, 'Use the User setting').click());
     expect(requests.at(-1)).toMatchObject({ method: 'DELETE', url: `/api/settings?key=${modes.key}&machine=gpu` });
   });
 });

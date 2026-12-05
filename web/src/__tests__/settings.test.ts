@@ -8,24 +8,27 @@ import { resolveTheme } from '../appearance';
 import { dropZone } from '../paneDrag';
 import { matchesSearch, matchesText, problemText, valueLabel } from '../components/SettingsPage';
 import {
-  domainOfPage,
   groupSettingsPages,
-  KEYS_PAGE,
-  PLUGINS_PAGE,
   pluginSettingsPage,
   resolveSettingsPage,
+  sectionDomain,
+  settingsPages,
   SETTINGS_DOMAINS,
-  type Page,
+  type CorePage,
 } from '../components/settings/pages';
+import type { PluginDef } from '../plugins/api';
 import { createDesktopHost, setHostForTest } from '../host';
 import { hasMessage } from '../i18n';
 import {
   applySettings,
   builtinDefaults,
   loadSettings,
+  placedSection,
   removeUnknownSettings,
   setSetting,
   useSettings,
+  type Section,
+  type SettingsDomainId,
   type SettingState,
 } from '../settings';
 import { getPrefs, usePrefs } from '../prefs';
@@ -136,6 +139,10 @@ describe('settings page', () => {
     expect(matchesSearch({ key: 'terminal.cursorStyle', enum: ['block', 'bar', 'underline'] }, 'underline')).toBe(true);
     expect(matchesSearch({ key: 'terminal.fontSize' }, 'cursor')).toBe(false);
     expect(matchesSearch({ key: 'terminal.fontSize' }, '  ')).toBe(true);
+    // A whole key when the query names one; a page's name alone does not
+    // bring every setting of the page.
+    expect(matchesSearch({ key: 'terminal.fontSize' }, 'terminal.font')).toBe(true);
+    expect(matchesSearch({ key: 'appearance.uiFontSize' }, 'appearance')).toBe(false);
   });
   it('labels values and problems', () => {
     expect(valueLabel({ key: 'gui.enabled', type: 'bool' }, false)).toBe('Off');
@@ -254,80 +261,81 @@ describe('unknown entries of the settings file', () => {
 });
 
 describe('6-domain settings IA helpers', () => {
-  it('groups all pages into the 6 canonical domains in order and omits empty domains', () => {
-    const pages: Page[] = [
-      { id: 'machines', advanced: true },
-      { id: 'monitor', plugin: 'monitor' },
-      { id: 'remote' },
-      { id: 'usage', plugin: 'usage' },
-      { id: 'layout' },
-      { id: 'notifications' },
-      { id: 'deps' },
-      { id: 'gui', plugin: 'gui' },
-      { id: 'browser', plugin: 'browser' },
-      { id: 'chat', plugin: 'chat' },
-      { id: 'terminal' },
-      { id: 'colors' },
-      { id: 'performance', advanced: true },
-      { id: 'aiproviders' },
-      { id: 'ai', plugin: 'ai' },
-      { id: 'agents', plugin: 'agents' },
-      { id: 'codeServer', plugin: 'vscode' },
-      { id: 'files', plugin: 'files' },
-      { id: 'git', plugin: 'git' },
-      { id: 'search', plugin: 'search' },
-      { id: 'databases', plugin: 'databases' },
-      { id: 'whiteboard', plugin: 'whiteboard' },
-      { id: 'collab', plugin: 'collab' },
-      { id: 'vault', plugin: 'vault' },
-      { id: 'history', plugin: 'history' },
-      { id: 'transfers', plugin: 'transfers' },
-      { id: PLUGINS_PAGE },
-      { id: KEYS_PAGE },
-      { id: 'appearance' },
+  // The hub's sections say where their pages go (registry.json "sections",
+  // the build's copy of what the hub sends); core pages say it at
+  // registerCorePage; the keyboard shortcuts are General & Appearance's.
+  it('places every page by its metadata, in the domains and their order', () => {
+    const sections: Section[] = Object.entries(registry.sections).map(([id, p]) => ({
+      id,
+      order: p.order,
+      domain: p.domain as SettingsDomainId,
+      ...(['files', 'git', 'search', 'browser', 'monitor', 'usage', 'vault', 'chat', 'history', 'ai', 'databases', 'collab'].includes(id)
+        ? { plugin: id }
+        : {}),
+      ...(id === 'codeServer' ? { plugin: 'vscode' } : {}),
+    }));
+    const plugins = [
+      'files',
+      'git',
+      'search',
+      'browser',
+      'monitor',
+      'usage',
+      'vault',
+      'chat',
+      'history',
+      'ai',
+      'databases',
+      'collab',
+      'gui',
+      'vscode',
+    ].map((id) => ({ id, title: 'plugins.title', icon: (() => null) as never }) as unknown as PluginDef);
+    const page = (id: string, o: Partial<CorePage>): CorePage => ({ id, order: 0, label: () => id, component: () => null, ...o });
+    const core = [
+      page('aiproviders', { order: 75, sections: ['aiproviders'] }),
+      page('remote', { domain: 'remote', order: 80, sections: ['remote'] }),
+      page('hubs', { domain: 'remote', order: 85 }),
+      page('machineDiff', { domain: 'system', order: 96 }),
     ];
-
-    const groups = groupSettingsPages(pages);
-    expect(groups.map((g) => g.id)).toEqual([...SETTINGS_DOMAINS]);
-    expect(groups.map((g) => [g.id, g.pages.map((p) => p.id)])).toEqual([
-      ['general', ['appearance', 'colors', 'keys', 'notifications']],
-      ['terminal', ['terminal', 'layout']],
-      ['ai', ['aiproviders', 'ai', 'agents', 'chat', 'usage']],
-      [
-        'plugins',
-        [
-          'plugins',
-          'files',
-          'git',
-          'search',
-          'browser',
-          'codeServer',
-          'gui',
-          'databases',
-          'whiteboard',
-          'collab',
-          'vault',
-          'history',
-          'monitor',
-          'transfers',
-        ],
-      ],
-      ['remote', ['remote']],
-      ['system', ['performance', 'deps', 'machines']],
+    const pages = settingsPages({ shown: sections, all: sections, plugins, core, machine: false });
+    expect(groupSettingsPages(pages).map((g) => [g.id, g.pages.map((p) => p.id)])).toEqual([
+      ['general', ['appearance', 'layout', 'keys', 'notifications']],
+      ['terminal', ['terminal', 'colors', 'history']],
+      ['ai', ['aiproviders', 'ai', 'chat', 'usage', 'collab']],
+      ['plugins', ['plugins', 'files', 'git', 'search', 'browser', 'codeServer', 'gui', 'databases', 'vault', 'monitor']],
+      ['remote', ['remote', 'hubs']],
+      ['system', ['performance', 'deps', 'machines', 'machineDiff']],
     ]);
-    // Every input page is preserved exactly once.
-    expect(groups.flatMap((g) => g.pages)).toHaveLength(pages.length);
+    // Every page once, in the navigation's order.
+    expect(pages.map((p) => p.id)).toEqual(groupSettingsPages(pages).flatMap((g) => g.pages.map((p) => p.id)));
+  });
 
-    // Sparse subset omits empty domains cleanly.
-    const sparse = groupSettingsPages([{ id: 'terminal' }, { id: 'performance', advanced: true }]);
-    expect(sparse.map((g) => g.id)).toEqual(['terminal', 'system']);
-
-    // Unknown pages fall back cleanly by plugin/advanced/general classification.
-    expect(domainOfPage({ id: 'custom-ai', plugin: 'chat' })).toBe('ai');
-    expect(domainOfPage({ id: 'custom-plugin', plugin: 'demo' })).toBe('plugins');
-    expect(domainOfPage({ id: 'custom-adv', advanced: true })).toBe('system');
-    expect(domainOfPage({ id: 'custom-core' })).toBe('general');
-    expect(domainOfPage({ id: 'audit' })).toBe('remote');
+  it('places what a hub of an earlier release does not say as the build says, else by kind', () => {
+    // An old hub's section without a domain: the build's placement, order too.
+    expect(placedSection({ id: 'colors', order: 40 })).toEqual({ id: 'colors', order: 40, domain: 'terminal' });
+    expect(placedSection({ id: 'usage', order: 68, plugin: 'usage' })).toMatchObject({ domain: 'ai', order: 78 });
+    // A section the hub places is left as it is.
+    expect(placedSection({ id: 'usage', order: 1, domain: 'plugins' })).toEqual({ id: 'usage', order: 1, domain: 'plugins' });
+    // Unknown to both: a plugin's page among the plugins, any other in General.
+    const sections: Section[] = [
+      { id: 'x', order: 1 },
+      { id: 'y', order: 2, plugin: 'y' },
+    ];
+    expect(sectionDomain('x', sections)).toBe('general');
+    expect(sectionDomain('y', sections)).toBe('plugins');
+    expect(sectionDomain('z', sections, 'z')).toBe('plugins');
+    // A core page without a domain is where its first section is.
+    const pages = settingsPages({
+      shown: [],
+      all: [{ id: 'aiproviders', order: 75, domain: 'ai' }],
+      plugins: [],
+      core: [{ id: 'aiproviders', order: 75, label: () => '', component: () => null, sections: ['aiproviders'] }],
+      machine: false,
+    });
+    expect(pages.find((p) => p.id === 'aiproviders')?.domain).toBe('ai');
+    // Empty domains are left out.
+    expect(groupSettingsPages(pages).map((g) => g.id)).toEqual(['general', 'ai', 'plugins']);
+    expect(SETTINGS_DOMAINS).toEqual(['general', 'terminal', 'ai', 'plugins', 'remote', 'system']);
   });
 
   it('resolves legacy and shorthand page aliases without breaking canonical IDs', () => {
@@ -341,8 +349,8 @@ describe('6-domain settings IA helpers', () => {
 
   it('resolves plugin settings pages including gui (without explicit section.plugin) and desktop browser webApps', () => {
     const sections = [
-      { id: 'gui', order: 70, advanced: true },
-      { id: 'codeServer', order: 60, advanced: true, plugin: 'vscode' },
+      { id: 'gui', order: 66, domain: 'plugins' as const },
+      { id: 'codeServer', order: 65, domain: 'plugins' as const, plugin: 'vscode' },
     ];
     const defs = [
       { key: 'gui.enabled', type: 'bool' as const, default: true, scope: 'remote-machine' as const, section: 'gui', order: 10 },

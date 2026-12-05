@@ -28,9 +28,13 @@
 .plugin-header.off .plugin-icon {
   opacity: 0.6;
 }
-/* Plugins' pages in the navigation: under the Plugins page, indented. */
-.settings-nav button.sub {
-  padding-left: 22px;
+/* The Plugins page's filter. */
+.plugins-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0;
+  color: var(--fg-dim);
 }
 .settings-nav button.off .ellipsis {
   opacity: 0.6;

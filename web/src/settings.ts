@@ -10,9 +10,26 @@ import registry from '../../spec/generated/registry.json';
 import { canOperate, type Level } from './access';
 import { hostCaps } from './host';
 import { ApiError, ClientCode, codeText, failureCode, jsonBody, jsonInit, request, type AnswerBody } from './lib/api';
+import { hasMessage, t, type MessageKey } from './i18n';
 
 export type SettingType = 'bool' | 'number' | 'string' | 'enum' | 'color' | 'list';
 export type SettingValue = boolean | number | string | string[];
+
+/** When a change applies, when not at once (backend settings/define.ts). */
+export type SettingEffect = 'reload' | 'newTerminals' | 'newPanes' | 'newChats' | 'reconnect' | 'restart';
+
+/** A setting matters only while another one has one of values. */
+export interface Requirement {
+  key: string;
+  values: SettingValue[];
+}
+
+/** The member of a family a setting is about (an agent's permission
+ * mode): its key is the family's, a dot and id. */
+export interface SettingEntity {
+  kind: 'agent' | 'usageProvider';
+  id: string;
+}
 
 export interface SettingDef {
   key: string;
@@ -39,6 +56,23 @@ export interface SettingDef {
   group?: string;
   order: number;
   flag?: string;
+  /** What it needs of other settings to matter. */
+  requires?: Requirement[];
+  /** When a change applies, if not at once. */
+  effect?: SettingEffect;
+  /** Listed last on its page, folded. */
+  advanced?: boolean;
+  entity?: SettingEntity;
+  /** An enum's vocabulary: its words are vocab.<vocab>.<value>. */
+  vocab?: string;
+  /** An enum's control, when its vocabulary does not decide it. */
+  control?: 'segmented' | 'select';
+  /** The setting an enum's "inherit" value follows. */
+  inheritsFrom?: string;
+  /** What other settings an enum's values need. */
+  optionRequires?: Record<string, Requirement[]>;
+  /** A number setting its value may not exceed (the hub refuses more). */
+  atMost?: string;
 }
 
 export interface SettingState {
@@ -55,13 +89,21 @@ export interface SettingProblem {
   detail?: string;
 }
 
+/** The areas of the settings' navigation, in their order (backend
+ * settings/define.ts DOMAINS). */
+export const SETTINGS_DOMAINS = ['general', 'terminal', 'ai', 'plugins', 'remote', 'system'] as const;
+export type SettingsDomainId = (typeof SETTINGS_DOMAINS)[number];
+
 export interface Section {
   id: string;
+  /** Its place among the pages of its domain. */
   order: number;
-  /** Listed after the others, under "Advanced". */
-  advanced?: boolean;
-  /** The plugin it belongs to (plugins/api.ts): listed under the
-   * plugins, saying when the plugin is off. */
+  /** The navigation's area it is in (absent from a hub of an earlier
+   * release: the build's registry says, else plugins for a plugin's
+   * section and general otherwise). */
+  domain?: SettingsDomainId;
+  /** The plugin it belongs to (plugins/api.ts): its page says when the
+   * plugin is off. */
   plugin?: string;
 }
 
@@ -90,6 +132,29 @@ export const builtinDefaults = registry.settings as Record<string, SettingValue>
  * used as fallback before `/api/ui/settings` or `/api/backend/settings` load
  * so remote `/ws` pushes can never overwrite local UI settings. */
 export const builtinSettingOwners = registry.settingOwners as Record<string, 'ui' | 'backend'>;
+
+/** What the UIs need to render each built-in setting beyond its type
+ * (requirements, vocabulary…), for a hub of an earlier release that does
+ * not send it with the definitions. */
+export const builtinSettingHints = (registry as { settingHints?: Record<string, Partial<SettingDef>> }).settingHints ?? {};
+
+/** Where the build's sections are in the navigation (registry.json
+ * "sections"), for a hub of an earlier release that does not say. */
+export const builtinSectionPlacement =
+  (registry as { sections?: Record<string, { domain: SettingsDomainId; order: number }> }).sections ?? {};
+
+/** A section from the hub, placed as the build's registry says when the
+ * hub does not (its order then was another scheme's too). */
+export function placedSection(s: Section): Section {
+  const p = s.domain ? undefined : builtinSectionPlacement[s.id];
+  return p ? { ...s, domain: p.domain, order: p.order } : s;
+}
+
+/** A definition from the hub, completed with the build's hints. */
+function withHints(d: SettingDef): SettingDef {
+  const h = builtinSettingHints[d.key];
+  return h ? { ...h, ...d } : d;
+}
 
 function lookupOwner(key: string, defsByKey: ReadonlyMap<string, 'ui' | 'backend' | undefined>): 'ui' | 'backend' | undefined {
   return defsByKey.get(key) ?? builtinSettingOwners[key];
@@ -153,7 +218,7 @@ export function applySettings(m: { values?: unknown; problems?: unknown }, owner
 function mergeSections(a: Section[], b: Section[]): Section[] {
   const byId = new Map<string, Section>();
   for (const s of [...a, ...b]) {
-    if (!byId.has(s.id)) byId.set(s.id, s);
+    if (!byId.has(s.id)) byId.set(s.id, placedSection(s));
   }
   return [...byId.values()].sort((x, y) => x.order - y.order);
 }
@@ -183,7 +248,7 @@ export async function loadSettings(): Promise<boolean> {
     const beDefs: SettingDef[] = be
       ? (be.definitions ?? [])
       : prev.defs.filter((d) => (d.owner ?? builtinSettingOwners[d.key]) === 'backend');
-    const defs: SettingDef[] = [...uiDefs, ...beDefs];
+    const defs: SettingDef[] = [...uiDefs, ...beDefs].map(withHints);
     const defsByKey = new Map(defs.map((d) => [d.key, d.owner]));
 
     const sections = mergeSections(ui ? (ui.sections ?? []) : prev.sections, be ? (be.sections ?? []) : prev.sections);
@@ -240,8 +305,8 @@ export async function loadSettings(): Promise<boolean> {
     const j = await r.json();
     useSettings.setState({
       loaded: true,
-      sections: j.sections ?? [],
-      defs: j.definitions ?? [],
+      sections: ((j.sections ?? []) as Section[]).map(placedSection),
+      defs: ((j.definitions ?? []) as SettingDef[]).map(withHints),
       viewOnly: !canOperate(j.level),
       level: j.level === 'admin' || j.level === 'operate' ? j.level : 'view',
       file: j.file ?? '',
@@ -264,8 +329,27 @@ export const SETTINGS_ERRORS = 'settings.error';
  * keybindings file refuses), which says the user's own file. */
 export function settingsFailure(r: Response, j: AnswerBody, withDetail: (code: string) => boolean): string {
   const code = failureCode(r, j);
-  const detail = withDetail(code) && typeof j.detail === 'string' ? j.detail : '';
+  const raw = withDetail(code) && typeof j.detail === 'string' ? j.detail : '';
+  const detail = code === 'invalid' && raw ? invalidWhy(raw) : raw;
   return codeText(code, SETTINGS_ERRORS) + (detail ? `: ${detail}` : '');
+}
+
+/** Why the hub refused a value ("invalid value: <key>: <why>"), in the
+ * UI's words where the reason is one of the setting types' own. */
+export function invalidWhy(detail: string): string {
+  const why = detail.replace(/^invalid value: [^:]+: /, '');
+  const range = /^must be between (\S+) and (\S+)$/.exec(why);
+  if (range) return t('settings.why.range', { min: range[1], max: range[2] });
+  if (why === 'must be a whole number') return t('settings.why.integer');
+  if (why === 'must be a number' || why === 'must be a finite number') return t('settings.why.number');
+  if (why === 'contains control characters or is too long') return t('settings.why.text');
+  if (why === 'must be a color #rrggbb') return t('settings.why.color');
+  const bound = /^must be at (most|least) (\S+) \((\S+)\)$/.exec(why);
+  if (bound) {
+    const setting = hasMessage(`settings.${bound[2]}`) ? t(`settings.${bound[2]}` as MessageKey) : bound[2]!;
+    return t(bound[1] === 'most' ? 'settings.why.atMost' : 'settings.why.atLeast', { setting, value: bound[3] });
+  }
+  return why;
 }
 
 /** Sends a change; on failure the values shown before it come back (unless
@@ -286,7 +370,7 @@ async function change(
     const j = await jsonBody(r);
     if (!r.ok) {
       restore();
-      return settingsFailure(r, j, (code) => code === 'save');
+      return settingsFailure(r, j, (code) => code === 'save' || code === 'invalid');
     }
     applySettings(j as { values?: unknown }, owner);
     return undefined;
@@ -310,6 +394,11 @@ export function setSetting(key: string, value: SettingValue, machine?: string): 
   const cur = s.values[key];
   if (!machine && !cur?.locked) {
     useSettings.setState({ values: { ...s.values, [key]: { ...(cur ?? { source: 'global' }), value, source: 'global' } } });
+  }
+  // A machine's own value shows at once too, rather than snapping back
+  // until the hub answers.
+  if (machine && cur) {
+    useSettings.setState({ values: { ...s.values, [key]: { ...cur, machines: { ...cur.machines, [machine]: value } } } });
   }
   if (hostCaps().mode === 'remote') {
     const owner = remoteOwnerFor(key);
@@ -338,10 +427,17 @@ export async function removeUnknownSettings(): Promise<string | undefined> {
 export function resetSetting(key: string, machine?: string): Promise<string | undefined> {
   const q = new URLSearchParams({ key });
   if (machine) q.set('machine', machine);
+  const s = useSettings.getState();
+  const cur = s.values[key];
+  if (machine && cur?.machines && machine in cur.machines) {
+    const machines = { ...cur.machines };
+    delete machines[machine];
+    useSettings.setState({ values: { ...s.values, [key]: { ...cur, machines } } });
+  }
   if (hostCaps().mode === 'remote') {
     const owner = remoteOwnerFor(key);
     const endpoint = owner === 'ui' ? `/api/ui/settings?${q}` : `/api/backend/settings?${q}`;
-    return change('DELETE', endpoint, undefined, undefined, owner);
+    return change('DELETE', endpoint, undefined, s.values, owner);
   }
-  return change('DELETE', `/api/settings?${q}`);
+  return change('DELETE', `/api/settings?${q}`, undefined, s.values);
 }

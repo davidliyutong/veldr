@@ -7,11 +7,12 @@ import { t } from '../../i18n';
 import type { MachineState } from '../../lib/machine';
 import type { PluginDef, PluginSettingsDef } from '../../plugins/api';
 import { PluginSettingsBoundary } from '../../plugins/registry';
-import { useSettings, type SettingDef } from '../../settings';
+import { builtinSettingOwners, useSettings, type SettingDef } from '../../settings';
 import { ThemeColors } from './Colors';
 import { FullDiskAccess } from './FullDiskAccess';
-import { groupLabel, sectionLabel, shownInRows } from './helpers';
-import { SettingRow } from './SettingRow';
+import { useStore } from '../../state/store';
+import { groupLabel, sectionLabel, shownInRows, unmet } from './helpers';
+import { RequirementNote, SettingRow } from './SettingRow';
 
 export interface SectionViewProps {
   id: string;
@@ -34,6 +35,11 @@ export interface SectionViewProps {
   viewOnly: boolean;
   /** With the Full Disk Access row, which shows itself only where it applies. */
   fullDiskAccess?: boolean;
+  /** A search's result: its heading opens the page it is on. */
+  onOpenPage?(): void;
+  /** A search's result: the group of its rows, after the page in its
+   * heading ("Page › Group"). */
+  crumb?: string;
 }
 
 export function SectionView({
@@ -50,26 +56,66 @@ export function SectionView({
   onSaved,
   header,
   footer,
+  onOpenPage,
+  crumb,
 }: SectionViewProps) {
   const values = useSettings((s) => s.values);
   const problems = useSettings((s) => s.problems);
   const [error, setError] = useState<string>();
   const rows = defs.filter(shownInRows);
   const schemes = rows.filter((d) => d.key.startsWith('terminal.colorScheme.'));
-  const rowsOf = (list: SettingDef[]) =>
-    list.map((d, i) => (
-      <div key={d.key}>
-        {d.group && d.group !== list[i - 1]?.group && <h4 className="settings-group">{groupLabel(d.group)}</h4>}
-        <SettingRow
-          d={d}
-          state={values[d.key]}
-          problems={problems.filter((p) => p.key === d.key && (machine ? p.machine === machine.id : !p.machine))}
-          machine={machine}
-          viewOnly={viewOnly}
-          onSaved={onSaved}
-        />
-      </div>
-    ));
+  // Where most of the page's settings are saved: said once at its top; a
+  // row saved elsewhere says so itself.
+  const ownerOf = (d: SettingDef) => d.owner ?? builtinSettingOwners[d.key];
+  const backend = rows.filter((d) => ownerOf(d) === 'backend').length;
+  const pageOwner = rows.length ? (backend * 2 >= rows.length ? 'backend' : 'ui') : undefined;
+  const rowOf = (d: SettingDef, requirementAbove = false) => (
+    <SettingRow
+      d={d}
+      state={values[d.key]}
+      problems={problems.filter((p) => p.key === d.key && (machine ? p.machine === machine.id : !p.machine))}
+      machine={machine}
+      viewOnly={viewOnly}
+      onSaved={onSaved}
+      pageOwner={pageOwner}
+      requirementAbove={requirementAbove}
+    />
+  );
+  const goTo = (key: string) => {
+    const other = useSettings.getState().defs.find((x) => x.key === key);
+    useStore.getState().openSettings({ page: other?.section, row: key, ...(machine ? { machine: machine.id } : {}) });
+  };
+  // The settings under their groups' headings; the advanced ones last,
+  // folded. Rows in a row that wait on the same setting have their
+  // requirement said once, above the first of them.
+  const rowsOf = (list: SettingDef[]) => {
+    const common = list.filter((d) => !d.advanced);
+    const advanced = list.filter((d) => d.advanced);
+    const needs = common.map((d) => unmet(d.requires, machine?.id));
+    const sameNeed = (i: number, j: number) => !!needs[i] && needs[i]?.key === needs[j]?.key && common[i]?.group === common[j]?.group;
+    return (
+      <>
+        {common.map((d, i) => {
+          const inRun = sameNeed(i, i - 1) || sameNeed(i, i + 1);
+          return (
+            <div key={d.key}>
+              {d.group && d.group !== common[i - 1]?.group && <h4 className="settings-group">{groupLabel(d.group)}</h4>}
+              {inRun && !sameNeed(i, i - 1) && <RequirementNote requirement={needs[i]!} onGo={goTo} />}
+              {rowOf(d, inRun)}
+            </div>
+          );
+        })}
+        {advanced.length > 0 && (
+          <details className="settings-advanced" open={advanced.some((d) => values[d.key]?.source === 'global')}>
+            <summary className="settings-group">{t('settings.advancedGroup')}</summary>
+            {advanced.map((d) => (
+              <div key={d.key}>{rowOf(d)}</div>
+            ))}
+          </details>
+        )}
+      </>
+    );
+  };
   const plain = rows.filter((d) => !schemes.includes(d));
   const layoutEl = Layout ? (
     <Layout
@@ -84,9 +130,30 @@ export function SectionView({
   ) : null;
   return (
     <section className="settings-section">
-      {heading && <h3>{sectionLabel(id)}</h3>}
+      {heading && (
+        <h3>
+          {onOpenPage ? (
+            <button type="button" className="link" title={t('settings.search.showInPage')} onClick={onOpenPage}>
+              {title ?? sectionLabel(id)}
+            </button>
+          ) : (
+            (title ?? sectionLabel(id))
+          )}
+          {crumb && (
+            <span className="settings-crumb" data-crumb="">
+              <span aria-hidden> › </span>
+              {crumb}
+            </span>
+          )}
+        </h3>
+      )}
       {!heading && <h2 className="settings-page-title">{title ?? sectionLabel(id)}</h2>}
       {machine && !heading && <p className="settings-note">{t('settings.scope.machineNote', { machine: machine.label })}</p>}
+      {!machine && !heading && pageOwner && (
+        <p className="settings-note" data-page-owner={pageOwner}>
+          {t(`settings.pageOwner.${pageOwner}`)}
+        </p>
+      )}
       {!Layout && header}
       {error && <p className="error small">{error}</p>}
       {/* The colors page: a scheme and own colors per theme. */}

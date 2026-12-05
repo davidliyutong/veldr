@@ -1,5 +1,8 @@
-// Settings search bar and unified search results (matching pages, plugins,
-// settings rows, Full Disk Access, and keyboard shortcuts).
+// Settings search bar and unified search results: the pages and what they
+// show besides rows (a plugin's extra, a core page's lists: trusted
+// folders, biometrics, users, devices, the dependency doctor), the plugins,
+// the settings' rows and keyboard shortcuts. Each result says where it is
+// ("Page › Group"); those whose title matches come first.
 
 import { useMemo, useState, type RefObject } from 'react';
 import { Search, Settings as SettingsIcon, X } from 'lucide-react';
@@ -12,8 +15,18 @@ import type { PluginDef } from '../../plugins/api';
 import type { Section, SettingDef } from '../../settings';
 import { commandMatches, KeyboardShortcuts } from '../KeyboardShortcuts';
 import { fullDiskAccessMatches } from './FullDiskAccess';
-import { matchesSearch, matchesText, resolveNavLabel, resolvePageLabel, shownInRows, stopEscape, type PageLabelContext } from './helpers';
-import { DOMAIN_LABEL_KEYS, domainOfPage, KEYS_PAGE, pluginSettingsPage, type Page, type SettingsDomainId } from './pages';
+import {
+  groupLabel,
+  matchesSearch,
+  matchesText,
+  resolveNavLabel,
+  resolvePageLabel,
+  settingLabel,
+  shownInRows,
+  stopEscape,
+  type PageLabelContext,
+} from './helpers';
+import { DOMAIN_LABEL_KEYS, itemsOfPage, KEYS_PAGE, pluginSettingsPage, SETTINGS_DOMAINS, type Page } from './pages';
 import { PluginSwitch } from './PluginsPage';
 import { SectionView } from './SectionView';
 
@@ -53,10 +66,86 @@ export function SettingsSearchBar({ inputRef, query, current, onQueryChange }: S
   );
 }
 
+/** A page, or something a page shows (SettingsItem), as the search finds it. */
+export interface PageResult {
+  key: string;
+  page: string;
+  row?: string;
+  /** Its name, and where it is: its domain, or for an item its page. */
+  label: string;
+  crumb: string;
+  /** Its name matches (it comes first). */
+  titled: boolean;
+}
+
+/** The pages and their items a query finds, those named by it first, each
+ * in the navigation's order. */
+export function searchPages(
+  pages: readonly Page[],
+  plugins: readonly PluginDef[],
+  labelCtx: PageLabelContext,
+  query: string,
+): PageResult[] {
+  const out: (PageResult & { rank: number })[] = [];
+  pages.forEach((p, rank) => {
+    const label = resolveNavLabel(p.id, labelCtx);
+    const domain = t(DOMAIN_LABEL_KEYS[p.domain]);
+    const keywords = p.id === KEYS_PAGE ? ['shortcuts', 'keybindings'] : p.id === 'codeServer' ? ['vscode'] : [];
+    if (matchesText([label, p.id, domain, ...keywords], query))
+      out.push({ key: p.id, page: p.id, label, crumb: domain, titled: matchesText([label], query), rank });
+    for (const item of itemsOfPage(p, plugins)) {
+      const name = t(item.label);
+      if (matchesText([name, label, ...(item.keywords ?? [])], query))
+        out.push({
+          key: `${p.id}:${item.label}`,
+          page: p.id,
+          row: item.row,
+          label: name,
+          crumb: label,
+          titled: matchesText([name], query),
+          rank,
+        });
+    }
+  });
+  return out.sort((a, b) => Number(b.titled) - Number(a.titled) || a.rank - b.rank).map(({ rank: _, ...r }) => r);
+}
+
+/** A run of results on one page and under one group, as they are shown:
+ * under "Page › Group". */
+export interface RowRun {
+  section: string;
+  page: string;
+  group?: string;
+  defs: SettingDef[];
+}
+
+/** The settings a query finds, those whose title it matches first, then in
+ * the navigation's order (domain, page, the page's own order), in runs of
+ * one page and group. pageOf names the page a section's rows are on. */
+export function searchRows(
+  defs: readonly SettingDef[],
+  pages: readonly Page[],
+  pageOf: (section: string) => string,
+  query: string,
+): RowRun[] {
+  const rankOf = new Map(pages.map((p) => [p.id, SETTINGS_DOMAINS.indexOf(p.domain) * 1e6 + p.order]));
+  const found = defs
+    .map((d, index) => ({ d, index, titled: matchesText([settingLabel(d.key)], query) }))
+    .filter((x) => shownInRows(x.d) && (x.titled || matchesSearch(x.d, query)));
+  const rank = (x: (typeof found)[number]) => rankOf.get(pageOf(x.d.section)) ?? Number.MAX_SAFE_INTEGER;
+  found.sort((a, b) => Number(b.titled) - Number(a.titled) || rank(a) - rank(b) || a.index - b.index);
+  const runs: RowRun[] = [];
+  for (const { d } of found) {
+    const last = runs[runs.length - 1];
+    if (last && last.section === d.section && last.group === d.group) last.defs.push(d);
+    else runs.push({ section: d.section, page: pageOf(d.section), group: d.group, defs: [d] });
+  }
+  return runs;
+}
+
 export interface SettingsSearchResultsProps {
   query: string;
   pages: readonly Page[];
-  sections: readonly Section[];
   allSections: readonly Section[];
   allDefs: readonly SettingDef[];
   defs: readonly SettingDef[];
@@ -70,12 +159,12 @@ export interface SettingsSearchResultsProps {
   onOpenShortcuts: (query: string) => void;
 }
 
-/** Expanded search view showing matching pages/domains, plugins, setting
- * sections, Full Disk Access, and keyboard shortcuts. */
+/** Expanded search view: the pages and their items, the plugins, the
+ * settings' rows under "Page › Group", Full Disk Access, and keyboard
+ * shortcuts. */
 export function SettingsSearchResults({
   query,
   pages,
-  sections,
   allSections,
   allDefs,
   defs,
@@ -91,31 +180,13 @@ export function SettingsSearchResults({
   const [searchPluginError, setSearchPluginError] = useState<string>();
   const keysState = useKeys();
 
-  const matching = useMemo(() => defs.filter((d) => shownInRows(d) && matchesSearch(d, query)), [defs, query]);
-
-  // Expanded search: matching pages/domains, plugins, and keyboard shortcuts.
-  const matchingPages = useMemo(() => {
-    const entries: { key: string; page: string; row?: string; label: string; domain: SettingsDomainId; keywords: string[] }[] = pages.map(
-      (p) => ({
-        key: p.id,
-        page: p.id,
-        label: resolveNavLabel(p.id, labelCtx),
-        domain: domainOfPage(p),
-        keywords: p.id === KEYS_PAGE ? ['shortcuts', 'keybindings'] : p.id === 'codeServer' ? ['vscode'] : [],
-      }),
-    );
-    if (!machine && webAppsAvailable && pages.some((p) => p.id === 'browser')) {
-      entries.push({
-        key: 'browser:webApps',
-        page: 'browser',
-        row: 'webApps',
-        label: `${resolvePageLabel('browser', labelCtx)} › ${t('browser.webApps.settingsTitle')}`,
-        domain: 'plugins',
-        keywords: ['webapps', 'web apps', 'profiles', 'browser'],
-      });
-    }
-    return entries.filter((e) => matchesText([e.label, e.page, t(DOMAIN_LABEL_KEYS[e.domain]), ...e.keywords], query));
-  }, [pages, machine, webAppsAvailable, query, labelCtx]);
+  // The page a section's rows are on: its own, or the core page showing it.
+  const pageOfSection = useMemo(() => {
+    const claimed = new Map(pages.flatMap((p) => (p.core?.sections ?? []).map((s) => [s, p.id] as const)));
+    return (section: string) => claimed.get(section) ?? section;
+  }, [pages]);
+  const runs = useMemo(() => searchRows(defs, pages, pageOfSection, query), [defs, pages, pageOfSection, query]);
+  const matchingPages = useMemo(() => searchPages(pages, plugins, labelCtx, query), [pages, plugins, labelCtx, query]);
 
   const matchingPlugins = useMemo(
     () => (!machine ? plugins.filter((p) => matchesText([t(p.title), p.description ? t(p.description) : undefined, p.id], query)) : []),
@@ -133,8 +204,11 @@ export function SettingsSearchResults({
   );
 
   // The Terminal page's Full Disk Access row (desktop app on macOS), found
-  // by a search of the user's settings too.
+  // by a search of the user's settings too: with the terminal's first run.
   const fdaFound = !machine && fullDiskAccessAvailable() && !!localMachine() && fullDiskAccessMatches(query);
+  const fdaRun = runs.findIndex((r) => r.section === 'terminal');
+  const shownRuns: RowRun[] = fdaFound && fdaRun < 0 ? [...runs, { section: 'terminal', page: 'terminal', defs: [] }] : runs;
+  const fdaAt = fdaFound ? (fdaRun < 0 ? shownRuns.length - 1 : fdaRun) : -1;
 
   return (
     <>
@@ -151,8 +225,8 @@ export function SettingsSearchResults({
                 data-jump-row={entry.row}
                 onClick={() => onNavigate(entry.page, entry.row)}
               >
-                <span className="settings-search-pill-label">{entry.label}</span>
-                <span className="settings-search-pill-domain">{t(DOMAIN_LABEL_KEYS[entry.domain])}</span>
+                <span>{entry.label}</span>
+                <span className="settings-search-pill-domain">{entry.crumb}</span>
               </button>
             ))}
           </div>
@@ -191,19 +265,21 @@ export function SettingsSearchResults({
           </div>
         </section>
       )}
-      {sections
-        .filter((s) => matching.some((d) => d.section === s.id) || (s.id === 'terminal' && fdaFound))
-        .map((s) => (
-          <SectionView
-            key={s.id}
-            id={s.id}
-            defs={matching.filter((d) => d.section === s.id)}
-            heading
-            machine={machine}
-            viewOnly={effectiveViewOnly}
-            fullDiskAccess={s.id === 'terminal' && fdaFound}
-          />
-        ))}
+      {shownRuns.map((r, i) => (
+        <SectionView
+          key={`${i}:${r.section}:${r.group ?? ''}`}
+          id={r.section}
+          title={resolvePageLabel(r.page, labelCtx)}
+          crumb={r.group ? groupLabel(r.group) : undefined}
+          // Found, an advanced row shows as any other, under its breadcrumb.
+          defs={r.defs.map((d) => ({ ...d, group: undefined, advanced: undefined }))}
+          heading
+          machine={machine}
+          viewOnly={effectiveViewOnly}
+          fullDiskAccess={i === fdaAt}
+          onOpenPage={() => onNavigate(r.page, r.defs.length === 1 ? r.defs[0]!.key : undefined)}
+        />
+      ))}
       {!machine && matchingShortcutsCount > 0 && (
         <div className="settings-search-shortcuts" data-search-group="shortcuts">
           <div className="settings-search-shortcuts-head">
@@ -214,7 +290,7 @@ export function SettingsSearchResults({
           <KeyboardShortcuts query={query} viewOnly={viewOnly} embedded />
         </div>
       )}
-      {matchingPages.length === 0 && matchingPlugins.length === 0 && matching.length === 0 && !fdaFound && matchingShortcutsCount === 0 && (
+      {matchingPages.length === 0 && matchingPlugins.length === 0 && shownRuns.length === 0 && matchingShortcutsCount === 0 && (
         <p className="muted pad">{t('settings.noMatch')}</p>
       )}
     </>

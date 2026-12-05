@@ -69,10 +69,10 @@ describe("plugins' settings pages", () => {
       loaded: true,
       defs,
       sections: [
-        { id: 'terminal', order: 30 },
-        { id: 'plugins', order: 65 },
-        { id: 'usage', order: 66, plugin: 'usage' },
-        { id: 'filesx', order: 67, plugin: 'files' },
+        { id: 'terminal', order: 30, domain: 'terminal' },
+        { id: 'plugins', order: 60, domain: 'plugins' },
+        { id: 'usage', order: 78, domain: 'ai', plugin: 'usage' },
+        { id: 'filesx', order: 67, domain: 'plugins', plugin: 'files' },
       ],
       values: state(),
       problems: [],
@@ -105,22 +105,23 @@ describe("plugins' settings pages", () => {
     expect(sectionPlugin('terminal')).toBeUndefined();
   });
 
-  it('groups plugin pages into AI & Agents and Plugins & Tools domains', () => {
+  it('places plugin pages where their sections say', () => {
     const labels = nav().map((b) => b.textContent);
     // The vault's, chat's and terminal history's pages have their extra alone
-    // here (their sections have no settings in this stand-in).
-    // Settings › AI Providers, Chats and AI Usage live under AI & Agents;
-    // Plugins and tool plugins live under Plugins & Tools.
+    // here (their sections have no settings in this stand-in, nor does the
+    // hub list them: the build's registry places them). Terminal History is
+    // the Terminal's; AI Providers, Chats and AI Usage are AI & Agents';
+    // Plugins and tool plugins are Plugins & Tools'.
     expect(labels).toEqual([
       'Keyboard Shortcuts',
       'Terminal',
+      t('history.title'),
       t('settings.section.aiproviders'),
       t('chat.title'),
       t('usage.title'),
       'Plugins',
-      t('plugins.vault.title'),
-      t('history.title'),
       t('files.title'),
+      t('plugins.vault.title'),
       t('plugins.transfers.title'),
     ]);
     expect([...host.querySelectorAll('.settings-nav-heading')].map((h) => h.textContent)).toEqual([
@@ -135,19 +136,19 @@ describe("plugins' settings pages", () => {
 
   it("opens a plugin's page from its row, with its switch, and says when it is off", async () => {
     await act(async () => navButton('Plugins').click());
-    const row = host.querySelector('.plugins-page [data-plugin="usage"]')!;
+    const row = host.querySelector('[data-plugins-page] [data-plugin="usage"]')!;
     const open = row.querySelector<HTMLButtonElement>('.plugin-settings')!;
     expect(open.getAttribute('aria-label')).toBe(t('plugins.page.settings', { plugin: t('usage.title') }));
     // Plugins without a page of settings have no button.
-    expect(host.querySelector('.plugins-page [data-plugin="git"] .plugin-settings')).toBeNull();
+    expect(host.querySelector('[data-plugins-page] [data-plugin="git"] .plugin-settings')).toBeNull();
     await act(async () => open.click());
     expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('usage.title'));
     await vi.waitFor(() => expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull());
     const header = host.querySelector<HTMLElement>('.plugin-header[data-plugin="usage"]')!;
-    expect(header.querySelector('.plugin-off')).toBeNull();
-    await act(async () => header.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(header.querySelector('[data-plugin-off]')).toBeNull();
+    await act(async () => header.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
     await vi.waitFor(() => expect(useSettings.getState().values['plugins.usage.enabled']?.value).toBe(false));
-    expect(header.querySelector('.plugin-off')?.textContent).toBe(t('plugins.page.off', { plugin: t('usage.title') }));
+    expect(header.querySelector('[data-plugin-off]')?.textContent).toBe(t('plugins.page.off', { plugin: t('usage.title') }));
     expect(navButton(t('usage.title')).classList.contains('off')).toBe(true);
     // Its settings stay where they are.
     expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull();
@@ -160,7 +161,7 @@ describe("plugins' settings pages", () => {
     // Always on: no off note, "Always on" for a switch.
     expect(host.querySelector('.plugin-header[data-plugin="demo"]')?.textContent).toContain(t('plugins.page.always'));
     await act(async () => navButton('Plugins').click());
-    expect(host.querySelector('.plugins-page [data-plugin="demo"] .plugin-settings')).not.toBeNull();
+    expect(host.querySelector('[data-plugins-page] [data-plugin="demo"] .plugin-settings')).not.toBeNull();
   });
 
   it("finds a plugin's settings by search", async () => {
@@ -183,14 +184,14 @@ describe("plugins' settings pages", () => {
       sections: [...s.sections, { id: 'gui', order: 70, advanced: true }],
     }));
     await act(async () => navButton('Plugins').click());
-    const guiRow = host.querySelector('.plugins-page [data-plugin="gui"]')!;
+    const guiRow = host.querySelector('[data-plugins-page] [data-plugin="gui"]')!;
     const gear = guiRow.querySelector<HTMLButtonElement>('.plugin-settings');
     expect(gear).not.toBeNull();
     await act(async () => gear!.click());
     expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('settings.section.gui'));
     expect(host.querySelector('[data-key="gui.enabled"]')).not.toBeNull();
     // PluginHeader omits duplicate switch since gui.enabled is already rendered in the section rows.
-    expect(host.querySelector('.plugin-header[data-plugin="gui"] input[type="checkbox"]')).toBeNull();
+    expect(host.querySelector('.plugin-header[data-plugin="gui"] [role="switch"]')).toBeNull();
   });
 
   it("lists a plugin's sections under a heading in a machine's scope", async () => {
@@ -199,7 +200,7 @@ describe("plugins' settings pages", () => {
     expect(host.querySelector('.settings-nav-heading')?.textContent).toBe(t('settings.domain.plugins'));
     await act(async () => navButton(t('files.title')).click());
     // No switch in a machine's scope: the switch is the User setting.
-    expect(host.querySelector('.plugin-header[data-plugin="files"] input')).toBeNull();
+    expect(host.querySelector('.plugin-header[data-plugin="files"] [role="switch"]')).toBeNull();
     expect(host.querySelector('[data-key="files.thing"]')).not.toBeNull();
   });
 
@@ -285,6 +286,6 @@ describe("plugins' settings pages", () => {
     // 3. Crashing custom setting control is isolated while sibling setting rows keep rendering.
     await act(async () => useStore.getState().openSettings({ page: 'badctrl' }));
     expect(host.querySelector('[data-key="badctrl.custom"] .plugin-error')?.textContent).toContain('control boom');
-    expect(host.querySelector('[data-key="badctrl.normal"] input[type="checkbox"]')).not.toBeNull();
+    expect(host.querySelector('[data-key="badctrl.normal"] [role=switch]')).not.toBeNull();
   });
 });

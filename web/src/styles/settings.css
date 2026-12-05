@@ -242,7 +242,7 @@
   top: 10px;
   bottom: 12px;
   width: 3px;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: var(--accent);
 }
 .setting-head {
@@ -310,6 +310,19 @@
   font-size: var(--fs-xs);
   color: var(--fg-mute);
 }
+/* A search result's group after its page: "Page › Group". */
+.settings-crumb {
+  font-weight: 400;
+  color: var(--fg-mute);
+}
+/* The links between the pages of one area (the machines'). */
+.settings-crosslinks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin: 0 0 8px;
+}
 .settings-search-plugins {
   display: flex;
   flex-direction: column;
@@ -340,6 +353,70 @@
 .setting:focus-within .setting-more,
 .setting-more:focus-visible {
   opacity: 1;
+}
+/* No pointer to hover with (a phone): the menu stays in view. */
+@media (hover: none) {
+  .setting-more {
+    opacity: 1;
+  }
+}
+/* An on/off setting: its switch at the end of its title's line, its
+   description under it like any other row's. */
+.setting-switch {
+  display: inline-flex;
+  margin-left: auto;
+}
+.setting-switch + .setting-more {
+  margin-left: 0;
+}
+.setting-saving {
+  white-space: nowrap;
+}
+/* What a setting needs of another to matter, or why its value is not in
+   effect: a line under the control with a way to the other setting. */
+.setting-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  color: var(--fg-dim);
+}
+.setting-note > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.setting-note.warning,
+.setting-note.warning > .lucide {
+  color: var(--warning);
+}
+.setting.unmet .setting-control {
+  opacity: 0.6;
+}
+/* When a change applies, how to go back, where else it is set. */
+.setting-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 6px;
+}
+.setting-foot button.link {
+  color: var(--fg-dim);
+}
+.setting-foot button.link:hover {
+  color: var(--fg);
+}
+.setting-desc-more {
+  color: var(--fg-dim);
+  font-size: inherit;
+}
+/* A machine's control showing the user's value it follows. */
+.stepper.inherited .stepper-value,
+.settings-color.inherited {
+  color: var(--fg-dim);
+  border-style: dashed;
 }
 .setting-desc {
   margin: 2px 0 6px;
@@ -379,23 +456,7 @@
 .fda-after {
   margin-top: 12px;
 }
-.setting-check {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  color: var(--fg-dim);
-  font-size: var(--fs-md);
-  line-height: 1.45;
-  max-width: 46rem;
-  cursor: pointer;
-}
-.setting-check input {
-  margin: 0.18rem 0 0;
-  width: 1rem;
-  height: 1rem;
-  accent-color: var(--accent);
-  flex: none;
-}
+
 .settings-input {
   width: 22rem;
   max-width: 100%;
@@ -453,120 +514,7 @@
   margin-top: 4px;
   color: var(--warning);
 }
-button.link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--fg);
-  text-decoration: underline;
-  text-decoration-color: var(--line-2);
-  text-underline-offset: 2px;
-}
-button.link:hover {
-  text-decoration-color: currentColor;
-}
-button.disclosure {
-  margin-top: 8px;
-  text-decoration: none;
-  color: var(--fg-dim);
-}
-button.disclosure:hover {
-  color: var(--fg);
-}
-.segmented {
-  display: inline-flex;
-  flex-shrink: 0;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  overflow: hidden;
-}
-.segmented button {
-  white-space: nowrap;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--fg-dim);
-  padding: 0 12px;
-  min-height: var(--ctl);
-}
-.segmented button + button {
-  border-left: 1px solid var(--line-2);
-}
-.segmented button.on {
-  background: var(--accent);
-  color: var(--on-accent);
-}
-.segmented.sm button {
-  min-height: var(--ctl-sm);
-  line-height: calc(var(--ctl-sm) - 2px);
-  padding: 0 8px;
-  font-size: var(--fs-sm);
-}
-.segmented button:hover:not(.on):not(:disabled) {
-  background: var(--bg-3);
-  color: var(--fg);
-}
-.stepper {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.stepper .icon {
-  border: 1px solid var(--line-2);
-  min-width: 1.85rem;
-}
-.stepper-value {
-  width: 6.5em;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-.stepper-range {
-  margin-left: 6px;
-}
-/* A list of strings: a searchable list of the offered values (or a field
-   adding one), the values as chips. */
-.list-editor {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  max-width: 46rem;
-}
-.list-editor > .picker-button {
-  min-width: 14rem;
-}
-.list-items {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.list-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  max-width: 100%;
-  min-height: var(--ctl-sm);
-  padding: 0 8px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  background: var(--card);
-}
-.list-chip .icon {
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
-  margin-right: -8px;
-}
-.list-add {
-  display: inline-flex;
-  gap: 6px;
-}
-.list-add .settings-input {
-  width: 12rem;
-}
+
 /* The terminal font: a button showing the font in itself, a list of the
    installed monospace fonts, a preview line. */
 .font-picker {
@@ -642,9 +590,7 @@ button.disclosure:hover {
   white-space: pre-wrap;
   line-height: 1.4;
 }
-button.danger-text:not(:disabled) {
-  color: var(--error);
-}
+
 /* The color theme: a card per theme, its accent on both backgrounds. */
 .theme-picker {
   display: grid;
@@ -701,7 +647,7 @@ button.danger-text:not(:disabled) {
   top: 6px;
   bottom: 6px;
   width: 3px;
-  border-radius: 0 2px 2px 0;
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
 }
 .theme-swatch-button {
   padding: 1px 6px;
@@ -729,7 +675,7 @@ button.danger-text:not(:disabled) {
 .scheme-mini > span {
   width: 4px;
   height: 0.6rem;
-  border-radius: 1px;
+  border-radius: var(--radius-xs);
 }
 .scheme-preview {
   display: inline-flex;
@@ -748,7 +694,7 @@ button.danger-text:not(:disabled) {
 .scheme-chip {
   width: 0.7rem;
   height: 0.9rem;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
 }
 .swatches {
   display: flex;
@@ -842,7 +788,7 @@ button.danger-text:not(:disabled) {
   top: 6px;
   bottom: 6px;
   width: 3px;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: var(--accent);
 }
 .keys-head {
@@ -981,4 +927,47 @@ button.danger-text:not(:disabled) {
 }
 .perf-heading .settings-group {
   margin-bottom: 0;
+}
+/* Settings for those who know what they change: last on their page,
+   folded until opened (open while one of them is changed). */
+.settings-advanced > summary {
+  cursor: pointer;
+  list-style-position: inside;
+}
+/* Settings › Machine Differences: a setting a row, a machine a column. */
+.machine-diff-scroll {
+  overflow-x: auto;
+}
+.machine-diff-table {
+  border-collapse: collapse;
+  font-size: var(--fs-md);
+}
+.machine-diff-table th,
+.machine-diff-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+.machine-diff-table thead th {
+  font-weight: 600;
+  color: var(--fg-dim);
+}
+.machine-diff-table tbody th {
+  font-weight: 500;
+}
+.machine-diff-head,
+.machine-diff-own {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.machine-diff-own {
+  display: table-cell;
+}
+.machine-diff-orphan {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
 }

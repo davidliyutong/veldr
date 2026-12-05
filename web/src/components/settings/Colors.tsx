@@ -38,7 +38,8 @@ export function ThemeColors({
   const values = useSettings((s) => s.values);
   const current = String(values[scheme.key]?.value ?? 'default');
   const own = colorKeys(theme).filter((k) => values[k] && values[k].source !== 'default');
-  const [open, setOpen] = useState(own.length > 0);
+  // Folded: its count of own colors says whether there is anything to see.
+  const [open, setOpen] = useState(false);
   const c = colors(theme);
   const base = schemeColors(current, theme);
   const locked = !!values[scheme.key]?.locked;

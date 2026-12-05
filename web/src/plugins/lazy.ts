@@ -21,6 +21,7 @@ import type {
   PluginSettingsProps,
   PluginTrustTier,
   SettingControlProps,
+  SettingsItem,
   SidebarSectionDef,
   StatusItemDef,
   TabIndicator,
@@ -65,12 +66,17 @@ export interface LazySettingsStub {
   section: string;
   hasLayout?: boolean;
   hasExtra?: boolean;
+  extraInMachineScope?: boolean;
   controlKeys?: readonly string[];
+  /** PluginSettingsDef.items, known before the plugin loads. */
+  items?: readonly SettingsItem[];
 }
 
 export interface LazyStatusWidgetStub {
   id: string;
   title: MessageKey;
+  /** StatusWidgetDef.setting. */
+  setting?: string;
 }
 
 export interface LazyOverlayStub {
@@ -286,6 +292,8 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
   const settings = stub.settings
     ? {
         section: stub.settings.section,
+        ...(stub.settings.extraInMachineScope ? { extraInMachineScope: true } : {}),
+        ...(stub.settings.items?.length ? { items: stub.settings.items } : {}),
         ...(stub.settings.hasLayout
           ? {
               layout: lazy<ComponentType<PluginSettingsLayoutProps>>(async () => {
@@ -336,7 +344,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
       const found = real.statusItems?.find((entry) => typeof entry === 'object' && entry !== null && 'id' in entry && entry.id === w.id);
       return { default: found && 'component' in found ? found.component : Empty };
     });
-    statusItems.push({ id: w.id, title: w.title, component: LazyWidget });
+    statusItems.push({ id: w.id, title: w.title, component: LazyWidget, ...(w.setting ? { setting: w.setting } : {}) });
   }
   if (stub.hasBackgroundStatus) {
     // Deprecated alias: triggers loading the plugin when StatusBar mounts so
