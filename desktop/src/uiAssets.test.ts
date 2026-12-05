@@ -26,6 +26,8 @@ function fixture() {
   writeFileSync(join(root, 'assets', 'font@2x.woff2'), 'font');
   writeFileSync(join(root, 'assets', 'pdfjs', 'cmaps', 'UniGB-UCS2-H.bcmap'), 'cmap');
   writeFileSync(join(base, 'secret.txt'), 'secret');
+  // What the built UI never has: a dotfile.
+  writeFileSync(join(root, '.hidden'), 'secret');
   return { base, root, cleanup: () => rmSync(base, { recursive: true, force: true }) };
 }
 
@@ -157,6 +159,10 @@ test('no path reaches a file outside the root', async () => {
       '/secret.txt%00',
       '/C:%5csecret.txt',
       '/a%3a..%2fsecret.txt',
+      '/.hidden',
+      '/assets/.hidden',
+      '/index.html.',
+      '/index.html%20',
     ]) {
       const res = await assets(req(path), at());
       const body = await res.text();

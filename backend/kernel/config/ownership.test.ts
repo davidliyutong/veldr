@@ -173,6 +173,9 @@ describe('route, WebSocket and /ws event ownership', () => {
       ['GET', '/m/local/code/static/x.js', false],
       ['HEAD', '/m/local/code/', false],
       ['GET', '/m/local/%63ode/x', false],
+      // The router decodes with decodeURI, which keeps %2F: a machine id
+      // with a slash still reaches the hub's proxy.
+      ['GET', '/m/a%2Fb/%63ode/x', false],
       // Malformed percent encoding goes to the hub, which refuses it.
       ['GET', '/%zz', false],
     ];

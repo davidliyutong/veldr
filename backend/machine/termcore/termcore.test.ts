@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { connect } from 'node:net';
 import { posix } from 'node:path';
 import { duplexPair } from 'node:stream';
@@ -575,6 +575,70 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
       'the shell to end',
     );
   }, 40_000);
+
+  test('9. a kept terminal comes back as a new shell at its address, in its directory, when the core runs again; others are gone', async () => {
+    const dirs = nextDirs('kp');
+    const work = posix.join(dirs.home, 'work');
+    mkdirSync(work);
+    const core1 = new InternalCoreServer({ dirs, session: 'sess-keep', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    cleanupCores.push(core1);
+    await core1.start();
+    let kept: Terminal;
+    let plain: Terminal;
+    {
+      const { conn } = await dialCore(core1.socketPath);
+      try {
+        // Started in the home, then cd'd into work: it comes back where its
+        // shell was.
+        kept = await conn.call<Terminal>('terminal.run', {
+          argv: ['/bin/sh'],
+          cwd: dirs.home,
+          name: 'kept',
+          keep: true,
+          size: { cols: 90, rows: 28 },
+        });
+        const { stream } = await conn.attach({ terminal: kept.address, cols: 90, rows: 28 });
+        stream.write(Buffer.from(`cd '${work}' && echo CD_$((40+2))\n`));
+        let seen = '';
+        const sig = AbortSignal.timeout(5000);
+        while (!seen.includes('CD_42')) {
+          const out = await stream.recv(sig);
+          if (out && 'data' in out) {
+            seen += out.data.toString('utf8');
+            stream.ack(out.data.length);
+          }
+        }
+        stream.close();
+        plain = await conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: work });
+      } finally {
+        conn.close();
+      }
+    }
+    // Stopped, ending its terminals (the UI's Stop Terminal Service).
+    await core1.stop({ killTerminals: true });
+    cleanupCores.pop();
+    const core2 = new InternalCoreServer({ dirs, session: 'sess-keep', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    cleanupCores.push(core2);
+    await core2.start();
+    const { conn } = await dialCore(core2.socketPath);
+    try {
+      const list = (await conn.call<{ terminals: Terminal[] }>('terminal.list')).terminals;
+      const again = list.find((t) => t.address === kept.address)!;
+      expect([again.state, again.name, realpathSync(again.cwd), again.keep, again.cols]).toEqual([
+        'live',
+        'kept',
+        realpathSync(work),
+        true,
+        90,
+      ]);
+      expect(again.pid).not.toBe(kept.pid);
+      expect(() => process.kill(again.pid!, 0)).not.toThrow();
+      // A terminal not kept ended with the core and is gone.
+      expect(list.some((t) => t.address === plain.address)).toBe(false);
+    } finally {
+      conn.close();
+    }
+  });
 
   test("7. a run directory that is a link or not the user's: no core starts or stops in it", async () => {
     const dirs = nextDirs('ln');

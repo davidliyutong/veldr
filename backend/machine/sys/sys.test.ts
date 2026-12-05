@@ -30,7 +30,7 @@ import {
   unlinkAt,
   closeQuietly,
 } from './fs.ts';
-import { argvOf, environOf, openFiles, parentOf, peerCred, socketFd, tpgidOf } from './proc.ts';
+import { argvOf, cwdOf, environOf, openFiles, parentOf, peerCred, socketFd, tpgidOf } from './proc.ts';
 import { darwin, libcPath, linux } from './libc.ts';
 
 const h = tempHome();
@@ -91,6 +91,7 @@ describe('processes', () => {
       expect(env?.get('SESSIONS_TEST')).toBe('a=b c');
       expect(env?.get('PATH')).toBe('/bin');
       expect(argvOf(child.pid)).toEqual([process.execPath, '-e', 'setTimeout(() => {}, 30000)']);
+      expect(cwdOf(child.pid)).toBe(realpathSync(process.cwd()));
       // Started without a controlling terminal: no foreground group.
       expect(tpgidOf(child.pid)).toBeNull();
     } finally {
@@ -99,7 +100,7 @@ describe('processes', () => {
     }
     expect(openFiles(2 ** 22 + 12345, 16)).toBeNull();
     expect(environOf(2 ** 22 + 12345, 1 << 20)).toBeNull();
-    expect([argvOf(2 ** 22 + 12345), tpgidOf(2 ** 22 + 12345)]).toEqual([null, null]);
+    expect([argvOf(2 ** 22 + 12345), tpgidOf(2 ** 22 + 12345), cwdOf(2 ** 22 + 12345)]).toEqual([null, null, null]);
     // Another user's process (launchd's): not readable.
     expect(environOf(1, 1 << 20)).toBeNull();
   });

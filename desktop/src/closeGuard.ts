@@ -48,6 +48,9 @@ export interface CloseGuardHost {
   /** A page that did not take a switch's question: the user decides,
    * natively, whether its unsaved changes may go (none: they may not). */
   confirmNative?(): Promise<boolean>;
+  /** A run without a person (main/unattended.ts): unsaved changes go without
+   * asking the page, whose question nobody would answer. */
+  unattended?(): boolean;
   setTimer(fn: () => void, ms: number): () => void;
 }
 
@@ -111,6 +114,7 @@ export function closeGuard(host: CloseGuardHost): CloseGuard {
         return true;
       }
       if (shutdown || (!alwaysAsk && unsaved === 0)) return true;
+      if (!alwaysAsk && host.unattended?.()) return true;
       if (through) {
         through = false;
         return true;
@@ -136,6 +140,7 @@ export function closeGuard(host: CloseGuardHost): CloseGuard {
     },
     confirm() {
       if (unsaved === 0) return Promise.resolve(true);
+      if (host.unattended?.()) return Promise.resolve(true);
       if (asking) return Promise.resolve(false);
       asking = true;
       acked = false;

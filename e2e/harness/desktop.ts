@@ -230,6 +230,9 @@ export class Desktop {
         env: home.env({
           [`${PREFIX}DESKTOP_DEV`]: home.name,
           [`${PREFIX}DESKTOP_NO_OPEN`]: '1',
+          // No native question waits for a click (unsaved changes when a
+          // test ends with an editor modified): answered "Leave".
+          [`${PREFIX}DESKTOP_DIALOGS`]: 'leave',
           [`${PREFIX}HUB_BIN`]: paths.hub,
           [`${PREFIX}UI_DIR`]: paths.ui,
           [`${PREFIX}AGENT_DIR`]: paths.agents,
@@ -359,12 +362,13 @@ export class Desktop {
   }
 
   /** Pairs with `inst`, switches the main window to that remote Hub, and waits
-   * until the local machine and statusbar connection indicator are ready. */
+   * until a machine of it (a peer hub may have no local machine, only its
+   * SSH machines) and the statusbar connection indicator show. */
   async connectRemote(inst: Instance, opts: { name?: string; deviceName?: string } = {}): Promise<PairedRemote & { win: Page }> {
     const paired = await this.pairRemote(inst, opts);
     try {
       const win = await this.switchHub(paired.hubId);
-      await expect(win.getByRole('treeitem', { name: /local/ }).first()).toBeVisible({ timeout: 30_000 });
+      await expect(win.locator('[data-machine-head]').first()).toBeVisible({ timeout: 30_000 });
       await expect(win.locator('.statusbar .conn.on')).toBeVisible({ timeout: 30_000 });
       return { ...paired, win };
     } catch (e) {

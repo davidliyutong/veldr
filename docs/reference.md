@@ -755,6 +755,7 @@ Always-on Hub feature (`backend/features/deps/`, `owner: "backend"`, operation c
 | `VELDR_BRIDGE_SOCKET` | set by the agent for code-server | Socket of the VS Code bridge extension. |
 | `VELDR_DESKTOP_DEV` | Electron | Isolated development instance: `1` for `dev`, or a name (lowercase letters, digits, dashes, ≤ 32, not `desktop`). Local-only, own Electron profile and lock. Always on for unpackaged Electron. |
 | `VELDR_DESKTOP_NO_OPEN` | Electron, development instances | Full Disk Access buttons print `no-open: …` to stderr instead of opening anything. |
+| `VELDR_DESKTOP_DIALOGS` | Electron, development instances | `leave` answers the shell's native questions (unsaved changes when a page is left, the failure report) as Leave, printed `dialogs: …` to stderr, instead of a dialog that waits for a click (the end-to-end tests). |
 | `VELDR_DESKTOP_PAYLOAD` | Electron, development instances | A directory laid out as `dist/payload` (machine builds, herdr-core, encoders, the extension) for the hub instead of the repository's (the desktop smoke test's). |
 | `VELDR_UI_DIR` | Electron, development instances | The built web UI the shell serves its windows instead of `web/dist` (the end-to-end tests set it); unused with `VELDR_DEV_VITE_URL`, ignored by packaged builds. |
 | `VELDR_AGENT_DIR` | Electron, development instances; `veldr node` | Machine builds searched first, as `--agent-dir`. |

@@ -17,6 +17,7 @@ import { DesktopError } from '../hub';
 import { isKnownAddressKind } from '../hubs';
 import { hubSwitch } from '../hubSwitch';
 import { quitsWithLastWindow } from '../platform';
+import { answered, unattended } from './unattended';
 import { detachedWindowPreferences, mainWindowPreferences } from '../policy';
 import { applyScreenshotWindow, screenshotWindowOptions } from '../screenshotMode';
 import { windowFrameOptions } from '../titlebar';
@@ -55,6 +56,10 @@ export function advanceQuit(state: MainState): void {
  * whether its unsaved changes may go, asked natively over its window. */
 async function leaveNatively(state: MainState, win: BrowserWindow): Promise<boolean> {
   if (win.isDestroyed()) return false;
+  if (unattended(state.dev)) {
+    answered('unsaved changes (hub switch)');
+    return true;
+  }
   const { response } = await dialog.showMessageBox(win, {
     type: 'warning',
     buttons: [translateFor(state, 'unsaved.leave'), translateFor(state, 'dialog.cancel')],
@@ -203,6 +208,11 @@ export function createWindowController(state: MainState, onFail: (error: unknown
       },
       cancelled: () => cancelQuit(state),
       confirmNative: () => leaveNatively(state, win),
+      unattended: () => {
+        if (!unattended(state.dev)) return false;
+        answered('unsaved changes');
+        return true;
+      },
       setTimer: (fn, ms) => {
         const t = setTimeout(fn, ms);
         return () => clearTimeout(t);
@@ -243,6 +253,10 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     // user decides, natively; a system shutdown never waits.
     win.webContents.on('will-prevent-unload', (event) => {
       if (state.systemShutdown) return event.preventDefault();
+      if (unattended(state.dev)) {
+        answered('unsaved changes (unload)');
+        return event.preventDefault();
+      }
       const choice = dialog.showMessageBoxSync(win, {
         type: 'warning',
         buttons: [translateFor(state, 'unsaved.leave'), translateFor(state, 'dialog.cancel')],
@@ -361,6 +375,11 @@ export function createWindowController(state: MainState, onFail: (error: unknown
       },
       cancelled: () => cancelQuit(state),
       confirmNative: () => leaveNatively(state, win),
+      unattended: () => {
+        if (!unattended(state.dev)) return false;
+        answered('unsaved changes');
+        return true;
+      },
       setTimer: (fn, ms) => {
         const t = setTimeout(fn, ms);
         return () => clearTimeout(t);
@@ -389,6 +408,10 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     });
     win.webContents.on('will-prevent-unload', (event) => {
       if (state.systemShutdown) return event.preventDefault();
+      if (unattended(state.dev)) {
+        answered('unsaved changes (unload)');
+        return event.preventDefault();
+      }
       const choice = dialog.showMessageBoxSync(win, {
         type: 'warning',
         buttons: [translateFor(state, 'unsaved.leave'), translateFor(state, 'dialog.cancel')],

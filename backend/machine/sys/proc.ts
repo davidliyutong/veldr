@@ -162,6 +162,23 @@ export function openFiles(pid: number, max: number): string[] | null {
   return out;
 }
 
+/** libproc's PROC_PIDVNODEPATHINFO (sys/proc_info.h): struct
+ * proc_vnodepathinfo { vnode_info_path pvi_cdir, pvi_rdir }, each a
+ * vnode_info (152 bytes) and its path (MAXPATHLEN). */
+const CWDINFO = { flavor: 9, size: 2 * (152 + 1024), pathOffset: 152, maxPath: 1024 };
+
+/** pid's working directory (macOS: libproc, the user's own processes only;
+ * Linux reads /proc/<pid>/cwd itself); null when it cannot be read. */
+export function cwdOf(pid: number): string | null {
+  if (!darwin) throw new Error(`no libproc on ${process.platform}`);
+  const info = Buffer.alloc(CWDINFO.size);
+  if (libc().proc_pidinfo(pid, CWDINFO.flavor, 0n, info, info.length) !== CWDINFO.size) return null;
+  const p = info.subarray(CWDINFO.pathOffset, CWDINFO.pathOffset + CWDINFO.maxPath);
+  const end = p.indexOf(0);
+  const path = p.subarray(0, end < 0 ? p.length : end).toString('utf8');
+  return path.startsWith('/') ? path : null;
+}
+
 /** What pid was started with (sysctl kern.procargs2, the user's own
  * processes only), within max bytes: its arguments and its environment;
  * null when they cannot be read. The buffer holds argc, the executable's

@@ -57,7 +57,9 @@ export function fileOf(decodedPath: string): string | undefined {
   if (decodedPath === '/') return 'index.html';
   if (!decodedPath.startsWith('/')) return undefined;
   const segs = decodedPath.slice(1).split('/');
-  if (!segs.every((s) => SEGMENT.test(s) && s !== '.' && s !== '..')) return undefined;
+  // No dotfile, and no name Windows would read as another (a trailing dot
+  // or space): the built UI has neither.
+  if (!segs.every((s) => SEGMENT.test(s) && !s.startsWith('.') && !s.endsWith('.') && !s.endsWith(' '))) return undefined;
   return segs.join('/');
 }
 

@@ -275,3 +275,14 @@ test('confirmAll asks one page at a time, those with unsaved changes first, and 
   assert.equal(await again, true);
   assert.equal(await confirmAll([] as CloseGuard[]), true);
 });
+
+test('a run without a person lets unsaved changes go without asking the page, except a detached window that must close its tab', async () => {
+  const { h, log } = host();
+  const g = closeGuard({ ...h, unattended: () => true });
+  g.setUnsaved(1);
+  assert.equal(await g.confirm(), true);
+  assert.equal(g.onClose(), true);
+  assert.deepEqual(log, []);
+  assert.equal(g.onClose(false, true), false);
+  assert.deepEqual(log, ['ask']);
+});

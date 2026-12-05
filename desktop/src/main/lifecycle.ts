@@ -30,6 +30,7 @@ import {
   type DebugPortDecision,
 } from '../devMode';
 import { enclaveFor, helperPath, helperRunner } from '../enclave';
+import { answered, unattended } from './unattended';
 import { followHub } from '../follow';
 import {
   DesktopError,
@@ -96,13 +97,15 @@ export async function failApp(state: MainState, error: unknown): Promise<void> {
   if (!state.serving && state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.destroy();
   await state.hub?.stop();
   if (state.quitting) return;
-  await dialog.showMessageBox({
-    type: 'error',
-    title: NAME,
-    message: translateFor(state, 'desktop.failed'),
-    detail: `${translateFor(state, 'desktop.failureHelp')}\n\n${describeError(state, error)}\n${state.hub?.diagnostics ?? ''}`,
-    buttons: [translateFor(state, 'desktop.quit')],
-  });
+  if (unattended(state.dev)) answered('failure report');
+  else
+    await dialog.showMessageBox({
+      type: 'error',
+      title: NAME,
+      message: translateFor(state, 'desktop.failed'),
+      detail: `${translateFor(state, 'desktop.failureHelp')}\n\n${describeError(state, error)}\n${state.hub?.diagnostics ?? ''}`,
+      buttons: [translateFor(state, 'desktop.quit')],
+    });
   app.quit();
 }
 

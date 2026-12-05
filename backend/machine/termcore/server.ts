@@ -4,7 +4,7 @@
 // detached per-PTY native `pty-holder` processes (`<run>/pty/<addr>.sock`) and
 // a persistent SQLite WAL database (`<base>/termcore-<hostid>.db`), enabling
 // hitless node restarts/upgrades with hot-adoption and ring-buffer replay.
-import { rmSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import type { Server, Socket } from 'node:net';
 import { join } from 'node:path';
@@ -29,7 +29,7 @@ import {
 } from './holder.ts';
 import { TERMINAL_VARS } from '#shared/proto/hc/isolate.ts';
 import * as db from './store.ts';
-import { VtTracker, resolveForeground, sameForeground } from './vt.ts';
+import { VtTracker, processCwd, resolveForeground, sameForeground } from './vt.ts';
 
 const DEFAULT_FG_POLL_MS = 1000;
 const ALLOWED_SIGNALS_SET: ReadonlySet<string> = new Set(PTY_ALLOWED_SIGNALS);
@@ -191,6 +191,8 @@ export class InternalCoreServer {
       const now = Date.now();
       for (const term of this.terminals.values()) {
         if (term.meta.state !== 'live') continue;
+        // Where a kept terminal comes back: read while its program runs.
+        if (term.meta.keep) this.followCwd(term);
         if (term.holder) live.push(term.holder);
         term.holder = null;
         Object.assign(term.meta, { state: 'finished', finished_ms: now, reason: 'server_stop' });
@@ -246,10 +248,65 @@ export class InternalCoreServer {
     const now = Date.now();
     for (const [addr, row] of persisted) {
       if (adopted.has(addr)) continue;
+      // A kept terminal whose program ended with the core (stopped, the
+      // holder gone, the machine rebooted) gets a new shell at the same
+      // address, in its directory, as herdr-core does when it runs again.
+      if (row.keep && (row.state === 'live' || row.reason === 'server_stop' || row.reason === 'holder_lost')) {
+        const term = await this.respawnKept(row).catch((e) => {
+          this.logger(`termcore: new shell for kept ${addr}: ${(e as Error).message}`);
+          return null;
+        });
+        if (term) {
+          this.terminals.set(addr, term);
+          store.upsertTerminal(toPersisted(term));
+          continue;
+        }
+      }
       const rec = row.state === 'live' ? { ...row, state: 'finished', finished_ms: now, reason: 'holder_lost' } : row;
       if (row.state === 'live') store.upsertTerminal(rec);
       this.terminals.set(addr, makeManaged(rec, false));
     }
+  }
+
+  /** A new shell for a kept terminal at its address: its name, labels,
+   * size and directory (the home when that is gone); no environment of the
+   * old program's, which the core never keeps. */
+  private async respawnKept(row: db.PersistedTerminal): Promise<ManagedTerminal> {
+    const address = row.address;
+    const sockPath = join(this.ptyDir, `${address}.sock`);
+    const cwd = row.cwd && existsSync(row.cwd) ? row.cwd : this.opts.dirs.home;
+    const argv = defaultShell();
+    const client = await spawnPtyHolder(this.opts.ptyHolderBin, {
+      sockPath,
+      argv,
+      cols: row.cols,
+      rows: row.rows,
+      cwd,
+      env: { TERM: 'xterm-256color', [TERMINAL_VARS.socket]: this.socketPath, [TERMINAL_VARS.id]: address },
+      exitGraceMs: this.opts.exitGraceMs,
+      ringBytes: this.opts.ringBytes,
+    });
+    const term = makeManaged(
+      {
+        ...row,
+        sock_path: sockPath,
+        state: 'live',
+        argv,
+        cwd,
+        cols: client.info.cols,
+        rows: client.info.rows,
+        pid: client.info.pid,
+        created_ms: Date.now(),
+        finished_ms: null,
+        reason: null,
+        exit_code: null,
+        signal: null,
+      },
+      false,
+    );
+    this.bindHolder(term, client);
+    term.foreground = resolveForeground(term.meta.pid, cwd, argv);
+    return term;
   }
 
   private bindHolder(term: ManagedTerminal, client: PtyHolderClient): void {
@@ -288,6 +345,17 @@ export class InternalCoreServer {
     if (delta.statusChanged !== undefined) {
       this.bus.emit({ type: 'status', terminal: term.meta.address, data: delta.statusChanged, record: toRecord(term) });
     }
+  }
+
+  /** Keeps the record's directory the program's own (as herdr-core's
+   * record has it), which a kept terminal comes back in; a directory the
+   * shell reports (OSC 7) comes first. */
+  private followCwd(term: ManagedTerminal): void {
+    if (term.vt.cwdReported) return;
+    const cwd = processCwd(term.meta.pid);
+    if (!cwd || cwd === (term.vt.cwd || term.meta.cwd)) return;
+    term.meta.cwd = term.vt.cwd = cwd;
+    this.store?.upsertTerminal(toPersisted(term));
   }
 
   private handleHolderExit(term: ManagedTerminal, exit: PtyExit): void {
@@ -370,6 +438,7 @@ export class InternalCoreServer {
   private pollForegrounds(): void {
     for (const term of this.terminals.values()) {
       if (term.meta.state !== 'live') continue;
+      this.followCwd(term);
       const next = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
       if (!sameForeground(term.foreground, next)) {
         term.foreground = next;

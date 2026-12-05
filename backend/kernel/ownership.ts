@@ -494,7 +494,7 @@ export function matchRoute(method: string, pathname: string): RouteOwnership | u
  * serves itself (the app shell index.html for client-side routes such as
  * `/`, `/window/tab` or `/m/:id/gui/:win`): a GET or HEAD outside `/api`
  * that no route of the hub takes, as given and with its percent-encoding
- * decoded once (the hub's router decodes it). A HEAD is answered as its GET
+ * decoded once (as the hub's router decodes it, and fully). A HEAD is answered as its GET
  * by the hub, so it is matched as one. */
 export function isShellAsset(method: string, pathname: string): boolean {
   const m = method.toUpperCase();
@@ -504,13 +504,18 @@ export function isShellAsset(method: string, pathname: string): boolean {
     return path === '/api' || path.startsWith('/api/') || matchRoute('GET', path) !== undefined;
   };
   if (hubs(pathname)) return false;
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(pathname);
-  } catch {
-    return false;
+  // Decoded as the router decodes (decodeURI keeps %2F) and fully: a
+  // path any of them makes a route of is the hub's.
+  for (const decode of [decodeURI, decodeURIComponent]) {
+    let decoded: string;
+    try {
+      decoded = decode(pathname);
+    } catch {
+      return false;
+    }
+    if (hubs(decoded)) return false;
   }
-  return !hubs(decoded);
+  return true;
 }
 
 /** Which half of the hub serves an HTTP request (method, pathname). */

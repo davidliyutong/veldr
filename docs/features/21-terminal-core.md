@@ -67,7 +67,7 @@ The next release removes herdr-core as a core the node starts or installs: `back
 - **No pty-holder and no herdr-core in the machine build, none installed** → `not_bundled`; another herdr-core than the release recorded → `install_failed`; an executable changed after install → `bad_digest`.
 - **Core does not start** → `start_failed` with its output; another node of the instance still holding the node's own core → `start_failed` after 15 s.
 - **The node ends or is replaced** → the terminals keep running in their pty-holders; the next node adopts them and replays their output.
-- **A pty-holder ends without the node** (killed, the machine rebooted) → its terminal is `holder_lost`; kept terminals come back as shells ([33](33-workspace-restore.md)).
+- **A pty-holder ends without the node** (killed, the machine rebooted) → its terminal is `holder_lost`; when the core starts again (after a reboot, or stopped and started), a kept terminal comes back as a new shell at its address, in its directory, with its name and labels, as with herdr-core ([33](33-workspace-restore.md)).
 - **The program of a kept terminal is killed** → herdr-core starts a new shell at the address; the node's own core finishes the terminal, as when the program exits, and its pane closes.
 - **Connection lost** → clients resubscribe and take the new snapshot.
 - **A herdr-core of another release took the session over** (a herdr app run in a terminal started before the core's variables were dropped, or in a kept terminal's replacement shell) → the core runs on with that executable, its programs kept; the node does not move it back on its own. Its terminals of that app are in none of the layouts, and the UI asks nothing of them ([07](07-agent-native-workflow.md)).

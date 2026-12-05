@@ -6,7 +6,7 @@
 import { readFileSync, readlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { Foreground, Status } from '#shared/proto/hc/types.ts';
-import { argvOf, parentOf, tpgidOf } from '../sys/proc.ts';
+import { argvOf, cwdOf, parentOf, tpgidOf } from '../sys/proc.ts';
 
 const MAX_SCROLLBACK_LINES = 2000;
 const MAX_SCROLLBACK_BYTES = 512 * 1024;
@@ -148,6 +148,8 @@ export class VtTracker {
   rows: number;
   title: string;
   cwd: string;
+  /** The program reported its directory (OSC 7): it, not the process's, is the terminal's. */
+  cwdReported = false;
   win32InputMode = false;
 
   private primary: GridState;
@@ -457,6 +459,7 @@ export class VtTracker {
       }
     } else if (code === '7') {
       const cwd = parseOsc7Cwd(payload);
+      if (cwd) this.cwdReported = true;
       if (cwd && cwd !== this.cwd) {
         this.cwd = cwd;
         delta.cwdChanged = cwd;
@@ -590,10 +593,23 @@ export function resolveForeground(
       const fgName = (fgPid === rootPid ? root : leader!).name;
       const argv =
         argvOf(fgPid) ?? (fgPid === rootPid && fallbackArgv?.length ? [...fallbackArgv] : [fgName || basename(fallbackArgv?.[0] ?? '')]);
-      return { pid: fgPid, name: fgName, argv, cwd: fallbackCwd };
+      return { pid: fgPid, name: fgName, argv, cwd: cwdOf(fgPid) ?? fallbackCwd };
     }
   } catch {
     return null;
+  }
+  return null;
+}
+
+/** The working directory of a terminal's program (the shell): Linux's
+ * /proc/<pid>/cwd, macOS's libproc; null when it cannot be read. */
+export function processCwd(pid: number | null | undefined): string | null {
+  if (!pid || pid <= 0) return null;
+  try {
+    if (process.platform === 'linux') return readlinkSync(`/proc/${pid}/cwd`);
+    if (process.platform === 'darwin') return cwdOf(pid);
+  } catch {
+    // gone
   }
   return null;
 }

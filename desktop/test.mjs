@@ -39,6 +39,7 @@ const tests = [
   'startup',
   'titlebar',
   'uiAssets',
+  'unattended',
   'unlockStore',
   'verify',
   'vscodeHost',
