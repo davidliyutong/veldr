@@ -6,7 +6,7 @@ A client that emulates terminals itself (the browser UI) needs each terminal's r
 
 ## Goals / non-goals
 
-Goals: one connection from a client to the hub for every machine's terminals; herdr-core's records and events passed on unchanged, so clients follow its API as it grows; backpressure from the drawing client to the program; the hub's guards and the users' levels.
+Goals: one connection from a client to the hub for every machine's terminals; the terminal core's records and events passed on unchanged (herdr-core's API, which the node's own core serves too, [21](21-terminal-core.md)), so clients follow it as it grows; backpressure from the drawing client to the program; the hub's guards and the users' levels.
 
 Non-goals: emulating terminals in the hub; a layout model in the hub; replacing `/ws`.
 
@@ -23,17 +23,17 @@ Non-goals: emulating terminals in the hub; a layout model in the hub; replacing 
 - reading: `terminal.list`, `terminal.get`, `terminal.read`, `doc.get`, `templates.list`;
 - writing (refused below `operate` on the call's machine): `terminal.run`, `terminal.kill`, `terminal.rm`, `terminal.keep`, `terminal.label`, `terminal.interrupt`, `doc.set`.
 
-Anything else, and any call with herdr-core's machine-routing parameter `on`, is refused and audited as `denied.term`. The hub adds the virtual display's ([14](14-gui-windows.md)) and the ssh session's variables to `terminal.run`'s `env`; vault variables never go there, since herdr-core persists it ([30](30-variable-vault.md)). A viewer's `terminal.read` reaches herdr-core without `lines` (`readScreenOnly`), since with history lines herdr-core scrolls a program on the alternate screen, which every viewer would see.
+Anything else, and any call with the core's machine-routing parameter `on`, is refused and audited as `denied.term`. The hub adds the virtual display's ([14](14-gui-windows.md)) and the ssh session's variables to `terminal.run`'s `env`; vault variables never go there, since herdr-core persists it ([30](30-variable-vault.md); the node's own core keeps no environment). A viewer's `terminal.read` reaches the core without `lines` (`readScreenOnly`), since with history lines herdr-core scrolls a program on the alternate screen, which every viewer would see.
 
 **Terminals kept from clients**: the product's hidden terminals (the chat host, [37](37-agent-chats.md); by reserved name and label together, since any program can set a label) and other machines' terminals of the core. No snapshot, event or list holds them; a call or attach naming one is answered `not_found` and audited as `denied.term`.
 
-**Streams.** The client sends `ack {s, n}` for bytes it has drawn; the hub forwards it as herdr-core credit, capped at what it sent, so a client that stops drawing stops the program. Observers (requested, or every attach of a viewer) send nothing. Pending attaches and calls per client are bounded (`busy`).
+**Streams.** The client sends `ack {s, n}` for bytes it has drawn; the hub forwards it as the core's credit, capped at what it sent, so a client that stops drawing stops the program. Observers (requested, or every attach of a viewer) send nothing. Pending attaches and calls per client are bounded (`busy`).
 
 **Files a terminal opens** (`open.ts`, [49](49-terminal-command.md)). A client that shows files sends `opens` once per connection; the hub notes, per stream that may type, when its last input frame came, and sends `open {m, terminal, files}` for `veldr open` in a terminal to the client that typed into it last (or another window of that user), never to a client that did not send `opens`, nor another user's.
 
-**The last viewer's stream** (`backend.ts`). herdr-core sets a terminal's size only through streams; without a viewer it jumps to the headless size, and full-screen programs lay out twice. So the hub keeps the last size-setting stream of a live terminal attached but unread (*parked*, returning no credit, owned by no client) until another size-setting viewer attaches, the terminal ends or the backend disconnects. Why not another way: [26](26-web-terminals.md#alternatives-considered).
+**The last viewer's stream** (`backend.ts`). A core sets a terminal's size only through streams; without a viewer it jumps to the headless size, and full-screen programs lay out twice. So the hub keeps the last size-setting stream of a live terminal attached but unread (*parked*, returning no credit, owned by no client) until another size-setting viewer attaches, the terminal ends or the backend disconnects. Why not another way: [26](26-web-terminals.md#alternatives-considered).
 
-**Layout document.** Clients arrange a machine's terminals in herdr-core's document `layout` (`web/src/term/layout.ts`). Written with `doc.set` and the version last read, it is the same in every client of the machine; unknown fields and node kinds are kept and written back, so a newer client's additions survive an older client's edit, and a version 1 document reads as one workspace. Version 2:
+**Layout document.** Clients arrange a machine's terminals in the core's document `layout` (`web/src/term/layout.ts`). Written with `doc.set` and the version last read, it is the same in every client of the machine; unknown fields and node kinds are kept and written back, so a newer client's additions survive an older client's edit, and a version 1 document reads as one workspace. Version 2:
 
 - `{"version": 2, "workspaces": […], "selected"}`; a workspace has an `id`, a `name`, the `cwd` new terminals start in, `tabs` and its `selected` tab; a tab a `root` node and its `focused` pane;
 - a node is a split `{"split": "horizontal" | "vertical", "ratio", "children": [a, b]}` or a leaf: `{"terminal": address}` (with what restoring its agent needs, [33](33-workspace-restore.md)), `{"code": {"id", "folder"}}`, `{"preview": {"id", "path"}}` or a plugin's `{"view": {"id", "plugin", "kind", …}}`; a view keeps its `id` wherever it moves.
@@ -45,8 +45,8 @@ The contract is `spec/vectors/layout/*.json`, run by the web tests.
 | Option | Why not |
 | --- | --- |
 | New message types on `/ws` | Busy terminal output would delay machine, settings and agent messages in the shared queue. |
-| Passing herdr-core's protocol through | Clients could call `machine.exec`, `file.*` and `server.stop`. |
-| Acknowledging herdr-core on read | A slow client's backlog would queue in the hub. |
+| Passing the core's protocol through | Clients could call `machine.exec`, `file.*` and `server.stop`. |
+| Acknowledging the core on read | A slow client's backlog would queue in the hub. |
 | One backend connection per client | Each would count as a viewer; one per machine keeps event order identical for all clients. |
 | Starting terminal cores when machines connect | Machines nobody uses terminals on would get a long-lived process. |
 
@@ -58,7 +58,7 @@ The contract is `spec/vectors/layout/*.json`, run by the web tests.
 
 ## Security
 
-Clients get only the allowlisted methods, never herdr-core's exec, file or server methods, and never hidden or other machines' terminals; nothing of a machine whose terminals the user may not view; on a machine where it is a viewer (below `operate`, [08](08-web-access-and-security.md#users-and-authorization)) it is refused writes, reads screens without history and observes every terminal it attaches. A change of the grants applies to open channels at once. See the terminal clients rows in [SECURITY.md](../../SECURITY.md).
+Clients get only the allowlisted methods, never the core's exec, file or server methods, and never hidden or other machines' terminals; nothing of a machine whose terminals the user may not view; on a machine where it is a viewer (below `operate`, [08](08-web-access-and-security.md#users-and-authorization)) it is refused writes, reads screens without history and observes every terminal it attaches. A change of the grants applies to open channels at once. See the terminal clients rows in [SECURITY.md](../../SECURITY.md).
 
 ## Testing
 

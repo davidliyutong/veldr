@@ -51,6 +51,9 @@ async function pidOf(sshd: SSHMachine, re: RegExp): Promise<string[]> {
   return (await sshd.processes()).filter((p) => re.test(p));
 }
 
+/** A terminal of the node's own terminal core, the default: its pty-holder. */
+const HOLDER = /\/pty-holder .*--sock /;
+
 test('an SSH machine added from the sidebar runs terminals and shows its files', async ({ app, instance, sshd }) => {
   // The dialog offers the alias of the ssh configuration.
   await app.getByRole('button', { name: 'Add Machine…' }).click();
@@ -71,7 +74,10 @@ test('an SSH machine added from the sidebar runs terminals and shows its files',
   try {
     const addr = await remoteTerminal(app, term);
     await run(app, term, addr, 'echo "$(uname -s) $(hostname) $(whoami) $((6*7))"', new RegExp(`^Linux ${sshd.hostname} ${USER} 42$`, 'm'));
-    expect((await pidOf(sshd, /herdr-core serve/)).length).toBe(1);
+    // The node's own core: a pty-holder per terminal, no herdr-core.
+    expect((await pidOf(sshd, HOLDER)).length).toBeGreaterThanOrEqual(1);
+    expect(await pidOf(sshd, /herdr-core serve/)).toEqual([]);
+    expect((await remote(instance)).hc?.kind).toBe('internal');
 
     // The explorer follows the terminal into the machine's home.
     await sshd.user('mkdir -p projects && echo remote > remote-notes.txt');
@@ -91,8 +97,8 @@ test('an SSH machine that drops shows offline, then comes back with its terminal
   try {
     const addr = await remoteTerminal(app, term);
     await run(app, term, addr, 'echo "before-$((6*7))"', /^before-42$/m);
-    const core = await pidOf(sshd, /herdr-core serve/);
-    expect(core).toHaveLength(1);
+    const core = await pidOf(sshd, HOLDER);
+    expect(core.length).toBeGreaterThanOrEqual(1);
     const workspaces = (await term.layout()).workspaces?.length;
 
     // The connection drops and sshd refuses new ones: the machine shows
@@ -103,11 +109,11 @@ test('an SSH machine that drops shows offline, then comes back with its terminal
     await expect(body.locator('.machine-status.ms-error')).toContainText('Error');
     await remote(instance, 'error', 5_000);
 
-    // Back: the same terminal core, its terminal and workspace as they were.
+    // Back: the same terminals' pty-holders, the terminal and workspace as they were.
     await sshd.online();
     await expect(head.locator('.mstatus.ms-ready')).toBeVisible({ timeout: 60_000 });
     await expect(body.locator('.ws-item.selected')).toBeVisible({ timeout: 30_000 });
-    expect(await pidOf(sshd, /herdr-core serve/)).toEqual(core);
+    expect(await pidOf(sshd, HOLDER)).toEqual(core);
     await waitFor(async () => (await term.live()).some((t) => t.address === addr), { what: `${addr} live again`, timeout: 30_000 });
     expect((await term.layout()).workspaces?.length).toBe(workspaces);
     await term.waitScreen(addr, /^before-42$/m);
@@ -156,11 +162,11 @@ test('a chat on an SSH machine shows it offline and goes on, and nothing stays w
   // terminals, the chat host and the agents it ran; the hub stopped, its
   // `node dial` on the machine ends with the ssh session, and the node
   // without a client after NodeIdle (15 s).
-  const mine = /herdr-core|chat-host|kimi|node --instance|node dial/;
+  const mine = /pty-holder|herdr-core|chat-host|kimi|node --instance|node dial/;
   expect(await pidOf(sshd, /node dial/)).toHaveLength(1);
   expect(await pidOf(sshd, /node --instance/)).toHaveLength(1);
   await instance.api('POST', `/api/m/${id}/hc/stop`);
-  await waitFor(async () => (await pidOf(sshd, /herdr-core|chat-host|kimi/)).length === 0, {
+  await waitFor(async () => (await pidOf(sshd, /pty-holder|herdr-core|chat-host|kimi/)).length === 0, {
     what: 'the terminal core, the chat host and the agent to end on the machine',
     timeout: 45_000,
   });

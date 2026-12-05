@@ -44,6 +44,8 @@ export interface Machine {
   status: string;
   /** What the machine's node reported in its last hello. */
   info?: { version: string };
+  /** Its terminal core, once one answered: which kind. */
+  hc?: { state: string; kind?: 'internal' | 'herdr-core'; version?: string };
 }
 
 /** The command lines of the instance's node processes. */

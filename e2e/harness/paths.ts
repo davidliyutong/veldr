@@ -17,7 +17,8 @@ const slug = /^export const SLUG = '(.*)';$/m.exec(readFileSync(join(repoRoot, '
 
 export const paths = {
   slug,
-  /** The hub, built with the web UI and the host's herdr-core embedded. */
+  /** The hub, built with the web UI, the host's native helpers (the
+   * pty-holder of the node's own terminal core) and herdr-core embedded. */
   hub: join(dir, 'hub'),
   /** The same hub built again as another, newer build: it takes the
    * nodes over from the first. */

@@ -41,9 +41,9 @@ The main process spawns the hub executable as a child (`<slug> desktop`) speakin
 
 ### Full Disk Access (macOS)
 
-The user grants Full Disk Access in System Settings to the process macOS holds responsible, which children inherit. The hub is the app's child and starts the local node, which starts code-server, so files and VS Code access files as **the app**. Terminals access them as **herdr-core**, a launchd job whose holders disclaim inherited responsibility, so `~/.veldr[-<instance>]/hosts/<host>/hc/herdr-core` needs the grant too.
+The user grants Full Disk Access in System Settings to the process macOS holds responsible, which children inherit. The hub is the app's child and starts the local node, which starts code-server, so files and VS Code access files as **the app**. Terminals access them as their terminal core's program, which disclaims inherited responsibility: by default each terminal's **pty-holder** (`~/.veldr[-<instance>]/hosts/<host>/pty-holder`, started with `responsibility_spawnattrs_setdisclaim`, [21](21-terminal-core.md)), or **herdr-core**, a launchd job whose holders do the same (`…/hc/herdr-core`), where it still runs; that file needs the grant too.
 
-The Terminal settings' **Permissions** row (`web/src/fullDiskAccess.ts`, `desktop/src/privacy.ts`) shows both: `GET /api/m/{id}/privacy` opens and closes a folder only Full Disk Access opens, in the agent and through the terminal core (`backend/machine/privacy.ts`), reading nothing. Its buttons open System Settings, reveal herdr-core in Finder and offer **Restart Terminal Service…** or **Quit and Reopen…**, which relaunches through Launch Services so the new app is its own responsible process. An ad hoc signature ties a grant to one build; a Developer ID keeps it across updates.
+The Terminal settings' **Permissions** row (`web/src/fullDiskAccess.ts`, `desktop/src/privacy.ts`) shows both: `GET /api/m/{id}/privacy` opens and closes a folder only Full Disk Access opens, in the agent and through the terminal core (`backend/machine/privacy.ts`), reading nothing. Its buttons open System Settings, reveal the terminals' program (the hub names its path and kind) in Finder and offer **Restart Terminal Service…** or **Quit and Reopen…**, which relaunches through Launch Services so the new app is its own responsible process. An ad hoc signature ties a grant to one build; a Developer ID keeps it across updates.
 
 ### Development and debugging
 
@@ -61,7 +61,7 @@ The Terminal settings' **Permissions** row (`web/src/fullDiskAccess.ts`, `deskto
 | Menu keys on Windows and Linux | Ctrl+C, Ctrl+M, Ctrl+Q are programs' keys in terminals. |
 | Only an AppImage on Linux | AppArmor blocks its sandbox on Ubuntu 24.04+. |
 | `--no-sandbox` | Turns off the renderer sandbox for everything the hub serves. |
-| The terminal core as the app's child | herdr-core's holders disclaim responsibility anyway, and terminals must outlive the app. |
+| The terminal core as the app's child | Its programs disclaim responsibility anyway, and terminals must outlive the app. |
 | `app.relaunch()` for **Quit and Reopen…** | The new app would be the old one's child, not responsible for itself. |
 
 ## Failure modes

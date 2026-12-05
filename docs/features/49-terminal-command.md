@@ -28,7 +28,7 @@ Non-goals: editing the user's shell startup files; `PATH` in terminals the produ
 
 | Alternative | Why not |
 | --- | --- |
-| A variable in the terminal's environment naming the socket (`VSCODE_IPC_HOOK_CLI`) | herdr-core's own variables name the socket's directory and the terminal already, in every terminal of the core, kept ones and those of earlier releases included; a variable in `terminal.run`'s `env` would be persisted by herdr-core and missing from older terminals. |
+| A variable in the terminal's environment naming the socket (`VSCODE_IPC_HOOK_CLI`) | The core's own variables (`HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID`, which both cores set, [21](21-terminal-core.md)) name the socket's directory and the terminal already, in every terminal of the core, kept ones and those of earlier releases included; a variable in `terminal.run`'s `env` would be persisted by herdr-core and missing from older terminals. |
 | `PATH` in the terminal core's environment | The core runs as a service of its own for days and is started again only on an upgrade; its environment would reach new terminals late, and the user's own programs of the core too. |
 | `PATH` in `terminal.run`'s `env` | The hub does not know the `PATH` the program inherits; it would replace it. |
 | Editing `~/.profile` or `~/.zshrc` | The user's files are the user's; the directory is documented for them to add. |

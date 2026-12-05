@@ -39,6 +39,24 @@ function countHelperProcesses(binPath: string): number {
   return count;
 }
 
+/** Ends every running copy of the helper (SIGKILL), as a crash would. */
+function killHelperProcesses(binPath: string): number {
+  const res = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+  let n = 0;
+  for (const line of (res.stdout ?? '').split('\n')) {
+    const trimmed = line.trim();
+    const pid = Number(trimmed.slice(0, trimmed.indexOf(' ')));
+    if (!pid || pid === process.pid || !trimmed.includes(binPath)) continue;
+    try {
+      process.kill(pid, 'SIGKILL');
+      n++;
+    } catch {
+      // gone already
+    }
+  }
+  return n;
+}
+
 function makeYamuxPair(): { client: ReturnType<typeof pairDuplex>; server: ReturnType<typeof pairDuplex> } {
   const c2s = new PassThrough();
   const s2c = new PassThrough();
@@ -463,5 +481,110 @@ extendedDescribe('end-to-end Hub <-> Node SSH+QUIC UDP loopback', () => {
     }
 
     await waitFor('zero leaked quic helpers after fallback', () => countHelperProcesses(quicBin) === 0, 5_000);
+  }, 30_000);
+
+  test('a listener whose certificate is not the one pinned is refused; the machine stays on yamux', async () => {
+    const h = tempHome();
+    const dirs = dirsOf(`${h.home}/${DATA_DIR_NAME}`);
+    makeDirs(dirs);
+    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, quicBin, quicBind: '127.0.0.1:0' });
+    const pair = makeYamuxPair();
+    const agentServeDone = agent.serve(pair.server, 'hub-pin', '127.0.0.1 55300 127.0.0.1 22');
+    const yamuxSession = new Session(pair.client, () => pair.client.destroy());
+    const machine = new Machine(sshSpec('pinned', '127.0.0.1'), {
+      dial: async () => ({ session: yamuxSession, platform: `${process.platform}/${process.arch}` }),
+      logger: discard,
+      publish: () => {},
+      streams: () => undefined,
+      localSupported: true,
+    });
+    const ac = new AbortController();
+    const runDone = machine.run(ac.signal);
+    // The node's answer with another listener's digest: the hub's helper
+    // must refuse the real listener's certificate.
+    const otherPin = (real: Session): Session =>
+      ({
+        get closed() {
+          return real.closed;
+        },
+        request: async (hdr: Header, opts?: Parameters<Session['request']>[1]): Promise<Reply> => {
+          const rep = await real.request(hdr, opts);
+          if (hdr.op === Op.TransportUpgrade && rep.transport_upgrade)
+            return { ...rep, transport_upgrade: { ...rep.transport_upgrade, server_spki_sha256: '0'.repeat(64) } };
+          return rep;
+        },
+      }) as unknown as Session;
+    try {
+      await waitFor('machine ready on yamux', () => machine.ready);
+      const refused = await tryUpgradeToQuic(otherPin(machine.live()), {
+        host: '127.0.0.1',
+        quicBin,
+        connectTimeoutMs: 2_000,
+        acceptTimeoutMs: 1_500,
+        logger: discard,
+        signal: ac.signal,
+      });
+      expect(refused).toBeNull();
+      expect(machine.state().transport).toBe('yamux');
+      expect((await machine.request({ op: Op.Hello })).ok).toBe(true);
+    } finally {
+      ac.abort();
+      await runDone;
+      await agent.close();
+      await agentServeDone;
+      h.remove();
+    }
+    // The node's listener ends at its accept deadline at the latest.
+    await waitFor('zero leaked quic helpers after a refused pin', () => countHelperProcesses(quicBin) === 0, 5_000);
+  }, 30_000);
+
+  test('the QUIC helpers end after the upgrade: the machine connects again over ssh, on yamux', async () => {
+    const h = tempHome();
+    const dirs = dirsOf(`${h.home}/${DATA_DIR_NAME}`);
+    makeDirs(dirs);
+    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, quicBin, quicBind: '127.0.0.1:0' });
+    const serving: Promise<void>[] = [];
+    let dials = 0;
+    // Each dial is a new ssh connection to the same node.
+    const dial = async () => {
+      dials++;
+      const pair = makeYamuxPair();
+      serving.push(agent.serve(pair.server, `hub-crash-${dials}`, '127.0.0.1 55400 127.0.0.1 22'));
+      return { session: new Session(pair.client, () => pair.client.destroy()), platform: `${process.platform}/${process.arch}` };
+    };
+    const machine = new Machine(sshSpec('crash', '127.0.0.1'), {
+      dial,
+      logger: discard,
+      publish: () => {},
+      streams: () => undefined,
+      localSupported: true,
+      timing: { drainGraceMs: 80, backoffMinMs: 50, backoffMaxMs: 200 },
+    });
+    const ac = new AbortController();
+    const runDone = machine.run(ac.signal);
+    try {
+      await waitFor('machine ready on yamux', () => machine.ready);
+      const quicSession = await tryUpgradeToQuic(machine.live(), {
+        host: '127.0.0.1',
+        quicBin,
+        connectTimeoutMs: 5_000,
+        acceptTimeoutMs: 5_000,
+        logger: discard,
+        signal: ac.signal,
+      });
+      expect(quicSession).not.toBeNull();
+      expect(machine.upgradeSession(quicSession!)).toBe(true);
+      await waitFor('machine on quic', () => machine.state().transport === 'quic');
+      expect(killHelperProcesses(quicBin)).toBeGreaterThanOrEqual(1);
+      await waitFor('machine back on yamux', () => machine.ready && machine.state().transport === 'yamux' && dials >= 2, 10_000);
+      expect((await machine.request({ op: Op.Hello })).ok).toBe(true);
+    } finally {
+      ac.abort();
+      await runDone;
+      await agent.close();
+      await Promise.allSettled(serving);
+      h.remove();
+    }
+    await waitFor('zero leaked quic helpers after the crash', () => countHelperProcesses(quicBin) === 0, 5_000);
   }, 30_000);
 });

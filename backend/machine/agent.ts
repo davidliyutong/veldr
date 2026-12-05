@@ -391,6 +391,10 @@ export class Agent {
   }
 
   private async handle(s: AgentSession, stream: MuxStream, ended: AbortSignal): Promise<void> {
+    // A hub may reset any stream at any time (an aborted request): its error
+    // reaches the handler's own listeners, and never fails the node for want
+    // of one, as between a reader's release and the next handler's.
+    stream.on('error', () => {});
     const reader = new Reader(stream);
     const conn: Conn = { stream, reader };
     const t = setTimeout(() => stream.destroy(new Error('no header in time')), HEADER_MS);

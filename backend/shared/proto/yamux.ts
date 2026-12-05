@@ -591,10 +591,12 @@ export class Session implements StreamMux {
  * arrives is read and dropped until the other end closes too (a reset,
  * destroy(), would fail the other end while it still writes). */
 export function closeStream(st: Duplex): void {
+  // A reset destroys the stream and emits its error on the next tick: a
+  // stream closed meanwhile must not fail the process.
+  st.on('error', () => {});
   if (st.destroyed) return;
   st.end();
   st.resume();
-  st.on('error', () => {});
 }
 
 /** A duplex over a readable and a writable, e.g. a child's stdout/stdin. */

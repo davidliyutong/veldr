@@ -5,7 +5,7 @@ import { createServer, connect, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Duplex } from 'node:stream';
-import { INITIAL_WINDOW, Session, Stream } from './yamux.ts';
+import { INITIAL_WINDOW, Session, Stream, closeStream } from './yamux.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { extended } from '#shared/testdata/extended.ts';
 
@@ -150,6 +150,28 @@ async function pair(serverConfig = {}, clientConfig = {}): Promise<[Session, Ses
   while (!server) await Bun.sleep(1);
   return [client, server];
 }
+
+test('a stream reset just before it is closed fails nothing (its error comes a tick later)', async () => {
+  const errors: unknown[] = [];
+  const onUncaught = (e: unknown) => errors.push(e);
+  process.on('uncaughtException', onUncaught);
+  try {
+    const st = new Duplex({
+      read() {},
+      write(_c, _e, cb) {
+        cb();
+      },
+    });
+    const reader = new Reader(st);
+    st.destroy(new Error('stream reset'));
+    reader.release();
+    closeStream(st);
+    await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    process.off('uncaughtException', onUncaught);
+  }
+  expect(errors).toEqual([]);
+});
 
 describe('TypeScript to TypeScript', () => {
   test('the receive limit is checked as soon as the data header is complete', () => {
