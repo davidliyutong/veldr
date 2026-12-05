@@ -15,7 +15,7 @@ test.beforeEach(async ({ app, instance }) => {
 
 async function openInPane(page: Page, id: string) {
   const panel = await showPanel(page, id);
-  await panel.locator('.panel-head button.icon').first().click();
+  await panel.locator('.panel-head').getByRole('button', { name: 'Open in Pane' }).click();
   await expect(page.locator(`.pane .${id === 'usage' ? 'usage-panel' : id === 'monitor' ? 'monitor-tm' : 'missing'}`)).toBeVisible();
 }
 
@@ -59,7 +59,7 @@ async function openSettings(page: Page) {
     await expect(dialog).toHaveCount(0);
   }
   await expect(panel.locator('.vault-list')).toContainText('HF_TOKEN');
-  await panel.locator('.panel-head button.icon').first().click();
+  await panel.locator('.panel-head').getByRole('button', { name: 'Open in Pane' }).click();
   await expect(app.locator('.pane .vault')).toBeVisible();
   await capture(app, remoteClient.desktop, 'vault', async () => {
     const shown = app.locator('.pane .vault');
@@ -112,7 +112,7 @@ async function openSettings(page: Page) {
       .locator('.settings-nav button')
       .filter({ hasText: /^(?:Remote Access|远程访问)$/ })
       .click();
-    await dialog.locator('[role="tab"][data-tab="access"]').click();
+    await dialog.locator('[role="tab"][data-value="access"]').click();
     await expect(dialog).toContainText('Ada Research');
     await expect(dialog).toContainText('Read-only Observer');
   };

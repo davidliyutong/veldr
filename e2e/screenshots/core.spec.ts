@@ -32,6 +32,8 @@ test.beforeEach(async ({ app, instance }) => {
       await chatHost.locator('[role="log"] button').filter({ hasText: 'train.py' }).nth(1).click();
     await expect(chatHost.locator('.conv-diff')).toBeVisible();
     await expect(chatHost.locator('.chat-state')).toHaveText(/^(?:Waiting for you|等待你的回复)$/);
+    // The panel's earlier sessions read: the demo chat's own session listed.
+    await expect(app.locator('.agent-sessions [data-session]').first()).toBeVisible({ timeout: 30_000 });
   });
 });
 
