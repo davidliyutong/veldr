@@ -9,6 +9,7 @@ import { Guard } from '#kernel/http/guard.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import {
+  isShellAsset,
   matchRoute,
   ROUTE_OWNERSHIP,
   routeOwner,
@@ -96,7 +97,7 @@ describe('composed hub setting ownership', () => {
 
 describe('route, WebSocket and /ws event ownership', () => {
   test('routeOwner classifies UI, backend, proxy and unknown API paths accurately', () => {
-    // UI-owned routes and static assets.
+    // UI-owned routes.
     expect(routeOwner('GET', '/api/ui/config')).toBe('ui');
     expect(routeOwner('GET', '/api/ui/settings')).toBe('ui');
     expect(routeOwner('PUT', '/api/ui/settings')).toBe('ui');
@@ -107,9 +108,10 @@ describe('route, WebSocket and /ws event ownership', () => {
     expect(routeOwner('PUT', '/api/web-apps')).toBe('ui');
     expect(routeOwner('GET', '/api/ui/ws')).toBe('ui');
     expect(routeOwner('GET', '/api/p/ai/speech/ws')).toBe('ui');
-    expect(routeOwner('GET', '/')).toBe('ui');
-    expect(routeOwner('HEAD', '/assets/app.js')).toBe('ui');
-    expect(routeOwner('GET', '/m/local/gui/42')).toBe('ui');
+    // The UI's static files are the desktop shell's, no route of the hub.
+    expect(routeOwner('GET', '/')).toBeUndefined();
+    expect(routeOwner('HEAD', '/assets/app.js')).toBeUndefined();
+    expect(routeOwner('GET', '/m/local/gui/42')).toBeUndefined();
 
     // Backend-owned routes, WebSockets and proxies.
     expect(routeOwner('GET', '/ws')).toBe('backend');
@@ -131,10 +133,50 @@ describe('route, WebSocket and /ws event ownership', () => {
     expect(routeOwner('POST', '/api/access/users')).toBe('backend');
     expect(routeOwner('GET', '/api/p/vault')).toBe('backend');
 
-    // Unknown /api/* paths must never fall through to static UI ownership.
     expect(routeOwner('GET', '/api/does-not-exist')).toBeUndefined();
     expect(routeOwner('GET', '/api')).toBeUndefined();
     expect(matchRoute('POST', '/assets/app.js')).toBeUndefined();
+  });
+
+  test("isShellAsset: GET and HEAD outside /api that no hub route takes are the shell's", () => {
+    const table: Array<[string, string, boolean]> = [
+      // The app shell, its files and client-side routes.
+      ['GET', '/', true],
+      ['HEAD', '/', true],
+      ['GET', '/index.html', true],
+      ['GET', '/assets/index-abc123.js', true],
+      ['HEAD', '/assets/pdfjs/cmaps/UniGB-UCS2-H.bcmap', true],
+      ['GET', '/licenses.md', true],
+      ['GET', '/window/tab', true],
+      ['GET', '/m/local/gui/42', true],
+      ['GET', '/m/ssh%3A%2F%2Fhost/gui/7', true],
+      ['GET', '/src/main.tsx', true],
+      ['GET', '/@vite/client', true],
+      // Other methods are never assets.
+      ['POST', '/', false],
+      ['PUT', '/assets/x.js', false],
+      ['OPTIONS', '/', false],
+      // The API, known or not, and its root.
+      ['GET', '/api', false],
+      ['GET', '/api/', false],
+      ['GET', '/api/does-not-exist', false],
+      ['GET', '/api/ui/config', false],
+      ['HEAD', '/api/machines', false],
+      ['GET', '/%61pi/machines', false],
+      ['GET', '/%2561pi/machines', true],
+      // Hub routes outside /api: its event channel, program windows' channels,
+      // VS Code's proxy (any method, HEAD as its GET).
+      ['GET', '/ws', false],
+      ['HEAD', '/ws', false],
+      ['GET', '/m/local/gui/42/ws', false],
+      ['GET', '/m/local/code', false],
+      ['GET', '/m/local/code/static/x.js', false],
+      ['HEAD', '/m/local/code/', false],
+      ['GET', '/m/local/%63ode/x', false],
+      // Malformed percent encoding goes to the hub, which refuses it.
+      ['GET', '/%zz', false],
+    ];
+    for (const [method, path, want] of table) expect(isShellAsset(method, path), `${method} ${path}`).toBe(want);
   });
 
   test('wsEndpointOwner and wsEventOwner cover every WebSocket and event channel', () => {
@@ -181,7 +223,7 @@ describe('route, WebSocket and /ws event ownership', () => {
       settings,
       features,
     });
-    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: false, web: null });
+    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: false });
     try {
       const call = async (path: string, desktop = false) => {
         const res = await hub.fetch(new Request(`http://localhost:7780${path}`, { headers: { Host: 'localhost:7780' } }), {

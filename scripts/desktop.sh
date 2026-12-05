@@ -4,12 +4,14 @@
 # Runs the Stage 1 compiled Bun hub executable (`<slug> desktop`) directly
 # and bundles all 6 Stage 1 machine release archives (<slug>-<platform>.tar.gz
 # + SHA256SUMS) into the app (release and dev alike), so Desktop and CLI
-# share the exact same hub runtime and remote deployment binaries.
+# share the exact same hub runtime and remote deployment binaries. The app
+# carries the built web UI itself (app.asar/ui), which the shell serves its
+# windows; the hub carries none.
 #
 #   build    ensures Stage 1 archives exist (runs scripts/build.sh unless
 #            STAGE1_ARCHIVES is provided), stages the host hub binary + all
-#            6 machine archives + licenses into dist/desktop-stage, and
-#            builds the Electron shell
+#            6 machine archives + licenses + the web UI into
+#            dist/desktop-stage, and builds the Electron shell
 #   app      build, then the unpacked app in dist/desktop/<os>[-<arch>][-unpacked]/
 #   dist     build, then the installers: macOS DMG and zip, Windows NSIS
 #            setup, Linux AppImage and deb
@@ -21,6 +23,9 @@
 #
 # Stage 2 CI inputs:
 #   STAGE1_ARCHIVES=<dir>   directory holding Stage 1's 6 *.tar.gz + SHA256SUMS
+#   STAGE1_UI=<dir>         the built web UI (default web/dist, which
+#                           scripts/build.sh builds; required beside
+#                           STAGE1_ARCHIVES when web/dist is not built)
 #   STAGE1_HUB_EXE=<file>   explicit Stage 1 hub binary (required when os=win
 #                           and STAGE1_ARCHIVES is used)
 #   STAGE1_AI_RUNTIME=<dir> explicit Hub-only local AI runtime directory
@@ -87,15 +92,35 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     echo "STAGE1_HUB_EXE is required when STAGE1_ARCHIVES is set for Windows." >&2
     exit 2
   fi
+  ui_dir=${STAGE1_UI:-web/dist}
+  if [[ -n "${STAGE1_UI:-}" && ! -f "$STAGE1_UI/index.html" ]]; then
+    echo "STAGE1_UI has no index.html: $STAGE1_UI" >&2
+    exit 2
+  fi
+  if [[ -n "${STAGE1_ARCHIVES:-}" && ! -f "$ui_dir/index.html" ]]; then
+    echo "STAGE1_ARCHIVES is set but there is no built web UI: set STAGE1_UI or build web/dist (pnpm -C web build)." >&2
+    exit 2
+  fi
   archives_dir=${STAGE1_ARCHIVES:-}
   if [[ -z "$archives_dir" ]]; then
     echo "==> Stage 1: building full cross-platform binaries"
     WITH_WINDOWS=$([[ "$os" == win ]] && echo 1 || echo 0) scripts/build.sh
     archives_dir=dist/release
   fi
+  if [[ ! -f "$ui_dir/index.html" ]]; then
+    echo "$ui_dir has no index.html; build the web UI (pnpm -C web build)." >&2
+    exit 2
+  fi
 
   rm -rf "$stage"
   mkdir -p "$stage/bin" "$stage/machines" "$stage/licenses"
+
+  # The built web UI, without source maps: packed into app.asar/ui, from
+  # where the shell serves its windows. Its licenses.md holds the notices
+  # of what the UI bundles (electron-builder.cjs).
+  echo "==> staging the web UI from $ui_dir"
+  cp -R "${ui_dir%/}" "$stage/ui"
+  find "$stage/ui" -type f -name '*.map' -delete
 
   # Copy all 6 Stage 1 machine release archives + SHA256SUMS.
   cp "$archives_dir/SHA256SUMS" "$stage/machines/SHA256SUMS"
@@ -104,11 +129,10 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   done
 
   # Extract third-party licenses from a Stage 1 archive so Stage 2 needs no
-  # separate backend/web build when STAGE1_ARCHIVES is supplied.
+  # separate backend build when STAGE1_ARCHIVES is supplied.
   ref_pkg="$slug-linux-amd64"
   tmp_lic=$(mktemp -d)
-  tar -xzf "$archives_dir/$ref_pkg.tar.gz" -C "$tmp_lic" "$ref_pkg/licenses.md" "$ref_pkg/licenses"
-  cp "$tmp_lic/$ref_pkg/licenses.md" "$stage/licenses/licenses.md"
+  tar -xzf "$archives_dir/$ref_pkg.tar.gz" -C "$tmp_lic" "$ref_pkg/licenses"
   cp -R "$tmp_lic/$ref_pkg/licenses/herdr-core" "$stage/licenses/herdr-core"
   cp -R "$tmp_lic/$ref_pkg/licenses/herdr-detect" "$stage/licenses/herdr-detect"
   cp -R "$tmp_lic/$ref_pkg/licenses/encoder" "$stage/licenses/encoder"

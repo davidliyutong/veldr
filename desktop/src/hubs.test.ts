@@ -856,6 +856,7 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
 
   const hubOrigin = remoteHubOrigin('prod-hub');
   let protocolHandler: ((req: Request) => Promise<Response>) | undefined;
+  const shellAssets: Array<[string, string]> = [];
   serveRemoteHub(
     {
       protocol: {
@@ -866,11 +867,27 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
     } as never,
     router,
     hubOrigin,
+    {
+      assets: async (req, at) => {
+        shellAssets.push([new URL(req.url).pathname, at.origin]);
+        return Response.json({ hub: 'shell' });
+      },
+    },
   );
   assert.ok(protocolHandler);
 
-  // Static UI & ui-owned routes MUST go to local built-in Hub (rewritten to APP_ORIGIN).
-  for (const path of ['/', '/assets/main.js', '/api/ui/settings', '/api/ui/config', '/api/keybindings', '/api/web-apps']) {
+  // The UI's files are the shell's own, at the remote window's origin: no hub serves them.
+  for (const path of ['/', '/assets/main.js', '/window/tab', '/m/local/gui/3']) {
+    const res: Response = await protocolHandler(new Request(`${hubOrigin}${path}`));
+    assert.equal(((await res.json()) as { hub: string }).hub, 'shell', path);
+  }
+  assert.deepEqual(
+    shellAssets,
+    ['/', '/assets/main.js', '/window/tab', '/m/local/gui/3'].map((p) => [p, hubOrigin]),
+  );
+
+  // ui-owned routes MUST go to local built-in Hub (rewritten to APP_ORIGIN).
+  for (const path of ['/api/ui/settings', '/api/ui/config', '/api/keybindings', '/api/web-apps']) {
     const res: Response = await protocolHandler(new Request(`${hubOrigin}${path}`));
     assert.equal(res.status, 200, `expected 200 for ${path}`);
     const body = (await res.json()) as { hub: string; path: string };

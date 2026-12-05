@@ -30,6 +30,7 @@ export const en = {
   'desktop.hubExited': 'The server exited while starting.',
   'desktop.hubFailed': 'The server could not start.',
   'desktop.hubLost': 'The server stopped unexpectedly, again after each restart.',
+  'desktop.uiMissing': 'The interface files of the app are missing; reinstall the app (in development, build the web UI).',
   'desktop.rendererGone': 'The window’s page stopped.',
   // The desktop app's menu (desktop/src/menu.ts).
   'desktop.menu.about': 'About {app}',

@@ -608,7 +608,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     const composed = composeHub({
       nodeInstance: hubInstance,
       features: describedFeatures(),
-      payloads: payloadsOf({ files: { get: async () => null }, web: null }),
+      payloads: payloadsOf({ files: { get: async () => null } }),
       controlDir: '',
       localOnly: true,
       // Select zero local/SSH machine nodes so the Hub stays strictly self-contained and offline.

@@ -28,6 +28,7 @@ export const zhCN: Messages = {
   'desktop.hubExited': '服务器在启动过程中退出。',
   'desktop.hubFailed': '服务器无法启动。',
   'desktop.hubLost': '服务器意外停止，每次重新启动后仍会停止。',
+  'desktop.uiMissing': '应用的界面文件缺失；请重新安装应用（开发时请先构建 Web 界面）。',
   'desktop.rendererGone': '窗口页面已停止运行。',
   'desktop.menu.about': '关于 {app}',
   'desktop.menu.hide': '隐藏 {app}',

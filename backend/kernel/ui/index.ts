@@ -1,4 +1,4 @@
 // UI-side services of the hub: local UI configuration, UI settings,
-// keybindings, the UI event channel (/api/ui/ws) and static UI assets.
+// keybindings and the UI event channel (/api/ui/ws). The UI's static files
+// are the desktop shell's (desktop/src/uiAssets.ts).
 export { uiRoutes, type UiRoutesDeps } from './routes.ts';
-export { serveUI } from '../http/static.ts';

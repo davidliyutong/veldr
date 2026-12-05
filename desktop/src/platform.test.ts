@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { APP_DOMAIN, APP_SLUG } from '../../web/src/brand';
-import { APP_ID, hubResources, reverseDomain, foldersOf, keyPlatform, quitsWithLastWindow } from './platform';
+import { APP_ID, hubResources, reverseDomain, foldersOf, keyPlatform, quitsWithLastWindow, uiDir } from './platform';
 
 test('the keybindings, the last window and the app id by platform', () => {
   assert.equal(keyPlatform('darwin'), 'mac');
@@ -64,3 +64,9 @@ test(
     assert.deepEqual(foldersOf(['/opt/app/app', 'file://host/x'], 1, '/', isDir), { folders: [], skipped: 1 });
   },
 );
+
+test("the UI's files are in the app's asar, or the repository's web/dist in development", () => {
+  assert.equal(uiDir('/App/Contents/Resources/app.asar', true), join('/App/Contents/Resources/app.asar', 'ui'));
+  assert.equal(uiDir('/opt/app/resources/app.asar', true), join('/opt/app/resources/app.asar', 'ui'));
+  assert.equal(uiDir('/repo/desktop', false), join('/repo', 'web', 'dist'));
+});

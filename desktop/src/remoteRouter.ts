@@ -2,10 +2,11 @@
 // (PLAN.md §6.1, §6.2) plus the client-side hublink L1 stream bridge:
 //
 //   - Consults `backend/kernel/ownership.ts` (`routeOwner`, `wsEndpointOwner`):
-//       * Static UI assets (`/*`) and every `ui`-owned route/WS
-//         (`/api/ui/*`, `/api/keybindings`, `/api/web-apps`, `/api/ui/ws`,
-//         `/api/p/ai/speech/ws`) ALWAYS route to the local built-in Hub
-//         (`client: 'desktop'`).
+//       * Every `ui`-owned API route/WS (`/api/ui/*`, `/api/keybindings`,
+//         `/api/web-apps`, `/api/ui/ws`, `/api/p/ai/speech/ws`) ALWAYS routes
+//         to the local built-in Hub (`client: 'desktop'`). The UI's static
+//         files never reach the router: the shell serves them itself at the
+//         window's origin (protocol.ts serveRemoteHub, uiAssets.ts).
 //       * Every `backend`-owned route, WebSocket channel, and code-server proxy
 //         routes over the window's remote hublink session speaking the desktop
 //         bridge framing (`AUX_JSON=0, AUX_TEXT=1, AUX_BYTES=2, AUX_CHUNK=3`).
@@ -432,8 +433,9 @@ function unavailableResponse(snap: RemoteSessionSnapshot, apiOutOfWindow = false
 }
 
 /** Dispatches every HTTP request and WebSocket channel of a remote window
- * (`https://<hubId>.hub.<slug>.localhost`) according to `ownership.ts`:
- * `ui` -> local built-in Hub (`client: 'desktop'`), `backend` -> remote hublink. */
+ * (`https://<hubId>.hub.<slug>.localhost`) but the UI's static files
+ * according to `ownership.ts`: `ui` -> local built-in Hub (`client:
+ * 'desktop'`), `backend` -> remote hublink, a path no route takes -> 404. */
 export class RemoteWindowRouter {
   readonly hubId: string;
   readonly expectedOrigin: string;

@@ -71,7 +71,7 @@ async function startTestHub(sockPath: string) {
     settings,
     features,
   });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false, web: null });
+  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
   const server = new HublinkServer({ hub, identity, devices, access, audit: noAudit, settings, logger: discard });
   await server.listen(sockPath);
   cleanups.push(async () => {

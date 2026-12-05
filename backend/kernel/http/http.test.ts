@@ -7,7 +7,7 @@ import { Access, DEFAULT_GRANTS, type Grant } from '../access/index.ts';
 import { Fail } from '../fail.ts';
 import { memoryAudit } from '../testing.ts';
 import { Http, jsonBody } from './app.ts';
-import { Guard, appCSP, hostOnly, type GuardOptions } from './guard.ts';
+import { Guard, hostOnly, type GuardOptions } from './guard.ts';
 
 /** An Http with one route, GET /api/machines. */
 function testHttp(o: GuardOptions = {}, grants: readonly Grant[] = DEFAULT_GRANTS) {
@@ -137,22 +137,6 @@ describe('guard', () => {
     const g = new Guard({ allowedOrigins: ['not an origin', 'https://ok.example'], logger: (l) => void logs.push(l) });
     expect(logs).toEqual(['ignoring invalid allowed origin "not an origin"']);
     expect(g.hostAllowed('ok.example')).toBe(true);
-  });
-});
-
-describe('CSP', () => {
-  // The policy of the desktop UI shell: scripts of its own origin and WebAssembly
-  // only, framed by its own pages only; no otherHost loopback framing.
-  test('appCSP', () => {
-    const csp = appCSP();
-    expect(csp).toContain("frame-ancestors 'self'");
-    expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval';");
-    expect(csp).not.toContain("'unsafe-eval'");
-    expect(csp).not.toContain("script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'");
-    expect(csp).toContain("object-src 'none'");
-    expect(csp).toContain("; frame-src 'self'; ");
-    expect(csp).not.toContain('http://127.0.0.1:*');
-    expect(csp).not.toContain('http://localhost:*');
   });
 });
 

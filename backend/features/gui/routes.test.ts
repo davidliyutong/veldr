@@ -4,7 +4,6 @@ import { Access, type Level } from '#kernel/access/index.ts';
 import { channelPair, CloseCode, type ChannelOpen, type Message } from '#kernel/channel.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
-import { serveUI } from '#kernel/http/static.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import {
   agentDialer,
@@ -46,7 +45,6 @@ function guiHub(o: { level?: Level; machines?: Machines; gui?: GUIOptions } = {}
     settings,
     features: [terminals, gui],
   });
-  serveUI(hub.http.app, { get: async (p) => (p === 'index.html' ? Buffer.from('<html></html>') : null) });
   const request = (method: string, path: string, r: RequestOptions = {}) => {
     const host = r.host ?? '127.0.0.1:7780';
     const headers = new Headers(r.headers);
@@ -116,18 +114,6 @@ describe('routes', () => {
     expect([res.status, await res.text()]).toEqual([200, '[]']);
     t.mgr().display(t.machines.get('m1')!);
     expect(await (await t.request('GET', '/api/gui')).json()).toEqual([{ m: 'm1', phase: 'starting', windows: [] }]);
-  });
-
-  // A program window's page is the app shell, with its policy, whatever
-  // the machine.
-  test('page', async () => {
-    const t = guiHub();
-    const res = await t.request('GET', '/m/x/gui/1', { host: 'localhost:7780' });
-    expect([res.status, await res.text()]).toEqual([200, '<html></html>']);
-    const csp = res.headers.get('Content-Security-Policy') ?? '';
-    expect(csp).toContain("frame-ancestors 'self'");
-    expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval';");
-    expect(csp).toContain("; frame-src 'self'; ");
   });
 
   // The routes that change something are refused from other sites and for

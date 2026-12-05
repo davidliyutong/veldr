@@ -129,8 +129,6 @@ export interface HubStart {
   /** Optional directory override for payloads (development / tests); a
    * compiled hub reads its embedded archive by default. */
   payload?: string;
-  /** Optional directory override for the web UI's built files. */
-  web?: string;
   /** Directory of Stage 1 machine archives and SHA256SUMS. */
   agentDir?: string;
   /** Directories with code-server releases and extensions (offline). */

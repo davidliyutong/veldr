@@ -15,7 +15,8 @@ import { atLeast, type Access, type DeviceClass, type Level } from '../access/in
 import { requestTarget } from '../access/target.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
-import { SECURITY_HEADERS, sameHost, type Guard, type RequestFacts } from './guard.ts';
+import { SECURITY_HEADERS } from '#shared/lib/securityHeaders.ts';
+import { sameHost, type Guard, type RequestFacts } from './guard.ts';
 import type { Ctx, Env } from './env.ts';
 
 export interface HttpOptions {

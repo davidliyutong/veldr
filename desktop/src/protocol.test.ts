@@ -1,9 +1,19 @@
-// The app's origin in the app's session (protocol.ts): its requests go to
-// the hub, every other https request to the network as it would.
+// The app's origin in the app's session (protocol.ts): the UI's files are
+// the shell's, its other requests go to the hub, every other https request
+// to the network as it would.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { APP_HOST, APP_ORIGIN, codeHostForLabels, codeOriginForLabels } from './origin';
-import { codeChannelHead, forHub, isAllowedCodePath, serveApp, serveCodeOrigin, type HandlingSession } from './protocol';
+import { viteAssets } from './devMode';
+import {
+  codeChannelHead,
+  forHub,
+  isAllowedCodePath,
+  serveApp,
+  serveCodeOrigin,
+  type HandlingSession,
+  type InterceptedRequest,
+} from './protocol';
 
 test("only the app's origin is the hub's", () => {
   for (const url of [`${APP_ORIGIN}/`, `${APP_ORIGIN}/api/m/local/files?x=1`, `https://${APP_HOST.toUpperCase()}/x`])
@@ -12,7 +22,7 @@ test("only the app's origin is the hub's", () => {
     assert.equal(forHub(url), false, url);
 });
 
-test("the session's https handler: the app's origin to the hub, the rest passed through", async () => {
+test("the session's https handler: the UI's files to the shell, the app's other requests to the hub, the rest passed through", async () => {
   let handler: ((req: Request) => Response | Promise<Response>) | undefined;
   const passed: Array<[string, boolean]> = [];
   const ses: HandlingSession = {
@@ -27,31 +37,70 @@ test("the session's https handler: the app's origin to the hub, the rest passed 
       return new Response('network');
     },
   };
-  const toHub: Array<[string, string | undefined]> = [];
-  serveApp(ses, {
-    request: async (req, origin) => {
-      toHub.push([req.url, origin]);
-      return new Response('hub');
+  const toHub: Array<[string, string, string | undefined]> = [];
+  const toShell: Array<[string, string, string | undefined, string]> = [];
+  serveApp(
+    ses,
+    {
+      request: async (req, origin) => {
+        toHub.push([req.method, new URL(req.url).pathname, origin]);
+        return new Response('hub');
+      },
     },
-  });
+    {
+      assets: async (req: InterceptedRequest, at) => {
+        toShell.push([req.method, new URL(req.url).pathname, req.initiatorOrigin, at.origin]);
+        return new Response('shell');
+      },
+    },
+  );
   // Who made the request is the initiator Electron reports.
-  const made = (url: string, initiatorOrigin?: string) =>
-    Object.assign(new Request(url), initiatorOrigin === undefined ? {} : { initiatorOrigin });
-  assert.equal(await (await handler!(made(`${APP_ORIGIN}/index.html`))).text(), 'hub');
-  for (const o of [APP_ORIGIN, 'null', 'https://example.com', 'http://localhost:3000'])
+  const made = (url: string, initiatorOrigin?: string, method = 'GET') =>
+    Object.assign(new Request(url, { method }), initiatorOrigin === undefined ? {} : { initiatorOrigin });
+  for (const [path, method] of [
+    ['/', 'GET'],
+    ['/index.html', 'GET'],
+    ['/assets/a.js', 'HEAD'],
+    ['/window/tab?m=local', 'GET'],
+    ['/m/local/gui/3', 'GET'],
+  ])
+    assert.equal(await (await handler!(made(`${APP_ORIGIN}${path}`, APP_ORIGIN, method))).text(), 'shell', path);
+  for (const [path, method] of [
+    ['/api/config', 'GET'],
+    ['/api/nope', 'GET'],
+    ['/ws', 'GET'],
+    ['/m/local/gui/3/ws', 'GET'],
+    ['/m/local/code/', 'GET'],
+    ['/m/local/gui/3/close', 'POST'],
+    ['/', 'POST'],
+  ])
+    assert.equal(await (await handler!(made(`${APP_ORIGIN}${path}`, APP_ORIGIN, method))).text(), 'hub', `${method} ${path}`);
+  for (const o of ['null', 'https://example.com', 'http://localhost:3000'])
     assert.equal(await (await handler!(made(`${APP_ORIGIN}/api/config`, o))).text(), 'hub');
   assert.equal(await (await handler!(made('https://open-vsx.org/api', APP_ORIGIN))).text(), 'network');
+  assert.deepEqual(toShell, [
+    ['GET', '/', APP_ORIGIN, APP_ORIGIN],
+    ['GET', '/index.html', APP_ORIGIN, APP_ORIGIN],
+    ['HEAD', '/assets/a.js', APP_ORIGIN, APP_ORIGIN],
+    ['GET', '/window/tab', APP_ORIGIN, APP_ORIGIN],
+    ['GET', '/m/local/gui/3', APP_ORIGIN, APP_ORIGIN],
+  ]);
   assert.deepEqual(toHub, [
-    [`${APP_ORIGIN}/index.html`, undefined],
-    [`${APP_ORIGIN}/api/config`, APP_ORIGIN],
-    [`${APP_ORIGIN}/api/config`, 'null'],
-    [`${APP_ORIGIN}/api/config`, 'https://example.com'],
-    [`${APP_ORIGIN}/api/config`, 'http://localhost:3000'],
+    ['GET', '/api/config', APP_ORIGIN],
+    ['GET', '/api/nope', APP_ORIGIN],
+    ['GET', '/ws', APP_ORIGIN],
+    ['GET', '/m/local/gui/3/ws', APP_ORIGIN],
+    ['GET', '/m/local/code/', APP_ORIGIN],
+    ['POST', '/m/local/gui/3/close', APP_ORIGIN],
+    ['POST', '/', APP_ORIGIN],
+    ['GET', '/api/config', 'null'],
+    ['GET', '/api/config', 'https://example.com'],
+    ['GET', '/api/config', 'http://localhost:3000'],
   ]);
   assert.deepEqual(passed, [['https://open-vsx.org/api', true]]);
 });
 
-test('serveApp devProxy intercepts matched app-origin requests and falls through to the hub otherwise', async () => {
+test('serveApp with the Vite proxy and with the built files alike: the proxy fetches past the handler', async () => {
   let handler: ((req: Request) => Response | Promise<Response>) | undefined;
   const ses: HandlingSession = {
     protocol: {
@@ -61,26 +110,15 @@ test('serveApp devProxy intercepts matched app-origin requests and falls through
     },
     fetch: async (req) => new Response(`bypass:${req.url}`),
   };
-  const toHub: string[] = [];
-  serveApp(
-    ses,
-    {
-      request: async (req) => {
-        toHub.push(req.url);
-        return new Response('hub');
-      },
-    },
-    {
-      devProxy(req, bypass) {
-        if (new URL(req.url).pathname.startsWith('/api/')) return undefined;
-        return bypass(new Request(`http://127.0.0.1:5173${new URL(req.url).pathname}`));
-      },
-    },
+  serveApp(ses, { request: async () => new Response('hub') }, { assets: viteAssets('http://127.0.0.1:5173') });
+  const vite = await handler!(new Request(`${APP_ORIGIN}/src/main.tsx`));
+  assert.equal(await vite.text(), 'bypass:http://127.0.0.1:5173/src/main.tsx');
+  assert.match(
+    vite.headers.get('Content-Security-Policy') ?? '',
+    /connect-src 'self' http:\/\/127\.0\.0\.1:5173 ws:\/\/127\.0\.0\.1:5173;/,
   );
-  assert.equal(await (await handler!(new Request(`${APP_ORIGIN}/src/main.tsx`))).text(), 'bypass:http://127.0.0.1:5173/src/main.tsx');
   assert.equal(await (await handler!(new Request(`${APP_ORIGIN}/api/config`))).text(), 'hub');
   assert.equal(await (await handler!(new Request('https://example.com/a'))).text(), 'bypass:https://example.com/a');
-  assert.deepEqual(toHub, [`${APP_ORIGIN}/api/config`]);
 });
 
 test('serveCodeOrigin and codeChannelHead restrict isolated VS Code partitions to one bound machine only', async () => {

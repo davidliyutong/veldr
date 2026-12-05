@@ -51,7 +51,6 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
   const payloads = await openPayloads({
     agentDir: s.agentDir ?? '',
     extDir: '',
-    webDir: s.web ?? '',
     payloadDir: s.payload,
     ownDigest: false,
     logger,

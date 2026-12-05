@@ -3,7 +3,6 @@
 //   - Host/Origin checks for desktop windows and authenticated hublink
 //     sessions (DNS rebinding, cross-site WebSocket hijacking);
 //   - each request's level from the hub's grants (app.ts, ../access);
-//   - CSP and framing headers on desktop UI pages;
 //   - the audit log of security-relevant actions (../audit.ts).
 //
 // Headless hubs do not listen on TCP for browsers and accept no reverse-proxy
@@ -163,26 +162,4 @@ export class Guard {
     const h = hostOnly(host).toLowerCase();
     return h.endsWith('.localhost') && u.host.toLowerCase() === host.toLowerCase();
   }
-}
-
-/** Headers of every answer. Same-origin requests keep their Origin (a POST
- * under no-referrer would carry "Origin: null", which the guard refuses);
- * other sites get no referrer. */
-export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'same-origin',
-  'Cross-Origin-Opener-Policy': 'same-origin',
-};
-
-/** The policy of the desktop UI shell. 'unsafe-inline' styles are needed by
- * React inline styles; scripts come only from our origin. 'wasm-unsafe-eval'
- * lets the page compile WebAssembly (the terminal emulator); it does not
- * allow eval or inline scripts. Browser panes and VS Code run in isolated
- * native WebContentsViews, so the UI shell frames only `'self'`. */
-export function appCSP(): string {
-  return (
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; " +
-    "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; " +
-    "frame-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'"
-  );
 }

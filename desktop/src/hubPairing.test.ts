@@ -456,7 +456,7 @@ function realHub() {
     settings,
     features,
   });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false, web: null });
+  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
   const server = new HublinkServer({ hub, identity, devices, access, audit: hub.http.options.audit, settings, logger: discard });
   server.setPolicy({ pairingCode: true });
   return {

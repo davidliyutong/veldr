@@ -188,7 +188,6 @@ function makeRig(opts: { withPublisher?: boolean; claimedDeviceClass?: 'mobile' 
     devices,
     ...(publisher ? { remote: publisher } : {}),
     sshLogin: false,
-    web: null,
   });
 
   cleanups.push(async () => {

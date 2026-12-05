@@ -44,7 +44,7 @@ Non-goals: images in terminals (kitty graphics are not built for WebAssembly); r
 
 ## Failure modes
 
-- **WebAssembly refused** → terminals stay empty; the hub's CSP allows `'wasm-unsafe-eval'`.
+- **WebAssembly refused** → terminals stay empty; the page's CSP, which the desktop shell serves with the UI's files (`desktop/src/csp.ts`), allows `'wasm-unsafe-eval'`.
 - **No WebGL2 or context lost** → Canvas 2D, slower on large busy screens.
 - **Page far behind the program** → it gets a fresh paint.
 - **Connection, machine or terminal core lost** → terminals reattach with a new paint, scrolled where they were.

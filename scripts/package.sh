@@ -32,20 +32,17 @@ for p in $TARGETS; do
   rm -rf "$dir"
   mkdir -p "$dir/licenses/herdr-core" "$dir/licenses/herdr-detect" "$dir/licenses/encoder"
   cp "dist/$name" "$dir/$SLUG"
-  cp LICENSE THIRD_PARTY_NOTICES.md web/dist/licenses.md "$dir/"
+  cp LICENSE THIRD_PARTY_NOTICES.md "$dir/"
   cp dist/hc/licenses/LICENSE dist/hc/licenses/THIRD-PARTY-NOTICES "$dir/licenses/herdr-core/"
   cp licenses/herdr-detect/* "$dir/licenses/herdr-detect/"
   cp dist/deps/licenses/encoder/* "$dir/licenses/encoder/"
   cat > "$dir/README.txt" <<EOF
 $SLUG release for $p
 
-Start the Web IDE:
-  ./$SLUG
-
 $SLUG contains the unmodified herdr-core $HC_VERSION executable of its
 platform (https://github.com/herdrdev/herdr-core, Apache-2.0).
 
-Licenses: LICENSE, THIRD_PARTY_NOTICES.md, licenses.md, licenses/herdr-core/,
+Licenses: LICENSE, THIRD_PARTY_NOTICES.md, licenses/herdr-core/,
 licenses/herdr-detect/, licenses/encoder/.
 EOF
   tar -C dist/packages -czf "dist/release/$name.tar.gz" "$name"

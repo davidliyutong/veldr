@@ -32,8 +32,8 @@ import type { FeatureDef } from '#kernel/feature.ts';
 import { createHub, type Hub } from '#kernel/hub.ts';
 import type { Ctx } from '#kernel/http/env.ts';
 import type { Guard } from '#kernel/http/guard.ts';
-import { serveUI, uiRoutes } from '#kernel/ui/index.ts';
-import { payloads as payloadsOf, type Files, type Payloads } from '#kernel/payloads.ts';
+import { uiRoutes } from '#kernel/ui/index.ts';
+import { payloads as payloadsOf, type Payloads } from '#kernel/payloads.ts';
 import type { SpawnPty } from '#kernel/pty.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
@@ -165,7 +165,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
  * scripts/reference.ts, the registry's tests). */
 export function describedFeatures(): FeatureDef[] {
   return hubFeatures({
-    payloads: payloadsOf({ files: { get: async () => null }, web: null }),
+    payloads: payloadsOf({ files: { get: async () => null } }),
     controlDir: '/nonexistent',
     verifyKey: '',
     codeServer: { seedDirs: [], offline: false, idle: 0 },
@@ -173,7 +173,7 @@ export function describedFeatures(): FeatureDef[] {
 }
 
 /** The routes of the host beside the features': settings, keybindings,
- * web apps, the configuration, the web UI. Returns what stops the push
+ * web apps, the configuration. Returns what stops the push
  * subscriptions. */
 export function hostRoutes(
   hub: Hub,
@@ -184,16 +184,11 @@ export function hostRoutes(
     identity?: HubIdentity;
     devices?: PairedDevices;
     sshLogin: boolean;
-    web: Files | null;
     /** The hub's remote publishing (kernel/hublink/publisher.ts): its status
      * (/api/remote), Cloud actions and where pairing offers say it is reached. */
     remote?: { status(): RemoteStatus; offerEndpoints(): OfferEndpoints; cloud?: HubCloudActions };
     /** The ids of the paired devices with an open hublink session. */
     online?: () => readonly string[];
-    /** Whether to register static UI routes (GET/HEAD /*). Enabled for the
-     * built-in desktop hub and schema/contract checks; disabled on headless
-     * `serve` hubs which serve no browser WebUI. */
-    serveStaticUI?: boolean;
     pluginIds?: readonly string[];
   },
 ): () => void {
@@ -254,7 +249,6 @@ export function hostRoutes(
       capabilities: capabilitiesOf(c),
     }),
   );
-  if (o.serveStaticUI !== false) serveUI(hub.http.app, o.web);
   return () => {
     stopPairApproval();
     stopAccess();
@@ -319,9 +313,6 @@ export interface ComposeOptions {
   only?: readonly string[];
   guard: Guard;
   audit: Audit;
-  /** Whether to serve static web UI routes (default true for built-in desktop
-   * hub; false for headless `serve` hubs). */
-  serveStaticUI?: boolean;
   /** Delay before running one-off old-database maintenance in a worker thread
    * so it does not compete with startup I/O and CPU (default 5000 ms). */
   maintenanceDelayMs?: number;
@@ -503,8 +494,6 @@ export function composeHub(o: ComposeOptions): Composed {
     remote: publisher,
     online: () => hublink.onlineDeviceIds(),
     sshLogin: controlDir !== '',
-    web: o.serveStaticUI === false ? null : payloads.web,
-    serveStaticUI: o.serveStaticUI,
     pluginIds: o.features.map((f) => f.id),
   });
 

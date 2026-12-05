@@ -124,7 +124,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   fi
   echo "==> machine builds"
   (cd backend && pnpm install --frozen-lockfile >/dev/null)
-  common=(--web web/dist --hc "$OUT/hc" --encoder dist/deps/encoder --native dist/native)
+  common=(--hc "$OUT/hc" --encoder dist/deps/encoder --native dist/native)
   # The bridge extension when a build staged it (scripts/build.sh).
   [[ -d dist/payload/ext ]] && common+=(--ext dist/payload/ext)
   # This host's, and Docker's Linux, glibc's and musl's; again as the newer

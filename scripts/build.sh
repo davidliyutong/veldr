@@ -82,7 +82,7 @@ for p in $TARGETS; do
   [[ $os == windows ]] && exe=.exe
   out=dist/${SLUG}-$os-$arch$exe
   bun backend/scripts/build.ts --out "$out" --target "$(bun_target "$p")" --version "$VERSION" \
-    --web web/dist --hc dist/machines-hc --release-url "$RELEASE_URL" --ext "$PAYLOAD/ext" \
+    --hc dist/machines-hc --release-url "$RELEASE_URL" --ext "$PAYLOAD/ext" \
     --encoder dist/deps/encoder --native dist/native >/dev/null
   echo "    $out $(du -h "$out" | cut -f1)"
 done

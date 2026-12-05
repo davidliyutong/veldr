@@ -1,7 +1,10 @@
 // Protocol handlers for the app's session and isolated VS Code partitions:
 //
-// 1. App session (`serveApp`): intercepts `https://<slug>.localhost` and hands
-//    requests to the hub (or Vite dev proxy in dev mode); requests to other
+// 1. App session (`serveApp`) and remote hub windows' sessions
+//    (`serveRemoteHub`): intercept the window's origin; the UI's static files
+//    (`isShellAsset` of backend/kernel/ownership.ts) are the shell's own
+//    (uiAssets.ts, or the Vite dev proxy in development), every other request
+//    goes to the hub (a remote one's through its router); requests to other
 //    hosts go to the network as without the handler.
 //
 // 2. Isolated VS Code partition (`serveCodeOrigin`): intercepts `https` on a
@@ -21,8 +24,9 @@
 // `initiatorOrigin` (which the page cannot forge) and passes the verified
 // Origin to the hub.
 import type { ChannelHead } from '../../backend/hosts/desktop/bridge';
-import { routeOwner } from '../../backend/kernel/ownership';
+import { isShellAsset } from '../../backend/kernel/ownership';
 import { APP_HOST, APP_ORIGIN, parseRemoteHubOrigin } from './origin';
+import type { ShellAssets } from './uiAssets';
 
 const normalizeHost = (host: string) => host.toLowerCase().replace(/\.+$/, '');
 
@@ -53,31 +57,41 @@ export interface HandlingSession {
 export type InterceptedRequest = Request & { initiatorOrigin?: string };
 
 export interface ServeAppOptions {
-  /** Development-only hook for requests of the app's origin (e.g. proxying
-   * static UI assets to a local Vite dev server). Return undefined to fall
-   * through to the hub. */
-  devProxy?: (req: InterceptedRequest, bypass: (req: Request) => Promise<Response>) => Promise<Response> | undefined;
+  /** The UI's static files (uiAssets.ts dirAssets; in development the Vite
+   * proxy, devMode.ts). */
+  assets: ShellAssets;
 }
 
-/** Intercepts https in ses: the app's origin goes to hub (or devProxy when
- * configured in dev mode), with the origin of the page that made the request. */
+/** Whether a request of a window's origin is for the UI's static files. */
+function forAssets(req: Request): boolean {
+  try {
+    return isShellAsset(req.method, new URL(req.url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** Intercepts https in ses: of the app's origin, the UI's files are the
+ * shell's (options.assets) and every other request goes to hub with the
+ * origin of the page that made it. */
 export function serveApp(
   ses: HandlingSession,
   hub: { request(req: Request, origin: string | undefined): Promise<Response> },
-  options?: ServeAppOptions,
+  options: ServeAppOptions,
 ): void {
   const bypass = (req: Request) => ses.fetch(req, { bypassCustomProtocolHandlers: true });
   ses.protocol.handle('https', (req: InterceptedRequest) => {
     if (!forHub(req.url)) return bypass(req);
-    return options?.devProxy?.(req, bypass) ?? hub.request(req, req.initiatorOrigin);
+    if (forAssets(req)) return options.assets(req, { origin: APP_ORIGIN, bypass });
+    return hub.request(req, req.initiatorOrigin);
   });
 }
 
 /** Intercepts https in a remote hub window's partition (`persist:hub-<hubId>`):
- * - Requests to `hubOrigin` (`https://<hubId>.hub.<slug>.localhost`) route through
- *   `router` (which dispatches `ui` routes to the local built-in Hub and `backend`
- *   routes over the remote hublink session; static UI assets honor `devProxy` in
- *   dev mode).
+ * - Of `hubOrigin` (`https://<hubId>.hub.<slug>.localhost`), the UI's files are
+ *   the shell's (options.assets, at that origin); every other request goes
+ *   through `router` (which dispatches `ui` routes to the local built-in Hub
+ *   and `backend` routes over the remote hublink session).
  * - Requests to `APP_ORIGIN` or any other `*.<slug>.localhost` host are refused
  *   with 403 so a remote window cannot reach the local backend or another hub directly.
  * - External HTTPS hosts bypass to the network. */
@@ -85,7 +99,7 @@ export function serveRemoteHub(
   ses: HandlingSession,
   router: { request(req: Request, origin: string | undefined): Promise<Response> },
   hubOrigin: string,
-  options?: ServeAppOptions,
+  options: ServeAppOptions,
 ): void {
   const parsed = parseRemoteHubOrigin(hubOrigin);
   if (!parsed) throw new Error(`invalid remote hub origin: ${hubOrigin}`);
@@ -99,10 +113,7 @@ export function serveRemoteHub(
       return new Response('bad request', { status: 400 });
     }
     if (u.protocol === 'https:' && u.host.toLowerCase() === expectedHost) {
-      if (options?.devProxy && routeOwner(req.method, u.pathname) === 'ui' && !u.pathname.startsWith('/api/')) {
-        const proxied = options.devProxy(req, bypass);
-        if (proxied) return proxied;
-      }
+      if (isShellAsset(req.method, u.pathname)) return options.assets(req, { origin: hubOrigin, bypass });
       return router.request(req, req.initiatorOrigin);
     }
     if (isReservedAppHost(u.hostname)) {

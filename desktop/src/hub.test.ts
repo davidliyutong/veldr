@@ -121,7 +121,6 @@ const START: HubStart = {
   origin: APP_ORIGIN,
   verifyKey: 'k'.repeat(64),
   payload: '/p',
-  web: '/w',
 };
 
 type Behavior = 'ready' | 'failed' | 'silent';

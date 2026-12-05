@@ -87,7 +87,6 @@ function rig(o: { flags?: Record<string, string>; host?: Partial<PublisherHost>;
     remote: publisher,
     online: () => hublink.onlineDeviceIds(),
     sshLogin: false,
-    web: null,
   });
   cleanups.push(async () => {
     await publisher.close();

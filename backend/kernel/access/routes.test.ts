@@ -78,7 +78,6 @@ function setupAccessHub(
     settings: new Settings('', { modules: [] }),
     keybindings: new Keybindings(''),
     sshLogin: true,
-    web: null,
     pluginIds: ['files', 'chat', 'git'],
     identity,
     ...(endpoints ? { remote: { status: () => ({ hubId: identity.hubId }) as RemoteStatus, offerEndpoints: endpoints } } : {}),

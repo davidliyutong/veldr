@@ -6,24 +6,20 @@
 //   - Source-mode Hub execution: run the Hub from TypeScript source with bun
 //     on an isolated dev instance and restart it cleanly when backend source
 //     files change while keeping open Electron windows attached.
-//   - Vite dev server proxy + dev-mode CSP: proxy non-Hub static UI routes
-//     behind the app's https://<slug>.localhost origin to a local loopback
-//     Vite dev server while allowing Vite's loopback HTTP/WS HMR connection.
+//   - Vite dev server proxy + dev-mode CSP: the UI's static files (the
+//     requests protocol.ts hands the shell's assets) of a window's origin
+//     come from a local loopback Vite dev server, whose loopback HTTP/WS HMR
+//     connection the page's policy allows (csp.ts devAppCSP).
 import { readFileSync, watch as fsWatch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
+import { SECURITY_HEADERS } from '../../backend/shared/lib/securityHeaders';
+import { devAppCSP } from './csp';
 import { ENV_PREFIX } from './hub';
-import { APP_ORIGIN } from './origin';
-import type { InterceptedRequest } from './protocol';
+import type { ShellAssets } from './uiAssets';
 
 export const LOOPBACK_DEBUG_ADDRESS = '127.0.0.1';
 
 const DEBUG_SWITCHES = ['remote-debugging-port', 'remote-debugging-address', 'remote-debugging-pipe'] as const;
-
-const SECURITY_HEADERS: Readonly<Record<string, string>> = {
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'same-origin',
-  'Cross-Origin-Opener-Policy': 'same-origin',
-};
 
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
@@ -265,121 +261,50 @@ export function resolveDevMode(opts: {
   };
 }
 
-/** Content-Security-Policy for Vite-proxied UI documents in desktop dev mode.
- * Preserves the desktop policy's framing/object/base restrictions while
- * permitting Vite's React Fast Refresh inline preamble and HMR WebSocket/HTTP
- * connections strictly to the configured loopback Vite origin. */
-export function devAppCSP(viteOrigin: string): string {
-  const normalized = parseLoopbackOrigin(viteOrigin);
-  if (!normalized) throw new Error('devAppCSP requires a loopback Vite origin');
-  const u = new URL(normalized);
-  const wsOrigin = `${u.protocol === 'https:' ? 'wss:' : 'ws:'}//${u.host}`;
-  return (
-    "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; " +
-    `img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' ${u.origin} ${wsOrigin}; ` +
-    "frame-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'"
-  );
-}
-
-/** Normalizes dot segments in a URL path so route checks match the hub's
- * static router. */
-function normalizePath(pathname: string): string {
-  const segs: string[] = [];
-  for (const part of pathname.split('/')) {
-    if (part === '' || part === '.') continue;
-    if (part === '..') segs.pop();
-    else segs.push(part);
-  }
-  return '/' + segs.join('/');
-}
-
-/** Whether a request path under the app's origin belongs to the Hub rather
- * than Vite's static/HMR dev server. GUI window HTML pages (/m/:id/gui/:win)
- * are SPA client-side routes served by Vite just like / and /window/tab. */
-export function isHubRoute(pathname: string, method = 'GET'): boolean {
-  const upperMethod = method.toUpperCase();
-  const check = (p: string): boolean => {
-    const clean = normalizePath(p);
-    if (clean === '/api' || clean.startsWith('/api/')) return true;
-    if (clean === '/ws' || clean.startsWith('/ws/')) return true;
-    if (clean === '/m' || clean.startsWith('/m/')) {
-      if ((upperMethod === 'GET' || upperMethod === 'HEAD') && /^\/m\/[^/]+\/gui\/\d+\/?$/.test(clean)) return false;
-      return true;
-    }
-    return false;
-  };
-  if (check(pathname)) return true;
-  try {
-    return check(decodeURIComponent(pathname));
-  } catch {
-    return true;
-  }
-}
-
-/** Proxies non-Hub requests under the app's origin to the local Vite dev
- * server while enforcing initiatorOrigin checks and attaching the dev CSP.
- * Returns undefined for Hub routes so serveApp forwards them to the Hub. */
-export function createViteProxy(
-  viteOrigin: string,
-  appOrigin = APP_ORIGIN,
-): (req: InterceptedRequest, fetcher: (req: Request) => Promise<Response>) => Promise<Response> | undefined {
+/** The UI's static files from the loopback Vite dev server: what the window
+ * asks of its own origin is fetched from Vite (over the network, past the
+ * session's handler) and answered with the development policy. */
+export function viteAssets(viteOrigin: string): ShellAssets {
   const normalizedVite = parseLoopbackOrigin(viteOrigin);
-  if (!normalizedVite) throw new Error('createViteProxy requires a loopback Vite origin');
+  if (!normalizedVite) throw new Error('viteAssets requires a loopback Vite origin');
   const csp = devAppCSP(normalizedVite);
 
-  return (req, fetcher) => {
-    let url: URL;
-    try {
-      url = new URL(req.url);
-    } catch {
-      return undefined;
+  return async (req, at) => {
+    if (req.initiatorOrigin !== undefined && req.initiatorOrigin !== at.origin) {
+      return Response.json(
+        { error: 'origin_not_allowed', message: 'origin not allowed' },
+        { status: 403, headers: { 'Cache-Control': 'no-store', ...SECURITY_HEADERS } },
+      );
     }
-    if (isHubRoute(url.pathname, req.method)) return undefined;
-
-    return (async () => {
-      if (req.initiatorOrigin !== undefined && req.initiatorOrigin !== appOrigin) {
-        return Response.json(
-          { error: 'origin_not_allowed', message: 'origin not allowed' },
-          { status: 403, headers: { 'Cache-Control': 'no-store', ...SECURITY_HEADERS } },
-        );
-      }
-      const target = new URL(url.pathname + url.search, normalizedVite);
-      const reqHeaders = new Headers();
-      req.headers.forEach((v, k) => {
-        if (!HOP_BY_HOP_REQUEST_HEADERS.has(k.toLowerCase())) reqHeaders.set(k, v);
+    const url = new URL(req.url);
+    const target = new URL(url.pathname + url.search, normalizedVite);
+    const reqHeaders = new Headers();
+    req.headers.forEach((v, k) => {
+      if (!HOP_BY_HOP_REQUEST_HEADERS.has(k.toLowerCase())) reqHeaders.set(k, v);
+    });
+    let upstream: Response;
+    try {
+      upstream = await at.bypass(
+        new Request(target.href, { method: req.method, headers: reqHeaders, redirect: 'manual', signal: req.signal }),
+      );
+    } catch {
+      return new Response('Vite dev server unavailable\n', {
+        status: 503,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS },
       });
-      const init: RequestInit = {
-        method: req.method,
-        headers: reqHeaders,
-        redirect: 'manual',
-        signal: req.signal,
-      };
-      if (req.method !== 'GET' && req.method !== 'HEAD' && req.body !== null) {
-        init.body = req.body;
-        (init as RequestInit & { duplex?: 'half' }).duplex = 'half';
-      }
-      let upstream: Response;
-      try {
-        upstream = await fetcher(new Request(target.href, init));
-      } catch {
-        return new Response('Vite dev server unavailable\n', {
-          status: 503,
-          headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS },
-        });
-      }
-      const outHeaders = new Headers(upstream.headers);
-      outHeaders.delete('content-encoding');
-      outHeaders.delete('content-length');
-      outHeaders.delete('transfer-encoding');
-      const loc = outHeaders.get('location');
-      if (loc && loc.startsWith(normalizedVite)) {
-        outHeaders.set('location', appOrigin + loc.slice(normalizedVite.length));
-      }
-      outHeaders.set('Content-Security-Policy', csp);
-      for (const [k, v] of Object.entries(SECURITY_HEADERS)) outHeaders.set(k, v);
-      const body = NULL_BODY_STATUSES.has(upstream.status) || req.method === 'HEAD' ? null : upstream.body;
-      return new Response(body, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
-    })();
+    }
+    const outHeaders = new Headers(upstream.headers);
+    outHeaders.delete('content-encoding');
+    outHeaders.delete('content-length');
+    outHeaders.delete('transfer-encoding');
+    const loc = outHeaders.get('location');
+    if (loc && loc.startsWith(normalizedVite)) {
+      outHeaders.set('location', at.origin + loc.slice(normalizedVite.length));
+    }
+    outHeaders.set('Content-Security-Policy', csp);
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) outHeaders.set(k, v);
+    const body = NULL_BODY_STATUSES.has(upstream.status) || req.method === 'HEAD' ? null : upstream.body;
+    return new Response(body, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
   };
 }
 

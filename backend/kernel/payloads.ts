@@ -1,8 +1,9 @@
-// What the hub carries for others: the web UI, the record of its
-// release, where machines get their build, the video encoder it installs
-// on machines, the VS Code extension it installs into code-server. The host provides them: the command line from the archive
-// embedded in its executable (or development directories), the desktop
-// app from its resources.
+// What the hub carries for others: the record of its release, where
+// machines get their build, the video encoder it installs on machines, the
+// VS Code extension it installs into code-server. The host provides them:
+// the command line from the archive embedded in its executable (or
+// development directories), the desktop app from its resources. The UI's
+// files are no payload of the hub: the desktop shell carries them.
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -13,15 +14,13 @@ import { DeployCode, Unsupported } from './machines/transport/errors.ts';
 import { bareName, MACHINE_TARGETS, machineKey, type BuildSource, type MachineBuild } from './machines/transport/builds.ts';
 import { ownFile, ownGz, Release, type OwnExecutable } from './machines/transport/release.ts';
 
-/** Files by their path relative to a root ("index.html",
- * "assets/x.js"). */
+/** Files by their path relative to a root ("machine/release.json",
+ * "ext/x.vsix"). */
 export interface Files {
   get(path: string): Promise<Uint8Array | null>;
 }
 
 export interface Payloads {
-  /** The web UI's built files; null when this build has none. */
-  readonly web: Files | null;
   /** The machine build for a machine: the program for the machine's
    * platform and C library, from the release this build records. */
   machine: BuildSource;
@@ -86,14 +85,13 @@ interface ReleaseInfo {
 
 /** Payloads laid out as the build writes them: machine/release.json and
  * machine/hc.json (each machine gets its platform's build from the
- * release, release.ts), encoder/encoder-<os>-<arch>.gz, ext/<bridge>.vsix
- * and web/…; agentDir (--agent-dir) holds machine builds searched first:
+ * release, release.ts), encoder/encoder-<os>-<arch>.gz and
+ * ext/<bridge>.vsix; agentDir (--agent-dir) holds machine builds searched first:
  * the release's archives or executables with their SHA256SUMS (offline
  * sites, development). own is the running executable
  * (the command line's, compiled). Results are cached. */
 export function payloads(o: {
   files: Files;
-  web?: Files | null;
   agentDir?: string;
   /** The cache of machine executables the hub downloaded (default
    * ~/<DATA_DIR_NAME>/cache/machine). */
@@ -142,7 +140,6 @@ export function payloads(o: {
       });
     })());
   return {
-    web: o.web === undefined ? null : o.web,
     async machine(t): Promise<MachineBuild> {
       const r = await releaseInfo();
       if (!r) throw new Unsupported(DeployCode.BuildUnavailable, `this build records no release (${RELEASE_PATH})`);

@@ -26,7 +26,11 @@ if (!['arm64', 'x64'].includes(arch)) throw new Error(`Unsupported architecture:
 //     and SHA256SUMS, so every desktop build (release and dev, macOS,
 //     Windows and Linux) deploys the exact same verified Stage 1 binaries as
 //     the CLI;
-//   - licenses/: third-party notices extracted from Stage 1.
+//   - licenses/: third-party notices extracted from Stage 1;
+//   - ui/: the built web UI without source maps (web/dist, or STAGE1_UI),
+//     packed into app.asar/ui, from where the shell serves its windows
+//     (src/uiAssets.ts); its licenses.md holds the notices of what the UI
+//     bundles.
 const STAGE = '../dist/desktop-stage';
 const ALL_MACHINE_KEYS = ['linux-amd64', 'linux-arm64', 'linux-amd64-musl', 'linux-arm64-musl', 'darwin-amd64', 'darwin-arm64'];
 
@@ -90,7 +94,14 @@ module.exports = {
   productName: name,
   artifactName: '${productName}-${version}-${os}-${arch}.${ext}',
   directories: { output: '../dist/desktop' },
-  files: ['dist/main.cjs', 'dist/preload.cjs', 'dist/frames.cjs', 'assets/icon.png', 'package.json'],
+  files: [
+    'dist/main.cjs',
+    'dist/preload.cjs',
+    'dist/frames.cjs',
+    'assets/icon.png',
+    'package.json',
+    { from: `${STAGE}/ui`, to: 'ui', filter: ['**/*', '!**/*.map'] },
+  ],
   extraMetadata: {
     name: `${slug}-desktop`,
     version: appVersion(),
@@ -104,7 +115,7 @@ module.exports = {
     ...macAiRuntimeLicenses,
     { from: '../LICENSE', to: 'LICENSE' },
     { from: '../THIRD_PARTY_NOTICES.md', to: 'THIRD_PARTY_NOTICES.md' },
-    { from: `${STAGE}/licenses/licenses.md`, to: 'licenses.md' },
+    { from: `${STAGE}/ui/licenses.md`, to: 'licenses.md' },
     { from: `${STAGE}/machines`, to: 'machines' },
     ...nonMacBinResource,
     ...nonMacAiRuntimeResource,
@@ -122,7 +133,8 @@ module.exports = {
       hubFile,
       `${STAGE}/machines/SHA256SUMS`,
       `${STAGE}/licenses/herdr-core/LICENSE`,
-      `${STAGE}/licenses/licenses.md`,
+      `${STAGE}/ui/index.html`,
+      `${STAGE}/ui/licenses.md`,
       ...ALL_MACHINE_KEYS.map((k) => `${STAGE}/machines/${slug}-${k}.tar.gz`),
     ];
     if (context.electronPlatformName === 'darwin' && withHelper) needed.push(`${helperOf}/Contents/MacOS/${name} Enclave`, hapticOf);

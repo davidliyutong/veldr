@@ -257,7 +257,7 @@ function makeHarness(
     settings,
     features,
   });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false, web: null });
+  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
   const hublink = new HublinkServer({ hub, identity, devices, access, audit, settings, logger: discard });
   const sockets: FakeWebSocket[] = [];
   const rtcHelper = opts.rtcHelper ?? new FakeRtcHelper();

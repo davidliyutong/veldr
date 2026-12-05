@@ -70,13 +70,21 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ui
+          path: |
+            web/dist
+            !web/dist/**/*.map
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
           name: native
           path: dist/native/*
           if-no-files-found: error
 
   # Stage 2: The Electron desktop installers on each system, bundling all 6
-  # Stage 1 machine archives (plus SHA256SUMS) and this target's Stage 1 Bun
-  # hub executable without recompiling the backend or web UI. Only the Package
+  # Stage 1 machine archives (plus SHA256SUMS), this target's Stage 1 Bun
+  # hub executable and Stage 1's built web UI without recompiling the
+  # backend or web UI. Only the Package
   # step receives the optional macOS Developer ID signing and notarization
   # secrets.
   desktop:
@@ -113,6 +121,10 @@ jobs:
           path: dist/archives
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: ui
+          path: dist/ui
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: native
           path: dist/native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -124,6 +136,7 @@ jobs:
         run: |
           slug=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.ts)
           export STAGE1_ARCHIVES=dist/archives
+          export STAGE1_UI=dist/ui
           if [[ "${{ matrix.platform }}" == "win" ]]; then
             export STAGE1_HUB_EXE="dist/hub-windows/$slug-windows-amd64.exe"
           fi

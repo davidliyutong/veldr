@@ -57,6 +57,14 @@ export function hubResources(
   };
 }
 
+/** Where the UI's built files (web/dist) are, which the shell serves its
+ * windows (uiAssets.ts): app.asar/ui inside the packaged app (appPath is
+ * app.getAppPath()), and the repository's web/dist when the app runs
+ * unpackaged from desktop/. */
+export function uiDir(appPath: string, packaged: boolean): string {
+  return packaged ? join(appPath, 'ui') : join(appPath, '..', 'web', 'dist');
+}
+
 /** Whether closing the main window quits: everywhere but macOS, where the
  * app stays in the Dock (with its hub) until it is quit. */
 export function quitsWithLastWindow(p: Platform): boolean {

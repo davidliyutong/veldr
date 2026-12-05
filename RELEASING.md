@@ -37,13 +37,14 @@ match; the bridge extension is reinstalled whenever its content changes.
    submodules (`backend/scripts/fetch-deps.ts`) and herdr-core, then builds
    the complete headless executables ([42](docs/features/42-typescript-backend.md))
    for linux x64 and arm64 (glibc and musl), darwin x64 and arm64, and
-   windows x64, each carrying both Linux video encoders, the web UI, VS Code
+   windows x64, each carrying both Linux video encoders, the VS Code
    bridge, and its platform's herdr-core, plus the release's download URL
    (`$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/<tag>`, from
    the workflow's context, not from the code), from which machines
    download their platform's archive. Each is packaged with `LICENSE`,
-   `THIRD_PARTY_NOTICES.md`, the web UI's `licenses.md` and `licenses/`
-   (`herdr-core/`, `herdr-detect/`, `encoder/`). No herdr is built or
+   `THIRD_PARTY_NOTICES.md` and `licenses/` (`herdr-core/`,
+   `herdr-detect/`, `encoder/`); the built web UI, with its `licenses.md`,
+   is the `ui` artifact the desktop installers carry. No herdr is built or
    shipped. Its `desktop` job builds the Electron app's installers, each
    on its own system with the tag as `VERSION`: the macOS DMG and zip for
    arm64 and x64 (`macos-26`), the Windows setup for x64 (`windows-2025`)

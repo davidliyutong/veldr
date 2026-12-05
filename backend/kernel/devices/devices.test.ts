@@ -209,7 +209,7 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
       settings,
       features,
     });
-    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false, web: null });
+    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
     try {
       const call = (method: string, path: string, peer: { user: string; deviceClass?: 'desktop' | 'mobile' }) =>
         hub.fetch(new Request(`http://localhost:7780${path}`, { method, headers: { Host: 'localhost:7780' } }), {

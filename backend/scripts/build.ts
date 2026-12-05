@@ -2,7 +2,7 @@
 // payloads (kernel/payloads.ts) embedded as one tar archive.
 //
 //   bun scripts/build.ts --out FILE [--target bun-linux-x64-baseline]
-//     [--version V] [--web DIR] [--release-url URL] [--hc DIR] [--ext DIR]
+//     [--version V] [--release-url URL] [--hc DIR] [--ext DIR]
 //     [--encoder DIR] [--native DIR] [--payload-out DIR]
 //
 // The executable is both the hub (`serve`, `desktop`) and the machine build
@@ -24,7 +24,7 @@
 // it embeds is staged beside it).
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { keyOfTarget } from '../kernel/machines/transport/builds.ts';
@@ -35,7 +35,6 @@ const { values: o } = parseArgs({
     out: { type: 'string' },
     target: { type: 'string', default: '' },
     version: { type: 'string', default: 'dev' },
-    web: { type: 'string', default: '' },
     'release-url': { type: 'string', default: '' },
     'payload-out': { type: 'string', default: '' },
     hc: { type: 'string', default: '' },
@@ -60,11 +59,6 @@ const SDK_MARKER = 'CLAUDE_SDK_CAN_USE_TOOL' + '_SHADOWED';
 const entries: Record<string, Uint8Array> = {};
 /** Files embedded beside the payload archive (Bun.embeddedFiles). */
 const extra: Record<string, Uint8Array> = {};
-const walk = (dir: string): string[] =>
-  readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
-    e.isDirectory() ? walk(join(dir, e.name)) : e.isFile() ? [join(dir, e.name)] : [],
-  );
-if (o.web) for (const f of walk(o.web)) entries[`web/${relative(o.web, f).replaceAll('\\', '/')}`] = readFileSync(f);
 const key = ownKey(o.target);
 // The platform, os-arch, of the herdr-core this build carries.
 const ownPlatform = key.replace(/-musl$/, '');
@@ -100,7 +94,6 @@ if (o.encoder) {
 
 if (o['payload-out'])
   for (const [path, b] of Object.entries(entries)) {
-    if (path.startsWith('web/')) continue;
     const f = join(o['payload-out'], path);
     mkdirSync(dirname(f), { recursive: true });
     writeFileSync(f, b);
