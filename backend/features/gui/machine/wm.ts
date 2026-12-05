@@ -507,7 +507,7 @@ export class WindowManager {
   /** Starts an encoder for window m (pictures go until it runs), with the
    * encoder the machine has now. */
   private openVideo(m: Win, kinds: string[]): void {
-    const bin = this.o.tools?.().bin ?? '';
+    const { bin = '', gpus = '' } = this.o.tools?.() ?? {};
     if (!bin) return;
     if (bin !== this.encoder) {
       this.encoder = bin;
@@ -515,7 +515,7 @@ export class WindowManager {
     }
     this.streamSeq = (this.streamSeq + 1) >>> 0 || 1;
     m.opening = { id: this.streamSeq, w: m.w, h: m.h, kinds, name: '', at: this.now() };
-    this.send(videoOpen(this.streamSeq, m.w, m.h, kinds));
+    this.send(videoOpen(this.streamSeq, m.w, m.h, kinds, gpus));
   }
 
   private async onFrame(f: HFrame): Promise<void> {

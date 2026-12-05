@@ -39,8 +39,9 @@ export const In = {
   ClipboardRequest: 12,
   /** Maps a transient X11 keycode to a KeySym via ChangeKeyboardMapping: [u8 keycode][u32 keysym]. */
   KeySymMap: 13,
-  /** Starts a stream's encoder: [u32 stream][u16 w][u16 h][u8 nkinds][kinds[2]].
-   * Out.VideoReady answers once it runs or failed; batches go on meanwhile. */
+  /** Starts a stream's encoder: [u32 stream][u16 w][u16 h][u8 nkinds][kinds[2]],
+   * optionally [u8 n][CUDA_VISIBLE_DEVICES for it]. Out.VideoReady answers
+   * once it runs or failed; batches go on meanwhile. */
   VideoOpen: 14,
 } as const;
 
@@ -135,17 +136,26 @@ export function encodeJobs(jobs: readonly Job[]): Buffer {
   return b;
 }
 
+/** What an encoder may be told of the GPUs it uses (CUDA_VISIBLE_DEVICES:
+ * UUIDs, comma-separated; proto.zig checks the same). */
+const CUDA_DEVICES = /^[A-Za-z0-9,-]{1,255}$/;
+
 /** Starts the encoder of stream for a w×h window, of the first of kinds it
- * makes. */
-export function videoOpen(stream: number, w: number, h: number, kinds: readonly string[]): Buffer {
+ * makes, on the NVIDIA GPUs gpus names ('': any). */
+export function videoOpen(stream: number, w: number, h: number, kinds: readonly string[], gpus = ''): Buffer {
   const ks = kinds.map((k) => KIND[k]).filter((k): k is number => k !== undefined);
   if (ks.length === 0) throw new Error('gui: no stream kind to open');
-  const b = Buffer.alloc(11);
+  const dev = CUDA_DEVICES.test(gpus) ? Buffer.from(gpus) : Buffer.alloc(0);
+  const b = Buffer.alloc(11 + (dev.length ? 1 + dev.length : 0));
   b.writeUInt32LE(stream >>> 0, 0);
   b.writeUInt16LE(w, 4);
   b.writeUInt16LE(h, 6);
   b[8] = Math.min(ks.length, 2);
   ks.slice(0, 2).forEach((k, n) => (b[9 + n] = k));
+  if (dev.length) {
+    b[11] = dev.length;
+    dev.copy(b, 12);
+  }
   return message(In.VideoOpen, b);
 }
 

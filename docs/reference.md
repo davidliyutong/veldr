@@ -268,6 +268,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine | `backend` |
 | `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine | `backend` |
 | `gui.gpuPick` | `true`, `false` | `false` | `--gui-gpu-pick` | per remote machine | `backend` |
+| `gui.gpuChoice` | string | `"auto"` | – | per remote machine | `backend` |
 | `gui.video` | `true`, `false` | `true` | `--gui-video` | per remote machine | `backend` |
 | `databases.sessionIdle` | integer, 1–1440 | `10` | – | – | `backend` |
 | `databases.maxSessions` | integer, 1–64 | `16` | – | – | `backend` |
@@ -532,6 +533,8 @@ Backend-owned authorization endpoints ([08](features/08-web-access-and-security.
 | `POST /api/m/{id}/bridge` | writes | A command for a VS Code window (open, diff, Git Graph); the reply names the window that took it ([05](features/05-vscode-panes.md)); `no_window`, `timeout`, `command_failed`, `code_server_unavailable`. |
 | `GET /api/gui` | – | Program windows of every machine. |
 | `POST /api/m/{id}/gui/enable` | writes | Gives open terminals the display (`{"terminals": [...]}`, empty for all). |
+| `POST /api/m/{id}/gui/override` | writes | Overrides the machine's program windows for now (`{"paused", "noGPU", "blockedGPUs": [UUID...]}`, absent members stay; in the hub's memory until restored or the hub restarts); answers the machine's state. |
+| `POST /api/m/{id}/gui/restart` | writes | Switch now: restarts the display with the kind and GPU asked for though programs use it (their windows go); answers the machine's state. |
 | `GET /m/{id}/gui/{win}` | – | A program window's page. |
 | `GET /m/{id}/gui/{win}/ws` | – | A window's frames, events and input (WebSocket; `?video=` the streams the browser decodes). |
 | `POST /m/{id}/gui/{win}/close` | writes | Asks a window to close. |

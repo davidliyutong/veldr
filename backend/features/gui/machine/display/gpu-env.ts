@@ -2,7 +2,7 @@
 // environment detection.
 import { realpath, stat } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { GPU_PATHS, findXwayland, gpuNode, isExecutable, lookPath, nvidiaGPUs, type GPUPaths } from '../gpu.ts';
+import { GPU_PATHS, NO_WANT, findXwayland, gpuNode, isExecutable, lookPath, nvidiaGPUs, type GPUPaths, type GPUWant } from '../gpu.ts';
 import { run } from '../run.ts';
 import { linux, type GPUDisplay, type VGL } from './types.ts';
 
@@ -30,14 +30,26 @@ export async function rootOnly(p: string): Promise<string | null> {
 
 /** What the GPU display would run with; null where there can be none, or
  * after an attempt failed (the next agent tries again). */
-export async function detectGPUDisplay(opts: { accelErr: string; path?: string; gpu?: GPUPaths }): Promise<GPUDisplay | null> {
-  if (!linux || opts.accelErr) return null;
+export async function detectGPUDisplay(opts: {
+  accelErr: string;
+  path?: string;
+  gpu?: GPUPaths;
+  want?: GPUWant;
+  linux?: boolean;
+}): Promise<GPUDisplay | null> {
+  if (!(opts.linux ?? linux) || opts.accelErr) return null;
   const bin = await findXwayland(opts.path);
   if (!bin) return null;
   const paths = opts.gpu ?? GPU_PATHS;
-  const g = await gpuNode(await nvidiaGPUs(paths), paths);
+  const g = await gpuNode(await nvidiaGPUs(paths), paths, opts.want ?? NO_WANT);
   if (!g.node) return null;
-  return { bin, node: g.node, nvidia: g.nvidia, ...(g.minor !== undefined ? { minor: g.minor } : {}) };
+  return {
+    bin,
+    node: g.node,
+    nvidia: g.nvidia,
+    ...(g.minor !== undefined ? { minor: g.minor } : {}),
+    ...(g.uuid ? { uuid: g.uuid } : {}),
+  };
 }
 
 /** Finds VirtualGL and checks its root-owned preload libraries and EGL backend. */

@@ -153,6 +153,8 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/m/:id/gui/:win/ws', 'backend', 'ws'),
   r('POST', '/m/:id/gui/:win/close', 'backend'),
   r('POST', '/api/m/:id/gui/enable', 'backend'),
+  r('POST', '/api/m/:id/gui/override', 'backend'),
+  r('POST', '/api/m/:id/gui/restart', 'backend'),
   r('GET', '/api/gui', 'backend'),
 
   // VS Code (code-server proxy and bridge).

@@ -21,8 +21,10 @@ import { parseAgentEvent, roleEvent, sharedCodecs, windowEvent, windowOf } from 
 export interface RouterDeps {
   /** Queues a command for the agent; nothing while not attached. */
   send(c: GUICommand): void;
-  /** Whether windows of the machine are sent as video (gui.video). */
+  /** Whether windows of the machine are sent as video (gui.video), and
+   * only as streams the CPU encodes (VP8: no GPU for now). */
   video(): boolean;
+  cpuOnly?(): boolean;
   now(): number;
   timing: Timing;
   limits: Limits;
@@ -31,6 +33,9 @@ export interface RouterDeps {
 /** The commands of viewers passed on to the agent as input, only from the
  * hub in control and never from a viewer (a user below operate). */
 const INPUT = new Set(['focus', 'close', 'pointer', 'button', 'wheel', 'key', 'release', 'clipboard', 'clipboard_request', 'text']);
+
+/** The streams machines encode on the CPU. */
+const CPU_CODECS: readonly string[] = ['vp8'];
 
 export class Router {
   /** The windows, in the order they appeared. */
@@ -239,7 +244,8 @@ export class Router {
    * none while the machine's windows are sent as pictures. */
   private codecsOf(id: number): string[] {
     if (!this.d.video()) return [];
-    return sharedCodecs(this.activeViewersOf(id).map((v) => v.codecs));
+    const c = sharedCodecs(this.activeViewersOf(id).map((v) => v.codecs));
+    return this.d.cpuOnly?.() ? c.filter((k) => CPU_CODECS.includes(k)) : c;
   }
 
   /** Records what the viewers of window id decode, and returns it. */

@@ -36,8 +36,9 @@ export interface GUIOptions {
 
 export interface GUIFeature extends FeatureDef {
   /** The variables of m's display that new terminals get; undefined while
-   * it has none (the terminals feature's paneEnv). */
-  paneEnv(m: Machine): Record<string, string> | undefined;
+   * it has none (the terminals feature's paneEnv). gpu: the GPU (UUID)
+   * terminal.run asked for the pane. */
+  paneEnv(m: Machine, o?: { gpu?: string }): Record<string, string> | undefined;
   /** Follows whether m's terminal core is ready (the terminals feature's
    * onReady): the machine keeps its display while the terminal core runs. */
   terminalReady(m: Machine, ready: boolean): void;
@@ -76,7 +77,7 @@ export function guiFeature(o: GUIOptions = {}): GUIFeature {
     },
   });
   return Object.assign(def, {
-    paneEnv: (m: Machine) => mgr?.paneEnv(m),
+    paneEnv: (m: Machine, o?: { gpu?: string }) => mgr?.paneEnv(m, o),
     terminalReady: (m: Machine, ready: boolean) => mgr?.terminalReady(m, ready),
     manager: () => mgr,
   });

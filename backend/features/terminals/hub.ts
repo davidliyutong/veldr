@@ -31,7 +31,7 @@ export interface TerminalsOptions {
   embeddedHC?: (os: string, arch: string) => Promise<string | null>;
   /** The variables of a machine's virtual display that new terminals get
    * (program windows, feature 14); none by default. */
-  paneEnv?: (m: Machine) => Record<string, string> | undefined;
+  paneEnv?: (m: Machine, o?: { gpu?: string }) => Record<string, string> | undefined;
   /** Optional vault preset environment variables for a workspace's new
    * terminals (feature 30); none by default. */
   workspaceEnv?: (

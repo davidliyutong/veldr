@@ -3,6 +3,7 @@
 
 import { Suspense, useState, type ReactNode } from 'react';
 import { GuiEnableButton, GuiMachineStatus } from '../../gui/GuiMenus';
+import { GuiGpuChoice, GuiOverridesPanel, GuiPendingNote } from '../../gui/GuiGpus';
 import { t } from '../../i18n';
 import type { MachineState } from '../../lib/machine';
 import type { PluginDef, PluginSettingsDef } from '../../plugins/api';
@@ -185,8 +186,11 @@ export function SectionView({
             <GuiMachineStatus m={machine.id} />
             <GuiEnableButton m={machine.id} disabled={viewOnly} />
           </div>
+          <GuiPendingNote m={machine.id} disabled={viewOnly} />
+          <GuiOverridesPanel m={machine.id} disabled={viewOnly} />
         </div>
       )}
+      {id === 'gui' && machine && machine.kind !== 'local' && <GuiGpuChoice m={machine.id} disabled={viewOnly} />}
     </section>
   );
 }

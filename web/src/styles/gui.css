@@ -417,3 +417,50 @@ button.gui-note:hover {
 .gui-state.starting {
   color: var(--working);
 }
+
+/* A machine's GPUs and what overrides its program windows for now
+   (gui/GuiGpus.tsx). */
+.gui-note.temporary,
+.gui-state.paused {
+  color: var(--warning);
+}
+.gui-gpu-note {
+  font-size: var(--fs-sm);
+  color: var(--warning);
+}
+.gui-gpu-choice .setting-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.gui-pending {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: var(--fs-sm);
+  color: var(--working);
+}
+.gui-overrides {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  min-width: min(320px, calc(100vw - 32px));
+}
+.gui-overrides-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+}
+.gui-override {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.gui-override-label {
+  font-size: var(--fs-sm);
+}

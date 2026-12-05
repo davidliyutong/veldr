@@ -14,7 +14,12 @@
 // veldr-encoder for the architecture), else a stand-in that takes
 // GUI_TEST_ENCODER_START_MS (default 1500: a GPU encoder starting on a busy
 // GPU) to start. GUI_LATENCY_REPORT=1 prints each scenario's measurements.
-import { afterAll, describe, expect } from 'bun:test';
+// On a machine with a GPU: GUI_LATENCY_DISPLAY=xwayland draws on the GPU
+// display, GUI_LATENCY_CODECS the kinds the browser decodes (vp8 by
+// default; avc1,vp8 for H.264 from the GPU), and GUI_LATENCY_GLXGEARS the
+// path of glxgears, which then draws all the time in a scenario of its
+// own.
+import { afterAll, describe, expect, test } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -47,8 +52,19 @@ function xclient(): string {
   return r.status === 0 ? out : '';
 }
 
-const xprog = linux && haveXvfb && haveHelper && process.env.EXTENDED_TESTS ? xclient() : '';
-const why = !linux ? 'Linux only' : !haveXvfb ? 'no Xvfb' : !haveHelper ? `no ${helperBin}` : !xprog ? 'no X program' : '';
+const xprog = linux && haveHelper && process.env.EXTENDED_TESTS ? xclient() : '';
+const display = process.env.GUI_LATENCY_DISPLAY === GUIDisplay.Xwayland ? GUIDisplay.Xwayland : GUIDisplay.Xvfb;
+const codecs = (process.env.GUI_LATENCY_CODECS ?? 'vp8').split(',').filter(Boolean);
+const glxgears = process.env.GUI_LATENCY_GLXGEARS ?? '';
+const why = !linux
+  ? 'Linux only'
+  : !haveXvfb && display === GUIDisplay.Xvfb
+    ? 'no Xvfb'
+    : !haveHelper
+      ? `no ${helperBin}`
+      : !xprog
+        ? 'no X program'
+        : '';
 
 afterAll(async () => {
   for (const pid of kill) {
@@ -197,7 +213,7 @@ class Browser {
 
 /** A display with an encoder and the X program on it, watched by a
  * browser. */
-async function scene(args: string[], link = { mbit: 40, rttMs: 30, drawMs: 3 }) {
+async function scene(args: string[], o: { program?: string; title?: string } = {}, link = { mbit: 40, rttMs: 30, drawMs: 3 }) {
   const bytes = readFileSync(helperBin);
   const r = await rig({
     features: [guiMachine({ helper: async () => ({ bytes, digest: createHash('sha256').update(bytes).digest('hex') }) })],
@@ -208,7 +224,9 @@ async function scene(args: string[], link = { mbit: 40, rttMs: 30, drawMs: 3 }) 
   const enc = encoder();
   const vs = await machineAgent.installVideo(m, enc.digest, enc.gz, { signal, timeoutMs: 120_000 });
   expect(vs?.video_encoders).toContain('vp8');
-  const st = await machineAgent.request(m, 'start', { args: [GUIDisplay.Xvfb], signal, timeoutMs: 60_000 });
+  if (process.env.GUI_LATENCY_REPORT) console.log(`gui latency encoders: ${(vs?.video_encoders ?? []).join(',')}`);
+  const st = await machineAgent.request(m, 'start', { args: [display], signal, timeoutMs: 60_000 });
+  expect(st.kind).toBe(display);
   kill.push(JSON.parse(readFileSync(posix.join(r.dirs.run, 'gui.json'), 'utf8')).pid);
   const { conn } = await machineAgent.attach(m, signal);
   const send = (c: object) => writeGUI(conn.stream, GUIMessage.JSON, Buffer.from(JSON.stringify(c)));
@@ -224,16 +242,17 @@ async function scene(args: string[], link = { mbit: 40, rttMs: 30, drawMs: 3 }) 
       // ended
     }
   })();
-  const prog: ChildProcess = spawn(xprog, args, {
-    env: { PATH: '/usr/bin:/bin', DISPLAY: st.display!, XAUTHORITY: st.xauthority! },
+  const prog: ChildProcess = spawn(o.program ?? xprog, args, {
+    env: { PATH: '/usr/bin:/bin', DISPLAY: st.display!, XAUTHORITY: st.xauthority!, vblank_mode: '0' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   kill.push(prog.pid!);
   const out: string[] = [];
   prog.stdout!.setEncoding('utf8');
   prog.stdout!.on('data', (s: string) => out.push(...s.split('\n').filter(Boolean)));
-  await until(() => b.events.some((e) => e.ev === 'window' && e.window?.title === 'e2e window'), 'the window', 20_000);
-  const w = b.events.find((e) => e.ev === 'window' && e.window?.title === 'e2e window')!.window!;
+  const title = o.title ?? 'e2e window';
+  await until(() => b.events.some((e) => e.ev === 'window' && e.window?.title === title), 'the window', 20_000);
+  const w = b.events.find((e) => e.ev === 'window' && e.window?.title === title)!.window!;
   return { b, w, send, out, real: enc.real, close: () => (prog.kill(), conn.stream.destroy()) };
 }
 
@@ -251,7 +270,7 @@ describe.skipIf(!!why)('latency of program windows', () => {
     async () => {
       const s = await scene(['--anim', '--texture', '--size', '1280x720']);
       const t0 = s.b.now();
-      await s.send({ cmd: 'watch', id: s.w.id, codecs: ['vp8'] });
+      await s.send({ cmd: 'watch', id: s.w.id, codecs });
       await new Promise((r) => setTimeout(r, 8000));
       const first = s.b.shown(t0, Infinity)[0]?.at ?? Infinity;
       const video = s.b.arrivals.find((a) => a.shown && (a.enc === GUIEnc.Video || a.enc === GUIEnc.VideoKey))?.at ?? Infinity;
@@ -285,7 +304,7 @@ describe.skipIf(!!why)('latency of program windows', () => {
     'a window idle, then drawing after a key press',
     async () => {
       const s = await scene(['--burst', '4000', '--texture', '--size', '1280x720']);
-      await s.send({ cmd: 'watch', id: s.w.id, codecs: ['vp8'] });
+      await s.send({ cmd: 'watch', id: s.w.id, codecs });
       // A first burst, then idle for longer than a stream outlives its
       // window's last change.
       await s.send({ cmd: 'focus', id: s.w.id });
@@ -317,5 +336,35 @@ describe.skipIf(!!why)('latency of program windows', () => {
       expect(m.fps_s2_s4).toBeGreaterThan(20);
     },
     90_000,
+  );
+  // glxgears on the display, drawing as fast as it can: video comes, and
+  // keeps coming.
+  (glxgears ? extended : test.skip)(
+    'glxgears',
+    async () => {
+      const s = await scene(['-geometry', '1280x720'], { program: glxgears, title: 'glxgears' });
+      const t0 = s.b.now();
+      await s.send({ cmd: 'watch', id: s.w.id, codecs });
+      await new Promise((r) => setTimeout(r, 12_000));
+      const first = s.b.shown(t0, Infinity)[0]?.at ?? Infinity;
+      const video = s.b.arrivals.find((a) => a.shown && (a.enc === GUIEnc.Video || a.enc === GUIEnc.VideoKey))?.at ?? Infinity;
+      const end = s.b.now();
+      const m = {
+        encoder: s.real ? 'real' : 'stand-in',
+        first_frame_ms: round(first - t0),
+        first_video_ms: round(video - t0),
+        max_gap_ms: round(s.b.maxGap(first, end)),
+        max_gap_last_6s_ms: round(s.b.maxGap(end - 6000, end)),
+        fps_last_6s: round(s.b.shown(end - 6000, end).length / 6),
+        video_streams: s.b.events.filter((e) => e.ev === 'video' && e.video?.codec).length,
+        stats: s.b.stats().slice(-3),
+      };
+      report('glxgears', m);
+      s.close();
+      expect(m.first_frame_ms).toBeLessThan(1000);
+      expect(m.max_gap_last_6s_ms).toBeLessThan(500);
+      expect(m.fps_last_6s).toBeGreaterThan(15);
+    },
+    60_000,
   );
 });

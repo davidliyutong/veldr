@@ -24,12 +24,12 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import { HOSTS_DIR } from '#shared/host/hostdirs.ts';
-import { GUIDisplay, type GUIProc, type GUIStatus } from '#shared/proto/agentproto/index.ts';
+import { GUIDisplay, type GUIPending, type GUIProc, type GUIStatus } from '#shared/proto/agentproto/index.ts';
 import { tryLock, unlock } from '#machine/sys/fs.ts';
-import { GPU_PATHS, nvidiaGPUs } from './gpu.ts';
+import { GPU_PATHS, NO_WANT, nvidiaGPUs, type GPUWant } from './gpu.ts';
 import { detectGPUDisplay, detectVirtualGL } from './display/gpu-env.ts';
 import {
-  findDisplayUser,
+  displayUsers,
   launchDisplayServer,
   probeDisplay,
   stopDisplayServer,
@@ -70,6 +70,11 @@ export class Display {
   /** Why the GPU display did not start, since when this agent starts the
    * plain one (the next agent tries again). */
   accelErr = '';
+  /** The GPU the hub asked the display to draw with (start's arguments),
+   * and a display of another kind or GPU it asked for while programs use
+   * the running one. */
+  private want: GPUWant = NO_WANT;
+  private pending: GUIPending | null = null;
   private vgl: Promise<VGL> | null = null;
   /** Serializes the display's changes within this process; the lock file
    * between agents. */
@@ -152,7 +157,15 @@ export class Display {
       const v = JSON.parse(await readFile(this.statePath(), 'utf8')) as Partial<State>;
       const num = (x: unknown) => (typeof x === 'number' && Number.isInteger(x) ? x : undefined);
       const str = (x: unknown) => (typeof x === 'string' ? x : undefined);
-      return { display: num(v.display) ?? 0, pid: num(v.pid), bin: str(v.bin), kind: str(v.kind), node: str(v.node), minor: num(v.minor) };
+      return {
+        display: num(v.display) ?? 0,
+        pid: num(v.pid),
+        bin: str(v.bin),
+        kind: str(v.kind),
+        node: str(v.node),
+        minor: num(v.minor),
+        gpu: str(v.gpu),
+      };
     } catch {
       return { display: 0 };
     }
@@ -244,7 +257,7 @@ export class Display {
   /** What the GPU display would run with; null where there can be none, or
    * after an attempt failed (the next agent tries again). */
   gpuDisplay(): Promise<GPUDisplay | null> {
-    return detectGPUDisplay({ accelErr: this.accelErr, path: this.o.path, gpu: this.o.gpu });
+    return detectGPUDisplay({ accelErr: this.accelErr, path: this.o.path, gpu: this.o.gpu, want: this.want, linux: this.o.linux });
   }
 
   /** The kind of display to start for what the hub asked for. */
@@ -259,10 +272,12 @@ export class Display {
     return probeDisplay(this.serverHost, n);
   }
 
-  /** A process that uses display n besides the instance's own (0 when there
-   * is none, -1 when that cannot be told). */
-  user(n: number): Promise<number> {
-    return findDisplayUser(this.serverHost, n);
+  /** The processes that use display n besides the instance's own, with
+   * their executables' names; null when that cannot be told. */
+  async users(n: number): Promise<GUIProc[] | null> {
+    const pids = await displayUsers(this.serverHost, n);
+    if (!pids) return null;
+    return Promise.all(pids.map(async (pid) => ({ pid, comm: (await readFile(`/proc/${pid}/comm`, 'utf8').catch(() => '')).trim() })));
   }
 
   /** Ends the display server of st on display n and waits until it is gone,
@@ -278,25 +293,35 @@ export class Display {
   }
 
   /** Runs a display server on the reserved display unless one runs: the
-   * GPU display when asked is not xvfb and the machine can run it, Xvfb
-   * otherwise and when the GPU display does not come up. A display of the
-   * other kind is replaced while no program uses it. */
-  start(asked: string): Promise<void> {
+   * GPU display, on the GPU of want, when asked is not xvfb and the machine
+   * can run it, Xvfb otherwise and when the GPU display does not come up.
+   * A display of another kind or GPU is replaced while no program uses it;
+   * else it is pending (status) until then, or until restart. */
+  start(asked: string, want: GPUWant = this.want, restart = false): Promise<void> {
     return this.locked(async () => {
+      this.want = want;
       const n = await this.display();
       const kind = await this.wanted(asked);
       if (await this.running(n)) {
         const st = await this.readState();
-        if (st.kind === kind) return;
-        const pid = await this.user(n);
-        if (pid !== 0) {
-          const comm = pid > 0 ? (await readFile(`/proc/${pid}/comm`, 'utf8').catch(() => '')).trim() : '';
-          this.o.logger(`gui: display :${n} stays ${st.kind} while process ${pid} (${comm}) uses it`);
+        const gpu = kind === GUIDisplay.Xwayland ? await this.gpuDisplay() : null;
+        if (st.kind === kind && (!gpu || st.node === gpu.node) && !restart) {
+          this.pending = null;
           return;
         }
-        this.o.logger(`gui: replacing the ${st.kind} display :${n} by ${kind}`);
+        if (!restart) {
+          const users = await this.users(n);
+          if (users === null || users.length > 0) {
+            this.pending = { kind, ...(gpu?.uuid ? { gpu: gpu.uuid } : {}), procs: users ?? [] };
+            const who = (users ?? []).map((p) => `${p.pid} (${p.comm})`).join(', ') || 'unknown processes';
+            this.o.logger(`gui: display :${n} stays ${st.kind} on ${st.node ?? 'the CPU'} while ${who} use it`);
+            return;
+          }
+        }
+        this.o.logger(`gui: replacing the ${st.kind} display :${n} by ${kind}${gpu ? ` on ${gpu.node}` : ''}`);
         await this.stop(n, st);
       }
+      this.pending = null;
       if (kind === GUIDisplay.Xwayland) {
         try {
           await launchDisplayServer(this.serverHost, n, kind);
@@ -359,7 +384,9 @@ export class Display {
     if (n !== undefined && out.running && out.kind === GUIDisplay.Xwayland) {
       const cur = await this.readState();
       if (cur.minor !== undefined) out.display_minor = cur.minor;
+      if (cur.gpu) out.display_gpu = cur.gpu;
     }
+    if (n !== undefined && out.running && this.pending) out.pending = this.pending;
     if (n === undefined) return;
     const pick = (await this.o.pickPath?.()) ?? '';
     if (pick) out.pick = pick;

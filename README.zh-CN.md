@@ -41,7 +41,7 @@
   终端核心重启后，每个终端会在新 shell 上方显示原来的输出（[36](docs/features/36-terminal-history.md)）。
 - **按需打开 VS Code**：每台机器一个 code-server，由 hub 所在主机安装、机器无需外网，作为窗格显示在终端旁边；终端里的 `path:line` 链接默认在文件资源管理器的预览编辑器中打开，将 `files.openLinks` 设为 `vscode` 时在 VS Code 中打开。
   每台机器的工作台都运行在拥有独立源与独立存储分区的原生 `WebContentsView` 中（[05](docs/features/05-vscode-panes.md)）。
-- **程序窗口**：远端 Linux 机器上程序打开的窗口（matplotlib、MuJoCo、Isaac Sim）会在独立的应用窗口里显示；有 GPU 时用 GPU 绘制，画面变化时以视频传输。
+- **程序窗口**：远端 Linux 机器上程序打开的窗口（matplotlib、MuJoCo、Isaac Sim）会在独立的应用窗口里显示；有 GPU 时用 GPU 绘制（可按机器或窗格选择 GPU，也可暂时屏蔽 GPU 或暂停窗口），画面变化时以视频传输。
 兼容的 GUI helper 支持双向文本剪贴板同步和中文输入法。
 - **快速查看**：在终端里 ⌘/Ctrl+点击或右键路径，即可在旁边分屏预览图片、视频、音频、PDF、代码（约 125 种语言）或 Markdown（包括 Mermaid 图表）；文件夹则在文件资源管理器的树中展开。
   预览会跟随文件变化：LaTeX 或 Typst 重新编译写出的 PDF、重新生成的图表，写完后自动重新显示，PDF 停留在你正在读的那一页；再次显示的预览直接取自缓存，不再从机器上重新读取（[06](docs/features/06-quick-look-and-files.md)）。

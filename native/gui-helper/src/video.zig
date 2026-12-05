@@ -1,4 +1,4 @@
-//! A running video encoder (veldr-encoder: ffmpeg's libraries) for one
+//! A running video encoder (the encoder repository's: ffmpeg's libraries) for one
 //! window size: started with `-w W -h H -kinds k,…`, it answers `ok <name>
 //! <coded w> <coded h>`, then takes [u32 flags][W×H×4 BGRX] per frame and
 //! answers [u32 size][u32 flags][packet]. Its process is in a group of its
@@ -54,7 +54,25 @@ pub const Encoder = struct {
 /// Starts the encoder process for a w×h window making the first of kinds
 /// it can; its first line is read by waitReady. Runs on the helper's main
 /// thread: the process dies with the thread that started it.
-pub fn spawn(gpa: std.mem.Allocator, bin: [:0]const u8, envp: [*:null]const ?[*:0]const u8, w: u32, h: u32, kinds: []const proto.Kind) !*Encoder {
+pub fn spawn(gpa: std.mem.Allocator, bin: [:0]const u8, envp_in: [*:null]const ?[*:0]const u8, w: u32, h: u32, kinds: []const proto.Kind, gpus: []const u8) !*Encoder {
+    // CUDA_VISIBLE_DEVICES=gpus in place of the helper's own: NVENC
+    // encodes on the first GPU it names.
+    var env: std.ArrayList(?[*:0]const u8) = .empty;
+    defer env.deinit(gpa);
+    var kv: ?[:0]u8 = null;
+    defer if (kv) |x| gpa.free(x);
+    var envp = envp_in;
+    if (gpus.len > 0) {
+        const name = "CUDA_VISIBLE_DEVICES=";
+        kv = try std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ name, gpus }, 0);
+        var i: usize = 0;
+        while (envp_in[i]) |e| : (i += 1) {
+            if (!std.mem.startsWith(u8, std.mem.span(e), name)) try env.append(gpa, e);
+        }
+        try env.append(gpa, kv.?.ptr);
+        try env.append(gpa, null);
+        envp = @ptrCast(env.items.ptr);
+    }
     var wb: [16]u8 = undefined;
     var hb: [16]u8 = undefined;
     var kb: [32]u8 = undefined;

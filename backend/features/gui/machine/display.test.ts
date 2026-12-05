@@ -24,7 +24,7 @@ import { createServer, type Server } from 'node:net';
 import { posix } from 'node:path';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import { Display, FIRST_DISPLAY, VERSION_RETENTION_MS, rootOnly } from './display.ts';
-import { gpuNode, nvidiaGPUs, type GPUPaths } from './gpu.ts';
+import { gpuNode, nvidiaGPUs, wantOf, type GPUPaths } from './gpu.ts';
 import { HelperFile, In, JOB_LEN, STAGING_RETENTION_MS, decode, encodeJobs, helperRoot, Out, pruneHelpers, videoOpen } from './helper.ts';
 
 const linux = process.platform === 'linux';
@@ -280,6 +280,10 @@ function fakeGPUs(gpus: string[], nodes: string[]): GPUPaths {
     symlinkSync(drv, `${dev}/driver`);
     mkdirSync(`${p.drmSys}/${name}`, { recursive: true });
     symlinkSync(dev, `${p.drmSys}/${name}/device`);
+    // Its primary node, numbered from 1 as on machines with a BMC's card0.
+    writeFileSync(`${p.drmDev}/card${i + 1}`, '', { mode: 0o600 });
+    mkdirSync(`${p.drmSys}/card${i + 1}`, { recursive: true });
+    symlinkSync(dev, `${p.drmSys}/card${i + 1}/device`);
   });
   return p;
 }
@@ -298,10 +302,22 @@ describe('GPUs', () => {
     expect(gpus[1]).toMatchObject({ index: 1, minor: 0, pci: '0000:61:00.0' });
     expect(gpus[3].pci).toBe('0000:e1:00.0');
     expect(gpus[0]).toMatchObject({ uuid: 'GPU-00000000-ef14-0f75-9eae-00d68420e0d7', model: 'NVIDIA RTX PRO 6000' });
-    expect(await gpuNode(gpus, p)).toEqual({ node: `${p.drmDev}/renderD128`, nvidia: true, minor: 0 });
+    expect(gpus[1].card).toBe(`${p.drmDev}/card1`);
+    const uuid = (i: number) => `GPU-${String(i).padStart(8, '0')}-ef14-0f75-9eae-00d68420e0d7`;
+    expect(await gpuNode(gpus, p)).toEqual({ node: `${p.drmDev}/renderD128`, nvidia: true, minor: 0, uuid: uuid(1) });
+    // The GPU chosen, unless blocked; a blocked GPU is never taken.
+    expect(await gpuNode(gpus, p, { choice: uuid(2), blocked: [] })).toEqual({
+      node: `${p.drmDev}/renderD131`,
+      nvidia: true,
+      minor: 3,
+      uuid: uuid(2),
+    });
+    expect(await gpuNode(gpus, p, { choice: uuid(2), blocked: [uuid(2), uuid(1)] })).toMatchObject({ minor: 1, uuid: uuid(0) });
+    expect(wantOf(uuid(2), `${uuid(1)},bad,${uuid(3)}`)).toEqual({ choice: uuid(2), blocked: [uuid(1), uuid(3)] });
+    expect(wantOf('0', undefined)).toEqual({ choice: 'auto', blocked: [] });
     // Its node cannot be opened: the first one that can.
     rmSync(`${p.drmDev}/renderD128`);
-    expect(await gpuNode(gpus, p)).toEqual({ node: `${p.drmDev}/renderD129`, nvidia: true, minor: 1 });
+    expect(await gpuNode(gpus, p)).toEqual({ node: `${p.drmDev}/renderD129`, nvidia: true, minor: 1, uuid: uuid(0) });
     // No NVIDIA GPU: the first render node.
     p = fakeGPUs([], ['0000:00:02.0=i915', '0000:01:00.0=amdgpu']);
     expect(await gpuNode(await nvidiaGPUs(p), p)).toEqual({ node: `${p.drmDev}/renderD128`, nvidia: false });

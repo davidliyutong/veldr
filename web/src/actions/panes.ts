@@ -37,15 +37,16 @@ export interface PaneActionDeps {
 export function createPaneActions(self: PaneActionDeps) {
   return {
     /** Splits a pane: the new terminal starts in its directory (a VS Code
-     * pane's folder, a preview's file's directory). */
-    async split(m: string, pane: string, dir: 'right' | 'down', argv?: string[]) {
+     * pane's folder, a preview's file's directory); gpu: the NVIDIA GPU its
+     * programs get when they name none. */
+    async split(m: string, pane: string, dir: 'right' | 'down', argv?: string[], gpu?: string) {
       terms.mutate(m, (l) => focusPaneInLayout(l, pane));
       const layout = terms.layout(m);
       const cwd = layout ? paneDirectory(m, L.findLeaf(layout, pane)) : undefined;
       const at = layout ? L.locate(layout, pane) : null;
       const workspace = at ? layout!.workspaces[at.workspace]?.id : undefined;
       try {
-        const address = await terms.run(m, { workspace, split: true, argv, cwd }, (l, a) => {
+        const address = await terms.run(m, { workspace, split: true, argv, cwd, ...(gpu ? { gpu } : {}) }, (l, a) => {
           const next = L.splitPane(l, pane, axisOf(dir), { terminal: a });
           return next === l ? L.openTerminal(l, a) : next;
         });

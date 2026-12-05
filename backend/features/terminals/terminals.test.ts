@@ -315,6 +315,24 @@ test('terminal.run gets the display', async () => {
   expect('env' in last()).toBe(false);
 });
 
+// A pane asked for on a GPU (hub-only gpu, a UUID): the display's
+// variables are asked for with it, it does not reach the terminal core,
+// and the audit log names it; anything but a UUID is refused.
+test('terminal.run on a GPU', async () => {
+  const asked: Array<string | undefined> = [];
+  const r = await start({ options: { paneEnv: (_m, o) => (asked.push(o?.gpu), { DISPLAY: ':20', GPUPICK_DEFAULT: o?.gpu ?? '' }) } });
+  const core = r.sim.core!;
+  const c = await r.client();
+  await c.ready();
+  expect((await c.call(1, 'terminal.run', { argv: ['sh'], gpu: 'GPU-46f915f8-3cfa' })).error).toBeUndefined();
+  const params = core.calls.filter((x) => x.method === 'terminal.run').at(-1)!.params as Record<string, unknown>;
+  expect(params.gpu).toBeUndefined();
+  expect(params.env).toEqual({ DISPLAY: ':20', GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa' });
+  expect(asked).toEqual(['GPU-46f915f8-3cfa']);
+  expect(r.tc.audit.records()).toContainEqual(expect.objectContaining({ event: 'terminal.run', gpu: 'GPU-46f915f8-3cfa' }));
+  for (const gpu of ['0', 'GPU-x', 7]) expect(kind(await c.call(2, 'terminal.run', { gpu }))).toBe('usage');
+});
+
 // New terminals of an ssh machine get the variables of its agent's ssh
 // session: what the client gave stays, the audit log names the ones added,
 // the setting turns them off, and clients do not see the session in the

@@ -5,14 +5,18 @@
 // viewer, a user below operate). Closing it closes the program window (POST
 // /m/{id}/gui/{win}/close, sent by the page with its Origin, which the
 // guard checks). POST /api/m/{id}/gui/enable types the display's
-// variables into open terminals; GET /api/gui lists every machine's state
-// as /ws sends it.
+// variables into open terminals; POST /api/m/{id}/gui/override changes
+// what overrides the machine's settings for now (pause, no GPU, blocked
+// GPUs); POST /api/m/{id}/gui/restart restarts its display with the kind
+// and GPU asked for though programs use it (Switch now); GET /api/gui
+// lists every machine's state as /ws sends it.
 import { z } from 'zod';
 import { atLeast } from '#kernel/access/index.ts';
 import { CloseCode } from '#kernel/channel.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { FeatureContext } from '#kernel/feature.ts';
 import { readBody } from '#kernel/http/app.ts';
+import { GPU_UUID } from '#shared/proto/agentproto/index.ts';
 import { EnableError, type EnableResult, type Shells } from './enable.ts';
 import type { Manager } from './manager.ts';
 import { Outbox } from './outbox.ts';
@@ -35,6 +39,25 @@ function windowId(s: string): number {
 
 /** {"terminals": [...]}; none or empty: all of them. */
 const enableBody = z.object({ terminals: z.array(z.string()).optional() });
+
+/** What overrides a machine's settings for now; absent members stay. */
+const overrideBody = z
+  .object({
+    paused: z.boolean().optional(),
+    noGPU: z.boolean().optional(),
+    blockedGPUs: z.array(z.string().regex(GPU_UUID)).max(64).optional(),
+  })
+  .strict();
+
+/** A small JSON body of a request; {} when empty. */
+async function jsonOf(req: Request, limit: number): Promise<unknown> {
+  try {
+    const text = Buffer.from(await readBody(req, limit)).toString('utf8');
+    return text.trim() ? JSON.parse(text) : {};
+  } catch {
+    throw new Fail('invalid', 400, 'invalid body');
+  }
+}
 
 export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): void {
   const { timing, limits } = mgr;
@@ -105,15 +128,25 @@ export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): voi
     return c.body(null, 204);
   });
 
-  ctx.route('/api/m/:id/gui').post('/enable', ctx.writable, async (c) => {
+  const api = ctx.route('/api/m/:id/gui');
+
+  // Overrides for now, kept by the hub in memory: never written to the
+  // settings, gone when restored or when the hub restarts.
+  api.post('/override', ctx.mutating('override'), async (c) => {
     const m = c.var.machine;
-    let raw: unknown;
-    try {
-      const text = Buffer.from(await readBody(c.req.raw, limits.enableBodyBytes)).toString('utf8');
-      raw = text.trim() ? JSON.parse(text) : {};
-    } catch {
-      throw new Fail('invalid', 400, 'invalid body');
-    }
+    const body = overrideBody.safeParse(await jsonOf(c.req.raw, limits.enableBodyBytes));
+    if (!body.success) throw new Fail('invalid', 400, 'invalid body');
+    for (const [k, v] of Object.entries(body.data)) c.var.audit[k] = Array.isArray(v) ? v.join(',') : v;
+    return c.json(mgr.setOverrides(m, body.data));
+  });
+
+  // Switch now: the display asked for replaces the running one though
+  // programs use it; their windows go.
+  api.post('/restart', ctx.mutating('restart'), async (c) => c.json(await mgr.restartDisplay(c.var.machine)));
+
+  api.post('/enable', ctx.writable, async (c) => {
+    const m = c.var.machine;
+    const raw = await jsonOf(c.req.raw, limits.enableBodyBytes);
     const body = enableBody.safeParse(raw);
     if (!body.success) throw new Fail('invalid', 400, 'invalid body');
     const shells = o.shells?.(m.id);

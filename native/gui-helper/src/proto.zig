@@ -31,7 +31,7 @@ pub const In = enum(u8) {
     clipboard_set = 11, // nonzero seq u32, len u32, UTF-8 bytes
     clipboard_request = 12, // nonzero seq u32
     keysym_map = 13, // keycode u8, keysym u32
-    video_open = 14, // stream u32, w u16, h u16, nkinds u8, kinds[2]
+    video_open = 14, // stream u32, w u16, h u16, nkinds u8, kinds[2], optionally CUDA_VISIBLE_DEVICES (u8 n, bytes)
 };
 
 /// The helper's messages.
@@ -95,6 +95,9 @@ pub const VideoOpen = struct {
     h: u16,
     kinds: [2]Kind,
     nkinds: u8,
+    /// The NVIDIA GPUs its encoder may use (CUDA_VISIBLE_DEVICES: UUIDs
+    /// and commas), empty for any; valid while the message is.
+    gpus: []const u8 = "",
 };
 
 /// Encoders take at least this a side.
@@ -208,8 +211,12 @@ pub fn parse(t: u8, p: []const u8) Error!Msg {
             return .{ .keysym_map = .{ .keycode = p[0], .keysym = keysym } };
         },
         .video_open => {
-            try want(p, 11);
+            if (p.len != 11 and (p.len < 13 or p.len != 12 + @as(usize, p[11]))) return error.BadMessage;
             var o: VideoOpen = .{ .stream = rd(u32, p, 0), .w = rd(u16, p, 4), .h = rd(u16, p, 6), .nkinds = p[8], .kinds = undefined };
+            if (p.len > 11) {
+                o.gpus = p[12..];
+                for (o.gpus) |c| if (!std.ascii.isAlphanumeric(c) and c != ',' and c != '-') return error.BadMessage;
+            }
             if (o.stream == 0 or o.nkinds == 0 or o.nkinds > 2) return error.BadMessage;
             if (o.w < min_video_side or o.h < min_video_side or o.w > max_video_side or o.h > max_video_side) return error.BadMessage;
             var k: usize = 0;
@@ -459,6 +466,13 @@ test "a stream to open is checked" {
     @memset(p[0..4], 0); // stream 0
     try testing.expectError(error.BadMessage, parse(open, &p));
     try testing.expectError(error.BadMessage, parse(open, p[0..10]));
+    // The GPUs its encoder may use.
+    const gpu = [_]u8{ 7, 0, 0, 0, 0x80, 2, 0x68, 1, 1, 1, 0, 5 } ++ "GPU-a".*;
+    try testing.expectEqualStrings("GPU-a", (try parse(open, &gpu)).video_open.gpus);
+    try testing.expectError(error.BadMessage, parse(open, gpu[0 .. gpu.len - 1]));
+    var bad = gpu;
+    bad[13] = '=';
+    try testing.expectError(error.BadMessage, parse(open, &bad));
 }
 
 test "reader frames messages and refuses huge ones" {

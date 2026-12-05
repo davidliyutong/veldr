@@ -36,6 +36,9 @@ export interface Timing {
   /** How long an attach stream the hub ended may take to end on the
    * agent's side too before it is reset. */
   detachMs: number;
+  /** How often a display that waits for programs to end (another kind or
+   * GPU asked for) is looked at again. */
+  pendingMs: number;
 }
 
 export const DEFAULT_TIMING: Timing = {
@@ -52,6 +55,7 @@ export const DEFAULT_TIMING: Timing = {
   viewerLagMs: 250,
   viewerWriteMs: 20_000,
   detachMs: 5000,
+  pendingMs: 15_000,
 };
 
 export interface Limits {

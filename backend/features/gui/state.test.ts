@@ -5,8 +5,8 @@ import { noAudit } from '#kernel/audit.ts';
 import { sshSpec, localSpec, testMachines } from '#kernel/testing.ts';
 import { decide, exportCommand, typeExport } from './enable.ts';
 import { Manager } from './manager.ts';
-import { plan, retryDelay } from './plan.ts';
-import { Phase, type PhaseName } from './state.ts';
+import { plan, retryDelay, wantGPU } from './plan.ts';
+import { Phase, startArgs, type PhaseName } from './state.ts';
 import { testSettings } from './testing.ts';
 import { DEFAULT_TIMING } from './timing.ts';
 import { marshalCommand, parseCodecs, parseViewerCommand, sharedCodecs } from './wire.ts';
@@ -103,9 +103,13 @@ describe('pane environment', () => {
         { index: 1, minor: 0, uuid: 'GPU-dd0ff3fe', model: 'A' },
       ],
     });
+    const gpus = [
+      { index: 0, uuid: 'GPU-70987003', minor: 1, model: 'A' },
+      { index: 1, uuid: 'GPU-dd0ff3fe', minor: 0, model: 'A' },
+    ];
     const off = manager();
     off.set('m1', status(), Phase.Ready);
-    expect(off.mgr.states()).toEqual([{ m: 'm1', phase: 'ready', gpu: true, display: 'xvfb', vulkan_gpu: 1, windows: [] }]);
+    expect(off.mgr.states()).toEqual([{ m: 'm1', phase: 'ready', gpu: true, display: 'xvfb', vulkan_gpu: 1, gpus, windows: [] }]);
     expect(off.mgr.paneEnv(off.m('m1'))).toEqual({ DISPLAY: ':20', XAUTHORITY: '/h/.x/run/xauth', VGL_DISPLAY: 'egl0' });
 
     const on = manager({ 'gui-gpu-pick': 'true' });
@@ -133,7 +137,7 @@ describe('pane environment', () => {
     const one = status();
     one.gpus = one.gpus!.slice(0, 1);
     on.set('m1', one, Phase.Ready);
-    expect(on.mgr.states()[0]).toEqual({ m: 'm1', phase: 'ready', gpu: true, display: 'xvfb', windows: [] });
+    expect(on.mgr.states()[0]).toEqual({ m: 'm1', phase: 'ready', gpu: true, display: 'xvfb', gpus: gpus.slice(0, 1), windows: [] });
     expect(on.mgr.paneEnv(on.m('m1'))?.LD_PRELOAD).toBeUndefined();
 
     // With every program under VirtualGL: both libraries, gpupick first.
@@ -147,6 +151,87 @@ describe('pane environment', () => {
     const env = all.mgr.paneEnv(all.m('m1'))!;
     expect(env).toMatchObject({ LD_PRELOAD: '/h/.x/gpupick/0123/gpupick.so', VGL_DISPLAY: 'egl0' });
     expect(env.VGL_ISACTIVE).toBeUndefined();
+  });
+
+  // A GPU chosen for the machine (gui.gpuChoice) or for one pane: programs
+  // that name no GPU get it (gpupick's default, without gui.gpuPick),
+  // VirtualGL renders on its DRI device, and Vulkan windows come from it.
+  test('a GPU chosen', () => {
+    const status: GUIStatus = {
+      supported: true,
+      display: ':20',
+      xauthority: '/x',
+      running: true,
+      kind: GUIDisplay.Xwayland,
+      gpu: true,
+      pick: '/p/gpupick.so',
+      display_gpu: 'GPU-dd0ff3fe',
+      gpus: [
+        { index: 0, minor: 1, uuid: 'GPU-70987003', model: 'A', card: '/dev/dri/card2' },
+        { index: 1, minor: 0, uuid: 'GPU-dd0ff3fe', model: 'A', card: '/dev/dri/card1' },
+      ],
+    };
+    const t = manager();
+    t.settings.set('gui.gpuChoice', 'm1', 'GPU-70987003');
+    t.set('m1', status, Phase.Ready);
+    expect(t.mgr.paneEnv(t.m('m1'))).toEqual({
+      DISPLAY: ':20',
+      XAUTHORITY: '/x',
+      LD_PRELOAD: '/p/gpupick.so',
+      GPUPICK_TABLE: 'GPU-70987003=1,GPU-dd0ff3fe=0',
+      GPUPICK_DEFAULT: 'GPU-70987003',
+      VGL_DISPLAY: '/dev/dri/card2',
+    });
+    expect(t.mgr.states()[0]).toMatchObject({ vulkan_gpu: 0, pick: true, display_gpu: 'GPU-dd0ff3fe' });
+    // A pane asked for another one.
+    expect(t.mgr.paneEnv(t.m('m1'), { gpu: 'GPU-dd0ff3fe' })).toMatchObject({
+      GPUPICK_DEFAULT: 'GPU-dd0ff3fe',
+      VGL_DISPLAY: '/dev/dri/card1',
+    });
+    // A UUID the machine has not is no choice.
+    expect(t.mgr.paneEnv(t.m('m1'), { gpu: 'GPU-ffffffff' })).toMatchObject({ GPUPICK_DEFAULT: 'GPU-70987003' });
+    // The setting takes only auto or a UUID.
+    expect(() => t.settings.set('gui.gpuChoice', 'm1', '0')).toThrow();
+  });
+
+  // Overrides for now: paused (no display for new panes), no GPU (the
+  // display only), GPUs blocked (gpupick hides them from programs that
+  // name none; a chosen GPU that is blocked falls back to auto, noted).
+  test('overrides', () => {
+    const status: GUIStatus = {
+      supported: true,
+      display: ':20',
+      xauthority: '/x',
+      running: true,
+      kind: GUIDisplay.Xvfb,
+      gpu: true,
+      pick: '/p/gpupick.so',
+      gpus: [
+        { index: 0, minor: 0, uuid: 'GPU-70987003', model: 'A' },
+        { index: 1, minor: 1, uuid: 'GPU-dd0ff3fe', model: 'A' },
+      ],
+    };
+    const t = manager();
+    t.set('m1', status, Phase.Ready);
+    t.settings.set('gui.gpuChoice', 'm1', 'GPU-70987003');
+    t.mgr.setOverrides(t.m('m1'), { blockedGPUs: ['GPU-70987003'] });
+    expect(t.mgr.paneEnv(t.m('m1'))).toMatchObject({ GPUPICK_BLOCK: 'GPU-70987003', VGL_DISPLAY: 'egl0' });
+    expect(t.mgr.paneEnv(t.m('m1'))?.GPUPICK_DEFAULT).toBeUndefined();
+    expect(t.mgr.states()[0]).toMatchObject({ choice_blocked: 'GPU-70987003', overrides: { blocked: ['GPU-70987003'] }, vulkan_gpu: 1 });
+    t.mgr.setOverrides(t.m('m1'), { noGPU: true });
+    expect(t.mgr.paneEnv(t.m('m1'))).toEqual({ DISPLAY: ':20', XAUTHORITY: '/x' });
+    expect(t.mgr.states()[0].overrides).toEqual({ no_gpu: true, blocked: ['GPU-70987003'] });
+    t.mgr.setOverrides(t.m('m1'), { paused: true });
+    expect(t.mgr.paneEnv(t.m('m1'))).toBeUndefined();
+    expect(t.mgr.states()[0]).toMatchObject({ phase: 'paused', overrides: { paused: true } });
+    // Restored: as the settings say.
+    t.mgr.setOverrides(t.m('m1'), { paused: false, noGPU: false, blockedGPUs: [] });
+    expect(t.mgr.states()[0].overrides).toBeUndefined();
+    expect(startArgs('auto', 'GPU-70987003', { paused: false, noGPU: true, blocked: ['GPU-70987003', 'GPU-dd0ff3fe'] })).toEqual([
+      'xvfb',
+      'auto',
+      'GPU-70987003,GPU-dd0ff3fe',
+    ]);
   });
 });
 
@@ -193,9 +278,21 @@ test('plan', () => {
     [s({ supported: true, running: true, gpu_display: true }), auto, '', ''],
   ];
   for (const [st, asked, actions, stop] of cases) {
-    const got = plan(st, asked);
+    const got = plan(st, [asked]);
     expect([JSON.stringify(st), asked, got.actions.join(' '), got.stop]).toEqual([JSON.stringify(st), asked, actions, stop]);
   }
+  // The GPU display on another GPU than the one chosen (or, auto, the
+  // lowest minor not blocked) is started anew.
+  const gpus = [
+    { index: 0, minor: 1, uuid: 'GPU-70987003' },
+    { index: 1, minor: 0, uuid: 'GPU-dd0ff3fe' },
+  ];
+  const on = (display_gpu: string): GUIStatus => s({ supported: true, running: true, kind: xwl, gpu_display: true, gpus, display_gpu });
+  expect(plan(on('GPU-dd0ff3fe'), [auto]).actions).toEqual([]);
+  expect(plan(on('GPU-dd0ff3fe'), [auto, 'GPU-70987003']).actions).toEqual(['start']);
+  expect(plan(on('GPU-70987003'), [auto, 'GPU-70987003']).actions).toEqual([]);
+  expect(plan(on('GPU-dd0ff3fe'), [auto, 'auto', 'GPU-dd0ff3fe']).actions).toEqual(['start']);
+  expect(wantGPU(on(''), 'GPU-ffffffff', [])).toBe('GPU-dd0ff3fe');
 });
 
 test('retry delay', () => {

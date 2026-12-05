@@ -18,7 +18,32 @@ export interface GuiWindow {
   transient?: number;
 }
 
-export type GuiPhase = 'off' | 'local' | 'unsupported' | 'unavailable' | 'installing' | 'starting' | 'ready' | 'error' | 'disconnected';
+export type GuiPhase =
+  'off' | 'paused' | 'local' | 'unsupported' | 'unavailable' | 'installing' | 'starting' | 'ready' | 'error' | 'disconnected';
+
+/** One of a machine's NVIDIA GPUs (index as nvidia-smi counts them). */
+export interface GuiGpu {
+  index: number;
+  uuid: string;
+  minor: number;
+  model?: string;
+  pci?: string;
+}
+
+/** A display of another kind or GPU that waits for these programs to end. */
+export interface GuiPending {
+  kind: string;
+  gpu?: string;
+  procs: { pid: number; comm: string }[];
+}
+
+/** What overrides a machine's settings for now (until restored, or the
+ * hub restarts). */
+export interface GuiOverrides {
+  paused?: boolean;
+  no_gpu?: boolean;
+  blocked?: string[];
+}
 
 export interface GuiErrorDetail {
   code: string;
@@ -43,6 +68,13 @@ export interface GuiState {
   vulkan_gpu?: number;
   /** New panes' programs see only the GPUs of their CUDA_VISIBLE_DEVICES. */
   pick?: boolean;
+  /** The machine's NVIDIA GPUs, the one the display draws with, and the
+   * chosen one when it is blocked for now (the driver's first is used). */
+  gpus?: GuiGpu[];
+  display_gpu?: string;
+  choice_blocked?: string;
+  pending?: GuiPending;
+  overrides?: GuiOverrides;
   /** Another connection controls the windows; this one views them. */
   view_only?: boolean;
   windows: GuiWindow[];
