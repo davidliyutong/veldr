@@ -238,4 +238,77 @@ describe('a viewed program window', () => {
       HTMLCanvasElement.prototype.getContext = realGetContext;
     }
   });
+  // A video frame of a stream this window was not told of (its start was
+  // lost) asks for the stream and a key frame, at most every half second;
+  // a stream announced again with a key frame keeps its decoder; a decoder
+  // that cannot decode has the window sent as pictures, also after a
+  // reconnect.
+  it('recovers a video stream it missed, and falls back to pictures', async () => {
+    const made: Array<{ configured?: VideoDecoderConfig }> = [];
+    const realDecoder = globalThis.VideoDecoder;
+    const realChunk = globalThis.EncodedVideoChunk;
+    let supported = true;
+    class FakeDecoder {
+      static isConfigSupported = async () => ({ supported });
+      configured?: VideoDecoderConfig;
+      constructor() {
+        made.push(this);
+      }
+      configure(c: VideoDecoderConfig) {
+        this.configured = c;
+      }
+      decode() {}
+      close() {}
+    }
+    globalThis.VideoDecoder = FakeDecoder as unknown as typeof VideoDecoder;
+    globalThis.EncodedVideoChunk = class {} as unknown as typeof EncodedVideoChunk;
+    Object.defineProperty(globalThis, 'isSecureContext', { configurable: true, value: true });
+    try {
+      // A module of its own: the browser's codecs are probed again.
+      vi.resetModules();
+      const { GuiSession: Session } = await import('../gui/session');
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const s = new Session('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
+      await new Promise((r) => setTimeout(r, 0));
+      const ws = FakeWS.last;
+      expect(ws.url).toContain('video=avc1,vp8');
+      ws.event({ ev: 'window', window: { id: 7, title: 'app', w: 320, h: 240 } });
+      const frame = (seq: number, key: boolean) => {
+        const buf = new ArrayBuffer(25);
+        const dv = new DataView(buf);
+        dv.setUint32(0, 7);
+        dv.setUint32(4, 7);
+        dv.setUint8(16, key ? 4 : 3);
+        dv.setUint32(17, seq);
+        ws.onmessage?.({ data: buf as unknown as string });
+      };
+      const asked = () => ws.sent.filter((c) => c.cmd === 'keyframe').length;
+      frame(1, false);
+      frame(2, false);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(asked()).toBe(1);
+      expect(ws.sent.filter((c) => c.cmd === 'ack').map((c) => c.seq)).toEqual([1, 2]);
+      const config = { window: 7, codec: 'vp8', encoder: 'libvpx', w: 320, h: 240 };
+      ws.event({ ev: 'video', video: config });
+      ws.event({ ev: 'video', video: config });
+      expect(made).toHaveLength(1);
+      expect(made[0].configured).toMatchObject({ codec: 'vp8', optimizeForLatency: true });
+      // Another stream (resized): a decoder of its own; one the browser
+      // does not decode: pictures.
+      supported = false;
+      ws.event({ ev: 'video', video: { ...config, w: 640, h: 480 } });
+      expect(made).toHaveLength(2);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(ws.sent.at(-1)).toEqual({ cmd: 'pictures' });
+      ws.onclose?.();
+      await new Promise((r) => setTimeout(r, 1100));
+      expect(FakeWS.last).not.toBe(ws);
+      expect(FakeWS.last.url).not.toContain('video=');
+      s.dispose();
+    } finally {
+      globalThis.VideoDecoder = realDecoder;
+      globalThis.EncodedVideoChunk = realChunk;
+    }
+  });
 });

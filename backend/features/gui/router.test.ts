@@ -189,6 +189,39 @@ describe('routing', () => {
     expect(t.r.video.has(7)).toBe(false);
   });
 
+  // A browser that missed a stream's start (or whose decoder failed) asks
+  // for a key frame: it is told the stream again; one that cannot decode
+  // video has the window sent as pictures to its viewers.
+  test('a missed stream, and pictures instead of video', () => {
+    const t = attached();
+    const a = recorder(['vp8']);
+    const b = recorder(['avc1', 'vp8']);
+    t.r.attach(7, a.v);
+    t.next(); // watch
+    t.r.attach(7, b.v);
+    t.next(); // refresh
+    t.ev({ ev: 'video', video: { window: 7, codec: 'vp8', encoder: 'libvpx', w: 640, h: 480 } });
+    a.rec.events.length = 0;
+    t.r.command(7, a.v, { cmd: 'keyframe', id: 0 }, true);
+    expect(a.rec.events).toEqual(['video']);
+    expect(a.v.needKey).toBe(true);
+    expect(t.next()).toEqual({ cmd: 'keyframe', id: 7 });
+    // Without a stream known a key frame is still asked for: it announces
+    // the stream.
+    t.ev({ ev: 'video', video: { window: 7 } });
+    t.advance(DEFAULT_TIMING.refreshEveryMs);
+    t.r.command(7, b.v, { cmd: 'keyframe', id: 0 }, false);
+    expect(t.next()).toEqual({ cmd: 'keyframe', id: 7 });
+    t.r.command(7, a.v, { cmd: 'pictures', id: 0 }, false);
+    expect(a.v.codecs).toEqual([]);
+    expect(t.next()).toEqual({ cmd: 'codecs', id: 7, codecs: [] });
+    t.r.command(7, a.v, { cmd: 'pictures', id: 0 }, false);
+    expect(t.cmds).toEqual([]);
+    // The viewer that could not decode left: the others decode video again.
+    t.r.detach(7, a.v);
+    expect(t.next()).toEqual({ cmd: 'codecs', id: 7, codecs: ['avc1', 'vp8'] });
+  });
+
   // Without video for the machine agents are told no viewer decodes it;
   // turning it off or on tells the agent at once which streams the
   // viewers of each window share.

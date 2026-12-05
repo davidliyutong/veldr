@@ -1,9 +1,11 @@
-//! A running video encoder (scripts/encoder: ffmpeg's libraries) for one
-//! window size, as the Go agent's guivideo.go runs it: started with
-//! `-w W -h H -kinds k,…`, it answers `ok <name> <coded w> <coded h>`, then
-//! takes [u32 flags][W×H×4 BGRX] per frame and answers [u32 size][u32
-//! flags][packet]. Its process is in a group of its own and is killed when
-//! the helper dies; it ends at the end of its input.
+//! A running video encoder (the encoder repository's: ffmpeg's libraries) for one
+//! window size: started with `-w W -h H -kinds k,…`, it answers `ok <name>
+//! <coded w> <coded h>`, then takes [u32 flags][W×H×4 BGRX] per frame and
+//! answers [u32 size][u32 flags][packet]. Its process is in a group of its
+//! own and is killed when the helper dies; it ends at the end of its input.
+//! Starting one (a GPU's initialization) can take seconds: its first line
+//! is waited for on a thread of its own (startWaiter) while the helper
+//! captures and encodes everything else.
 const std = @import("std");
 const sys = @import("sys.zig");
 const proto = @import("proto.zig");
@@ -26,32 +28,51 @@ pub const Encoder = struct {
     ch: u16 = 0,
     name_buf: [32]u8 = undefined,
     name_len: usize = 0,
-    kind: proto.Kind = .vp8,
-    /// The first line not read yet (start runs in a worker).
-    ready: bool = false,
+    /// The stream it encodes (video_open's).
+    stream: u32 = 0,
+    /// Starting, then ready or failed (msg says why), set by the waiter
+    /// thread once the first line came.
+    state: std.atomic.Value(u8) = .init(starting),
+    msg: [512]u8 = undefined,
+    msg_len: usize = 0,
+    /// Closed while starting: ended once its waiter is done.
+    abandoned: bool = false,
+
+    pub const starting: u8 = 0;
+    pub const ready: u8 = 1;
+    pub const failed: u8 = 2;
 
     pub fn name(e: *const Encoder) []const u8 {
         return e.name_buf[0..e.name_len];
     }
 
-    /// The WebCodecs codec string of the stream, from its first (key)
-    /// frame: avc1's profile, constraints and level from its sequence
-    /// parameter set.
-    pub fn codec(e: *const Encoder, first: []const u8, buf: []u8) []const u8 {
-        if (e.kind != .avc1) return "vp8";
-        var i: usize = 0;
-        while (i + 6 < first.len) : (i += 1) {
-            if (first[i] == 0 and first[i + 1] == 0 and first[i + 2] == 1 and first[i + 3] & 0x1f == 7)
-                return std.fmt.bufPrint(buf, "avc1.{x:0>2}{x:0>2}{x:0>2}", .{ first[i + 4], first[i + 5], first[i + 6] }) catch "avc1.640033";
-        }
-        return "avc1.640033";
+    pub fn why(e: *const Encoder) []const u8 {
+        return e.msg[0..e.msg_len];
     }
 };
 
 /// Starts the encoder process for a w×h window making the first of kinds
 /// it can; its first line is read by waitReady. Runs on the helper's main
 /// thread: the process dies with the thread that started it.
-pub fn spawn(gpa: std.mem.Allocator, bin: [:0]const u8, envp: [*:null]const ?[*:0]const u8, w: u32, h: u32, kinds: []const proto.Kind) !*Encoder {
+pub fn spawn(gpa: std.mem.Allocator, bin: [:0]const u8, envp_in: [*:null]const ?[*:0]const u8, w: u32, h: u32, kinds: []const proto.Kind, gpus: []const u8) !*Encoder {
+    // CUDA_VISIBLE_DEVICES=gpus in place of the helper's own: NVENC
+    // encodes on the first GPU it names.
+    var env: std.ArrayList(?[*:0]const u8) = .empty;
+    defer env.deinit(gpa);
+    var kv: ?[:0]u8 = null;
+    defer if (kv) |x| gpa.free(x);
+    var envp = envp_in;
+    if (gpus.len > 0) {
+        const name = "CUDA_VISIBLE_DEVICES=";
+        kv = try std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ name, gpus }, 0);
+        var i: usize = 0;
+        while (envp_in[i]) |e| : (i += 1) {
+            if (!std.mem.startsWith(u8, std.mem.span(e), name)) try env.append(gpa, e);
+        }
+        try env.append(gpa, kv.?.ptr);
+        try env.append(gpa, null);
+        envp = @ptrCast(env.items.ptr);
+    }
     var wb: [16]u8 = undefined;
     var hb: [16]u8 = undefined;
     var kb: [32]u8 = undefined;
@@ -133,6 +154,27 @@ pub fn stderrText(e: *Encoder, buf: []u8) []const u8 {
     return std.mem.trim(u8, buf[0..n], " \r\n\t");
 }
 
+/// Waits for the encoder's first line on a thread of its own, which then
+/// sets e.state and writes to efd. Only that thread reads the encoder's
+/// output until then.
+pub fn startWaiter(e: *Encoder, efd: sys.fd_t) void {
+    // Without a thread it is waited for here.
+    const t = std.Thread.spawn(.{ .stack_size = 256 << 10 }, waiter, .{ e, efd }) catch return waiter(e, efd);
+    t.detach();
+}
+
+fn waiter(e: *Encoder, efd: sys.fd_t) void {
+    const r = waitReady(e, &e.msg) catch "encoder did not start";
+    // A message written into e.msg starts there; another is copied.
+    if (r.len > 0 and @intFromPtr(r.ptr) != @intFromPtr(&e.msg)) {
+        const n = @min(r.len, e.msg.len);
+        @memcpy(e.msg[0..n], r[0..n]);
+        e.msg_len = n;
+    } else e.msg_len = r.len;
+    e.state.store(if (r.len == 0) Encoder.ready else Encoder.failed, .release);
+    sys.writeAll(efd, std.mem.asBytes(&@as(u64, 1))) catch {};
+}
+
 /// Reads the encoder's first line: ok, its name and coded size, or why
 /// not.
 pub fn waitReady(e: *Encoder, msg: []u8) ![]const u8 {
@@ -157,8 +199,6 @@ pub fn waitReady(e: *Encoder, msg: []u8) ![]const u8 {
     @memcpy(e.name_buf[0..e.name_len], nm[0..e.name_len]);
     e.cw = std.fmt.parseInt(u16, it.next() orelse "0", 10) catch 0;
     e.ch = std.fmt.parseInt(u16, it.next() orelse "0", 10) catch 0;
-    e.kind = if (std.mem.startsWith(u8, nm, "h264")) .avc1 else .vp8;
-    e.ready = true;
     return "";
 }
 
@@ -197,13 +237,4 @@ pub fn close(gpa: std.mem.Allocator, e: *Encoder) void {
     sys.close(e.out);
     sys.close(e.err);
     gpa.destroy(e);
-}
-
-test "codec string" {
-    var e: Encoder = .{ .pid = 0, .in = -1, .out = -1, .err = -1, .w = 2, .h = 2, .kind = .avc1 };
-    var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("avc1.64001f", e.codec(&[_]u8{ 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0xac }, &buf));
-    try std.testing.expectEqualStrings("avc1.640033", e.codec(&[_]u8{ 1, 2, 3 }, &buf));
-    e.kind = .vp8;
-    try std.testing.expectEqualStrings("vp8", e.codec(&[_]u8{}, &buf));
 }

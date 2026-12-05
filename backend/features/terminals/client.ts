@@ -12,6 +12,7 @@
 import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import {
+  GPU_UUID,
   HIDDEN_LABEL,
   isChatHostName,
   MAX_BODY,
@@ -64,7 +65,7 @@ export interface ClientDeps {
   logger: Logger;
   /** The variables of the machine's virtual display for new terminals
    * (feature 14); they replace the client's. */
-  paneEnv(m: Machine): Record<string, string> | undefined;
+  paneEnv(m: Machine, o?: { gpu?: string }): Record<string, string> | undefined;
   /** The variables of the machine's ssh session for new terminals
    * (sshenv.ts); the client's own stay. */
   sshEnv(m: Machine): Record<string, string> | null;
@@ -556,6 +557,15 @@ export class TermClient implements Subscriber {
         workspace = params.workspace;
         delete params.workspace;
       }
+      // Hub-only parameter naming the NVIDIA GPU (UUID) the pane's programs
+      // get when they name none (program windows' gpupick); stripped too.
+      let gpu: string | undefined;
+      if (params && 'gpu' in params) {
+        if (typeof params.gpu !== 'string' || !GPU_UUID.test(params.gpu)) return this.fail(m.rid, 'usage');
+        gpu = params.gpu;
+        delete params.gpu;
+        ev.gpu = gpu;
+      }
       // The audit entry names the variables the client gave, not their
       // values, which may be secrets.
       const given = envOf(params?.env);
@@ -565,7 +575,7 @@ export class TermClient implements Subscriber {
       if (mc) {
         const p: Params = { ...(params ?? {}) };
         const added: string[] = [];
-        const display = this.d.paneEnv(mc);
+        const display = this.d.paneEnv(mc, { gpu });
         const ssh = this.d.sshEnv(mc);
         // Workspace-linked vault presets (feature 30): staged in memory on the
         // machine's node (Op.TermEnv) and consumed once via <run>/env.sock +

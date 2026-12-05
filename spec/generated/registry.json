@@ -897,6 +897,7 @@
     "settings.gui.gpu",
     "settings.gui.gpu.all",
     "settings.gui.gpu.vglrun",
+    "settings.gui.gpuChoice",
     "settings.gui.gpuPick",
     "settings.gui.video",
     "settings.history.capture",
@@ -2183,6 +2184,17 @@
         }
       ]
     },
+    "gui.gpuChoice": {
+      "requires": [
+        {
+          "key": "gui.enabled",
+          "values": [
+            true
+          ]
+        }
+      ],
+      "advanced": true
+    },
     "gui.gpuPick": {
       "requires": [
         {
@@ -2521,6 +2533,7 @@
     "gui.display": "backend",
     "gui.enabled": "backend",
     "gui.gpu": "backend",
+    "gui.gpuChoice": "backend",
     "gui.gpuPick": "backend",
     "gui.video": "backend",
     "history.capture": "backend",
@@ -2721,6 +2734,7 @@
     "gui.display": "auto",
     "gui.enabled": true,
     "gui.gpu": "vglrun",
+    "gui.gpuChoice": "auto",
     "gui.gpuPick": false,
     "gui.video": true,
     "history.capture": false,

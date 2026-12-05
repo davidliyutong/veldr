@@ -21,8 +21,10 @@ import { parseAgentEvent, roleEvent, sharedCodecs, windowEvent, windowOf } from 
 export interface RouterDeps {
   /** Queues a command for the agent; nothing while not attached. */
   send(c: GUICommand): void;
-  /** Whether windows of the machine are sent as video (gui.video). */
+  /** Whether windows of the machine are sent as video (gui.video), and
+   * only as streams the CPU encodes (VP8: no GPU for now). */
   video(): boolean;
+  cpuOnly?(): boolean;
   now(): number;
   timing: Timing;
   limits: Limits;
@@ -31,6 +33,9 @@ export interface RouterDeps {
 /** The commands of viewers passed on to the agent as input, only from the
  * hub in control and never from a viewer (a user below operate). */
 const INPUT = new Set(['focus', 'close', 'pointer', 'button', 'wheel', 'key', 'release', 'clipboard', 'clipboard_request', 'text']);
+
+/** The streams machines encode on the CPU. */
+const CPU_CODECS: readonly string[] = ['vp8'];
 
 export class Router {
   /** The windows, in the order they appeared. */
@@ -162,8 +167,8 @@ export class Router {
         targets = this.allViewers();
         break;
       case 'video':
-        // A new stream, which starts with a key frame, or (no codec) the
-        // end of the window's stream.
+        // A stream, announced with each of its key frames, or (no codec)
+        // the end of the window's stream.
         if (ev.video && this.windows.has(ev.video.window)) {
           if (!ev.video.codec) this.video.delete(ev.video.window);
           else this.video.set(ev.video.window, Buffer.from(payload).toString('utf8'));
@@ -239,7 +244,8 @@ export class Router {
    * none while the machine's windows are sent as pictures. */
   private codecsOf(id: number): string[] {
     if (!this.d.video()) return [];
-    return sharedCodecs(this.activeViewersOf(id).map((v) => v.codecs));
+    const c = sharedCodecs(this.activeViewersOf(id).map((v) => v.codecs));
+    return this.d.cpuOnly?.() ? c.filter((k) => CPU_CODECS.includes(k)) : c;
   }
 
   /** Records what the viewers of window id decode, and returns it. */
@@ -352,13 +358,26 @@ export class Router {
         if (v.needKey && this.video.has(id)) this.askKey(id, v, now);
         return;
       }
-      case 'keyframe':
-        // The browser could not decode the stream.
-        if (this.video.has(id)) {
-          v.needKey = true;
-          this.askKey(id, v, now);
-        }
+      case 'keyframe': {
+        // The browser could not decode the stream, or got a frame of a
+        // stream it was not told of: it is told again, and decodes from
+        // the next key frame (which announces the stream too).
+        const stream = this.video.get(id);
+        if (stream) v.send(stream);
+        v.needKey = true;
+        this.askKey(id, v, now);
         return;
+      }
+      case 'pictures': {
+        // The browser cannot decode video (its decoder does not configure
+        // or keeps failing): the window goes as pictures to its viewers.
+        if (!v.codecs.length) return;
+        v.codecs = [];
+        const old = this.codecs.get(id) ?? '';
+        const codecs = this.updateCodecs(id);
+        if (codecs.join(',') !== old && !v.paused) this.d.send({ cmd: 'codecs', id, codecs });
+        return;
+      }
       case 'refresh':
         if (now - v.refreshed >= this.d.timing.refreshEveryMs) {
           v.refreshed = now;

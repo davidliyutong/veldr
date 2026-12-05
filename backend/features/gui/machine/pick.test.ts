@@ -86,10 +86,43 @@ echo "$CUDA_VISIBLE_DEVICES|$GPUPICK_KEEP|$__GLX_VENDOR_LIBRARY_NAME|$r"`;
       [{ CUDA_VISIBLE_DEVICES: 'GPU-46f915f8', GPUPICK_MIXED: '1' }, 'GPU-46f915f8|3||hidden'],
       // A set inherited is kept whatever CUDA_VISIBLE_DEVICES says then.
       [{ CUDA_VISIBLE_DEVICES: '1', GPUPICK_KEEP: '3,2' }, '1|3,2||hidden'],
+      // A default GPU (the machine's or the pane's choice) for a program
+      // that names none, without pinning the pane; one that names its own
+      // gets it.
+      [{ GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa' }, 'GPU-46f915f8-3cfa|||hidden'],
+      [{ GPUPICK_DEFAULT: 'GPU-dd0ff3fe-3db4' }, 'GPU-dd0ff3fe-3db4|||open'],
+      [{ GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa', CUDA_VISIBLE_DEVICES: '1' }, '0|0||open'],
+      [
+        { GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa', CUDA_VISIBLE_DEVICES: 'GPU-46f915f8-3cfa', GPUPICK_IMPLIED: 'GPU-46f915f8-3cfa' },
+        'GPU-46f915f8-3cfa|||hidden',
+      ],
+      [{ GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa', GPUPICK_DISPLAY: '0' }, 'GPU-46f915f8-3cfa||mesa|hidden'],
+      [{ GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa', CUDA_VISIBLE_DEVICES: '' }, '|||open'],
+      [{ GPUPICK_DEFAULT: 'GPU-ffffffff-0000' }, '|||open'],
+      // GPUs blocked for now: every other one for a program that names
+      // none, the blocked one only for a program that names it.
+      [{ GPUPICK_BLOCK: 'GPU-dd0ff3fe-3db4' }, 'GPU-70987003-ef14,GPU-46f915f8-3cfa,GPU-b1b5b6db-ca22|||hidden'],
+      [{ GPUPICK_BLOCK: 'GPU-dd0ff3fe-3db4', CUDA_VISIBLE_DEVICES: 'GPU-dd0ff3fe' }, 'GPU-dd0ff3fe|0||open'],
+      [
+        { GPUPICK_BLOCK: 'GPU-dd0ff3fe-3db4', GPUPICK_DEFAULT: 'GPU-dd0ff3fe-3db4' },
+        'GPU-70987003-ef14,GPU-46f915f8-3cfa,GPU-b1b5b6db-ca22|||hidden',
+      ],
+      [{ GPUPICK_BLOCK: 'GPU-dd0ff3fe-3db4', GPUPICK_DEFAULT: 'GPU-70987003-ef14' }, 'GPU-70987003-ef14|||hidden'],
     ];
     for (const [vars, want] of cases) expect([vars, sees(vars)]).toEqual([vars, want]);
     // Without the table (a machine with one GPU) nothing happens.
     expect(sees({ CUDA_VISIBLE_DEVICES: '2' }, false)).toBe('2|||open');
+    expect(sees({ GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa' }, false)).toBe('|||open');
+    // A program started from a pane with a default GPU that names its own
+    // gets it: the pane is not pinned.
+    const inner = join(mkdtempSync(join(tmpdir(), 'pick-child-')), 'see.sh');
+    dirs.push(posix.dirname(inner));
+    writeFileSync(inner, SCRIPT);
+    const child = spawnSync('/bin/sh', ['-c', 'CUDA_VISIBLE_DEVICES=1 /bin/sh "$1"', 'sh', inner], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LD_PRELOAD: lib, GPUPICK_TABLE: TABLE, GPUPICK_DEFAULT: 'GPU-46f915f8-3cfa' },
+      encoding: 'utf8',
+    }).stdout.trim();
+    expect(child).toBe('0|0||open');
     // Files other than GPUs open, are created with their mode, and are found
     // relative to a directory.
     const dir = mkdtempSync(join(tmpdir(), 'pick-files-'));

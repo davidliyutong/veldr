@@ -236,6 +236,40 @@ describe('browser windows', () => {
   });
 });
 
+describe('overrides and Switch now', () => {
+  // Overrides change what a machine's display does for now, audited;
+  // anything but the three members, or a GPU that is no UUID, is refused;
+  // Switch now needs the display attached; a viewer may do neither.
+  test('routes', async () => {
+    const disp = new FakeDisplay();
+    const machines = testMachines([sshSpec('m1')], { dial: agentDialer({ serve: disp.serve }) });
+    const t = guiHub({ machines });
+    stops.push(running(t.hub));
+    await waitFor('the display', () => t.mgr().states()[0]?.phase === 'ready');
+    const post = async (path: string, body?: string) => {
+      const res = await t.request('POST', `/api/m/m1/gui/${path}`, { origin: 'http://127.0.0.1:7780', body });
+      return [res.status, (await res.json()) as Record<string, unknown>] as const;
+    };
+    const [status, st] = await post('override', '{"noGPU":true,"blockedGPUs":["GPU-aaaaaaaa"]}');
+    expect([status, st.overrides]).toEqual([200, { no_gpu: true, blocked: ['GPU-aaaaaaaa'] }]);
+    expect(t.audit.records().find((r) => r.event === 'gui.override')).toMatchObject({
+      machine: 'm1',
+      noGPU: true,
+      blockedGPUs: 'GPU-aaaaaaaa',
+    });
+    for (const bad of ['{"blockedGPUs":["0"]}', '{"other":1}', '{"paused":"yes"}', '['])
+      expect([bad, (await post('override', bad))[0]]).toEqual([bad, 400]);
+    expect((await post('restart'))[0]).toBe(200);
+    expect(t.audit.records().find((r) => r.event === 'gui.restart')).toMatchObject({ machine: 'm1', status: 200 });
+    t.prefs.set('gui.enabled', 'm1', false);
+    expect(await post('restart')).toEqual([409, expect.objectContaining({ error: 'not_ready' })]);
+
+    const viewer = guiHub({ level: 'view', machines: testMachines([sshSpec('m1')]) });
+    const res = await viewer.request('POST', '/api/m/m1/gui/override', { origin: 'http://127.0.0.1:7780', body: '{"paused":true}' });
+    expect(res.status).toBe(403);
+  });
+});
+
 describe('enable', () => {
   const idle = (pid: number): Shells => ({
     all: () => ['t1'],

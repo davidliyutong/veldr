@@ -268,6 +268,7 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine | `backend` |
 | `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine | `backend` |
 | `gui.gpuPick` | `true`, `false` | `false` | `--gui-gpu-pick` | per remote machine | `backend` |
+| `gui.gpuChoice` | string | `"auto"` | – | per remote machine | `backend` |
 | `gui.video` | `true`, `false` | `true` | `--gui-video` | per remote machine | `backend` |
 | `databases.sessionIdle` | integer, 1–1440 | `10` | – | – | `backend` |
 | `databases.maxSessions` | integer, 1–64 | `16` | – | – | `backend` |
@@ -533,6 +534,8 @@ Backend-owned authorization endpoints ([08](features/08-web-access-and-security.
 | `POST /api/m/{id}/bridge` | writes | A command for a VS Code window (open, diff, Git Graph); the reply names the window that took it ([05](features/05-vscode-panes.md)); `no_window`, `timeout`, `command_failed`, `code_server_unavailable`. |
 | `GET /api/gui` | – | Program windows of every machine. |
 | `POST /api/m/{id}/gui/enable` | writes | Gives open terminals the display (`{"terminals": [...]}`, empty for all). |
+| `POST /api/m/{id}/gui/override` | writes | Overrides the machine's program windows for now (`{"paused", "noGPU", "blockedGPUs": [UUID...]}`, absent members stay; in the hub's memory until restored or the hub restarts); answers the machine's state. |
+| `POST /api/m/{id}/gui/restart` | writes | Switch now: restarts the display with the kind and GPU asked for though programs use it (their windows go); answers the machine's state. |
 | `GET /m/{id}/gui/{win}` | – | A program window's page. |
 | `GET /m/{id}/gui/{win}/ws` | – | A window's frames, events and input (WebSocket; `?video=` the streams the browser decodes). |
 | `POST /m/{id}/gui/{win}/close` | writes | Asks a window to close. |
@@ -801,6 +804,7 @@ Build scripts and tests:
 | `E2E_ARGS`, `E2E_DIR`, `SKIP_BUILD`, `SKIP_WEB` | `make e2e` | Playwright arguments; where the hub and fake agents under test are (default `dist/e2e`); `1` reuses an earlier build. |
 | `E2E_REQUIRE_DOCKER`, `E2E_ELECTRON_NO_SANDBOX` | `make e2e` | `1` fails instead of skipping SSH machine tests without Docker (CI); forces `--no-sandbox` for Electron on Linux (auto-detected in containers and restricted AppArmor userns). |
 | `GUI_TEST_XCLIENT` | `bun test features/gui/integration.test.ts` (`make it`, `scripts/gui-it.sh`) | The X program of the program windows' integration test (e2e/fakes/xclient.ts compiled for the machine); without it the test compiles one with bun build --compile. |
+| `GUI_TEST_ENCODER`, `GUI_TEST_ENCODER_START_MS`, `GUI_LATENCY_REPORT` | `features/gui/latency.test.ts` (`EXTENDED_TESTS=1 scripts/gui-it.sh features/gui/latency.test.ts`) | The gzip-compressed video encoder of the container's architecture (`dist/deps/encoder/encoder-linux-<arch>.gz`), else a stand-in taking `GUI_TEST_ENCODER_START_MS` (1500) to start; `1` prints each scenario's measurements. `scripts/gui-it.sh` takes the test files to run (default the integration test) and passes these and `EXTENDED_TESTS` on. |
 | `DOTENV_DISABLE` | Test/harness runners (`scripts/load-env.sh`, `scripts/dotenv.py`, `e2e/machines/`) | `1` disables loading the gitignored repository `.env` file (see `.env.example`; standard `make test` never reads `.env`). |
 | `LINUX_TEST_ALL`, `TEST_ARGS` | `make test-linux` | `1` runs the full backend suite in a Linux container; `TEST_ARGS` forwards specific test paths to `bun test`. |
 | `LINUX_TEST_HOST`, `LINUX_TEST_SSH_OPTS`, `SUITE`, `REMOTE_ARGS`, `KEEP_REMOTE` | `make test-remote` (`scripts/test-remote.sh`) | Remote Linux physical host SSH alias and extra SSH flags (read from `.env` or environment); suite (`doctor`, `check`, `test-linux`, `it`, `e2e`, `ci-e2e`, `ci-local`, `win-dockur`), extra CLI args, and `1` to keep the remote snapshot directory. |

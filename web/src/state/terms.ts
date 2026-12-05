@@ -73,6 +73,9 @@ export interface RunOptions {
   /** The program, else the machine's shell. */
   argv?: string[];
   cwd?: string;
+  /** The NVIDIA GPU (UUID) the pane's programs get when they name none
+   * (program windows' gpupick). */
+  gpu?: string;
 }
 
 /** Bounded retry schedule when doc.get fails transiently on reconnect. */
@@ -852,6 +855,7 @@ export class TermModel {
     const params: Record<string, unknown> = { keep: true, display: currentDisplay() };
     if (cwd) params.cwd = cwd;
     if (o.argv?.length) params.argv = o.argv;
+    if (o.gpu) params.gpu = o.gpu;
     if (ws) {
       params.workspace = ws.id;
       if (workspacePresetIds(m, ws.id).length > 0 && useWorkspacePresets.getState().locked) {

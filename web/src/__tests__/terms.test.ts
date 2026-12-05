@@ -161,6 +161,12 @@ describe('TermModel', () => {
       workspace: 'xxxxxxxx',
       display: expect.any(Object),
     });
+    // A pane split on a GPU asks the hub for it (program windows' gpupick).
+    await actions.split('m', 'a', 'right', undefined, 'GPU-bbbbbbbb');
+    expect(hub.calls.filter((c) => c.method === 'terminal.run').pop()?.params).toMatchObject({
+      gpu: 'GPU-bbbbbbbb',
+      workspace: 'xxxxxxxx',
+    });
   });
 
   it('lists agents by how much they need the user', async () => {

@@ -103,14 +103,13 @@ function windowMsg(id: number, title: string, w = 320, h = 200): Buffer {
 
 /** The frame of a job: its header fields, the encoding, the data. */
 function frameMsg(job: Buffer, enc: number, data: Buffer): Buffer {
-  const b = Buffer.alloc(34 + 2);
+  const b = Buffer.alloc(33 + 2);
   job.copy(b, 0, 0, 20); // window, drawable, x, y, w, h, seq
   b[20] = enc;
   b.writeUInt32LE(100, 21); // capture µs
   b.writeUInt32LE(200, 25); // encode µs
   b.writeUInt32LE(0, 29); // stream
-  b[33] = 0; // not started
-  b.writeUInt16LE(0, 34); // no error
+  b.writeUInt16LE(0, 33); // no error
   return Buffer.concat([b, data]);
 }
 

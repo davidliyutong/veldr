@@ -18,7 +18,15 @@ export const STATS_EVERY = 1000;
  * VIDEO_IDLE. Smaller windows stay pictures. */
 export const VIDEO_MOTION_TICKS = 8;
 export const VIDEO_MOTION_SHARE = 4;
+/** Its encoder starts once half of that many ticks changed so much: it
+ * runs by the time the window is sent as video. A window whose encoder is
+ * warm goes back to video at its first tick of such a change. */
+export const VIDEO_OPEN_TICKS = 4;
 export const VIDEO_IDLE = 5000;
+/** A stream that ended because its window was still (or no longer
+ * watched) keeps its encoder this long: when the window moves again the
+ * stream resumes with a key frame instead of starting an encoder. */
+export const VIDEO_WARM = 60_000;
 export const VIDEO_MIN_SIDE = 64;
 /** Larger windows stay pictures: encoders take at most 4096 (NVENC's
  * H.264). */
@@ -27,8 +35,12 @@ export const VIDEO_MAX_SIDE = 4096;
  * VIDEO_RETRY_MAX. */
 export const VIDEO_RETRY = 5000;
 export const VIDEO_RETRY_MAX = 5 * 60_000;
-/** A client's queued messages, at most. */
+/** A client's queued messages: frames wait (the pacer's) or are dropped
+ * (another client's) beyond QUEUE; events go on beyond it up to
+ * EVENT_SLACK more, and a client whose events do not fit even then (it
+ * reads nothing) is closed. */
 export const QUEUE = 256;
+export const EVENT_SLACK = 1024;
 
 /** A window whose contents are captured. */
 export class XWin {
@@ -54,15 +66,20 @@ export class XWin {
   }
 }
 
-/** A running video stream: the helper's encoder of one window size. */
+/** A video stream: the helper's encoder of one window size. */
 export interface Vid {
   id: number;
   w: number;
   h: number;
   /** What it was started for, in order. */
   kinds: string[];
-  /** h264_nvenc, h264_vaapi, libvpx. */
+  /** h264_nvenc, h264_vaapi, libvpx ('' while it starts). */
   name: string;
+  /** Its coded size (even). */
+  cw?: number;
+  ch?: number;
+  /** The WebCodecs codec string, from its first key frame. */
+  codec?: string;
 }
 
 export interface Stats {
@@ -122,6 +139,13 @@ export class Win extends XWin {
   /** Whose acknowledgements pace the window. */
   pacer: Client | null = null;
   vid: Vid | null = null;
+  /** A stream whose encoder starts (pictures go meanwhile), and one kept
+   * after the window was still until warmUntil. */
+  opening: (Vid & { at: number }) | null = null;
+  warm: Vid | null = null;
+  warmUntil = 0;
+  /** When the controller last sent the window input. */
+  inputAt = -Infinity;
   /** Which recent ticks changed much of the window, a bit each. */
   motion = 0;
   lastVideo = 0;
@@ -202,9 +226,13 @@ export class Client {
     return true;
   }
 
-  /** Queues an event; a client that cannot take it is closed. */
+  /** Queues an event, also beyond QUEUE (frames give way, events are
+   * never dropped); a client that cannot take it even then is closed. */
   event(ev: object): void {
-    if (!this.offer({ kind: GUIMessage.JSON, parts: [Buffer.from(JSON.stringify(ev))] })) this.close();
+    if (this.closed) return;
+    if (this.q.length >= QUEUE + EVENT_SLACK) return this.close();
+    this.q.push({ kind: GUIMessage.JSON, parts: [Buffer.from(JSON.stringify(ev))] });
+    void this.writeLoop();
   }
 
   private wakeRoom(): void {
@@ -252,14 +280,11 @@ export interface Capture {
   r: Rect;
   lossless: boolean;
   seq: number;
-  /** A video frame of the whole window: of the window's stream, or a new
-   * stream of one of kinds when vid is null; key asks for a key frame. */
+  /** A video frame of the whole window, of its stream vid; key asks for a
+   * key frame. */
   video?: boolean;
   vid?: Vid | null;
-  kinds?: string[];
   key?: boolean;
-  /** The stream the helper encodes it with. */
-  stream?: number;
 }
 
 /** What capturing and encoding one frame took (the helper's frame). */
@@ -272,18 +297,18 @@ export interface FrameCost {
   pixels: number;
   bytes: number;
   enc: number;
-  /** Video: the stream used, one that was started for the frame, or the
-   * error that ended the window's video. */
+  /** Video: the stream used, or the error that ended the window's
+   * video. */
   vid?: Vid | null;
-  started?: Vid;
   vidErr?: string;
 }
 
 export interface WMOptions {
   /** Sends a message to the helper. */
   send(b: Buffer): void;
-  /** The encoder and the stream kinds it makes (none: pictures only). */
-  tools?: () => { bin: string; kinds: string[] };
+  /** The encoder, the stream kinds it makes (none: pictures only) and the
+   * NVIDIA GPUs it may use (CUDA_VISIBLE_DEVICES; '' or absent: any). */
+  tools?: () => { bin: string; kinds: string[]; gpus?: string };
   logger: Logger;
   /** Milliseconds, monotonic. */
   now?: () => number;

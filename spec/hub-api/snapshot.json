@@ -206,6 +206,16 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/m/:id/gui/override",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/gui/restart",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/m/:id/hc",
       "kind": "http"
@@ -1600,6 +1610,7 @@
         "key",
         "keyframe",
         "pause",
+        "pictures",
         "pointer",
         "refresh",
         "release",
@@ -1638,6 +1649,7 @@
       ],
       "statusFields": [
         "display",
+        "display_gpu",
         "display_minor",
         "error",
         "error_detail",
@@ -1646,6 +1658,7 @@
         "gpus",
         "installable",
         "kind",
+        "pending",
         "pick",
         "procs",
         "running",

@@ -20,7 +20,7 @@ export interface SwitchboardDeps {
   audit: Audit;
   hc?: HCSource;
   embeddedHC?: (os: string, arch: string) => Promise<string | null>;
-  paneEnv: (m: Machine) => Record<string, string> | undefined;
+  paneEnv: (m: Machine, o?: { gpu?: string }) => Record<string, string> | undefined;
   sshEnv: (m: Machine) => Record<string, string> | null;
   workspaceEnv?: (
     m: Machine,

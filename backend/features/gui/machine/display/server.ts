@@ -46,24 +46,25 @@ export async function probeDisplay(host: ServerHost, n: number): Promise<{ dri3:
   );
 }
 
-/** A process that uses display n besides the instance's own (0 when there
- * is none, -1 when that cannot be told). Only an unused display may be
- * replaced by one of another kind, which ends its clients' connections. */
-export async function findDisplayUser(host: ServerHost, n: number): Promise<number> {
+/** The processes that use display n besides the instance's own; null
+ * when that cannot be told. Only an unused display may be replaced by one
+ * of another kind or GPU, which ends its clients' connections. */
+export async function displayUsers(host: ServerHost, n: number): Promise<number[] | null> {
   let r;
   try {
     r = await probeDisplay(host, n);
   } catch {
-    return -1;
+    return null;
   }
-  if (!r.res) return -1;
+  if (!r.res) return null;
   const own = (await host.readState()).pid;
+  const out: number[] = [];
   for (const pid of r.pids) {
-    if (pid === 0) return -1;
+    if (pid === 0) return null;
     // The server counts itself among its clients.
-    if (pid !== own && !(await ownClient(pid))) return pid;
+    if (pid !== own && !(await ownClient(pid)) && !out.includes(pid)) out.push(pid);
   }
-  return 0;
+  return out;
 }
 
 /** Ends the display server of st on display n and waits until it is gone,
@@ -115,6 +116,7 @@ export async function launchDisplayServer(host: ServerHost, n: number, kind: str
     st.bin = gpu.bin;
     st.node = gpu.node;
     if (gpu.minor !== undefined) st.minor = gpu.minor;
+    if (gpu.uuid) st.gpu = gpu.uuid;
   } else {
     st.bin = await host.findXvfb();
     if (!st.bin) throw new Error('Xvfb is not installed');

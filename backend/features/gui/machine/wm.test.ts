@@ -1,15 +1,19 @@
 // The window manager's decisions on the node: tiles and budgets, the flow
-// on a simulated slow link, the stats of a watched window, when a window
-// becomes video and goes back to pictures.
+// on a simulated slow link and after idling, the stats of a watched
+// window, when a window becomes video, rests warm and goes back to
+// pictures, overlapping batches, and events beyond a full queue.
 import { describe, expect, test } from 'bun:test';
-import { decode, Enc, HelperCaps, In, input, MAX_BATCH_PIXELS, MAX_JOBS, Out } from './helper.ts';
-import { MIN_BUDGET, RTT_PROBE, TILE, Flow, tiles } from './flow.ts';
+import { until } from '#machine/testing.ts';
+import { decode, Enc, HelperCaps, In, input, MAX_BATCH_PIXELS, MAX_JOBS, Out, type HFrame } from './helper.ts';
+import { MIN_BUDGET, RATE_WINDOW, TILE, Flow, tiles } from './flow.ts';
 import {
   Client,
+  QUEUE,
   TICK,
   VIDEO_IDLE,
   VIDEO_MOTION_TICKS,
   VIDEO_RETRY,
+  VIDEO_WARM,
   Win,
   WindowManager,
   type Capture,
@@ -17,10 +21,13 @@ import {
   type Msg,
   type Vid,
 } from './wm.ts';
+import { frameMsgs } from './wm/capture.ts';
+import { EVENT_SLACK } from './wm/model.ts';
+import { codecOf } from './wm/video.ts';
 
-function wmWith(w: number, h: number, o: { tools?: () => { bin: string; kinds: string[] } } = {}) {
+function wmWith(w: number, h: number, o: { tools?: () => { bin: string; kinds: string[] }; now?: () => number } = {}) {
   const sent: Buffer[] = [];
-  const wm = new WindowManager({ send: (b) => sent.push(b), logger: () => {}, tools: o.tools, now: () => 0 });
+  const wm = new WindowManager({ send: (b) => sent.push(b), logger: () => {}, tools: o.tools, now: o.now ?? (() => 0) });
   const m = new Win(1, w, h);
   m.watched = true;
   wm.wins.set(1, m);
@@ -70,9 +77,12 @@ describe('capture', () => {
     const now = 1000;
     const jobs = wm.collect(now);
     const tile = m.flow.estimate({ x: 0, y: 0, w: TILE, h: TILE });
+    // Before anything was measured: two tiles' worth, so that a window's
+    // first update goes in one round trip.
+    expect(m.flow.budget()).toBeGreaterThanOrEqual(2 * tile);
     expect(jobs.length).toBeGreaterThan(0);
-    expect(jobs.length).toBeLessThanOrEqual(Math.floor(MIN_BUDGET / tile) + 1);
-    expect(m.flow.bytes).toBeGreaterThanOrEqual(MIN_BUDGET);
+    expect(jobs.length).toBeLessThanOrEqual(Math.floor(m.flow.budget() / tile) + 1);
+    expect(m.flow.bytes).toBeGreaterThanOrEqual(m.flow.budget());
     for (const j of jobs) {
       expect(j.r.w).toBeLessThanOrEqual(TILE);
       expect(j.r.h).toBeLessThanOrEqual(TILE);
@@ -139,13 +149,12 @@ describe('capture', () => {
     expect(m.flow.budget()).toBeLessThanOrEqual(1.5 * bdp);
     expect(queued).toBeLessThanOrEqual(1.5 * bdp + 40000);
 
-    // A round trip measured while a queue built up is measured again:
-    // frames go one at a time until one is drawn.
-    m.flow = Object.assign(new Flow(), { minRTT: 400, minRTTAt: now - RTT_PROBE - 1000, maxRate: rate, rateAt: now });
+    // A round trip measured while a queue built up gives way to a shorter
+    // one.
+    m.flow = new Flow().seed(400, rate, now);
     acks = [];
     free = 0;
     run(60);
-    expect(m.flow.probing).toBe(false);
     expect(m.flow.minRTT).toBeLessThanOrEqual(rtt + 40);
 
     // The browser acknowledges in bursts: the rate measured must not exceed
@@ -166,6 +175,53 @@ describe('capture', () => {
     expect(m.flow.inflight).toHaveLength(0);
     expect(m.flow.bytes).toBe(0);
   });
+
+  // When the budget held frames back and every round trip came with a
+  // queue for RTT_PROBE, the queue drains, a frame goes alone, and the
+  // budget is its floor until that frame is drawn.
+  test('the round trip is measured again', () => {
+    const f = new Flow().seed(400, 1.25e6, 0);
+    f.sample(900, 1e6, 5000);
+    f.limited(10_500);
+    const frame = (seq: number, bytes: number) => ({ seq, at: 10_500, bytes, delivered: 0, deliveredAt: 0, firstSent: 0 });
+    f.inflight = [frame(1, 40_000)];
+    f.bytes = 40_000;
+    expect(f.room(10_500)).toEqual([0, 0]);
+    expect(f.probing).toBe(true);
+    f.inflight = [];
+    f.bytes = 0;
+    expect(f.room(10_600)[0]).toBe(MIN_BUDGET);
+    f.inflight = [frame(2, 20_000)];
+    f.bytes = 20_000;
+    f.probeSeq = 2;
+    expect(f.room(10_600)[0]).toBe(MIN_BUDGET - 20_000);
+  });
+
+  // A window still for a while keeps what its link took: the first frames
+  // after it are not held to the floor. Frames sent with room to spare
+  // (the window had little to send) do not lower the rate.
+  test('the flow after idling', () => {
+    const f = new Flow().seed(30, 5e6, 1000);
+    const before = f.budget();
+    expect(before).toBeGreaterThan(MIN_BUDGET);
+    // Ten seconds later a small, app-limited frame comes back slowly.
+    f.sample(40, 50_000, 11_000, true);
+    expect(f.maxRate).toBe(5e6);
+    expect(f.budget()).toBe(before);
+    // A measurement while the link was the limit stands, once it has the
+    // window to itself.
+    f.sample(30, 2e6, 11_100);
+    expect(f.maxRate).toBe(5e6);
+    f.sample(30, 2e6, 11_100 + 2 * RATE_WINDOW);
+    f.sample(30, 2e6, 11_100 + 4 * RATE_WINDOW);
+    expect(f.maxRate).toBe(2e6);
+    // Lossless pictures are estimated as PNG, not JPEG.
+    const g = new Flow();
+    g.sized(10_000, 100_000, false);
+    g.sized(500_000, 250_000, true);
+    expect(g.estimate({ x: 0, y: 0, w: 100, h: 100 })).toBe(1001);
+    expect(g.estimate({ x: 0, y: 0, w: 100, h: 100 }, true)).toBe(20_001);
+  });
 });
 
 /** A client that keeps what it is sent. */
@@ -185,7 +241,7 @@ test('frame stats', async () => {
   const t0 = 1_000_000;
   m.since = t0;
   // A budget of 300 kB: three tiles' worth.
-  m.flow = Object.assign(new Flow(), { minRTT: 100, minRTTAt: t0, maxRate: 2.3e6, rateAt: t0 });
+  m.flow = new Flow().seed(100, 2.3e6, t0);
   const jobs = wm.collect(t0);
   wm.collect(t0); // held back: nothing acknowledged yet
   const costs: FrameCost[] = jobs.map((j) => ({
@@ -225,14 +281,16 @@ test('frame stats', async () => {
   expect(m.stats.frames).toBe(0); // reset after the report
 });
 
-// When a window becomes video, stays video and goes back to pictures.
+// When a window becomes video, stays video, rests warm and goes back to
+// pictures: the encoder starts beside the capture, pictures go meanwhile.
 test('video decision', () => {
   let bin = '/enc';
   let kinds = ['vp8'];
-  const { wm, m } = wmWith(640, 480, { tools: () => ({ bin, kinds }) });
-  wm.clients.push(testClient().c);
-  m.codecs = ['avc1'];
   let now = 1_000_000;
+  const { wm, m, sent } = wmWith(640, 480, { tools: () => ({ bin, kinds }), now: () => now });
+  const out = testClient();
+  wm.clients.push(out.c);
+  m.codecs = ['avc1'];
   const tick = (): Capture[] => {
     now += TICK;
     const jobs = wm.collect(now);
@@ -243,17 +301,15 @@ test('video decision', () => {
     return jobs;
   };
   const moving = () => (m.dirty = m.all());
-  const vid = (o: Partial<Vid>): Vid => ({ id: 1, w: 640, h: 480, kinds: ['vp8'], name: 'libvpx', ...o });
-  const started = (v: Vid): FrameCost => ({
-    window: 1,
-    captureUs: 0,
-    convertUs: 0,
-    encodeUs: 0,
-    pixels: 0,
-    bytes: 0,
-    enc: Enc.VideoKey,
-    started: v,
-  });
+  const opened = () =>
+    sent.filter((b) => b[4] === In.VideoOpen).map((b) => ({ id: b.readUInt32LE(5), w: b.readUInt16LE(9), kinds: b[13] }));
+  const ready = (stream: number, ok = true) =>
+    wm.onHelper({ t: Out.VideoReady, stream, ok, name: ok ? 'libvpx' : '', w: m.w, h: m.h, error: ok ? '' : 'no NVENC' });
+  const ends = () =>
+    [...out.got, ...out.c.q]
+      .filter((x) => x.kind === 1)
+      .map((x) => JSON.parse(Buffer.from(x.parts[0]).toString()))
+      .filter((e) => e.ev === 'video' && !e.video.codec).length;
 
   moving();
   let j = tick();
@@ -265,15 +321,23 @@ test('video decision', () => {
     j = tick();
     expect(j.length > 0 && !j[0].video).toBe(true);
   }
+  // Moving: its encoder starts (the helper told which first), pictures go
+  // on meanwhile, and it is started once.
   moving();
   j = tick();
-  expect(j).toHaveLength(1);
-  expect(j[0].video && j[0].key && !j[0].vid).toBe(true);
-  expect(j[0].kinds).toEqual(['vp8']);
-  // The helper started an encoder for it.
-  const enc = vid({ id: 7 });
-  wm.account([started(enc)], now);
-  expect(m.vid).toBe(enc);
+  expect(j.length > 0 && !j[0].video && m.fallback === 'starting').toBe(true);
+  expect(sent.map((b) => b[4]).filter((t) => t === In.Encoder || t === In.VideoOpen)).toEqual([In.Encoder, In.VideoOpen]);
+  moving();
+  j = tick();
+  expect(j.length > 0 && !j[0].video).toBe(true);
+  expect(opened()).toEqual([{ id: 1, w: 640, kinds: 1 }]);
+  // It runs: a key frame first.
+  ready(1);
+  moving();
+  j = tick();
+  expect(j.length === 1 && j[0].video && j[0].key && j[0].vid === m.vid).toBe(true);
+  const enc = m.vid!;
+  expect(enc).toMatchObject({ id: 1, name: 'libvpx', cw: 640, ch: 480 });
   moving();
   j = tick();
   expect(j.length === 1 && j[0].video && !j[0].key && j[0].vid === enc).toBe(true);
@@ -282,42 +346,64 @@ test('video decision', () => {
   m.keyWanted = true;
   j = tick();
   expect(j.length === 1 && j[0].video && j[0].key).toBe(true);
-  // Resized: a new stream.
+  // Resized: the stream ends for good, another encoder starts.
   m.w = 800;
   m.h = 600;
   moving();
   j = tick();
-  expect(j.length === 1 && !j[0].vid && wm.retired.includes(enc)).toBe(true);
-  // The encoder failed: pictures for a while.
-  wm.account([{ ...started(vid({})), started: undefined, enc: Enc.None, vidErr: 'gone' }], now);
+  expect(j.length > 0 && !j[0].video && wm.retired.includes(enc) && ends() === 1).toBe(true);
+  expect(opened().map((o) => o.id)).toEqual([1, 2]);
+  // That encoder did not start: pictures for a while, then another try.
+  ready(2, false);
   moving();
   j = tick();
   expect(j.length > 0 && !j[0].video && m.fallback === 'failed').toBe(true);
   now += VIDEO_RETRY;
   moving();
-  j = tick();
-  expect(j.length === 1 && j[0].video).toBe(true);
-  // Still for VIDEO_IDLE: the stream ends.
-  const enc2 = vid({ id: 8, w: 800, h: 600 });
-  wm.account([started(enc2)], now);
+  tick();
+  expect(opened().map((o) => o.id)).toEqual([1, 2, 3]);
+  ready(3);
+  moving();
+  expect(tick()[0].video).toBe(true);
+  const enc2 = m.vid!;
+  // Still for VIDEO_IDLE: the stream ends for its viewers and its encoder
+  // stays warm; moving again resumes it with a key frame, no encoder
+  // started.
   now += VIDEO_IDLE + 1000;
   tick();
   expect(m.vid).toBeNull();
+  expect(m.warm).toBe(enc2);
+  expect(wm.retired.includes(enc2)).toBe(false);
+  expect(ends()).toBe(2);
+  m.motion = 0xfff;
+  moving();
+  j = tick();
+  expect(j.length === 1 && j[0].video && j[0].key && j[0].vid === enc2).toBe(true);
+  expect(opened()).toHaveLength(3);
+  // Warm no longer than VIDEO_WARM.
+  now += VIDEO_IDLE + 1000;
+  tick();
+  expect(m.warm).toBe(enc2);
+  (wm as unknown as { expireWarm(now: number): number }).expireWarm(now + VIDEO_WARM);
+  expect(m.warm).toBeNull();
   expect(wm.retired.includes(enc2)).toBe(true);
   // The viewers now all decode a preferred stream: it replaces this one.
   kinds = ['avc1', 'vp8'];
-  const enc3 = vid({ id: 9, w: 800, h: 600 });
+  const enc3: Vid = { id: 9, w: 800, h: 600, kinds: ['vp8'], name: 'libvpx' };
   m.vid = enc3;
   moving();
   j = tick();
-  expect(j.length === 1 && !j[0].vid && j[0].kinds![0] === 'avc1' && wm.retired.includes(enc3)).toBe(true);
+  expect(j.length > 0 && !j[0].video && wm.retired.includes(enc3)).toBe(true);
+  expect(opened().at(-1)).toMatchObject({ id: 4, kinds: 2 });
   // H.264 would not open and the encoder made VP8: the stream is kept, not
   // restarted for H.264 on every frame.
-  const enc4 = vid({ id: 10, w: 800, h: 600, kinds: ['avc1', 'vp8'] });
-  wm.account([started(enc4)], now);
+  ready(4);
+  m.vid!.name = 'libvpx';
   moving();
   j = tick();
-  expect(j.length === 1 && j[0].vid === enc4 && !wm.retired.includes(enc4)).toBe(true);
+  expect(j.length === 1 && j[0].video && j[0].vid!.id === 4).toBe(true);
+  moving();
+  expect(tick()[0].vid!.id).toBe(4);
   // Larger than encoders take: pictures.
   m.vid = null;
   m.w = 5000;
@@ -328,15 +414,17 @@ test('video decision', () => {
   m.w = 800;
   m.h = 600;
   // A viewer stopped acknowledging: the stream still ends when idle.
-  const enc5 = vid({ id: 11, w: 800, h: 600, kinds });
+  const enc5: Vid = { id: 11, w: 800, h: 600, kinds, name: 'libvpx' };
   m.vid = enc5;
+  m.warm = null;
   m.lastVideo = now;
   m.flow.bytes = m.flow.budget(); // nothing more may be sent
+  m.flow.inflight.push({ seq: m.seq, at: now, bytes: m.flow.bytes, delivered: 0, deliveredAt: now, firstSent: now });
   now += VIDEO_IDLE + 1000;
   moving();
   wm.collect(now);
   expect(m.vid).toBeNull();
-  expect(wm.retired.includes(enc5)).toBe(true);
+  expect(m.warm as Vid | null).toBe(enc5);
   m.flow = new Flow();
   // No encoder on the machine.
   bin = '';
@@ -345,23 +433,69 @@ test('video decision', () => {
   expect(m.fallback).toBe('unavailable');
 });
 
-// The helper starts a window's stream with the encoder it was told of.
-test('the helper learns the encoder before a stream starts', async () => {
-  const { wm, m, sent } = wmWith(640, 480, { tools: () => ({ bin: '/enc/encoder', kinds: ['vp8'] }) });
-  wm.clients.push(testClient().c);
-  m.codecs = ['vp8'];
-  m.motion = 0xfff;
-  m.dirty = m.all();
-  const jobs = wm.collect(1000);
-  expect(jobs[0].video).toBe(true);
-  const batch = (wm as unknown as { sendBatch(j: Capture[]): Promise<void> }).sendBatch(jobs);
-  wm.onHelper({ t: Out.BatchDone });
-  await batch;
-  expect(sent.map((b) => b[4])).toEqual([In.Encoder, In.Capture]);
-  expect(sent[0].subarray(5).toString()).toBe('/enc/encoder');
+// A stream's answer for a window that no longer waits for it closes it;
+// one that comes after the window is no longer watched is kept warm.
+test('an encoder that starts late', () => {
+  const { wm, m, sent } = wmWith(640, 480, { tools: () => ({ bin: '/enc', kinds: ['vp8'] }) });
+  wm.onHelper({ t: Out.VideoReady, stream: 77, ok: true, name: 'libvpx', w: 640, h: 480, error: '' });
+  expect(wm.retired.map((v) => v.id)).toEqual([77]);
+  m.opening = { id: 5, w: 640, h: 480, kinds: ['vp8'], name: '', at: 0 };
+  m.watched = false;
+  wm.onHelper({ t: Out.VideoReady, stream: 5, ok: true, name: 'libvpx', w: 640, h: 480, error: '' });
+  expect(m.opening).toBeNull();
+  expect(m.warm?.id).toBe(5);
+  expect(sent).toHaveLength(0);
 });
 
-test('pause stops capture and video encoding on the machine side until resume', () => {
+// Each key frame announces its stream: its codec from the stream itself.
+test('key frames announce the stream', () => {
+  const vid: Vid = { id: 3, w: 640, h: 360, kinds: ['avc1'], name: 'h264_nvenc', cw: 640, ch: 368 };
+  const j: Capture = { window: 9, layer: 9, r: { x: 0, y: 0, w: 640, h: 360 }, lossless: false, seq: 4, video: true, vid };
+  const frame = (enc: number, data: number[]): HFrame => ({
+    t: Out.Frame,
+    window: 9,
+    drawable: 9,
+    x: 0,
+    y: 0,
+    w: 640,
+    h: 360,
+    seq: 4,
+    enc,
+    captureUs: 0,
+    encodeUs: 0,
+    stream: 3,
+    error: '',
+    data: Buffer.from(data),
+  });
+  const key = frameMsgs(j, frame(Enc.VideoKey, [0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0xac]));
+  expect(key).toHaveLength(2);
+  expect(JSON.parse(Buffer.from(key[0].parts[0]).toString())).toEqual({
+    ev: 'video',
+    video: { window: 9, codec: 'avc1.64001f', encoder: 'h264_nvenc', w: 640, h: 368 },
+  });
+  expect(frameMsgs(j, frame(Enc.Video, [1, 2, 3]))).toHaveLength(1);
+  expect(codecOf('libvpx', Buffer.alloc(0))).toBe('vp8');
+  expect(codecOf('h264_vaapi', Buffer.from([1, 2, 3]))).toBe('avc1.640033');
+});
+
+// The helper works on one batch while the next waits in it: the pump has
+// two on their way, the second collected before the first's frames came.
+test('batches overlap', async () => {
+  const { wm, m, sent } = wmWith(64, 64);
+  const c = testClient().c;
+  wm.clients.push(c);
+  m.dirty = m.all();
+  const pumping = wm.pump();
+  await until(() => sent.filter((b) => b[4] === In.Capture).length === 1);
+  m.dirty = m.all();
+  m.flow = new Flow();
+  m.acked = m.seq;
+  await until(() => sent.filter((b) => b[4] === In.Capture).length === 2);
+  wm.end();
+  await pumping;
+});
+
+test('pause stops capture and parks video on the machine side until resume', () => {
   const { wm, m } = wmWith(640, 480, { tools: () => ({ bin: '/enc/encoder', kinds: ['vp8'] }) });
   const c = testClient().c;
   wm.clients.push(c);
@@ -374,13 +508,28 @@ test('pause stops capture and video encoding on the machine side until resume', 
   wm.command(c, { cmd: 'pause', id: 1 });
   expect(m.watched).toBe(false);
   expect(m.vid).toBeNull();
-  expect(wm.retired).toContain(enc);
+  expect(m.warm).toBe(enc);
   expect(wm.collect(1000)).toEqual([]);
 
   wm.command(c, { cmd: 'resume', id: 1 });
   expect(m.watched).toBe(true);
   expect(m.keyWanted).toBe(true);
   expect(wm.collect(1016).length).toBeGreaterThan(0);
+});
+
+// Events are never dropped for a client whose queue is full of frames; a
+// client that reads nothing at all is closed in the end.
+test('events go beyond a full queue', () => {
+  let writes = 0;
+  const c = new Client(1, 'a', { write: () => (writes++, new Promise<void>(() => {})), close: () => {} });
+  for (let i = 0; i < QUEUE + 1; i++) c.offer({ kind: 2, parts: [Buffer.alloc(1)] });
+  expect(c.offer({ kind: 2, parts: [Buffer.alloc(1)] })).toBe(false);
+  c.event({ ev: 'video', video: { window: 1, codec: 'vp8' } });
+  expect(c.closed).toBe(false);
+  expect(c.q.at(-1)?.kind).toBe(1);
+  for (let i = 0; i < EVENT_SLACK; i++) c.event({ ev: 'stats' });
+  expect(c.closed).toBe(true);
+  expect(writes).toBe(1);
 });
 
 describe('helper clipboard & Chinese IME protocol', () => {

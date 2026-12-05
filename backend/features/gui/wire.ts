@@ -14,9 +14,12 @@ const gpu = z.object({
   uuid: z.string(),
   model: z.string().optional(),
   pci: z.string().optional(),
+  card: z.string().optional(),
 });
 
 const proc = z.object({ pid: int, comm: z.string(), display: z.boolean().optional() });
+
+const pending = z.object({ kind: z.string(), gpu: z.string().optional(), procs: z.array(proc).max(256) });
 
 const errorDetail = z.object({
   code: z.string().max(64),
@@ -39,6 +42,8 @@ export const guiStatus = z.object({
   gpu_display: z.boolean().optional(),
   gpus: z.array(gpu).optional(),
   display_minor: int.optional(),
+  display_gpu: z.string().optional(),
+  pending: pending.optional(),
   pick: z.string().optional(),
   vgl: z.string().optional(),
   gpu: z.boolean().optional(),

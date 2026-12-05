@@ -309,6 +309,39 @@ describe.skipIf(!!why)('a real display', () => {
     spawnSync('sh', ['-c', 'for n in /dev/dri/renderD*; do [ -r "$n" ] && [ -w "$n" ] && exit 0; done; exit 1']).status === 0;
   test.skipIf(!gpu)('windows on the GPU display', async () => windowsOn(GUIDisplay.Xwayland), 90_000);
 
+  // Another kind asked for while a program uses the display: it stays,
+  // and the status says what is pending and which program holds it;
+  // restart-display replaces it anyway (the program loses its window).
+  test.skipIf(!gpu)(
+    'a display switches when free, or at once on restart',
+    async () => {
+      const r = await guiRig();
+      const m = machineOf(r.session);
+      const signal = new AbortController().signal;
+      const st = await machineAgent.request(m, 'start', { args: [GUIDisplay.Auto], signal, timeoutMs: 60_000 });
+      const first = JSON.parse(readFileSync(posix.join(r.dirs.run, 'gui.json'), 'utf8')).pid;
+      kill.push(first);
+      expect(st.kind).toBe(GUIDisplay.Xwayland);
+      const prog = spawn(xprog, [], {
+        env: { PATH: '/usr/bin:/bin', DISPLAY: st.display!, XAUTHORITY: st.xauthority! },
+        stdio: ['ignore', 'pipe', 'inherit'],
+      });
+      kill.push(prog.pid!);
+      await lines(prog).next('mapped');
+      const held = await machineAgent.request(m, 'start', { args: [GUIDisplay.Xvfb], signal, timeoutMs: 60_000 });
+      expect(held.kind).toBe(GUIDisplay.Xwayland);
+      expect(held.pending).toMatchObject({ kind: GUIDisplay.Xvfb });
+      expect(held.pending!.procs.map((p) => p.pid)).toContain(prog.pid!);
+      const replaced = await machineAgent.request(m, 'restart-display', { args: [GUIDisplay.Xvfb], signal, timeoutMs: 60_000 });
+      kill.push(JSON.parse(readFileSync(posix.join(r.dirs.run, 'gui.json'), 'utf8')).pid);
+      expect(replaced).toMatchObject({ running: true, kind: GUIDisplay.Xvfb });
+      expect(replaced.pending).toBeUndefined();
+      expect(JSON.parse(readFileSync(posix.join(r.dirs.run, 'gui.json'), 'utf8')).pid).not.toBe(first);
+      prog.kill();
+    },
+    90_000,
+  );
+
   // An Xwayland that does not come up (here one that exits at once), on a machine whose GPU's render node
   // opens, leaves the plain display, and the next start keeps it.
   test('the GPU display falls back to Xvfb', async () => {

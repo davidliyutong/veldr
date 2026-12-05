@@ -10,11 +10,15 @@
 //
 // Actions (the header's action; every reply carries the display's status):
 //
-//   status, install (fetch Xvfb), start [kind], pick (the GPU selection
-//   library), keep (the keeper), shells <pids> (which panes' shells have
-//   the display), video <digest> and video-install <digest> (the encoder,
-//   its gzip-compressed bytes in chunks after a first reply), attach (the
-//   window stream: agentproto's GUI messages both ways until it ends).
+//   status, install (fetch Xvfb), start [kind [gpu [blocked]]] (gpu:
+//   auto or the UUID of the GPU to draw with; blocked: UUIDs never taken,
+//   comma-separated), restart-display [kind [gpu [blocked]]] (start, also
+//   while programs use the display: their windows go), pick (the GPU
+//   selection library), keep (the keeper), shells <pids> (which panes'
+//   shells have the display), video <digest> and video-install <digest>
+//   (the encoder, its gzip-compressed bytes in chunks after a first reply),
+//   attach (the window stream: agentproto's GUI messages both ways until it
+//   ends).
 import { closeSync, constants, openSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { posix } from 'node:path';
@@ -37,7 +41,7 @@ import { closeStream } from '#shared/proto/yamux.ts';
 import { defineMachine, type ActionContext, type MachineEnv } from '#machine/feature.ts';
 import type { Conn } from '#machine/stream.ts';
 import { Display, keeperFree, linux } from './machine/display.ts';
-import type { GPUPaths } from './machine/gpu.ts';
+import { GPU_PATHS, nvidiaGPUs, wantOf, type GPUPaths, type GPUWant } from './machine/gpu.ts';
 import { HelperFile, HelperInput, lastLine, messages, Out, pruneHelpers, startHelper, type Carried, type Proc } from './machine/helper.ts';
 import { Pick } from './machine/pick.ts';
 import { Video } from './machine/video.ts';
@@ -134,6 +138,9 @@ export class GUI {
   private keepTimer: ReturnType<typeof setTimeout> | null = null;
   private attaching = 0;
   private closing = false;
+  /** What H.264 encoders on NVIDIA GPUs may use (CUDA_VISIBLE_DEVICES):
+   * the GPU chosen, or the GPUs not blocked; '' for any. */
+  private encoderGPUs = '';
 
   private readonly env: MachineEnv;
   private readonly o: GUIMachineOptions;
@@ -201,8 +208,15 @@ export class GUI {
           await this.display.locked(() => this.display.install(ctx.signal));
           break;
         case 'start':
-          await this.display.start(h.args?.[0] ?? GUIDisplay.Auto);
+        case 'restart-display': {
+          const want = wantOf(h.args?.[1], h.args?.[2]);
+          this.encoderGPUs = await this.encoderGPUsFor(want);
+          // A display that restarts takes the window manager along: the
+          // hubs attach again to the next one.
+          if (h.action === 'restart-display') this.endWM();
+          await this.display.start(h.args?.[0] ?? GUIDisplay.Auto, want, h.action === 'restart-display');
           break;
+        }
         case 'pick':
           await this.pick.install();
           break;
@@ -238,6 +252,15 @@ export class GUI {
       return fail(e);
     }
     return ok(await this.display.status());
+  }
+
+  /** The GPUs encoders may use for want: the chosen one, else those not
+   * blocked when some are; '' (any) otherwise. */
+  private async encoderGPUsFor(want: GPUWant): Promise<string> {
+    const gpus = await nvidiaGPUs(this.o.gpu ?? GPU_PATHS);
+    const usable = gpus.filter((g) => !want.blocked.includes(g.uuid));
+    if (usable.some((g) => g.uuid === want.choice)) return want.choice;
+    return want.blocked.length && usable.length ? usable.map((g) => g.uuid).join(',') : '';
   }
 
   /** The display's status with whether the encoder of digest is installed
@@ -326,7 +349,7 @@ export class GUI {
       });
     const wm = new WindowManager({
       send: (b) => input?.send(b),
-      tools: () => this.video.tools(),
+      tools: () => ({ ...this.video.tools(), gpus: this.encoderGPUs }),
       logger: this.env.logger,
     });
     let ready!: () => void;

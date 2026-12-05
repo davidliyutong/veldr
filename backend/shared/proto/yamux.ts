@@ -77,6 +77,8 @@ export class Stream extends Duplex {
   state: State;
   private recvWindow = INITIAL_WINDOW;
   private sendWindow = INITIAL_WINDOW;
+  /** The window this stream grows to, when larger than the session's. */
+  private maxWindow = 0;
   private queue: Buffer[] = [];
   private queued = 0;
   private reading = false;
@@ -121,8 +123,17 @@ export class Stream extends Duplex {
     return this.queued + this.readableLength;
   }
 
+  /** Lets the peer send up to bytes unread on this stream (a stream of
+   * bulk data on a link of large bandwidth-delay product): never below the
+   * session's window. The peer learns it with the next window update,
+   * which follows at once on an established stream. */
+  growWindow(bytes: number): void {
+    this.maxWindow = Math.max(this.maxWindow, bytes);
+    if (this.state === 'established' || this.state === 'synReceived') this.sendWindowUpdate();
+  }
+
   sendWindowUpdate(): void {
-    const max = this.session.config.maxStreamWindow;
+    const max = Math.max(this.session.config.maxStreamWindow, this.maxWindow);
     const delta = max - this.unconsumed() - this.recvWindow;
     const flags = this.sendFlags();
     if (delta < max / 2 && flags === 0) return;

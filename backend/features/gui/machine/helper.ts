@@ -39,6 +39,10 @@ export const In = {
   ClipboardRequest: 12,
   /** Maps a transient X11 keycode to a KeySym via ChangeKeyboardMapping: [u8 keycode][u32 keysym]. */
   KeySymMap: 13,
+  /** Starts a stream's encoder: [u32 stream][u16 w][u16 h][u8 nkinds][kinds[2]],
+   * optionally [u8 n][CUDA_VISIBLE_DEVICES for it]. Out.VideoReady answers
+   * once it runs or failed; batches go on meanwhile. */
+  VideoOpen: 14,
 } as const;
 
 /** Messages of the helper (native/gui-helper/src/proto.zig). */
@@ -58,6 +62,9 @@ export const Out = {
   /** External X11 MappingNotify invalidated transient keycode mappings:
    * optional [u8 freeCount][u8... freeKeycodes]. */
   KeymapReset: 11,
+  /** A stream's encoder started, or not: [u32 stream][u8 ok][u8 n, name]
+   * [u16 coded w][u16 coded h][u16 n, error]. */
+  VideoReady: 12,
 } as const;
 
 /** Capability bits advertised in Out.Ready's optional trailing u32 field, at
@@ -78,7 +85,7 @@ export const Enc = { None: 0, JPEG: 1, PNG: 2, Video: 3, VideoKey: 4 } as const;
 const KIND: Record<string, number> = { avc1: 1, vp8: 2 };
 
 /** The bytes of one capture job (proto.zig job_len). */
-export const JOB_LEN = 29;
+export const JOB_LEN = 26;
 /** The most jobs of one batch (proto.zig max_jobs). */
 export const MAX_JOBS = 1024;
 /** The most pixels of one batch (proto.zig max_batch_pixels). */
@@ -103,11 +110,10 @@ export interface Job {
   seq: number;
   /** Enc.JPEG, Enc.PNG or Enc.Video. */
   enc: number;
-  /** Video: the stream, whether to make a key frame, and the kinds of a
-   * stream that starts with this frame (none: the stream runs). */
+  /** Video: the stream (opened by In.VideoOpen), whether to make a key
+   * frame. */
   stream?: number;
   key?: boolean;
-  kinds?: string[];
 }
 
 export function encodeJobs(jobs: readonly Job[]): Buffer {
@@ -126,11 +132,31 @@ export function encodeJobs(jobs: readonly Job[]): Buffer {
     b[o + 20] = j.enc;
     b.writeUInt32LE((j.stream ?? 0) >>> 0, o + 21);
     b[o + 25] = j.key ? 1 : 0;
-    const kinds = (j.kinds ?? []).map((k) => KIND[k]).filter((k): k is number => k !== undefined);
-    b[o + 26] = kinds.length;
-    kinds.slice(0, 2).forEach((k, n) => (b[o + 27 + n] = k));
   });
   return b;
+}
+
+/** What an encoder may be told of the GPUs it uses (CUDA_VISIBLE_DEVICES:
+ * UUIDs, comma-separated; proto.zig checks the same). */
+const CUDA_DEVICES = /^[A-Za-z0-9,-]{1,255}$/;
+
+/** Starts the encoder of stream for a w×h window, of the first of kinds it
+ * makes, on the NVIDIA GPUs gpus names ('': any). */
+export function videoOpen(stream: number, w: number, h: number, kinds: readonly string[], gpus = ''): Buffer {
+  const ks = kinds.map((k) => KIND[k]).filter((k): k is number => k !== undefined);
+  if (ks.length === 0) throw new Error('gui: no stream kind to open');
+  const dev = CUDA_DEVICES.test(gpus) ? Buffer.from(gpus) : Buffer.alloc(0);
+  const b = Buffer.alloc(11 + (dev.length ? 1 + dev.length : 0));
+  b.writeUInt32LE(stream >>> 0, 0);
+  b.writeUInt16LE(w, 4);
+  b.writeUInt16LE(h, 6);
+  b[8] = Math.min(ks.length, 2);
+  ks.slice(0, 2).forEach((k, n) => (b[9 + n] = k));
+  if (dev.length) {
+    b[11] = dev.length;
+    dev.copy(b, 12);
+  }
+  return message(In.VideoOpen, b);
 }
 
 /** One message to the helper. */
@@ -251,11 +277,19 @@ export interface HFrame {
   captureUs: number;
   encodeUs: number;
   stream: number;
-  /** A stream this frame started: the encoder's name, the WebCodecs codec
-   * and the coded size. */
-  started?: { name: string; codec: string; w: number; h: number };
   error: string;
   data: Buffer;
+}
+
+export interface HVideoReady {
+  t: typeof Out.VideoReady;
+  stream: number;
+  ok: boolean;
+  /** The encoder's name and coded size, or why it did not start. */
+  name: string;
+  w: number;
+  h: number;
+  error: string;
 }
 
 export interface HClipboard {
@@ -276,7 +310,8 @@ export type HelperMessage =
   | HFrame
   | { t: typeof Out.BatchDone }
   | HClipboard
-  | { t: typeof Out.KeymapReset; freeKeycodes: number[] };
+  | { t: typeof Out.KeymapReset; freeKeycodes: number[] }
+  | HVideoReady;
 
 const utf8 = new TextDecoder();
 
@@ -352,7 +387,6 @@ export function decode(type: number, p: Buffer): HelperMessage {
         encodeUs: u32(),
         stream: u32(),
       } as HFrame;
-      if (u8() === 1) f.started = { name: str(u8()), codec: str(u8()), w: u16(), h: u16() };
       f.error = str(u16());
       f.data = p.subarray(o);
       return f;
@@ -368,6 +402,14 @@ export function decode(type: number, p: Buffer): HelperMessage {
     }
     case Out.KeymapReset:
       return { t: Out.KeymapReset, freeKeycodes: readKeycodes() };
+    case Out.VideoReady: {
+      const stream = u32();
+      const ok = u8() === 1;
+      const name = str(u8());
+      const w = u16();
+      const h = u16();
+      return { t: Out.VideoReady, stream, ok, name, w, h, error: str(u16()) };
+    }
   }
   throw new Error(`gui: unknown message ${type} of the helper`);
 }

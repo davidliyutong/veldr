@@ -36,6 +36,9 @@ export interface Timing {
   /** How long an attach stream the hub ended may take to end on the
    * agent's side too before it is reset. */
   detachMs: number;
+  /** How often a display that waits for programs to end (another kind or
+   * GPU asked for) is looked at again. */
+  pendingMs: number;
 }
 
 export const DEFAULT_TIMING: Timing = {
@@ -52,15 +55,20 @@ export const DEFAULT_TIMING: Timing = {
   viewerLagMs: 250,
   viewerWriteMs: 20_000,
   detachMs: 5000,
+  pendingMs: 15_000,
 };
 
 export interface Limits {
-  /** Commands waiting to be written to a machine's agent; more are
-   * dropped while the agent does not keep up. */
+  /** Commands waiting to be written to a machine's agent (acknowledgements
+   * and pointer motion coalesced); beyond, the agent takes nothing and its
+   * stream is reset. */
   agentCommands: number;
-  /** Messages waiting for a browser window's connection; a frame that
-   * does not fit is skipped (the window is sent in full later). */
+  /** Frames waiting for a browser window's connection; a frame that does
+   * not fit is skipped (the window is sent in full later). Events wait
+   * beyond, up to viewerEvents more: they are never skipped, and a window
+   * that does not take them is disconnected. */
   viewerMessages: number;
+  viewerEvents: number;
   /** A viewer with this many frames, or bytes, not shown skips frames. */
   viewerMaxFrames: number;
   viewerMaxBytes: number;
@@ -74,8 +82,9 @@ export interface Limits {
 }
 
 export const DEFAULT_LIMITS: Limits = {
-  agentCommands: 256,
+  agentCommands: 4096,
   viewerMessages: 64,
+  viewerEvents: 1024,
   viewerMaxFrames: 64,
   viewerMaxBytes: 16 << 20,
   viewerBuffered: 1 << 20,

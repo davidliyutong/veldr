@@ -24,10 +24,11 @@ export interface State {
   pid?: number;
   bin?: string;
   /** The kind of the server pid; the GPU a GPU display draws with: its
-   * render node and NVIDIA minor. */
+   * render node, NVIDIA minor and UUID. */
   kind?: string;
   node?: string;
   minor?: number;
+  gpu?: string;
 }
 
 export interface DisplayOptions {
@@ -73,6 +74,7 @@ export interface GPUDisplay {
   node: string;
   nvidia: boolean;
   minor?: number;
+  uuid?: string;
 }
 
 export interface VGL {

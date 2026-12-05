@@ -7,16 +7,20 @@
 // [window u32][layer u32][x i16][y i16][w u16][h u16][enc u8][seq u32][data]
 // (enc 1 JPEG, 2 PNG, 3 video, 4 video key frame). Each frame is
 // acknowledged once drawn. The WebSocket's ?video= says which video streams
-// this browser decodes (./video.ts). While another connection controls the
-// machine's windows (role {control: false}) the window is only viewed: no
-// input is sent until this one takes control (takeControl).
+// this browser decodes (./video.ts); each key frame comes after its
+// stream's video event. A video frame of a stream this window was not told
+// of asks for the stream and a key frame; a decoder that cannot decode the
+// stream has the window sent as pictures (command pictures), also after a
+// reconnect. While another connection controls the machine's windows (role
+// {control: false}) the window is only viewed: no input is sent until this
+// one takes control (takeControl).
 
 import { GuiClipboardBridge, isRemotePasteShortcut, type GuiCaps } from './clipboard';
 import { GuiImeController, loadGuiImeMode, type GuiImeMode } from './ime';
 import { xKeycode } from './keycodes';
 import type { GuiWindow } from './state';
 import { FrameStats, type StatsView } from './stats';
-import { videoCodecs, VideoStream, type VideoConfig } from './video';
+import { sameStream, videoCodecs, VideoStream, type VideoConfig } from './video';
 import { RETRY_RESET_MS, retryDelay } from '../lib/retry';
 import { isPageVisible } from '../lib/scheduler';
 import { openChannel } from '../lib/transport';
@@ -57,6 +61,9 @@ const BUTTONS = [1, 2, 3, 8, 9];
 // (bindInput).
 const CAPS_LOCK = 'CapsLock';
 const BACKOFF_MIN_MS = 500;
+// Key frames asked for a stream this window cannot decode yet, at most
+// this often.
+const KEY_ASK_MS = 500;
 
 export class GuiSession {
   private ws?: WebSocket;
@@ -77,6 +84,9 @@ export class GuiSession {
   private statsTimer?: ReturnType<typeof setInterval>;
   private video?: VideoStream;
   private lastVideoConfig?: VideoConfig;
+  /** This browser could not decode the machine's video: pictures only. */
+  private pictures = false;
+  private keyAsked = -Infinity;
   private paused = false;
   private ctx = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D | null>();
   private control = true;
@@ -149,9 +159,7 @@ export class GuiSession {
       this.send({ cmd: 'pause' });
     } else {
       this.startStats();
-      if (this.lastVideoConfig && !this.video) {
-        this.video = new VideoStream(this.lastVideoConfig, () => this.send({ cmd: 'keyframe' }));
-      }
+      if (this.lastVideoConfig && !this.video) this.video = this.decoder(this.lastVideoConfig);
       this.send({ cmd: 'resume' });
     }
   }
@@ -189,7 +197,7 @@ export class GuiSession {
   }
 
   private async connect() {
-    const codecs = await videoCodecs();
+    const codecs = this.pictures ? [] : await videoCodecs();
     if (this.disposed) return;
     const query = codecs.length ? `?video=${codecs.join(',')}` : '';
     const ws = openChannel(`/m/${encodeURIComponent(this.m)}/gui/${this.id}/ws${query}`);
@@ -352,12 +360,18 @@ export class GuiSession {
     });
   }
 
-  /** A new video stream of this window: frames after it belong to it. */
+  /** A video stream of this window (announced again with each of its key
+   * frames: the decoder of the same stream stays): frames after it belong
+   * to it. */
   private startVideo(c: VideoConfig) {
+    if (c.codec && this.video && !this.video.broken && sameStream(this.video.config, c)) {
+      this.lastVideoConfig = c;
+      return;
+    }
     const old = this.video;
     // Frames of the old stream still queued are decoded with it.
     this.drawing = this.drawing.then(() => old?.close());
-    if (!c.codec) {
+    if (!c.codec || this.pictures) {
       this.lastVideoConfig = undefined;
       this.video = undefined;
       return;
@@ -367,7 +381,57 @@ export class GuiSession {
       this.video = undefined;
       return;
     }
-    this.video = new VideoStream(c, () => this.send({ cmd: 'keyframe' }));
+    this.video = this.decoder(c);
+  }
+
+  /** A decoder of stream c: it asks for a key frame after an error, draws
+   * frames that came out late, and has the window sent as pictures when
+   * it cannot decode the stream (also when the browser says so before). */
+  private decoder(c: VideoConfig): VideoStream {
+    const v = new VideoStream(c, {
+      error: () => this.send({ cmd: 'keyframe' }),
+      late: (f) => {
+        this.drawing = this.drawing.then(() => {
+          if (!this.paused && !this.disposed && this.video === v) this.drawVideo(f);
+          f.close();
+        });
+      },
+      broken: () => this.toPictures(),
+    });
+    if (typeof VideoDecoder !== 'undefined' && typeof VideoDecoder.isConfigSupported === 'function') {
+      VideoDecoder.isConfigSupported({ codec: c.codec, codedWidth: c.w, codedHeight: c.h, optimizeForLatency: true }).then(
+        (r) => !r.supported && this.video === v && this.toPictures(),
+        () => this.video === v && this.toPictures(),
+      );
+    }
+    return v;
+  }
+
+  /** This browser cannot decode the machine's video: the hub sends the
+   * window as pictures, now and after reconnecting. */
+  private toPictures() {
+    if (this.pictures) return;
+    this.pictures = true;
+    const old = this.video;
+    this.video = undefined;
+    this.lastVideoConfig = undefined;
+    this.drawing = this.drawing.then(() => old?.close());
+    this.send({ cmd: 'pictures' });
+  }
+
+  /** Asks for a key frame (and the stream's announcement) for a stream
+   * this window cannot decode yet, at most every KEY_ASK_MS. */
+  private askKey() {
+    const now = performance.now();
+    if (now - this.keyAsked < KEY_ASK_MS) return;
+    this.keyAsked = now;
+    this.send({ cmd: 'keyframe' });
+  }
+
+  private drawVideo(f: VideoFrame) {
+    const { w, h } = this.size;
+    // The coded size is padded; the window is its top left part.
+    this.context(this.base)?.drawImage(f, 0, 0, w, h, 0, 0, w, h);
   }
 
   private videoFrame(data: Uint8Array, key: boolean, seq: number) {
@@ -385,15 +449,14 @@ export class GuiSession {
           f.close();
         } else {
           const t1 = performance.now();
-          const { w, h } = this.size;
-          // The coded size is padded; the window is its top left part.
-          this.context(this.base)?.drawImage(f, 0, 0, w, h, 0, 0, w, h);
+          this.drawVideo(f);
           f.close();
           this.stats.drawn(at - t0, performance.now() - t1);
         }
-      } else if (!this.paused && v?.needKey) {
-        // Joined or fell behind mid-stream: the hub sends a key frame.
-        this.send({ cmd: 'keyframe' });
+      } else if (!this.paused && !this.pictures && (!v || v.needKey)) {
+        // Joined or fell behind mid-stream, or a stream this window was not
+        // told of: the hub sends the stream again and a key frame.
+        this.askKey();
       }
       this.send({ cmd: 'ack', seq });
     });

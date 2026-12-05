@@ -14,12 +14,29 @@ export const GUIDisplay = {
   Auto: 'auto',
 } as const;
 
+/** An NVIDIA GPU's UUID as the driver and CUDA name it: it goes into
+ * terminals' environments and is matched there. */
+export const GPU_UUID = /^GPU-[0-9a-fA-F-]{8,64}$/;
+
 export interface GUIGPU {
   index: number;
   minor: number;
   uuid: string;
   model?: string;
   pci?: string;
+  /** Its DRI primary node (/dev/dri/cardN), which VirtualGL's EGL back end
+   * takes as VGL_DISPLAY. */
+  card?: string;
+}
+
+/** A display of another kind or GPU than the one running was asked for
+ * while programs use the running one: it changes once they are gone, or
+ * at once by action restart-display (their windows go). */
+export interface GUIPending {
+  kind: string;
+  /** The GPU (UUID) it would draw with; none: no NVIDIA GPU. */
+  gpu?: string;
+  procs: GUIProc[];
 }
 
 /** Structured context for a known display error, so the UI can explain why
@@ -44,6 +61,9 @@ export interface GUIStatus {
   gpu_display?: boolean;
   gpus?: GUIGPU[];
   display_minor?: number;
+  /** The GPU (UUID) the GPU display draws with, when an NVIDIA one. */
+  display_gpu?: string;
+  pending?: GUIPending;
   pick?: string;
   vgl?: string;
   gpu?: boolean;

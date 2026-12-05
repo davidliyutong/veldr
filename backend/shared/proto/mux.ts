@@ -6,7 +6,11 @@ export type TransportKind = 'yamux' | 'quic';
 
 /** A bidirectional byte stream multiplexed over a StreamMux (Node Duplex with
  * standard half-close via end() and abort/reset via destroy()). */
-export interface MuxStream extends Duplex {}
+export interface MuxStream extends Duplex {
+  /** Lets the peer send up to bytes unread on this stream, where the
+   * multiplexer has per-stream windows (yamux); never shrinks them. */
+  growWindow?(bytes: number): void;
+}
 
 /** A stream multiplexer carrying hub↔agent streams (Yamux over SSH/unix, or
  * QUIC over the native/quic stdio helper). */
