@@ -16,9 +16,9 @@ const run = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 const ARCHES = ['arm64', 'x86_64'];
 
-/** The brand constant key of web/src/brand.ts, read as electron-builder.cjs does. */
+/** The brand constant key of backend/shared/lib/brand.ts, read as electron-builder.cjs does. */
 async function brand(key) {
-  const source = await readFile(join(here, '../../web/src/brand.ts'), 'utf8');
+  const source = await readFile(join(here, '../../backend/shared/lib/brand.ts'), 'utf8');
   const value = source.match(new RegExp(`export const ${key} = '([^']+)'`))?.[1];
   if (!value) throw new Error(`Missing brand constant: ${key}`);
   return value;
@@ -82,9 +82,9 @@ export async function buildHaptic(outDir) {
 
 /** Builds the helper's bundle into outDir; its path. */
 export async function buildHelper(outDir) {
-  const name = `${await brand('APP_NAME')} Enclave`;
+  const name = `${await brand('NAME')} Enclave`;
   // The app's id (src/platform.ts APP_ID) and the helper's under it.
-  const id = `${(await brand('APP_DOMAIN')).split('.').reverse().join('.')}.desktop.enclave`;
+  const id = `${(await brand('DOMAIN')).split('.').reverse().join('.')}.desktop.enclave`;
   const plist = (await readFile(join(here, 'Info.plist'), 'utf8'))
     .replaceAll('@NAME@', name)
     .replaceAll('@ID@', id)

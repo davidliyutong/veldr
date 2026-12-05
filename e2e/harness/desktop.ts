@@ -2,7 +2,8 @@
 // a home of its own (home.ts) as its HOME and the hub's instance
 // (<PREFIX>DESKTOP_DEV), its own Chromium profile (--user-data-dir) with the
 // mock keychain, so neither the user's app, its profile and instance nor
-// their keychain is read or touched; the payloads scripts/e2e.sh built.
+// their keychain is read or touched; the payloads and the web UI
+// scripts/e2e.sh built.
 // Its built-in hub runs in a child process over stdio, without a TCP listener.
 //
 // In E2E remote mode (PLAN.md §2.2), one worker-scoped Electron instance pairs
@@ -230,6 +231,7 @@ export class Desktop {
           [`${PREFIX}DESKTOP_DEV`]: home.name,
           [`${PREFIX}DESKTOP_NO_OPEN`]: '1',
           [`${PREFIX}HUB_BIN`]: paths.hub,
+          [`${PREFIX}UI_DIR`]: paths.ui,
           [`${PREFIX}AGENT_DIR`]: paths.agents,
           [`${PREFIX}SEED_DIR`]: o.codeServerSeed,
           ...(screenshotMode ? { [`${PREFIX}SCREENSHOT_MODE`]: '1' } : {}),

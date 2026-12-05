@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "https://app.localhost/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // Desktop native Browser views (`host().browser`), `[data-float]` occlusion,
 // rAF placement coalescing, keyboard shortcuts (`browser.focusAddress`),

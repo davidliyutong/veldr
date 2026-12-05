@@ -1,6 +1,7 @@
 // Agent attention & unified notification dispatcher:
-// - Routes OS notifications through Electron's native Notification bridge when
-//   running in the desktop app, or the browser Web Notification API otherwise.
+// - Routes OS notifications through the shell's native Notification bridge
+//   (the main window's), or the page's Web Notification API in a window
+//   without that port (a detached tab's, which may take usage alerts).
 // - Suppresses duplicate OS/Web notifications via tags and focus checks
 //   (never spamming when the window or target pane is already focused).
 // - Counts blocked agents (terminals, plugin panes, and unopened chats) on the
@@ -80,9 +81,10 @@ export function notificationPermission(): NotificationPermission | 'desktop' | '
   return Notification.permission;
 }
 
-/** Asks for browser Notification permission when notifications.system is on
- * (once per session on first pointer gesture, or immediately when force=true
- * from an explicit user action in Settings). Never prompts in Electron desktop. */
+/** Asks for the page's Notification permission when notifications.system is
+ * on (once per session on first pointer gesture, or immediately when
+ * force=true from an explicit user action in Settings), in a window without
+ * the shell's notification port. */
 export async function requestNotifyPermission(opts?: { force?: boolean }): Promise<NotificationPermission | 'unsupported'> {
   if (hostCaps().notifications) return 'granted';
   if (typeof Notification === 'undefined') return 'unsupported';
@@ -203,9 +205,10 @@ function showFallbackToast(opts: NotifyOptions, visible: boolean, targetFocused:
   else s.toast(opts.visibleToast);
 }
 
-/** Unified notification dispatcher: chooses Electron native notifications in the
- * desktop app and Web Notifications in browsers, suppresses OS notifications when
- * focused (per settings), and falls back cleanly when unavailable or denied. */
+/** Unified notification dispatcher: chooses the shell's native notifications
+ * where the window has the port and the page's Web Notifications elsewhere,
+ * suppresses OS notifications when focused (per settings), and falls back
+ * cleanly when unavailable or denied. */
 export async function dispatchNotification(opts: NotifyOptions): Promise<boolean> {
   const prefs = getPrefs();
   const visible = isPageVisible();

@@ -39,7 +39,7 @@ const hub = createHub({
   settings,
   features,
 });
-hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true, web: null })();
+hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true })();
 
 const flags = [...new Set([...Object.keys(OPTIONS), ...settingFlags(modules).map((f) => f.name), ...Object.keys(FETCH_ASSETS_OPTIONS)])]
   .filter((f) => f !== 'help')

@@ -278,7 +278,7 @@ export function sanitizeBrowserCdpResult(result: BrowserCdpActionResult): Browse
  * - plain browser WebUI -> `unsupported` (cross-origin iframe cannot be read)
  * - desktop/remote/Node-relayed when offline -> `unavailable` */
 export function defaultBrowserExtractorBridge(): BrowserExtractorBridge {
-  const isPlainWebUi = (ctx: { client: 'desktop' | 'browser'; viaNode?: boolean }) => ctx.client === 'browser' && !ctx.viaNode;
+  const isPlainWebUi = (ctx: { client: 'desktop' | 'remote'; viaNode?: boolean }) => ctx.client === 'remote' && !ctx.viaNode;
   return {
     async listViews(ctx) {
       if (isPlainWebUi(ctx)) {
@@ -307,7 +307,7 @@ export function defaultBrowserExtractorBridge(): BrowserExtractorBridge {
  * - plain browser WebUI -> `unsupported`
  * - desktop/remote/Node-relayed when offline -> `unavailable` */
 export function defaultBrowserCdpBridge(): BrowserCdpBridge {
-  const isPlainWebUi = (ctx: { client: 'desktop' | 'browser'; viaNode?: boolean }) => ctx.client === 'browser' && !ctx.viaNode;
+  const isPlainWebUi = (ctx: { client: 'desktop' | 'remote'; viaNode?: boolean }) => ctx.client === 'remote' && !ctx.viaNode;
   return {
     async act(req, ctx) {
       if (isPlainWebUi(ctx)) {

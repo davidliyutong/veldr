@@ -1,22 +1,26 @@
-// Adapts a hublink MuxStream to the bridge's StreamPort interface.
-import { CancelCode } from '#shared/proto/hublink/frame.ts';
-import type { MuxStream } from '#shared/proto/hublink/mux.ts';
+// A hublink L1 stream as a bridge port (bridgewire.ts Port): the hub's side
+// of a bridged stream (role server, backend/kernel/hublink/server) and a
+// client's (role client: the hub dialing another hub, and the desktop
+// shell's remote hub windows, desktop/src/remoteRouter.ts).
+import { CancelCode } from './frame';
+import type { MuxStream } from './mux';
 import {
   AUX_BYTES,
   AUX_CHUNK,
   AUX_JSON,
   AUX_TEXT,
   MAX_MESSAGE,
-  OVERSIZE_JSON,
   TOO_BIG,
   asBytes,
   type BridgeFrame,
   type ChannelControl,
-  type StreamPort,
-} from './wire.ts';
+  type Port,
+} from './bridgewire';
+
+const OVERSIZE_JSON = Buffer.from(JSON.stringify({ t: 'oversize' } satisfies ChannelControl), 'utf8');
 
 /** Adapts a hublink MuxStream to the bridge's Port interface. */
-export class HublinkStreamPort implements StreamPort {
+export class HublinkStreamPort implements Port {
   private readonly role: 'client' | 'server';
   private readonly stream: MuxStream;
   private readonly maxMessage: number;

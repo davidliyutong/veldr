@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // Settings › Browser › Web Apps & Profiles as a master–detail list: a
 // loading state (not "none") until the catalog arrives, a failure with a

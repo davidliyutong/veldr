@@ -3,7 +3,8 @@
 // is the hub and its platform's machine side,
 // docs/features/42-typescript-backend.md), the machine builds of the other
 // platforms the tests reach, the same again as a newer version, and the
-// fake programs (e2e/fakes).
+// fake programs (e2e/fakes); and the web UI the desktop app serves, which
+// scripts/e2e.sh builds into web/dist.
 
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -17,9 +18,12 @@ const slug = /^export const SLUG = '(.*)';$/m.exec(readFileSync(join(repoRoot, '
 
 export const paths = {
   slug,
-  /** The hub, built with the web UI, the host's native helpers (the
-   * pty-holder of the node's own terminal core) and herdr-core embedded. */
+  /** The hub, built with the host's native helpers (the pty-holder of the
+   * node's own terminal core) and herdr-core embedded. */
   hub: join(dir, 'hub'),
+  /** The built web UI, which the desktop app serves from its own
+   * resources (<PREFIX>UI_DIR). */
+  ui: join(repoRoot, 'web', 'dist'),
   /** The same hub built again as another, newer build: it takes the
    * nodes over from the first. */
   hubNewer: join(dir, 'hub-newer'),
@@ -52,7 +56,13 @@ export const paths = {
 };
 
 export function checkBuilt() {
-  for (const p of [paths.hub, join(paths.fakeBin, 'kimi'), join(paths.fakeBin, 'codex'), join(paths.fakeBin, 'claude')]) {
+  for (const p of [
+    paths.hub,
+    join(paths.ui, 'index.html'),
+    join(paths.fakeBin, 'kimi'),
+    join(paths.fakeBin, 'codex'),
+    join(paths.fakeBin, 'claude'),
+  ]) {
     if (!existsSync(p)) throw new Error(`${p} is missing: run make e2e (scripts/e2e.sh builds it)`);
   }
 }

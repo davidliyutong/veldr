@@ -290,7 +290,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         reapTimer = setTimeout(() => {
           reapTimer = undefined;
           if (!serviceActive) return;
-          const disabled = !(ctx.enabledFor('desktop') || ctx.enabledFor('browser'));
+          const disabled = !(ctx.enabledFor('desktop') || ctx.enabledFor('remote'));
           void sessions.reap(readIdleMs(), disabled).finally(() => scheduleReap());
         }, delay);
         reapTimer.unref?.();
@@ -301,7 +301,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         const unsubSettings = ctx.settings.onChange((changes) => {
           if (!serviceActive) return;
           if (changes.some((ch) => ch.key === 'plugins.databases.enabled')) {
-            if (!(ctx.enabledFor('desktop') || ctx.enabledFor('browser'))) {
+            if (!(ctx.enabledFor('desktop') || ctx.enabledFor('remote'))) {
               void sessions.reap(readIdleMs(), true).finally(() => scheduleReap());
               return;
             }

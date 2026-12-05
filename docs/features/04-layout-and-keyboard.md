@@ -11,8 +11,7 @@ Goals:
 - one topology per machine, shared by every client;
 - every command within reach of the mouse (menus, context menus, buttons, the palette);
 - default keys that take nothing from programs in the terminals;
-- one set of changeable keybindings for every client;
-- nothing important depends on browser-reserved shortcuts.
+- one set of changeable keybindings for every client.
 
 Non-goals: arbitrary docking of panes; floating panes.
 
@@ -71,7 +70,6 @@ The model, files and API are in [13](13-settings-and-appearance.md); key syntax,
 - Defaults are single strokes that terminal programs do not read: no chord, `ctrl` or `alt` with a letter alone, or function key, so every other key reaches the terminal's program on the first press. Two exceptions:
   - `ctrl+b` (`pane.leave`, context `editor`) moves the keyboard from an editor or VS Code pane to its pane header and back. In a terminal it stays the program's, since tmux and shells use it, and a key that sometimes leaves the terminal and sometimes does not cannot be learned.
   - `ctrl+t` is New Tab in the desktop app on Windows and Linux, the browsers' key, taken over the shells' transpose.
-- Browsers get only keys they leave to pages: find, the keyboard shortcuts and, on macOS, the palette as `cmd+k`. Every other command is in menus and the palette, and can be bound.
 - Dictation's push-to-talk (`ai.pushToTalk`, [43](43-ai-assistant.md)) is `Option` / `Alt` held alone by default: a gesture, not a key, so `Option` with a key, a click or the wheel stays the terminal's (Meta). It can be bound to the modifier tapped twice, another modifier or any key ([13](13-settings-and-appearance.md#keybindings)). Its keys work wherever the keyboard is: a chord of it reaches the app from Monaco editors, fields and composers too (`handleFieldChord`, before they take the keys), and a key of it a browser pane forwards runs it; while a shortcut is being recorded it leaves the keys to the recorder (`recordKeys`).
 - Keys are named after the character the keyboard layout gives them, as macOS does (`web/src/keys.ts`): on AZERTY `cmd+z` stays undo. A keydown that belongs to an input method reaches no handler (`web/src/ime.ts`).
 - Read-only text people select and copy is a selection scope (`web/src/selectionScope.ts`: an element marked `data-select-scope`, and every modal dialog). `cmd+a` (`ctrl+a` on Windows and Linux) with the keyboard or the selection in it selects its text only, never the whole window's, and a drag that starts in it selects nothing outside it: while the button is down after a move, `<html>` has the class `select-scoped`, which leaves only that scope's text selectable (`web/src/styles/base.css`). Fields, editors and terminals keep their own select-all; a scope inside an editor (an AI review card) is still one. The scopes:

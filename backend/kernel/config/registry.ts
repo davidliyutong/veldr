@@ -167,7 +167,7 @@ export function settingsTable(modules: readonly Module[]): string {
 export function commandsTable(commands: readonly Command[] = COMMANDS): string {
   const keys = new Keybindings('', { commands });
   const defaults = keys.allDefaults();
-  const platforms: readonly Platform[] = ['mac', 'mac-browser', 'windows', 'windows-browser', 'linux', 'linux-browser'];
+  const platforms: readonly Platform[] = ['mac', 'windows', 'linux'];
   const head = `| Command | When | ${platforms.map((p) => `\`${p}\``).join(' | ')} |\n| --- | --- |${' --- |'.repeat(platforms.length)}\n`;
   const rows = keys.commands().map((c) => {
     const cells = platforms.map((p) => {

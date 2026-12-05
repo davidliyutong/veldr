@@ -194,7 +194,9 @@ export function requestTarget(method: string, path: string, access: Access): Req
     return { tags: [], operation: 'monitor', isBootstrapRead: false };
   }
 
-  // Static web UI assets outside /api/
+  // Any other path outside /api/ is no route of the hub (the UI's files
+  // are the desktop shell's): a read of it is the shell's category, so
+  // whoever may read the hub gets its 404.
   if (!path.startsWith('/api/')) {
     return { tags: [], operation: shell, isBootstrapRead: isRead };
   }

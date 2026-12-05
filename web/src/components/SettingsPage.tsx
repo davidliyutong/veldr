@@ -170,7 +170,6 @@ function SettingsBody({ view }: { view: SettingsView }) {
           navGroups={navGroups}
           defs={defs}
           values={st.values}
-          client={st.client}
           plugins={plugins}
           labelCtx={labelCtx}
           onSelectPage={(id) => go(id)}
@@ -240,7 +239,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
                     <PluginHeader
                       p={currentPlugin}
                       viewOnly={viewOnly}
-                      withSwitch={!machine && !defs.some((d) => d.section === current && d.key === enableSetting(currentPlugin, st.client))}
+                      withSwitch={!machine && !defs.some((d) => d.section === current && d.key === enableSetting(currentPlugin))}
                     />
                   )) ||
                   (current === MACHINES_PAGE && !machine && <MachinesLinks here="all" />)

@@ -6,21 +6,20 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   createDevHubRestarter,
-  createViteProxy,
-  devAppCSP,
   enforceDebugPort,
   isBackendSourceFile,
-  isHubRoute,
   LOOPBACK_DEBUG_ADDRESS,
   parseLoopbackOrigin,
   readDevToolsEndpoint,
   resolveDevMode,
+  viteAssets,
   watchBackendSources,
   type CommandLineLike,
   type RestartableHub,
   type WindowRef,
 } from './devMode';
-import { APP_ORIGIN } from './origin';
+import { devAppCSP } from './csp';
+import { APP_ORIGIN, remoteHubOrigin } from './origin';
 import type { InterceptedRequest } from './protocol';
 
 function fakeCommandLine(initial: Record<string, string> = {}) {
@@ -203,48 +202,9 @@ test('parseLoopbackOrigin and resolveDevMode stay loopback-only and inactive whe
   assert.equal(noWatch.watchBackendDir, undefined);
 });
 
-test('devAppCSP allows Vite loopback HMR HTTP/WS connections while preserving framing and object guards', () => {
-  const csp = devAppCSP('http://127.0.0.1:5173');
-  assert.ok(csp.includes("connect-src 'self' http://127.0.0.1:5173 ws://127.0.0.1:5173;"));
-  assert.ok(csp.includes("script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval';"));
-  assert.ok(csp.includes("object-src 'none';"));
-  assert.ok(csp.includes("base-uri 'none';"));
-  assert.ok(csp.includes("frame-ancestors 'self';"));
-  assert.ok(csp.includes("frame-src 'self';"));
-  assert.ok(devAppCSP('https://localhost:5173').includes("connect-src 'self' https://localhost:5173 wss://localhost:5173;"));
-  assert.throws(() => devAppCSP('https://evil.example'));
-});
-
-test('isHubRoute and createViteProxy route static UI to Vite with dev CSP and leave Hub routes to the Hub', async () => {
-  for (const [p, m] of [
-    ['/api/config', 'GET'],
-    ['/api/m/local/files', 'GET'],
-    ['/api', 'GET'],
-    ['/ws', 'GET'],
-    ['/m/local/code/', 'GET'],
-    ['/m/local/gui/1/ws', 'GET'],
-    ['/m/local/gui/1/close', 'POST'],
-    ['/%61pi/config', 'GET'],
-    ['/foo/../api/config', 'GET'],
-  ] as const) {
-    assert.equal(isHubRoute(p, m), true, `${m} ${p}`);
-  }
-  for (const [p, m] of [
-    ['/', 'GET'],
-    ['/index.html', 'GET'],
-    ['/@vite/client', 'GET'],
-    ['/@react-refresh', 'GET'],
-    ['/src/main.tsx', 'GET'],
-    ['/window/tab', 'GET'],
-    ['/m/local/gui/1', 'GET'],
-    ['/m/local/gui/42/', 'HEAD'],
-    ['/manifest.webmanifest', 'GET'],
-  ] as const) {
-    assert.equal(isHubRoute(p, m), false, `${m} ${p}`);
-  }
-
+test("viteAssets answers a window's static files from Vite with the dev CSP, at the window's origin", async () => {
   const viteOrigin = 'http://127.0.0.1:5173';
-  const proxy = createViteProxy(viteOrigin);
+  const assets = viteAssets(viteOrigin);
   const fetched: Request[] = [];
   const fakeFetch = async (req: Request): Promise<Response> => {
     fetched.push(req);
@@ -256,12 +216,10 @@ test('isHubRoute and createViteProxy route static UI to Vite with dev CSP and le
       headers: { 'Content-Type': 'text/html', 'Content-Encoding': 'gzip', 'Content-Length': '999' },
     });
   };
-  const makeReq = (path: string, initiatorOrigin?: string): InterceptedRequest =>
-    Object.assign(new Request(`${APP_ORIGIN}${path}`), initiatorOrigin === undefined ? {} : { initiatorOrigin });
-
-  // Hub routes fall through (return undefined).
-  assert.equal(proxy(makeReq('/api/config', APP_ORIGIN), fakeFetch), undefined);
-  assert.equal(proxy(makeReq('/m/local/code/index.html', APP_ORIGIN), fakeFetch), undefined);
+  const makeReq = (path: string, initiatorOrigin?: string, origin = APP_ORIGIN): InterceptedRequest =>
+    Object.assign(new Request(`${origin}${path}`), initiatorOrigin === undefined ? {} : { initiatorOrigin });
+  const proxy = (req: InterceptedRequest, fetcher: (req: Request) => Promise<Response>, origin = APP_ORIGIN) =>
+    assets(req, { origin, bypass: fetcher });
 
   // Static route proxies to Vite with dev CSP, security headers, and stripped encoding headers.
   const indexRes = await proxy(makeReq('/?tab=1'), fakeFetch);
@@ -279,14 +237,17 @@ test('isHubRoute and createViteProxy route static UI to Vite with dev CSP and le
   assert.equal(res304?.status, 304);
   assert.equal(res304?.headers.get('ETag'), '"v1"');
 
-  // Redirect Location pointing to Vite is rewritten to APP_ORIGIN.
+  // Redirect Location pointing to Vite is rewritten to the window's origin.
   const redir = await proxy(makeReq('/redir', APP_ORIGIN), fakeFetch);
   assert.equal(redir?.status, 302);
   assert.equal(redir?.headers.get('Location'), `${APP_ORIGIN}/next`);
+  const hubOrigin = remoteHubOrigin('h1');
+  const remoteRedir = await proxy(makeReq('/redir', hubOrigin, hubOrigin), fakeFetch, hubOrigin);
+  assert.equal(remoteRedir.headers.get('Location'), `${hubOrigin}/next`);
 
   // Foreign or opaque initiator origins are rejected with 403 before contacting Vite.
   const beforeCount = fetched.length;
-  for (const badOrigin of ['null', 'https://example.com']) {
+  for (const badOrigin of ['null', 'https://example.com', hubOrigin]) {
     const refused = await proxy(makeReq('/src/main.tsx', badOrigin), fakeFetch);
     assert.equal(refused?.status, 403);
   }

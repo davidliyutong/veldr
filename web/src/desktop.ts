@@ -1,8 +1,7 @@
 // The desktop app's menu (desktop/src/menu.ts) sends the page the command of
 // an item chosen. Its keys reach the menu only when the page leaves them:
-// the page matches every key it sees itself (keymap.ts), as in browsers,
-// with the desktop app's bindings, and cancels those it runs. In a browser
-// there is no bridge and none of this is active.
+// the page matches every key it sees itself (keymap.ts) with the desktop
+// app's bindings, and cancels those it runs.
 
 import { applies, commandEnabled, keyContext, runCommand, type KeyContext } from './keymap';
 import { useKeys } from './keybindings';
@@ -57,8 +56,8 @@ export function disabledCommands(): string[] {
 }
 
 /** Applies the desktop shell's integrated title bar attributes and CSS
- * geometry variables to :root (no-op in browsers and on platforms with a
- * native window frame). Called before the first paint and whenever zoom
+ * geometry variables to :root (no-op on platforms with a native window
+ * frame). Called before the first paint and whenever zoom
  * changes. */
 export function applyTitlebar(tb: DesktopTitlebar | undefined = host().window.titlebar) {
   if (typeof document === 'undefined') return;

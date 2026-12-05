@@ -10,8 +10,8 @@
 // demand via chatApi.events (Op.Events), and leaving a historical window jumps
 // atomically to the live tail without a blank flash.
 //
-// Unmounted sources keep their live subscription for KEEP_MS (longer on the
-// desktop app) up to KEEP_IDLE, then detach their WebSocket while keeping a
+// Unmounted sources keep their live subscription for KEEP_MS up to
+// KEEP_IDLE, then detach their WebSocket while keeping a
 // bounded in-memory snapshot in detachedCache so returning later reconnects
 // incrementally from `last` with zero replay.
 import { useEffect, useMemo } from 'react';
@@ -26,7 +26,6 @@ import type {
   RewindOptions,
   WindowState,
 } from '../../conversation/source';
-import { isDesktopHost } from '../../host';
 import { listDir } from '../../lib/files';
 import { RETRY_RESET_MS, retryDelay } from '../../lib/retry';
 import { useStore } from '../../state/store';
@@ -37,20 +36,14 @@ import type { Command, Event } from './protocol';
 
 export { chatCwd };
 
-/** How long a source no pane shows keeps its live subscription (browser). */
-export const KEEP_MS = 60_000;
-/** Desktop app live-subscription hold time for unmounted sources. */
-export const DESKTOP_KEEP_MS = 180_000;
-/** The most sources no pane shows with a live subscription at once (browser). */
-export const KEEP_IDLE = 8;
-/** Desktop app live unmounted source cap. */
-export const DESKTOP_KEEP_IDLE = 16;
-/** The most detached in-memory snapshots kept after WS detach (browser / desktop). */
-export const DETACHED_MAX = 24;
-export const DESKTOP_DETACHED_MAX = 64;
-/** Approximate byte cap across all detached in-memory snapshots (browser / desktop). */
-export const DETACHED_MAX_BYTES = 16 << 20;
-export const DESKTOP_DETACHED_MAX_BYTES = 48 << 20;
+/** How long a source no pane shows keeps its live subscription. */
+export const KEEP_MS = 180_000;
+/** The most sources no pane shows with a live subscription at once. */
+export const KEEP_IDLE = 16;
+/** The most detached in-memory snapshots kept after WS detach. */
+export const DETACHED_MAX = 64;
+/** Approximate byte cap across all detached in-memory snapshots. */
+export const DETACHED_MAX_BYTES = 48 << 20;
 /** Initial local-first window size for cold tail / around attaches. */
 export const INITIAL_TAIL_EVENTS = 300;
 /** Page size for on-demand loadEarlier / loadLater fetches. */
@@ -67,11 +60,6 @@ export const ATTACH_WAIT_MS = 15_000;
 /** The waits before attaching again after the hub ended a subscription. */
 const RETRY_MIN_MS = 1_000;
 const RETRY_MAX_MS = 30_000;
-
-export const keepMsLimit = () => (isDesktopHost() ? DESKTOP_KEEP_MS : KEEP_MS);
-export const keepIdleLimit = () => (isDesktopHost() ? DESKTOP_KEEP_IDLE : KEEP_IDLE);
-export const detachedMaxLimit = () => (isDesktopHost() ? DESKTOP_DETACHED_MAX : DETACHED_MAX);
-export const detachedMaxBytesLimit = () => (isDesktopHost() ? DESKTOP_DETACHED_MAX_BYTES : DETACHED_MAX_BYTES);
 
 /** The codes of a subscription's end after which it is not attached
  * again: the chat is no more, or the request cannot be taken. */
@@ -981,8 +969,8 @@ function dropDetached(k: string): void {
 
 function saveDetached(k: string, snap: DetachedSnapshot | undefined): void {
   if (!snap) return;
-  const maxBytes = detachedMaxBytesLimit();
-  const maxCount = detachedMaxLimit();
+  const maxBytes = DETACHED_MAX_BYTES;
+  const maxCount = DETACHED_MAX;
   if (snap.approxBytes > maxBytes || maxCount <= 0) return;
   dropDetached(k);
   detachedCache.set(k, snap);
@@ -1048,17 +1036,17 @@ function drop(k: string, keepCache = true) {
   syncMachineWatch();
 }
 
-/** Lets go of h: kept keepMsLimit(), the sources kept longest going first past
- * keepIdleLimit(). Idle (non-working) unreferenced sources are always evicted
+/** Lets go of h: kept KEEP_MS, the sources kept longest going first past
+ * KEEP_IDLE. Idle (non-working) unreferenced sources are always evicted
  * before actively working ones so an active agent's subscription is protected. */
 function idle(k: string, h: Held) {
   h.idleSince = Date.now();
   clearTimeout(h.timer);
-  h.timer = setTimeout(() => drop(k, true), keepMsLimit());
+  h.timer = setTimeout(() => drop(k, true), KEEP_MS);
   const idleOnes = [...held.entries()]
     .filter(([, x]) => x.refs === 0)
     .sort((a, b) => Number(a[1].source.active) - Number(b[1].source.active) || a[1].idleSince - b[1].idleSince);
-  for (const [key] of idleOnes.slice(0, Math.max(0, idleOnes.length - keepIdleLimit()))) drop(key, true);
+  for (const [key] of idleOnes.slice(0, Math.max(0, idleOnes.length - KEEP_IDLE))) drop(key, true);
 }
 
 /** Stored user turns of a currently held chat source (empty when not attached). */
@@ -1067,7 +1055,7 @@ export function chatUserTurns(m: string, chat: string): Array<{ seq: number; tex
 }
 
 /** The page's source of a chat, made when there is none (hydrating from the
- * detached in-memory cache when present); it is kept keepMsLimit() unless held
+ * detached in-memory cache when present); it is kept KEEP_MS unless held
  * (holdSource). */
 export function chatSource(m: string, chat: string): ChatSourceImpl {
   const k = keyOf(m, chat);

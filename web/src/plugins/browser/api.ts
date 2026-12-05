@@ -398,11 +398,6 @@ export function meantUrl(real: string, port: number, local: number): string | un
   }
 }
 
-/** Whether a URL can be loaded in a native browser pane (any valid http or https page). */
-export function canFrame(url: string, theirs = false): boolean {
-  return parseAddress(url, theirs).kind === 'page';
-}
-
 /** The host and port of an address, for a title. */
 export function hostPort(url: string): string {
   try {

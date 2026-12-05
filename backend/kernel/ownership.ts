@@ -1,8 +1,10 @@
 // Machine-readable ownership registry for the hub's two halves (docs/architecture.md):
 // every HTTP route, WebSocket endpoint, reverse-proxy subtree, and /ws or
-// /api/ui/ws event type carries an explicit owner ('ui' | 'backend').
+// /api/ui/ws event type carries an explicit owner ('ui' | 'backend'). The
+// UI's static files are no route of the hub: the desktop shell serves them
+// from its own resources (isShellAsset, desktop/src/uiAssets.ts).
 //
-// Zero imports: Electron's main process (remote-mode request routing), the
+// Zero imports: Electron's main process (request routing of its windows), the
 // backend API contract snapshot generator (spec/hub-api/), and scripts/check.sh
 // (backend/scripts/ownership.ts) all import this module directly without pulling
 // in Hono, SQLite, or backend features.
@@ -16,7 +18,7 @@ export type EndpointKind = 'http' | 'ws' | 'proxy';
 export interface RouteOwnership {
   /** HTTP method ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'ALL'). */
   readonly method: string;
-  /** Canonical Hono path pattern (e.g. '/api/m/:id/file', '/m/:id/code/*', '/*'). */
+  /** Canonical Hono path pattern (e.g. '/api/m/:id/file', '/m/:id/code/*'). */
   readonly path: string;
   readonly kind: EndpointKind;
   readonly owner: Owner;
@@ -52,7 +54,7 @@ const ev = (type: string, direction: EventDirection, owner: Owner, channel: Even
  * Verified bidirectionally against the live composed hub by
  * backend/scripts/ownership.ts (run in scripts/check.sh). */
 export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
-  // UI-side host endpoints and static assets.
+  // UI-side host endpoints.
   r('GET', '/api/ui/config', 'ui'),
   r('GET', '/api/ui/settings', 'ui'),
   r('PUT', '/api/ui/settings', 'ui'),
@@ -63,9 +65,6 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/web-apps', 'ui'),
   r('PUT', '/api/web-apps', 'ui'),
   r('GET', '/api/ui/ws', 'ui', 'ws'),
-  // Static web UI assets & client-side app shell (non-/api/* paths).
-  r('GET', '/*', 'ui'),
-  r('HEAD', '/*', 'ui'),
 
   // Backend host endpoints: config, settings, and main event channel.
   r('GET', '/ws', 'backend', 'ws'),
@@ -438,13 +437,12 @@ export const WS_EVENTS: readonly WsEventOwnership[] = [
 interface CompiledRoute {
   readonly rule: RouteOwnership;
   readonly pattern: RegExp;
-  /** Lower tier matches first: 0 exact, 1 parameterized, 2 prefix wildcard, 3 root fallback. */
+  /** Lower tier matches first: 0 exact, 1 parameterized, 2 prefix wildcard. */
   readonly tier: number;
   readonly staticSegments: number;
 }
 
 function compilePattern(path: string): { pattern: RegExp; tier: number; staticSegments: number } {
-  if (path === '/*') return { pattern: /^\/.*$/, tier: 3, staticSegments: 0 };
   const segs = path.split('/').slice(1);
   let hasParam = false;
   let hasWildcard = false;
@@ -480,17 +478,39 @@ function cleanPathname(pathname: string): string {
   return path.startsWith('/') ? path : `/${path}`;
 }
 
-/** Matches an HTTP or WebSocket request (method, pathname) to its ownership rule.
- * Unknown /api/* paths return undefined, matching serveUI's 404 rule. */
+/** Matches an HTTP or WebSocket request (method, pathname) to its ownership rule;
+ * undefined for a path no route of the hub serves. */
 export function matchRoute(method: string, pathname: string): RouteOwnership | undefined {
   const m = method.toUpperCase();
   const path = cleanPathname(pathname);
   for (const c of COMPILED) {
     if (c.rule.method !== 'ALL' && c.rule.method !== m) continue;
-    if (c.tier === 3 && (path === '/api' || path.startsWith('/api/'))) continue;
     if (c.pattern.test(path)) return c.rule;
   }
   return undefined;
+}
+
+/** Whether a request is for the UI's static files, which the desktop shell
+ * serves itself (the app shell index.html for client-side routes such as
+ * `/`, `/window/tab` or `/m/:id/gui/:win`): a GET or HEAD outside `/api`
+ * that no route of the hub takes, as given and with its percent-encoding
+ * decoded once (the hub's router decodes it). A HEAD is answered as its GET
+ * by the hub, so it is matched as one. */
+export function isShellAsset(method: string, pathname: string): boolean {
+  const m = method.toUpperCase();
+  if (m !== 'GET' && m !== 'HEAD') return false;
+  const hubs = (p: string) => {
+    const path = cleanPathname(p);
+    return path === '/api' || path.startsWith('/api/') || matchRoute('GET', path) !== undefined;
+  };
+  if (hubs(pathname)) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  return !hubs(decoded);
 }
 
 /** Which half of the hub serves an HTTP request (method, pathname). */

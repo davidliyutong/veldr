@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "https://app.localhost/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // The frames of browser panes: which are kept, hidden, and destroyed when
 // closed, and that a native view survives its pane moving across tabs and

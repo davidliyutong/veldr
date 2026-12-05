@@ -11,7 +11,19 @@ import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard as HttpGuard } from '#kernel/http/guard.ts';
-import { agentDialer, localSpec, memoryAudit, running, sshSpec, TEST_INFO, testMachines, waitFor } from '#kernel/testing.ts';
+import {
+  agentDialer,
+  localSpec,
+  memoryAudit,
+  running,
+  sshSpec,
+  TEST_HOST,
+  TEST_INFO,
+  TEST_ORIGIN,
+  testMachines,
+  testPeer,
+  waitFor,
+} from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { assertLocalHubPathAllowed, expandMachinePath, isLocalHubPathDenied, type HubFileAction } from './guard.ts';
@@ -130,12 +142,12 @@ async function startFixtureHub(o: {
 
   const req = (method: string, path: string, body?: string) =>
     hub.fetch(
-      new Request(`http://127.0.0.1:7780${path}`, {
+      new Request(`${TEST_ORIGIN}${path}`, {
         method,
-        headers: { Host: '127.0.0.1:7780', Origin: 'http://127.0.0.1:7780' },
+        headers: { Host: TEST_HOST, Origin: TEST_ORIGIN },
         body,
       }),
-      { remote: '127.0.0.1', desktop: false },
+      testPeer(),
     );
 
   return { hub, audit, writes, req };

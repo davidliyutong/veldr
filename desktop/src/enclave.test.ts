@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
-import { APP_NAME } from '../../web/src/brand';
+import { NAME } from '../../backend/shared/lib/brand';
 import kek from '../../spec/vectors/vault-unlock/kek.json';
 import { enclaveFor, HELPER_MAX_OUTPUT, HELPER_NAME, HELPER_TIMEOUT_MS, helperPath, runBounded, type RunHelper } from './enclave';
 
@@ -25,9 +25,9 @@ function helper(out: string | Error | ((input: string) => string | Promise<strin
 const line = (v: object) => JSON.stringify(v) + '\n';
 
 test('the helper is an app bundle named for the app, in Contents/Helpers or the development build', () => {
-  assert.equal(HELPER_NAME, `${APP_NAME} Enclave`);
+  assert.equal(HELPER_NAME, `${NAME} Enclave`);
   // The system's own separators (the shell's tests run on Windows, too).
-  const exe = join(`${APP_NAME} Enclave.app`, 'Contents', 'MacOS', `${APP_NAME} Enclave`);
+  const exe = join(`${NAME} Enclave.app`, 'Contents', 'MacOS', `${NAME} Enclave`);
   assert.equal(helperPath('/Applications/X.app/Contents/Resources', '/ignored'), join('/Applications/X.app/Contents/Helpers', exe));
   assert.equal(helperPath(undefined, '/repo/desktop'), join('/repo/desktop/dist/helper', exe));
   assert.equal(HELPER_TIMEOUT_MS, 120_000);

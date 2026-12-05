@@ -25,6 +25,7 @@ import type { RemoteWindowRouter } from '../remoteRouter';
 import type { RemoteVaultRouter } from '../remoteVault';
 import type { ScreenshotModeConfig } from '../screenshotMode';
 import type { StartupGate } from '../startup';
+import type { ShellAssets } from '../uiAssets';
 import type { Verifier } from '../verify';
 import { DEFAULT_LOCAL_HUB_ID, type VscodeHost } from '../vscodeHost';
 import type { WebAppIcons } from '../webAppIcons';
@@ -75,7 +76,9 @@ export interface MainState {
   remoteForwards?: RemoteForwardsManager;
   remoteVault?: RemoteVaultRouter;
   verify?: Verifier;
-  devViteOrigin?: string;
+  /** The UI's static files the shell serves every window (uiAssets.ts;
+   * the Vite proxy in development). */
+  assets?: ShellAssets;
 
   mainWindow?: BrowserWindow;
   mainHubId: string;

@@ -3,7 +3,7 @@
 // modules under `./main/`, and boots the built-in HubHost once ready.
 import { app, Notification } from 'electron';
 import { join } from 'node:path';
-import { APP_NAME, APP_SLUG } from '../../web/src/brand';
+import { NAME, SLUG } from '../../backend/shared/lib/brand';
 import { enforceDebugPort } from './devMode';
 import { FolderQueue } from './folders';
 import { DesktopError, ENV_PREFIX, hubInstance } from './hub';
@@ -19,7 +19,7 @@ import { applyBrowserSwitches, browserUserAgents, DEFAULT_BROWSER_USER_AGENT_MOD
 import { applyScreenshotSwitches, resolveScreenshotMode } from './screenshotMode';
 
 const platform = process.platform as Platform;
-app.setName(APP_NAME);
+app.setName(NAME);
 // Windows shows the notifications of an app under its AppUserModelID, the
 // one its installer gives the Start menu shortcut.
 if (platform === 'win32') app.setAppUserModelId(APP_ID);
@@ -30,7 +30,7 @@ applyBrowserSwitches(app.commandLine, platform);
 // standard one, the user agent of what Electron gives no session's (window.open
 // popups, workers), so that a browser session's pages all say one (policy.ts).
 const electronUserAgent = app.userAgentFallback;
-const browserAgents = browserUserAgents(electronUserAgent, APP_NAME, APP_SLUG);
+const browserAgents = browserUserAgents(electronUserAgent, NAME, SLUG);
 app.userAgentFallback = browserAgents[DEFAULT_BROWSER_USER_AGENT_MODE];
 
 const screenshotMode = resolveScreenshotMode({
@@ -43,7 +43,7 @@ applyScreenshotSwitches(screenshotMode, app.commandLine);
 
 const debugPort = enforceDebugPort({ isPackaged: app.isPackaged, argv: process.argv, commandLine: app.commandLine });
 if (debugPort.kind === 'rejected') {
-  process.stderr.write(`${APP_SLUG}: ${debugPort.reason}\n`);
+  process.stderr.write(`${SLUG}: ${debugPort.reason}\n`);
   app.exit(1);
 }
 
@@ -61,7 +61,7 @@ try {
 // place of both.
 if (!app.commandLine.hasSwitch('user-data-dir')) {
   const suffix = typeof instance === 'string' && instance !== 'desktop' ? `-${instance}` : dev ? '-dev' : '';
-  app.setPath('userData', join(app.getPath('appData'), `${APP_SLUG}-desktop${suffix}`));
+  app.setPath('userData', join(app.getPath('appData'), `${SLUG}-desktop${suffix}`));
 }
 // The arguments before the ones the user gave: the executable, and the
 // app's directory when Electron runs it unpackaged.

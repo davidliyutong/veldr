@@ -67,7 +67,7 @@ function rig() {
     settings,
     features,
   });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false, web: null });
+  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
   const server = new HublinkServer({ hub, identity, devices, access, audit, settings, logger: discard });
   cleanups.push(async () => {
     await server.close();

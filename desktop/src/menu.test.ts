@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { MenuItemConstructorOptions } from 'electron';
 import registry from '../../spec/generated/registry.json';
-import { translate } from '../../web/src/i18n';
-import { en, type MessageKey } from '../../web/src/i18n/en';
-import { zhCN } from '../../web/src/i18n/zh-CN';
+import { translateShell, type ShellKey } from '../../web/src/i18n/shell';
+import { shellEn as en } from '../../web/src/i18n/shell.en';
+import { shellZhCN as zhCN } from '../../web/src/i18n/shell.zh-CN';
 import { accelerator, menuCommands, menus, menusFor, menuTemplate, parseDisabled, type Binding } from './menu';
 import type { Platform } from './platform';
 
@@ -18,9 +18,9 @@ test('every item runs a registered command, named as the command, or a standard 
       if (it === '-') continue;
       if ('command' in it) {
         assert.ok(commands.has(it.command), it.command);
-        const key = `command.${it.command}` as MessageKey;
+        const key = `command.${it.command}` as ShellKey;
         assert.ok(en[key] && zhCN[key], key);
-      } else assert.ok(en[`desktop.menu.${it.title}` as MessageKey] && zhCN[`desktop.menu.${it.title}` as MessageKey], it.title);
+      } else assert.ok(en[`desktop.menu.${it.title}` as ShellKey] && zhCN[`desktop.menu.${it.title}` as ShellKey], it.title);
     }
   }
 });
@@ -29,7 +29,7 @@ test("the page's disabled commands are disabled items; anything else is refused"
   const template = menuTemplate(
     mac,
     'App',
-    (key, vars) => translate('en', key, vars),
+    (key, vars) => translateShell('en', key, vars),
     () => () => {},
     'darwin',
     new Set(['tab.close']),
@@ -69,7 +69,7 @@ function build(bindings: Binding[], platform: Platform = 'darwin') {
   const template = menuTemplate(
     bindings,
     'App',
-    (key, vars) => translate('en', key, vars),
+    (key, vars) => translateShell('en', key, vars),
     (command) => () => ran.push(command),
     platform,
   ) as Built[];
@@ -204,7 +204,7 @@ test('titles follow the language', () => {
   const template = menuTemplate(
     mac,
     'App',
-    (key, vars) => translate('zh-CN', key, vars),
+    (key, vars) => translateShell('zh-CN', key, vars),
     () => () => {},
     'darwin',
   ) as Built[];

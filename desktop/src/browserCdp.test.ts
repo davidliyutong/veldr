@@ -24,7 +24,7 @@ import {
   type DesktopRpcRequest,
   type DesktopRpcResponse,
 } from '../../backend/hosts/desktop/bridge';
-import { APP_NAME, APP_SLUG } from '../../web/src/brand';
+import { NAME, SLUG } from '../../backend/shared/lib/brand';
 import type { ViewRect } from '../../web/src/host/contract';
 import {
   BrowserCdpController,
@@ -56,7 +56,8 @@ import {
 import { BROWSER_RPC_METHODS, BROWSER_TAKEOVER_EVENT, DesktopBrowserBridge } from './hubBridge';
 import { APP_ORIGIN } from './origin';
 import { BROWSER_CONTROL_CAPABILITY, BROWSER_CONTROL_PATH, RemoteBrowserLinks } from './remoteBrowser';
-import { HublinkStreamPort, openHublinkChannel as openHublinkChannelAt } from './remoteRouter';
+import { HublinkStreamPort } from '../../backend/shared/proto/hublink/streamport';
+import { openHublinkChannel as openHublinkChannelAt } from './remoteRouter';
 import { FaviconCache, ProfileWhitelist } from './webApps';
 
 // --- Lightweight DOM simulator to execute the real READ_BROWSER_EXTRACTOR_SCRIPT in node:vm ---
@@ -312,7 +313,7 @@ class FakeWebContents implements BrowserWebContentsLike {
 }
 
 class FakeSession implements BrowserSessionLike {
-  ua = `Mozilla/5.0 Chrome/136.0.0.0 ${APP_NAME}/0.7.0 Electron/45.4.1 Safari/537.36`;
+  ua = `Mozilla/5.0 Chrome/136.0.0.0 ${NAME}/0.7.0 Electron/45.4.1 Safari/537.36`;
   getUserAgent() {
     return this.ua;
   }
@@ -369,8 +370,8 @@ function makeHarness(
   const favicons = new FaviconCache({ dir: '/tmp/nonexistent-p9-favicons' });
   const host = new BrowserHost({
     origin: APP_ORIGIN,
-    appName: APP_NAME,
-    appSlug: APP_SLUG,
+    appName: NAME,
+    appSlug: SLUG,
     profiles,
     favicons,
     getWindow: (id) => windows.get(id),
@@ -705,7 +706,7 @@ test('CDP controller attaches 1.3 on demand, runs all 8 structured actions, enfo
     // 1. safeWebUrl enforcement on navigate (refuses Hub origins, javascript:, file:, credentials WITHOUT attaching!)
     for (const badUrl of [
       `${APP_ORIGIN}/api/settings`,
-      `https://local.code.local.${APP_SLUG}.localhost/`,
+      `https://local.code.local.${SLUG}.localhost/`,
       'javascript:alert(1)',
       'file:///etc/passwd',
       'https://user:pass@example.com/',
@@ -1122,7 +1123,7 @@ async function remoteHub(caps: string[] = [BROWSER_CONTROL_CAPABILITY]) {
         onStream(stream) {
           const envelope = JSON.parse(Buffer.from(stream.openPayload).toString('utf8')) as { t: string; head: ChannelHead };
           if (stream.kind !== 'channel' || envelope.t !== 'channel') return;
-          void serveChannel(new HublinkStreamPort(stream), envelope.head, async (req, upgrade) => {
+          void serveChannel(new HublinkStreamPort('server', stream), envelope.head, async (req, upgrade) => {
             if (new URL(req.url).pathname !== BROWSER_CONTROL_PATH) return new Response(null, { status: 404 });
             return upgrade((ch) => {
               const adopted = desktopControlOverChannel(ch);

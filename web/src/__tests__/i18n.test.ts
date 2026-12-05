@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { detectLocale, t } from '../i18n';
-import * as browserI18n from '../i18n/browser';
+import * as rendererI18n from '../i18n/renderer';
 import { en } from '../i18n/en';
 import { zhCN } from '../i18n/zh-CN';
 import { depsEn } from '../i18n/deps.en';
@@ -44,18 +44,18 @@ describe('i18n', () => {
     }
   });
   it('loads only the active locale dynamically in the browser runtime', async () => {
-    browserI18n.resetBrowserI18nForTests();
-    expect(browserI18n.loadedLocales()).toEqual([]);
+    rendererI18n.resetRendererI18nForTests();
+    expect(rendererI18n.loadedLocales()).toEqual([]);
 
-    await browserI18n.loadLocale('zh-CN');
-    expect(browserI18n.loadedLocales()).toEqual(['zh-CN']);
-    expect(browserI18n.t('settings.title')).toBe(zhCN['settings.title']);
-    expect(browserI18n.hasMessage('perf.rendering')).toBe(true);
+    await rendererI18n.loadLocale('zh-CN');
+    expect(rendererI18n.loadedLocales()).toEqual(['zh-CN']);
+    expect(rendererI18n.t('settings.title')).toBe(zhCN['settings.title']);
+    expect(rendererI18n.hasMessage('perf.rendering')).toBe(true);
 
-    browserI18n.resetBrowserI18nForTests();
-    await browserI18n.loadLocale('en');
-    expect(browserI18n.loadedLocales()).toEqual(['en']);
-    expect(browserI18n.t('settings.title')).toBe(en['settings.title']);
+    rendererI18n.resetRendererI18nForTests();
+    await rendererI18n.loadLocale('en');
+    expect(rendererI18n.loadedLocales()).toEqual(['en']);
+    expect(rendererI18n.t('settings.title')).toBe(en['settings.title']);
   });
   it('merges deps and suspended-plugin keys into both locales with exact parity', () => {
     for (const k of Object.keys(depsEn) as (keyof typeof depsEn)[]) {

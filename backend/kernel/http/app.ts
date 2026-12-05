@@ -15,7 +15,8 @@ import { atLeast, type Access, type DeviceClass, type Level } from '../access/in
 import { requestTarget } from '../access/target.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
-import { SECURITY_HEADERS, sameHost, type Guard, type RequestFacts } from './guard.ts';
+import { SECURITY_HEADERS } from '#shared/lib/securityHeaders.ts';
+import type { Guard, RequestFacts } from './guard.ts';
 import type { Ctx, Env } from './env.ts';
 
 export interface HttpOptions {
@@ -30,10 +31,8 @@ export interface HttpOptions {
 
 /** The facts of a request the guard looks at. */
 export const factsOf = (c: Ctx): RequestFacts => ({
-  method: c.req.method,
   host: c.req.header('Host') ?? new URL(c.req.url).host,
   headers: c.req.raw.headers,
-  remote: c.env.remote,
 });
 
 /** Sets the security headers on an answer; a Response of another origin
@@ -76,7 +75,7 @@ export class Http {
         secure(c);
         return;
       }
-      const client = c.env.desktop ? 'desktop' : 'browser';
+      const client = c.env.desktop ? 'desktop' : 'remote';
       const deviceClass: DeviceClass = c.env.desktop ? 'desktop' : (c.env.deviceClass ?? 'desktop');
       const target = requestTarget(c.req.method, c.req.path, o.access);
       const decision = o.access.evaluate({
@@ -119,9 +118,10 @@ export class Http {
       c.set('level', level!);
       c.set('hubLevel', hubLevel);
       c.set('resourceTags', target.tags);
-      // A request in process is the desktop app's window, on this host; a
-      // paired hublink session is always remote (never sameHost).
-      c.set('sameHost', isHublink ? false : c.env.remote === undefined ? c.env.desktop : sameHost(facts));
+      // Only the desktop app's built-in hub windows, in process, are on this
+      // host; a paired hublink session never is, nor is any other peer,
+      // whatever address it came from.
+      c.set('sameHost', !isHublink && c.env.desktop);
       c.set('trustedOrigin', o.guard.trustedOrigin(facts));
       c.set('who', who);
       c.set('audit', {});

@@ -1,6 +1,5 @@
 // File helpers: URLs for previews and uploads into a machine.
 import { answer, ApiError, ClientCode, failureCode, failureDetail, request, type AnswerBody } from './api';
-import { viaDesktop } from './transport';
 
 /** Codes of the file routes' failures the UI tells apart
  * (backend/features/files/hub.ts). */
@@ -137,47 +136,12 @@ function failed(status: number, j: AnswerBody, opts: SendOptions): Error {
 
 /** POSTs body to url with the progress and cancelling of uploadFile, and
  * resolves with the JSON answer. A failure rejects with failure(status,
- * answer), by default an ApiError (failed). In a browser it is
- * an XMLHttpRequest: only it reports how much of a request body is sent.
- * The desktop app's shell gets an XMLHttpRequest's body whole, without
- * progress, so there it is a fetch with the body streamed: what the shell
- * pulled of it is what was sent. */
+ * answer), by default an ApiError (failed). The desktop app's shell gets
+ * an XMLHttpRequest's body whole, without progress, so it is a fetch with
+ * the body streamed: what the shell pulled of it is what was sent. */
 export function sendBody(url: string, body: Blob, opts: SendOptions = {}): Promise<unknown> {
   if (opts.signal?.aborted) return Promise.reject(new UploadCancelled());
-  return viaDesktop ? streamBody(url, body, opts) : xhrBody(url, body, opts);
-}
-
-function xhrBody(url: string, body: Blob, opts: SendOptions): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    const abort = () => xhr.abort();
-    const done = () => opts.signal?.removeEventListener('abort', abort);
-    xhr.open('POST', url);
-    // Upload listeners must be set before send().
-    xhr.upload.onprogress = (e) => opts.onProgress?.(e.loaded);
-    xhr.upload.onload = () => opts.onSent?.();
-    xhr.onload = () => {
-      done();
-      let j: AnswerBody = {};
-      try {
-        j = JSON.parse(xhr.responseText);
-      } catch {
-        /* not JSON: the status says it */
-      }
-      if (xhr.status >= 200 && xhr.status < 300) resolve(j);
-      else reject(failed(xhr.status, j, opts));
-    };
-    xhr.onerror = () => {
-      done();
-      reject(new UploadDisconnected());
-    };
-    xhr.onabort = () => {
-      done();
-      reject(new UploadCancelled());
-    };
-    opts.signal?.addEventListener('abort', abort);
-    xhr.send(body);
-  });
+  return streamBody(url, body, opts);
 }
 
 async function streamBody(url: string, body: Blob, opts: SendOptions): Promise<unknown> {

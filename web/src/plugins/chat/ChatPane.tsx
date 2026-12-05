@@ -121,7 +121,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     };
   }, []);
   const gitPluginDef = usePluginList((s) => s.list.find((p) => p.id === 'git'));
-  const gitEnabled = useSettings((s) => !!gitPluginDef && pluginOn(gitPluginDef, s.values, s.client));
+  const gitEnabled = useSettings((s) => !!gitPluginDef && pluginOn(gitPluginDef, s.values));
   const branch = useChatGitBranch(m, cwd || undefined, gitEnabled);
   const state = live?.state ?? st?.state;
   const offline = live?.link === 'offline' || (!!st?.stale && st.state !== 'closed');

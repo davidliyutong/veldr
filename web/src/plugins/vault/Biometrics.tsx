@@ -33,7 +33,7 @@ import {
   type Authenticator,
   type VaultExemption,
 } from './api';
-import { localhostUrl, registerDesktop, registerWebAuthn, verifyUser, webauthnState } from './proof';
+import { registerDesktop, registerWebAuthn, verifyUser, webauthnState } from './proof';
 import { machineItems } from './shared';
 import { useCanUnlock, wayName } from './useWay';
 
@@ -199,8 +199,7 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
     );
 
   const state = webauthnState(guard);
-  const alt = state === 'ip-host' ? localhostUrl() : null;
-  // The desktop app's page has no WebAuthn (an IP address): browsers'
+  // The desktop app proves the user with the system's prompt: WebAuthn
   // credentials are only listed there, to be removed.
   const inApp = !!verifyUser();
   const desktopOn = guard.authenticators.find((a) => a.kind === 'desktop');
@@ -353,16 +352,6 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
                 </button>
               </div>
             )
-          )}
-          {state === 'ip-host' && !inApp && (
-            <div className="setting-desc" data-note="ip-host">
-              {t('vault.guard.ipHost')}{' '}
-              {alt && (
-                <a href={alt} data-link="localhost">
-                  {t('vault.guard.useLocalhost')}
-                </a>
-              )}
-            </div>
           )}
           {state === 'untrusted' && (
             <div className="setting-desc" data-note="untrusted">

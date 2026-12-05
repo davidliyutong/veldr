@@ -55,7 +55,7 @@ function setup(o: { level?: Level; remote?: boolean } = {}) {
   const uiPushed: { t: string }[] = [];
   pages.connect(
     { send: (d) => void pushed.push(JSON.parse(d as string)), buffered: 0, close() {} },
-    { client: 'browser', level: 'admin', who: {} },
+    { client: 'remote', level: 'admin', who: {} },
   );
   uiPages.connect(
     { send: (d) => void uiPushed.push(JSON.parse(d as string)), buffered: 0, close() {} },
@@ -100,7 +100,7 @@ describe('settings routes', () => {
       order: 0,
     });
     expect(body.values['s.flagged']).toEqual({ value: true, source: 'flag', locked: true });
-    expect([body.problems, body.level, body.file, body.client]).toEqual([[], 'admin', join(dir, '.veldr-dev', 'settings.json'), 'browser']);
+    expect([body.problems, body.level, body.file, body.client]).toEqual([[], 'admin', join(dir, '.veldr-dev', 'settings.json'), 'remote']);
   });
 
   test('PUT and DELETE /api/settings', async () => {
@@ -248,7 +248,7 @@ describe('keybindings routes', () => {
     ]);
     expect(r.body.file).toBe(join(dir, '.veldr-dev', 'keybindings.json'));
     expect(r.body.sections[0]).toEqual({ id: 'app', order: 10 });
-    expect(Object.keys(r.body.effective)).toEqual(['linux', 'linux-browser', 'mac', 'mac-browser', 'windows', 'windows-browser']);
+    expect(Object.keys(r.body.effective)).toEqual(['linux', 'mac', 'windows']);
 
     r = await call('PUT', '/api/keybindings', [{ key: 'ctrl+k n', command: 'tab.new' }]);
     expect(r.status).toBe(200);
@@ -271,7 +271,7 @@ describe('split UI and backend routes', () => {
     expect(r.status).toBe(200);
     expect(Object.keys(r.body).sort()).toEqual(['client', 'name', 'slug', 'version']);
     expect(r.body.version).toBe('1.2.3-test');
-    expect(r.body.client).toBe('browser');
+    expect(r.body.client).toBe('remote');
     expect(r.body.level).toBeUndefined();
     expect(r.body.ssh_login).toBeUndefined();
 

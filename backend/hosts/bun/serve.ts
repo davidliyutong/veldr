@@ -135,7 +135,7 @@ export async function serve(argv: string[]): Promise<void> {
       );
 
   const controlDir = process.platform === 'win32' ? '' : makeControlDir(instance);
-  const payloads = await openPayloads({ agentDir: f['agent-dir'], extDir: f['ext-dir'], webDir: '', logger });
+  const payloads = await openPayloads({ agentDir: f['agent-dir'], extDir: f['ext-dir'], logger });
   let codeServerIdle: number;
   try {
     codeServerIdle = parseDuration(f['code-server-idle']);
@@ -211,12 +211,11 @@ export async function serve(argv: string[]): Promise<void> {
     flags: settingValues,
     payloads,
     controlDir,
-    localOnly: false,
+    localMachineOnly: false,
     ssh: f.ssh,
     only: f.machine,
     guard,
     audit: audit?.audit ?? noAudit,
-    serveStaticUI: false,
     publish: { headless: true, strictFlags: true },
     rtcBin: process.env[brandEnv('RTC_BIN')]?.trim() || undefined,
     ...(quicBin ? { quicBin } : {}),

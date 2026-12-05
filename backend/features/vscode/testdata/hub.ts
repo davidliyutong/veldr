@@ -20,7 +20,18 @@ import { Guard } from '#kernel/http/guard.ts';
 import type { Peer } from '#kernel/http/env.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
-import { agentDialer, localSpec, memoryAudit, running, testMachines, waitFor, type FakeAgent } from '#kernel/testing.ts';
+import {
+  agentDialer,
+  localSpec,
+  memoryAudit,
+  running,
+  TEST_HOST,
+  TEST_ORIGIN,
+  testMachines,
+  testPeer,
+  waitFor,
+  type FakeAgent,
+} from '#kernel/testing.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
 import { vscodeFeatures, type VSCodeOptions } from '../hub.ts';
 
@@ -274,9 +285,9 @@ export async function vscodeHub(o: VSCodeHubOptions = {}): Promise<VSCodeHub> {
   for (const m of machines.list()) if (m.state().enabled) await waitFor(`${m.id} ready`, () => m.ready);
   const request: VSCodeHub['request'] = (method, path, r = {}) => {
     const headers = new Headers(r.headers);
-    headers.set('Host', '127.0.0.1:7780');
-    const req = new Request(`http://127.0.0.1:7780${path}`, { method, headers, body: r.body, signal: r.signal });
-    return hub.fetch(req, { remote: r.remote ?? '127.0.0.1', desktop: r.desktop ?? false, upgrade: r.upgrade });
+    headers.set('Host', TEST_HOST);
+    const req = new Request(`${TEST_ORIGIN}${path}`, { method, headers, body: r.body, signal: r.signal });
+    return hub.fetch(req, testPeer(r));
   };
   return {
     hub: hub,

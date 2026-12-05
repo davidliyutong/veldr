@@ -241,7 +241,12 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
         const body = await parseJson(c, createForwardSchema);
         const port = body?.port ?? 0;
         c.var.audit.port = port;
-        if (!c.var.sameHost) throw new Fail('forward_local_only', 403, "forwards listen on the hub's host: open the UI on that host");
+        if (!c.var.sameHost)
+          throw new Fail(
+            'forward_local_only',
+            403,
+            "forwards listen on the hub's host: only the desktop app of the hub's own host uses them; a paired device forwards through hublink",
+          );
         if (c.var.machine.local) throw new Fail('local_machine', 400, "the local machine's ports need no forward");
         if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
         const opts = changeOptsOf(body);
@@ -251,7 +256,12 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
       });
 
       ctx.machineApi.put('/forwards/:port', ctx.mutating('forward_set'), async (c) => {
-        if (!c.var.sameHost) throw new Fail('forward_local_only', 403, "forwards listen on the hub's host: open the UI on that host");
+        if (!c.var.sameHost)
+          throw new Fail(
+            'forward_local_only',
+            403,
+            "forwards listen on the hub's host: only the desktop app of the hub's own host uses them; a paired device forwards through hublink",
+          );
         if (c.var.machine.local) throw new Fail('local_machine', 400, "the local machine's ports need no forward");
         const port = parsePortParam(c.req.param('port'));
         if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');

@@ -13,35 +13,47 @@ import {
   type WebContentsViewConstructorOptions,
 } from 'electron';
 import { spawn } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { electronPort, type ElectronPort } from '../../../backend/hosts/desktop/bridge';
-import { APP_NAME, APP_SLUG } from '../../../web/src/brand';
+import { NAME, SLUG } from '../../../backend/shared/lib/brand';
 import type { OpenedFolders } from '../../../web/src/host/contract';
 import { BrowserCdpController } from '../browserCdp';
 import { BrowserExtractor } from '../browserExtractor';
 import { BrowserHost, buildBrowserViewOptions } from '../browserHost';
 import {
   createDevHubRestarter,
-  createViteProxy,
   readDevToolsEndpoint,
   resolveDevMode,
+  viteAssets,
   watchBackendSources,
   type DebugPortDecision,
 } from '../devMode';
 import { enclaveFor, helperPath, helperRunner } from '../enclave';
 import { followHub } from '../follow';
-import { ENV_PREFIX, HubHost, hubEnv, nodeInstance, resolveRtcBin, stdioChild, userHome, verifyKey, type HubSpawner } from '../hub';
+import {
+  DesktopError,
+  ENV_PREFIX,
+  HubHost,
+  hubEnv,
+  nodeInstance,
+  resolveRtcBin,
+  stdioChild,
+  userHome,
+  verifyKey,
+  type HubSpawner,
+} from '../hub';
 import { DesktopBrowserBridge } from '../hubBridge';
 import { formatRemoteAgentNotification, RemoteHubManager } from '../hubs';
 import { remoteHubPartition } from '../origin';
-import { foldersOf, hubResources, quitsWithLastWindow } from '../platform';
+import { foldersOf, hubResources, quitsWithLastWindow, uiDir } from '../platform';
 import { APP_PARTITION, blocksWebAuthn, BROWSER_PARTITION, hostResolver } from '../policy';
 import { serveApp } from '../protocol';
 import { RemoteBrowserLinks } from '../remoteBrowser';
 import { RemoteForwardsManager } from '../remoteForwards';
 import { RemoteVaultRouter } from '../remoteVault';
 import { startupGate } from '../startup';
+import { dirAssets } from '../uiAssets';
 import { unlockStore } from '../unlockStore';
 import { verifier } from '../verify';
 import { DEFAULT_LOCAL_HUB_ID, VscodeHost } from '../vscodeHost';
@@ -86,7 +98,7 @@ export async function failApp(state: MainState, error: unknown): Promise<void> {
   if (state.quitting) return;
   await dialog.showMessageBox({
     type: 'error',
-    title: APP_NAME,
+    title: NAME,
     message: translateFor(state, 'desktop.failed'),
     detail: `${translateFor(state, 'desktop.failureHelp')}\n\n${describeError(state, error)}\n${state.hub?.diagnostics ?? ''}`,
     buttons: [translateFor(state, 'desktop.quit')],
@@ -201,8 +213,8 @@ export async function bootApp(
   const home = userHome(process.env, app.getPath('home'), platform);
   const repoRoot = join(app.getAppPath(), '..');
   const resources = hubResources(app.isPackaged ? process.resourcesPath : undefined, repoRoot, platform, process.arch);
-  // Development only: overrides for the hub executable, payloads,
-  // machine builds and code-server seed of a test run.
+  // Development only: overrides for the hub executable, payloads, the
+  // UI's files, machine builds and code-server seed of a test run.
   const devPath = (name: string) => (dev ? process.env[`${ENV_PREFIX}${name}`] || undefined : undefined);
   const seed = devPath('SEED_DIR');
   const hubBin = devPath('HUB_BIN') ?? resources.hub;
@@ -212,6 +224,10 @@ export async function bootApp(
     repoRoot,
     defaultHubBin: hubBin,
   });
+  // The UI's files are the shell's own: its resources, or Vite in development.
+  const ui = devPath('UI_DIR') ?? uiDir(app.getAppPath(), app.isPackaged);
+  if (!devMode.viteOrigin && !existsSync(join(ui, 'index.html'))) throw new DesktopError('desktop.uiMissing', ui);
+  state.assets = devMode.viteOrigin ? viteAssets(devMode.viteOrigin) : dirAssets(ui);
   const rtcBin = resolveRtcBin({
     env: process.env,
     hubBin,
@@ -241,11 +257,10 @@ export async function bootApp(
     start: {
       instance,
       nodeInstance: nodeInstance(instance),
-      localOnly: instance !== 'desktop',
+      localMachineOnly: instance !== 'desktop',
       origin,
       verifyKey: key,
       payload: devPath('DESKTOP_PAYLOAD'),
-      web: devPath('WEB_DIR'),
       agentDir: devPath('AGENT_DIR') ?? resources.machines,
       aiRuntimeDir: devPath('AI_RUNTIME_DIR') ?? resources.aiRuntime,
       ...(rtcBin ? { rtcBin } : {}),
@@ -260,10 +275,9 @@ export async function bootApp(
   // Spawn the hub first so its process initialization overlaps setting up
   // Electron sessions, menus and creating the main renderer window.
   const starting = host.start();
-  state.devViteOrigin = devMode.viteOrigin;
   const ses = session.fromPartition(APP_PARTITION);
   state.sessionOrigins.set(ses, { origin, partition: APP_PARTITION });
-  serveApp(ses, host, devMode.viteOrigin ? { devProxy: createViteProxy(devMode.viteOrigin) } : undefined);
+  serveApp(ses, host, { assets: state.assets });
   installWindowPermissions(ses, origin, platform);
 
   const userDataDir = app.getPath('userData');
@@ -379,8 +393,8 @@ export async function bootApp(
 
   const browserHost = new BrowserHost({
     origin,
-    appName: APP_NAME,
-    appSlug: APP_SLUG,
+    appName: NAME,
+    appSlug: SLUG,
     userAgents: state.browserAgents,
     blockWebAuthn: blocksWebAuthn(platform),
     onAppFavicon: (appId, dataUrl) => state.webAppIcons?.noteFavicon(appId, dataUrl),
@@ -449,7 +463,7 @@ export async function bootApp(
 
   if (!app.isPackaged) app.dock?.setIcon(join(app.getAppPath(), 'assets', 'icon.png'));
   // Windows and Linux show these in About (macOS reads its bundle).
-  app.setAboutPanelOptions({ applicationName: APP_NAME, applicationVersion: app.getVersion() });
+  app.setAboutPanelOptions({ applicationName: NAME, applicationVersion: app.getVersion() });
   const rebuildMenu = () => buildAppMenu(state, windows.showMain);
   rebuildMenu();
   const gate = startupGate(() => {

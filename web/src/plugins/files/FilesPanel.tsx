@@ -442,7 +442,7 @@ export function FilesPanel() {
       else void trash(m, sel);
     } else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === 'c' || ev.key === 'x') && sel.length) {
       // Do not preventDefault: let native copy/cut fire onCopy/onCut to update
-      // the system clipboard marker when running in a browser.
+      // the system clipboard marker.
       setClipboard({ m, paths: sel, cut: ev.key === 'x' });
     }
   };

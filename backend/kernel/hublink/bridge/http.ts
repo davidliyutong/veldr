@@ -2,7 +2,7 @@
 import type { StreamKind } from '#shared/proto/hublink/frame.ts';
 import type { HublinkSession } from '#shared/proto/hublink/session.ts';
 import { Credit, Inbound, bytesStream, pump } from './flow.ts';
-import { HublinkStreamPort } from './port.ts';
+import { HublinkStreamPort } from '#shared/proto/hublink/streamport.ts';
 import { NULL_BODY, WINDOW, errMsg, isBridgeFrame, type BridgeFrame, type RequestHead, type StreamPort } from './wire.ts';
 
 /** Server side of an HTTP request stream over hublink. */

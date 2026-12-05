@@ -99,7 +99,7 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
   const resourceTags = [...new Set([...deps.access.tagsFor('machine', target.m), ...deps.access.tagsFor('plugin', 'browser')])];
   const decision = deps.access.evaluate({
     user: who,
-    client: 'browser',
+    client: 'remote',
     deviceClass: deps.device.deviceClass,
     resourceTags,
     requiredLevel: 'operate',

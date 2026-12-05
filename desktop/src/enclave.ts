@@ -9,7 +9,7 @@
 // the exact answers below is a failure.
 import { spawn as spawnProcess } from 'node:child_process';
 import { isAbsolute, join } from 'node:path';
-import { APP_NAME } from '../../web/src/brand';
+import { NAME } from '../../backend/shared/lib/brand';
 import { fromBase64url } from './relay';
 
 /** How long a run may take (a Touch ID prompt waits for the user). */
@@ -18,7 +18,7 @@ export const HELPER_TIMEOUT_MS = 2 * 60_000;
 export const HELPER_MAX_OUTPUT = 64 * 1024;
 
 /** The helper's bundle name, also the name the Touch ID sheet shows. */
-export const HELPER_NAME = `${APP_NAME} Enclave`;
+export const HELPER_NAME = `${NAME} Enclave`;
 
 /** The helper's executable: in the packaged app's Contents/Helpers (beside
  * Contents/Resources), or where desktop/build.mjs puts it for unpackaged

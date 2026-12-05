@@ -5,7 +5,7 @@ import { t } from '../../i18n';
 import type { MachineState } from '../../lib/machine';
 import type { PluginDef } from '../../plugins/api';
 import { pluginSwitch } from '../../plugins/registry';
-import { useSettings, type Client, type SettingDef, type SettingState } from '../../settings';
+import { useSettings, type SettingDef, type SettingState } from '../../settings';
 import { Picker, type PickerItem } from '../Picker';
 import { resolveNavLabel, resolvePageLabel, type PageLabelContext } from './helpers';
 import { KEYS_PAGE, MACHINE_PAGE, type DomainGroup, type Page } from './pages';
@@ -67,7 +67,6 @@ export interface SettingsSidebarProps {
   navGroups: readonly DomainGroup[];
   defs: readonly SettingDef[];
   values: Record<string, SettingState>;
-  client: Client;
   plugins: readonly PluginDef[];
   labelCtx: PageLabelContext;
   onSelectPage: (id: string) => void;
@@ -82,7 +81,6 @@ export function SettingsSidebar({
   navGroups,
   defs,
   values,
-  client,
   plugins,
   labelCtx,
   onSelectPage,
@@ -116,7 +114,7 @@ export function SettingsSidebar({
 
   const renderNavButton = (s: Page) => {
     const def = s.plugin === undefined ? undefined : plugins.find((x) => x.id === s.plugin);
-    const off = !!def && !pluginSwitch(def, values, client);
+    const off = !!def && !pluginSwitch(def, values);
     return (
       <button
         key={s.id}

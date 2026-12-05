@@ -13,16 +13,11 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 import { ACK_TIMEOUT_MS, CommandError, IDLE_CLOSE_MS, RETRY_MIN_MS, type SubHandler } from '../plugins/chat/connection';
 import {
   ChatSourceImpl,
-  DESKTOP_DETACHED_MAX,
-  DESKTOP_KEEP_IDLE,
-  DESKTOP_KEEP_MS,
   detachedCacheSize,
-  detachedMaxLimit,
   dropSources,
   holdSource,
   INITIAL_TAIL_EVENTS,
-  keepIdleLimit,
-  keepMsLimit,
+  KEEP_MS,
   chatSource,
 } from '../plugins/chat/source';
 import { clearSavedScrolls, setSavedScroll } from '../conversation/scrollState';
@@ -566,14 +561,14 @@ describe('the chat source', () => {
     await vi.advanceTimersByTimeAsync(0);
     const sub = hub.ops('attach')[0].sub;
     release();
-    await vi.advanceTimersByTimeAsync(keepMsLimit() - 100);
+    await vi.advanceTimersByTimeAsync(KEEP_MS - 100);
     expect(hub.ops('detach')).toEqual([]);
     // Held again meanwhile: the same subscription.
     const again = holdSource('m', A);
-    await vi.advanceTimersByTimeAsync(keepMsLimit());
+    await vi.advanceTimersByTimeAsync(KEEP_MS);
     expect(hub.ops('attach')).toHaveLength(1);
     again();
-    await vi.advanceTimersByTimeAsync(keepMsLimit());
+    await vi.advanceTimersByTimeAsync(KEEP_MS);
     expect(hub.ops('detach')).toEqual([{ op: 'detach', sub }]);
     expect(useChats.getState().live[liveKey('m', A)]).toBeUndefined();
   });
@@ -777,7 +772,7 @@ describe('the chat source', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(detachedCacheSize()).toBe(0);
     release();
-    await vi.advanceTimersByTimeAsync(keepMsLimit() + 10);
+    await vi.advanceTimersByTimeAsync(KEEP_MS + 10);
     // Live WS detached, but snapshot preserved in detachedCache.
     expect(hub.ops('detach')).toHaveLength(1);
     expect(detachedCacheSize()).toBe(1);
@@ -799,8 +794,5 @@ describe('the chat source', () => {
     hub.push({ t: 'event', sub: deltaAtt.sub, ev: { seq: 3, t: 'user', content: [{ type: 'text', text: 'three' }] } });
     expect(ts(got)).toEqual(['info', 'user1', 'user2', 'info', 'user3']);
     release2();
-
-    // Desktop runtime uses desktop retention caps.
-    expect([keepMsLimit(), keepIdleLimit(), detachedMaxLimit()]).toEqual([DESKTOP_KEEP_MS, DESKTOP_KEEP_IDLE, DESKTOP_DETACHED_MAX]);
   });
 });

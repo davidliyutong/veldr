@@ -127,8 +127,8 @@ test-clean:
 	scripts/test-clean.sh $(CLEAN_ARGS)
 
 # End-to-end tests: the hub of this platform on isolated instances,
-# driven through Chromium, and SSH machines in Docker containers (e2e/,
-# scripts/e2e.sh); not part of make test.
+# driven through the desktop app's Electron, and SSH machines in Docker
+# containers (e2e/, scripts/e2e.sh); not part of make test.
 # Arguments for Playwright: make e2e E2E_ARGS='tests/chat.spec.ts'.
 e2e:
 	scripts/e2e.sh $(E2E_ARGS)

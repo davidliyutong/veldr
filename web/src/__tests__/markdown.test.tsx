@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // Rendered Markdown: what links and images may point to (the text is not
 // trusted), the elements it produces, code colors, formulas, Mermaid
@@ -7,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { APP_SLUG } from '../brand';
 
 const renderMath = vi.fn(async (tex: string, display: boolean) => `<span class="katex-mock">${display ? 'D' : 'I'}:${tex}</span>`);
 vi.mock('../terminal/mathRender', () => ({ renderMath: (tex: string, display: boolean) => renderMath(tex, display) }));
@@ -53,18 +55,17 @@ describe('safeLink', () => {
     ['https:/x', undefined],
     ['https:x', undefined],
     ['http:\\\\evil.example', undefined],
-    // The page's own origin (jsdom's), by any spelling.
-    ['http://localhost:3000/api/m/x/hc/stop', undefined],
-    ['HTTP://LOCALHOST:3000/', undefined],
-    ['http://localhost:3000', undefined],
-    ['http://localhost:3001/', 'http://localhost:3001/'],
-    // The page's server under another name of the loopback, or the other
-    // scheme: the same port is the same server.
-    ['https://localhost:3000/', undefined],
-    ['http://127.0.0.1:3000/api/m/x/hc/stop', undefined],
-    ['http://[::1]:3000/', undefined],
-    ['http://127.0.0.9:3000/', undefined],
-    ['http://127.0.0.1:3001/', 'http://127.0.0.1:3001/'],
+    // The app's own address (the page's origin), by any spelling, scheme
+    // and port, and the names below it.
+    [`https://${APP_SLUG}.localhost/api/m/x/hc/stop`, undefined],
+    [`HTTPS://${APP_SLUG.toUpperCase()}.LOCALHOST/`, undefined],
+    [`https://${APP_SLUG}.localhost`, undefined],
+    [`http://${APP_SLUG}.localhost:3000/`, undefined],
+    [`https://h1.hub.${APP_SLUG}.localhost/`, undefined],
+    // No hub listens on the loopback: its addresses are other programs'.
+    ['http://localhost:3000/', 'http://localhost:3000/'],
+    ['http://127.0.0.1:3000/api/m/x/hc/stop', 'http://127.0.0.1:3000/api/m/x/hc/stop'],
+    ['http://[::1]:3000/', 'http://[::1]:3000/'],
     ['http://192.168.1.5:3000/', 'http://192.168.1.5:3000/'],
     ['mailto:a@b.example', 'mailto:a@b.example'],
     ['javascript:alert(1)', undefined],
@@ -494,9 +495,9 @@ describe('Markdown', () => {
         '',
         '[three](https:/x)',
         '',
-        '[own](http://localhost:3000/api/x)',
+        `[own](https://${APP_SLUG}.localhost/api/x)`,
         '',
-        '[other-name](http://127.0.0.1:3000/api/x)',
+        `[below](https://h1.hub.${APP_SLUG}.localhost/api/x)`,
       ].join('\n'),
     });
     const link = (text: string) => [...host.querySelectorAll('a')].find((a) => a.textContent === text);
@@ -509,7 +510,7 @@ describe('Markdown', () => {
     expect(link('mail')?.getAttribute('href')).toBe('mailto:a@b.example');
     expect(link('data')).toBeUndefined();
     expect(link('proto')).toBeUndefined();
-    for (const n of ['one', 'two', 'three', 'own', 'other-name']) {
+    for (const n of ['one', 'two', 'three', 'own', 'below']) {
       expect(link(n)).toBeUndefined();
       expect(host.textContent).toContain(n);
     }
@@ -558,7 +559,13 @@ describe('Markdown', () => {
 
   it('turns a remote image into a link only by the link rule', async () => {
     await show({
-      text: ['![one](http:/api/x.png)', '', '![two](http://localhost:3000/api/x.png)', '', '![three](HTTPS://X.EXAMPLE/p.png)'].join('\n'),
+      text: [
+        '![one](http:/api/x.png)',
+        '',
+        `![two](https://${APP_SLUG}.localhost/api/x.png)`,
+        '',
+        '![three](HTTPS://X.EXAMPLE/p.png)',
+      ].join('\n'),
       base: { m: 'box', dir: '/home/u' },
     });
     expect(host.querySelectorAll('img').length).toBe(0);

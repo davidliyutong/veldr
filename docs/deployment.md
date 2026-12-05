@@ -34,9 +34,9 @@ On Linux and macOS `veldr serve` binds no TCP port by default and serves no brow
 
 Release archives (`dist/release/`) are for Linux (amd64 and arm64, each for glibc and for musl) and macOS (amd64 and arm64) and include the licenses. On Windows the hub runs only inside the [desktop app](#desktop-app), in process, and reaches SSH machines only.
 
-The hub is one executable built with Bun from `backend/` (about 110–135 MiB per platform: the Bun runtime and what it embeds; [42](features/42-typescript-backend.md#the-machine-side) has the sizes). What the hub embeds:
+The hub is one executable built with Bun from `backend/` (about 100–120 MiB per platform: the Bun runtime and what it embeds; [42](features/42-typescript-backend.md#the-machine-side) has the sizes). What the hub embeds:
 
-- The web UI (used by the built-in desktop stdio hub), the VS Code bridge and the machine side of its own platform: the executable is that platform's machine build too ([42](features/42-typescript-backend.md)), the hub and the machine side (`veldr node`) with its platform's herdr-core and both Linux video encoders, for Linux (amd64, arm64, each for glibc and for musl) and macOS (amd64, arm64); machines of other platforms get theirs from the release ([air-gapped networks](#air-gapped-networks)) or from the desktop app's bundled `machines/` archives.
+- The VS Code bridge and the machine side of its own platform (no web UI: the desktop app carries it and serves its windows): the executable is that platform's machine build too ([42](features/42-typescript-backend.md)), the hub and the machine side (`veldr node`) with its platform's herdr-core and both Linux video encoders, for Linux (amd64, arm64, each for glibc and for musl) and macOS (amd64, arm64); machines of other platforms get theirs from the release ([air-gapped networks](#air-gapped-networks)) or from the desktop app's bundled `machines/` archives.
 - The helpers built from `native/` for its platform ([native/README.md](../native/README.md)): `pty-holder`, which the node installs for its own terminal core ([21](features/21-terminal-core.md)), the QUIC helper, and on Linux the GUI helper and gpupick.
 - herdr-core 0.1.22 (about 12 MB), the fallback terminal core of this release ([21](features/21-terminal-core.md)): the executable's own platform's, with the digests of the Linux and macOS ones on amd64 and arm64. `scripts/build.sh` runs `backend/scripts/fetch-hc.ts`, which downloads the archives from `releases.herdr.dev` (or reuses `dist/hc/`) and verifies them against the digests pinned in `backend/scripts/hcdist.ts`; the build fails otherwise. `make dev-hub` runs the full Stage 1 build and launches the compiled host executable headless on instance `dev` with `--agent-dir dist/release`.
 - The video encoders for program windows on Linux machines (`encoder-linux-amd64`, `encoder-linux-arm64`, [14](features/14-gui-windows.md)), `gpupick`, `gui-helper` and `ghostty-vt.wasm`, fetched and SHA-256-verified from their independent `davidliyutong/veldr-*` releases by `backend/scripts/fetch-deps.ts`. Every hub executable embeds both Linux encoders.
@@ -162,9 +162,9 @@ SSH machines keep their state in their own `~/.veldr/` ([remote resources](#remo
 make dev-desktop
 ```
 
-This runs unpackaged Electron in source mode (`scripts/dev-desktop.sh`): the hub runs directly from TypeScript source with `bun` on isolated instance `dev` (local-only; on Windows it connects no machine) and restarts automatically when `backend/` source files change while keeping open windows attached, renderer static assets are proxied behind `https://veldr.localhost` to a loopback Vite dev server preserving HMR, and Chromium's CDP debug port is opened on a random loopback (`127.0.0.1`) port for Playwright `connectOverCDP` (set `DEV_CDP=0` to omit it).
+This runs unpackaged Electron in source mode (`scripts/dev-desktop.sh`): the hub runs directly from TypeScript source with `bun` on isolated instance `dev` (local-only; on Windows it connects no machine) and restarts automatically when `backend/` source files change while keeping open windows attached, the shell answers the UI's static files of `https://veldr.localhost` from a loopback Vite dev server preserving HMR (instead of `web/dist`), and Chromium's CDP debug port is opened on a random loopback (`127.0.0.1`) port for Playwright `connectOverCDP` (set `DEV_CDP=0` to omit it).
 
-To run the full Stage 1 compiled build in unpackaged Electron (with `web/dist` and all 6 staged machine archives):
+To run the full Stage 1 compiled build in unpackaged Electron (serving `web/dist`, against all 6 staged machine archives):
 
 ```bash
 make dev-desktop-build

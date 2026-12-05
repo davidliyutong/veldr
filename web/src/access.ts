@@ -43,7 +43,7 @@ export interface ResourceCapability {
 export interface CallerCapabilities {
   rev: number;
   user: string | null;
-  client: 'desktop' | 'browser';
+  client: 'desktop' | 'remote';
   deviceClass: DeviceClass;
   level: Level | null;
   canAdmin: boolean;
@@ -118,7 +118,7 @@ function normalizeOperations(raw: unknown): Partial<Record<AccessOperation, bool
 export function parseCapabilities(raw: unknown): CallerCapabilities | null {
   if (!raw || typeof raw !== 'object') return null;
   const o = raw as Record<string, unknown>;
-  const client = o.client === 'desktop' ? 'desktop' : 'browser';
+  const client = o.client === 'desktop' ? 'desktop' : 'remote';
   const deviceClass: DeviceClass = o.deviceClass === 'mobile' ? 'mobile' : 'desktop';
   const level = isLevel(o.level) ? o.level : null;
   const operations = normalizeOperations(o.operations);
@@ -205,7 +205,7 @@ export function applyConfigCapabilities(config: {
     return parsed;
   }
   const level = isLevel(config.level) ? config.level : null;
-  const client = config.client === 'desktop' ? 'desktop' : 'browser';
+  const client = config.client === 'desktop' ? 'desktop' : 'remote';
   const deviceClass: DeviceClass = config.device_class === 'mobile' ? 'mobile' : 'desktop';
   const fallback: CallerCapabilities = {
     rev: useAccess.getState().rev,

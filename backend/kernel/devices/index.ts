@@ -247,7 +247,7 @@ export function ensureOwnerRecovery(access: Access): void {
   if (ownerUser?.disabled) {
     access.updateUser('owner', { disabled: false });
   }
-  if (access.levelOf({ user: 'owner' }, 'browser', []) !== 'admin') {
+  if (access.levelOf({ user: 'owner' }, 'remote', []) !== 'admin') {
     access.setGrant({ subject: 'owner', tag: '*', level: 'admin' });
   }
 }

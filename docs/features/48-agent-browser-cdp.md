@@ -69,7 +69,7 @@ Managed coding agents using Agent Collaboration ([47](47-agent-collab.md)) often
 - **Desktop offline or disconnects mid-call**: `buildCollabDesktopBrowserBridge` fails pending RPCs cleanly and returns `{ status: 'unavailable', code: 'unavailable' }`.
 - **Several users' desktops attached to one hub**: calls return `unavailable` until only one user's desktops remain.
 - **A view of another hub's window**: answered as an untracked view (`not_found`), without attaching the debugger or changing its takeover state.
-- **WebUI caller (`client: 'browser'`)**: returns `{ status: 'unsupported', code: 'unsupported' }` for `list_browser`, `read_browser`, `browser_act`, and `browser_takeover_status`.
+- **A caller without a desktop app (`client: 'remote'` from a device that is not a paired desktop, such as the mobile PWA)**: returns `{ status: 'unsupported', code: 'unsupported' }` for `list_browser`, `read_browser`, `browser_act`, and `browser_takeover_status`.
 - **User takes control mid-operation or while approval is pending**: Desktop detaches `webContents.debugger` synchronously, aborts the in-flight CDP call with `user_takeover`, locks the view, and pushes `browser.takeover` to the hub, which cancels pending approvals and propagates `user_takeover` back to the agent until the user explicitly re-authorizes.
 - **View closed or unloaded mid-operation**: `BrowserHost` notifies `BrowserCdpController`, which aborts the operation with `not_found`, detaches the debugger, and clears cached refs and takeover state.
 - **Workspace Collaboration MCP disabled mid-call**: cancels pending approvals and aborts active calls immediately (`collab_mcp_disabled` / `approval_cancelled`).

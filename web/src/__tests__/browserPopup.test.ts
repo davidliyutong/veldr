@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // A window that a page shown in a pane opens (the desktop app's native browser
 // view reports it; plugins/browser/api.ts openNativePopup) becomes a browser
@@ -8,6 +8,7 @@
 // that forward's while it exists, and no forward is made for either.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APP_SLUG } from '../brand';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
@@ -136,14 +137,14 @@ describe('a popup of a page in a pane', () => {
       'file:///etc/passwd',
       'data:text/html,<script>alert(1)</script>',
       'about:blank',
-      'blob:http://127.0.0.1:5173/x',
+      `blob:https://${APP_SLUG}.localhost/x`,
       'ws://localhost:3000/',
       '',
       'not a url',
-      // The UI is on 127.0.0.1:5173.
-      'http://127.0.0.1:5173/',
-      'http://localhost:5173/api/m/a/hc/stop',
-      'http://[::1]:5173/',
+      // The UI is at the app's own https://<slug>.localhost.
+      `https://${APP_SLUG}.localhost/`,
+      `http://${APP_SLUG}.localhost:5173/api/m/a/hc/stop`,
+      `https://h1.hub.${APP_SLUG}.localhost/`,
     ])
       await popup(url);
     expect(tabs('a').length).toBe(1);

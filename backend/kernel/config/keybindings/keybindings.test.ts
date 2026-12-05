@@ -166,33 +166,18 @@ describe('keybindings', () => {
       ['mac', 'tab.new', ['cmd+t']],
       ['windows', 'tab.new', ['ctrl+t']],
       ['linux', 'tab.new', ['ctrl+t']],
-      ['mac-browser', 'tab.new', []],
-      ['windows-browser', 'find.open', ['ctrl+shift+f']],
-      ['linux-browser', 'find.open', ['ctrl+shift+f']],
-      ['mac-browser', 'find.open', ['cmd+f']],
       ['mac', 'view.panel.search', ['cmd+shift+f']],
       ['windows', 'view.panel.search', ['ctrl+alt+f']],
       ['linux', 'view.panel.search', ['ctrl+alt+f']],
-      ['windows-browser', 'view.panel.search', ['ctrl+alt+f']],
-      ['linux-browser', 'view.panel.search', ['ctrl+alt+f']],
       ['mac', 'pane.close', ['cmd+w']],
       ['windows', 'tab.close', ['ctrl+shift+w']],
       ['linux', 'tab.close', ['ctrl+shift+w']],
       ['mac', 'app.commandPalette', ['cmd+shift+p']],
       ['windows', 'app.commandPalette', ['ctrl+shift+p']],
       ['linux', 'app.commandPalette', ['ctrl+shift+p']],
-      ['mac-browser', 'app.commandPalette', ['cmd+k']],
-      ['windows-browser', 'app.commandPalette', []],
-      ['linux-browser', 'app.commandPalette', []],
       ['mac', 'app.keyboardShortcuts', ['cmd+slash']],
-      ['mac-browser', 'app.keyboardShortcuts', ['cmd+slash']],
       ['windows', 'app.keyboardShortcuts', ['ctrl+shift+slash']],
       ['linux', 'app.keyboardShortcuts', ['ctrl+shift+slash']],
-      ['windows-browser', 'app.keyboardShortcuts', ['ctrl+shift+slash']],
-      ['linux-browser', 'app.keyboardShortcuts', ['ctrl+shift+slash']],
-      ['windows-browser', 'tab.select9', []],
-      ['linux-browser', 'tab.select9', []],
-      ['mac-browser', 'tab.select1', []],
       ['mac', 'tab.select1', ['cmd+1']],
       ['mac', 'tab.select9', ['cmd+9']],
       ['windows', 'tab.select2', ['alt+2']],
@@ -205,9 +190,6 @@ describe('keybindings', () => {
       ['mac', 'pane.leave', ['ctrl+b']],
       ['windows', 'pane.leave', ['ctrl+b']],
       ['linux', 'pane.leave', ['ctrl+b']],
-      ['mac-browser', 'pane.leave', ['ctrl+b']],
-      ['windows-browser', 'pane.leave', ['ctrl+b']],
-      ['linux-browser', 'pane.leave', ['ctrl+b']],
       ['mac', 'pane.splitRight', ['cmd+d']],
       ['windows', 'pane.splitRight', ['alt+shift+equal']],
       ['linux', 'pane.splitRight', ['ctrl+shift+d']],
@@ -225,27 +207,20 @@ describe('keybindings', () => {
       ['windows', 'pane.forward', ['alt+right']],
       ['linux', 'pane.forward', ['alt+right']],
       ['mac', 'pane.undoClose', ['cmd+shift+t']],
-      // Ctrl+Shift+V pastes in terminals on Windows and Linux; browsers
-      // keep Cmd+Shift+V (Firefox's plain-text paste).
+      // Ctrl+Shift+V pastes in terminals on Windows and Linux.
       ['mac', 'agents.preview.cycle', ['cmd+shift+v']],
-      ['mac-browser', 'agents.preview.cycle', []],
       ['windows', 'agents.preview.cycle', []],
       ['linux', 'agents.preview.cycle', []],
       ['windows', 'pane.undoClose', ['ctrl+shift+t']],
       ['linux', 'pane.undoClose', ['ctrl+shift+t']],
       ['windows', 'workspace.next', ['ctrl+shift+pagedown']],
       ['linux', 'workspace.next', ['ctrl+alt+down']],
-      ['mac-browser', 'pane.zoom', []],
       ['mac', 'code.open', ['cmd+j']],
       ['windows', 'code.open', ['ctrl+shift+j']],
       ['linux', 'code.open', ['ctrl+shift+j']],
-      ['linux-browser', 'code.open', []],
-      // Browsers zoom pages with these keys themselves.
       ['mac', 'view.zoomIn', ['cmd+shift+equal', 'cmd+equal']],
       ['windows', 'view.zoomOut', ['ctrl+minus']],
       ['linux', 'view.zoomReset', ['ctrl+0']],
-      ['mac-browser', 'view.zoomIn', []],
-      ['linux-browser', 'view.zoomReset', []],
       // Option/Alt held alone dictates everywhere.
       ...PLATFORMS.map((p): [Platform, string, string[]] => [p, 'ai.pushToTalk', ['alt']]),
     ];
@@ -268,10 +243,9 @@ describe('keybindings', () => {
       }
       // No platform has conflicting defaults.
       expect(conflicts(s.defaults(p)), p).toEqual([]);
-      // The command palette and the list of shortcuts are on the keyboard
-      // wherever a key is left for them.
+      // The command palette and the list of shortcuts are on the keyboard.
       expect(find(p, 'app.keyboardShortcuts').length, p).toBeGreaterThan(0);
-      if (p !== 'windows-browser' && p !== 'linux-browser') expect(find(p, 'app.commandPalette').length, p).toBeGreaterThan(0);
+      expect(find(p, 'app.commandPalette').length, p).toBeGreaterThan(0);
     }
   });
 
@@ -321,7 +295,7 @@ describe('keybindings', () => {
       expect(effective(st, p, 'tab.new'), p).toContain('ctrl+b c@terminal');
       expect(st.conflicts[p], p).toEqual([]);
     }
-    expect(effective(st, 'linux-browser', 'app.keyboardShortcuts')).toEqual(['ctrl+shift+slash@terminal', 'ctrl+b shift+slash@terminal']);
+    expect(effective(st, 'linux', 'app.keyboardShortcuts')).toEqual(['ctrl+shift+slash@terminal', 'ctrl+b shift+slash@terminal']);
     // Keeping ctrl+b bound to pane.leave while adding a ctrl+b chord reports
     // a prefix conflict.
     s.setUser([{ key: 'ctrl+b c', command: 'tab.new' }]);

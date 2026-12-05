@@ -1,9 +1,8 @@
 // The desktop app's zoom: the setting window.zoom (percent) is the one place
 // it is kept, and the app's shell zooms its windows to it whenever it changes
 // (desktop/src/main.ts), as it applies the theme. The commands (View › Zoom
-// In, Zoom Out, Reset Zoom) step the setting through the levels browsers
-// use. In a browser there is no shell: the commands do not run and the
-// browser's own zoom keys work as ever.
+// In, Zoom Out, Reset Zoom) step the setting through Chromium's levels; a
+// window without the shell's zoom port does not run them.
 
 import { hostCaps } from './host';
 import { resetSetting, setSetting, settingValue } from './settings';

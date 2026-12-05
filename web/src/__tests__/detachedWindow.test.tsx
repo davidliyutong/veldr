@@ -30,7 +30,6 @@ vi.mock('../lib/transport', () => ({
     openedChannels.push(ws);
     return ws as unknown as WebSocket;
   }),
-  viaDesktop: false,
   wsURL: (p: string) => `ws://localhost${p}`,
 }));
 vi.mock('../lib/conn', () => ({

@@ -39,9 +39,9 @@ import {
   keepChatPanes,
   keepFilePanes,
   keepPanes,
-  keptChatPaneLimit,
-  keptFilePaneLimit,
-  protectedChatPaneLimit,
+  MAX_KEPT_CHAT_PANES,
+  MAX_KEPT_FILE_PANES,
+  MAX_PROTECTED_CHAT_PANES,
   resetKeptPanes,
 } from '../keptPanes';
 import { usePrefs } from '../prefs';
@@ -846,7 +846,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       const live = layout ? L.findLeaf(layout, k.pane) : null;
       return live && isKeepableFileLeaf(live) ? live : null;
     },
-    keptFilePaneLimit(),
+    MAX_KEPT_FILE_PANES,
   );
   const shownChatPanes = [...rects].flatMap(([pane, rect]) => {
     const leaf = L.leafOf(tab.root, pane);
@@ -861,8 +861,8 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       return live && isKeepableChatLeaf(live) ? live : null;
     },
     (k) => viewActive(k.m, k.leaf.view),
-    keptChatPaneLimit(),
-    protectedChatPaneLimit(),
+    MAX_KEPT_CHAT_PANES,
+    MAX_PROTECTED_CHAT_PANES,
   );
   // Without a tab shown the kept terminals unmount with this view: they are
   // forgotten, not mounted again hidden, where they would not attach.

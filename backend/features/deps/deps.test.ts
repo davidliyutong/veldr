@@ -16,7 +16,17 @@ import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
-import { checkGuarded, localSpec, memoryAudit, running, testMachines, type TestHub } from '#kernel/testing.ts';
+import {
+  checkGuarded,
+  localSpec,
+  memoryAudit,
+  running,
+  TEST_HOST,
+  TEST_ORIGIN,
+  testMachines,
+  testPeer,
+  type TestHub,
+} from '#kernel/testing.ts';
 import { machineOf, rig } from '#machine/testing.ts';
 import { aiFeature } from '#features/ai/hub.ts';
 import type { CatalogModel } from '#features/ai/models/catalog.ts';
@@ -155,26 +165,18 @@ function makeDepsHub(
   cleanups.push(stop);
 
   const req = (path: string, init: RequestInit = {}) =>
-    hub.fetch(new Request(`http://localhost${path}`, { ...init, headers: { Origin: 'http://localhost', ...init.headers } }), {
-      remote: '127.0.0.1',
-      desktop: false,
-    });
+    hub.fetch(new Request(`${TEST_ORIGIN}${path}`, { ...init, headers: { Origin: TEST_ORIGIN, ...init.headers } }), testPeer());
 
   const testHub: TestHub = {
     hub,
     settings: {},
     audit,
     request: (method, path, r = {}) => {
-      const host = r.host ?? '127.0.0.1:7780';
+      const host = r.host ?? TEST_HOST;
       const headers = new Headers(r.headers);
       headers.set('Host', host);
       if (r.origin !== undefined) headers.set('Origin', r.origin);
-      return hub.fetch(new Request(`http://${host}${path}`, { method, headers, body: r.body }), {
-        remote: r.remote ?? '127.0.0.1',
-        desktop: r.desktop ?? false,
-        user: r.user,
-        upgrade: r.upgrade,
-      });
+      return hub.fetch(new Request(`https://${host}${path}`, { method, headers, body: r.body }), testPeer(r));
     },
   };
 

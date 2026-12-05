@@ -7,7 +7,7 @@ import { Access, DEFAULT_GRANTS, type Grant } from '../access/index.ts';
 import { Fail } from '../fail.ts';
 import { memoryAudit } from '../testing.ts';
 import { Http, jsonBody } from './app.ts';
-import { Guard, appCSP, hostOnly, type GuardOptions } from './guard.ts';
+import { Guard, hostOnly, type GuardOptions } from './guard.ts';
 
 /** An Http with one route, GET /api/machines. */
 function testHttp(o: GuardOptions = {}, grants: readonly Grant[] = DEFAULT_GRANTS) {
@@ -20,6 +20,9 @@ function testHttp(o: GuardOptions = {}, grants: readonly Grant[] = DEFAULT_GRANT
     machine: () => undefined,
   });
   http.app.get('/api/machines', (c) => c.json([]));
+  http.app.get('/whoami', (c) =>
+    c.json({ client: c.var.client, level: c.var.level, sameHost: c.var.sameHost, trustedOrigin: c.var.trustedOrigin }),
+  );
   const request = (
     host: string,
     init: {
@@ -54,25 +57,41 @@ function testHttp(o: GuardOptions = {}, grants: readonly Grant[] = DEFAULT_GRANT
 describe('guard', () => {
   test('Host and Origin for desktop and hublink clients', async () => {
     const { request } = testHttp({ allowedOrigins: [`https://${SLUG}.localhost`, 'https://ide.example.com'] });
-    const cases: Array<[string, string, number, { deviceId?: string }?]> = [
+    const hublink = { deviceId: 'dev-1' };
+    const cases: Array<[string, string, number, { deviceId?: string; desktop?: boolean }?]> = [
+      // Without an Origin: the shell's own requests, a hublink client's.
       ['127.0.0.1:7780', '', 200],
-      ['localhost:7780', 'http://localhost:7780', 200],
-      ['LocalHost:7780', 'http://localhost:7780', 200],
-      ['[::1]:7780', 'http://[::1]:7780', 200],
-      ['localhost', 'http://localhost', 200],
-      ['localhost', 'https://localhost', 403],
-      ['[::1]', 'https://[::1]', 403],
       ['[::1]:7780', '', 200],
-      [`${SLUG}.localhost`, `https://${SLUG}.localhost`, 200],
+      [`${SLUG}.localhost`, '', 200, { desktop: true }],
+      // The explicitly allowed origins.
+      [`${SLUG}.localhost`, `https://${SLUG}.localhost`, 200, { desktop: true }],
+      [`${SLUG}.localhost`, `https://${SLUG}.localhost`, 200, hublink],
       ['ide.example.com', 'https://ide.example.com', 200],
       // Remote desktop windows over authenticated Noise-IK hublink match their `.localhost` origin.
-      [`hub1.hub.${SLUG}.localhost`, `https://hub1.hub.${SLUG}.localhost`, 200, { deviceId: 'dev-1' }],
-      [`hub1.hub.${SLUG}.localhost`, 'https://evil.example', 403, { deviceId: 'dev-1' }],
+      [`hub1.hub.${SLUG}.localhost`, `https://hub1.hub.${SLUG}.localhost`, 200, hublink],
+      [`hub1.hub.${SLUG}.localhost`, `https://HUB1.hub.${SLUG}.localhost`, 200, hublink],
+      // ...only over hublink, only https, only their own host.
+      [`hub1.hub.${SLUG}.localhost`, `https://hub1.hub.${SLUG}.localhost`, 403],
+      [`hub1.hub.${SLUG}.localhost`, `https://hub1.hub.${SLUG}.localhost`, 403, { desktop: true }],
+      [`hub1.hub.${SLUG}.localhost`, `http://hub1.hub.${SLUG}.localhost`, 403, hublink],
+      [`hub1.hub.${SLUG}.localhost`, `https://hub2.hub.${SLUG}.localhost`, 403, hublink],
+      [`hub1.hub.${SLUG}.localhost`, 'https://evil.example', 403, hublink],
+      ['localhost:7780', 'https://localhost:7780', 403, hublink],
+      // No page of a loopback address is the hub's own, whatever its host and port.
+      ['localhost:7780', 'http://localhost:7780', 403],
+      ['LocalHost:7780', 'http://localhost:7780', 403],
+      ['[::1]:7780', 'http://[::1]:7780', 403],
+      ['localhost', 'http://localhost', 403],
+      ['127.0.0.1:7780', 'http://127.0.0.1:7780', 403],
+      ['127.0.0.1:7780', 'http://127.0.0.1:7780', 403, { desktop: true }],
+      ['localhost:7780', 'http://localhost:7780', 403, hublink],
+      ['localhost', 'https://localhost', 403],
+      ['[::1]', 'https://[::1]', 403],
       ['evil.example.com', '', 403], // DNS rebinding
       ['127.0.0.1:7780', 'https://evil.example', 403], // cross-site
       ['127.0.0.1:7780', 'null', 403],
+      [`${SLUG}.localhost`, 'null', 403, hublink],
       ['ide.example.com', 'http://ide.example.com', 403], // scheme must match
-      // Another page of the same machine is another site.
       ['localhost:7780', 'http://localhost:3000', 403],
       ['127.0.0.1:7780', 'http://localhost:7780', 403],
       ['localhost:7780', 'http://127.0.0.1:7780', 403],
@@ -83,7 +102,7 @@ describe('guard', () => {
     ];
     for (const [host, origin, want, extra] of cases) {
       const res = await request(host, { origin: origin || undefined, ...extra });
-      expect([host, origin, res.status]).toEqual([host, origin, want]);
+      expect([host, origin, extra, res.status]).toEqual([host, origin, extra, want]);
     }
   });
 
@@ -111,24 +130,21 @@ describe('guard', () => {
       expect([i, hostOnly(i)]).toEqual([i, want]);
   });
 
-  // trustedOrigin vouches only for explicitly allowed origins (e.g. desktop origin).
+  // trustedOrigin vouches only for an explicitly allowed origin the request
+  // carries (the desktop app's); nothing else stands in for an Origin.
   test('trustedOrigin', () => {
     const g = new Guard({ allowedOrigins: [`https://${SLUG}.localhost`] });
-    const facts = (host: string, origin: string | null, remote = '127.0.0.1', more: Record<string, string> = {}, method = 'GET') => {
+    const facts = (host: string, origin: string | null, more: Record<string, string> = {}) => {
       const headers = new Headers(more);
       if (origin) headers.set('Origin', origin);
-      return { method, host, headers, remote };
+      return { host, headers };
     };
-    expect(g.trustedOrigin(facts(`${SLUG}.localhost`, `https://${SLUG.toUpperCase()}.localhost`, '10.0.0.1'))).toBe(
-      `https://${SLUG}.localhost`,
-    );
+    expect(g.trustedOrigin(facts(`${SLUG}.localhost`, `https://${SLUG.toUpperCase()}.localhost`))).toBe(`https://${SLUG}.localhost`);
     expect(g.trustedOrigin(facts('localhost:7780', 'http://localhost:7780'))).toBe('');
-    // A page's own GET carries no Origin: Sec-Fetch-Site vouches for it.
-    expect(g.trustedOrigin(facts(`${SLUG}.localhost`, null, '10.0.0.1', { 'Sec-Fetch-Site': 'same-origin' }))).toBe(
-      `https://${SLUG}.localhost`,
-    );
-    expect(g.trustedOrigin(facts(`${SLUG}.localhost`, null, '10.0.0.1', { 'Sec-Fetch-Site': 'cross-site' }))).toBe('');
-    expect(g.trustedOrigin(facts(`${SLUG}.localhost`, null, '10.0.0.1', { 'Sec-Fetch-Site': 'same-origin' }, 'POST'))).toBe('');
+    expect(g.trustedOrigin(facts(`hub1.hub.${SLUG}.localhost`, `https://hub1.hub.${SLUG}.localhost`))).toBe('');
+    // No Fetch Metadata vouches for a request without an Origin.
+    for (const site of ['same-origin', 'same-site', 'none', 'cross-site'])
+      expect(g.trustedOrigin(facts(`${SLUG}.localhost`, null, { 'Sec-Fetch-Site': site }))).toBe('');
   });
 
   // An invalid allowed origin is logged and ignored.
@@ -140,19 +156,34 @@ describe('guard', () => {
   });
 });
 
-describe('CSP', () => {
-  // The policy of the desktop UI shell: scripts of its own origin and WebAssembly
-  // only, framed by its own pages only; no otherHost loopback framing.
-  test('appCSP', () => {
-    const csp = appCSP();
-    expect(csp).toContain("frame-ancestors 'self'");
-    expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval';");
-    expect(csp).not.toContain("'unsafe-eval'");
-    expect(csp).not.toContain("script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'");
-    expect(csp).toContain("object-src 'none'");
-    expect(csp).toContain("; frame-src 'self'; ");
-    expect(csp).not.toContain('http://127.0.0.1:*');
-    expect(csp).not.toContain('http://localhost:*');
+describe('who a request is', () => {
+  // Authorization rests on the transport alone: the desktop app's windows
+  // (in process) are admin and on the hub's host; a paired hublink session
+  // gets its user's grants and is never on the hub's host; a peer's address
+  // (even loopback) or its Host vouches for nothing.
+  test('the desktop client, a hublink peer and a bare loopback peer', async () => {
+    const { request } = testHttp({ allowedOrigins: [`https://${SLUG}.localhost`] }, [{ subject: 'ann', tag: '*', level: 'view' }]);
+    const who = async (host: string, init: Parameters<typeof request>[1]) => {
+      const res = await request(host, { path: '/whoami', ...init });
+      return [res.status, res.status === 200 ? await res.json() : (((await res.json()) as { error: string }).error as unknown)];
+    };
+    expect(await who(`${SLUG}.localhost`, { desktop: true, origin: `https://${SLUG}.localhost` })).toEqual([
+      200,
+      { client: 'desktop', level: 'admin', sameHost: true, trustedOrigin: `https://${SLUG}.localhost` },
+    ]);
+    expect(
+      await who(`${SLUG}.localhost`, { deviceId: 'dev-1', user: 'ann', remote: '127.0.0.1', origin: `https://${SLUG}.localhost` }),
+    ).toEqual([200, { client: 'remote', level: 'view', sameHost: false, trustedOrigin: `https://${SLUG}.localhost` }]);
+    expect(await who('127.0.0.1:7780', { remote: '127.0.0.1', user: 'ann' })).toEqual([
+      200,
+      { client: 'remote', level: 'view', sameHost: false, trustedOrigin: '' },
+    ]);
+    expect(await who('localhost:7780', { remote: '::1', user: 'ann', headers: { 'Sec-Fetch-Site': 'same-origin' } })).toEqual([
+      200,
+      { client: 'remote', level: 'view', sameHost: false, trustedOrigin: '' },
+    ]);
+    // Without a grant a loopback peer is refused like any other.
+    expect(await who('127.0.0.1:7780', { remote: '127.0.0.1' })).toEqual([403, 'forbidden']);
   });
 });
 

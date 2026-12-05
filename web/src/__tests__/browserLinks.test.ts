@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // Cmd/Ctrl+click on a URL in a terminal (terminal/links.ts openLink): by
 // default a loopback address in a browser pane of a new tab (a remote
@@ -7,6 +7,7 @@
 // browser.openLinks at all, every address a pane can show in one.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APP_SLUG } from '../brand';
 
 const shell = vi.hoisted(() => ({ current: undefined as undefined | { browser?: object } }));
 vi.mock('../host/desktop/bridge', () => ({
@@ -100,14 +101,16 @@ describe('a loopback URL in a terminal of a remote machine', () => {
     expect(forwardGranted('a', 3000)).toBe(false);
   });
 
-  it('opens nothing for the hub’s own address, under either loopback name', async () => {
-    // The UI is on 127.0.0.1:5173; a machine's port of that number reads
-    // as the hub's address and is not opened from a text.
-    for (const url of ['http://127.0.0.1:5173/api/m/a/hc/stop', 'http://localhost:5173/', 'http://[::1]:5173/x', 'https://localhost:5173/'])
+  it('opens nothing for the app’s own address, under any scheme and port', async () => {
+    // The UI is at https://<slug>.localhost, which the desktop shell answers.
+    for (const url of [
+      `https://${APP_SLUG}.localhost/api/m/a/hc/stop`,
+      `http://${APP_SLUG}.localhost:5173/`,
+      `https://h1.hub.${APP_SLUG}.localhost/x`,
+    ])
       await click(url);
     expect(open).not.toHaveBeenCalled();
     expect(tabs().length).toBe(1);
-    expect(forwardGranted('a', 5173)).toBe(false);
   });
 
   it('asks the hub whether forwards are available when it does not know yet', async () => {

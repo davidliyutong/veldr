@@ -30,7 +30,7 @@ import {
   type VaultRequest,
   type VaultVariable,
 } from '../plugins/vault/api';
-import { b64urlDecode, b64urlEncode, localhostUrl, prove, ways, webauthnState } from '../plugins/vault/proof';
+import { b64urlDecode, b64urlEncode, prove, ways, webauthnState } from '../plugins/vault/proof';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -383,7 +383,7 @@ describe('vault authenticators', () => {
       expect(ways(guardOf({ authenticators: [...desk.authenticators, auth()], desktop: true }))).toEqual({ desktop: true, webauthn: true });
     });
 
-    it('knows an IP host and an insecure page, and the localhost address of a loopback one', () => {
+    it('knows an insecure page and an origin the hub does not vouch for', () => {
       expect(webauthnState(guardOf())).toBe('ready');
       // On a name the hub does not vouch for: a note, no adding.
       expect(webauthnState(guardOf({ webauthn: false }))).toBe('untrusted');
@@ -391,14 +391,6 @@ describe('vault authenticators', () => {
       Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true });
       expect(webauthnState(guardOf())).toBe('unavailable');
       Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
-      vi.stubGlobal('location', { hostname: '127.0.0.1', port: '8080', pathname: '/x', search: '?a=1' });
-      expect(webauthnState(guardOf())).toBe('ip-host');
-      expect(localhostUrl()).toBe('http://localhost:8080/x?a=1');
-      expect(ways(guardOf({ authenticators: [auth({ rpId: '127.0.0.1' })] })).webauthn).toBe(false);
-      expect(webauthnState(guardOf())).toBe('ip-host');
-      vi.stubGlobal('location', { hostname: '192.168.1.5', port: '8080', pathname: '/', search: '' });
-      expect(webauthnState(guardOf())).toBe('ip-host');
-      expect(localhostUrl()).toBeNull();
     });
   });
 
@@ -813,14 +805,6 @@ describe('vault authenticators', () => {
       await passSession();
       expect(section()!.querySelector('[data-auth="a1"] [data-note="approvals-only"]')?.textContent).toBe(t('vault.guard.approvalsOnly'));
       expect(section()!.querySelector('[data-auth="a2"] [data-note="approvals-only"]')).toBeNull();
-    });
-
-    it('offers localhost on a loopback IP, instead of adding', async () => {
-      vi.stubGlobal('location', { hostname: '127.0.0.1', port: '9000', pathname: '/', search: '' });
-      await renderSettings();
-      await passSession();
-      expect(section()!.querySelector('[data-action="add-webauthn"]')).toBeNull();
-      expect(section()!.querySelector<HTMLAnchorElement>('[data-link="localhost"]')?.getAttribute('href')).toBe('http://localhost:9000/');
     });
 
     it('turns the desktop authenticator on with the app’s enrollment: its MAC, its relay and the passphrase', async () => {

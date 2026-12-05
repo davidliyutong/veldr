@@ -1,19 +1,13 @@
 // The terminals shown last stay mounted while others are shown.
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
-  DESKTOP_MAX_KEPT_CHAT_PANES,
-  DESKTOP_MAX_KEPT_FILE_PANES,
-  DESKTOP_MAX_PROTECTED_CHAT_PANES,
   isKeepableChatLeaf,
   isKeepableFileLeaf,
   keepChatPanes,
   keepFilePanes,
   keepPanes as keep,
-  keptChatPaneLimit,
-  keptFilePaneLimit,
   MAX_KEPT_CHAT_PANES,
   MAX_KEPT_FILE_PANES,
-  protectedChatPaneLimit,
   resetKeptPanes,
   type KeptChatPane,
   type KeptFilePane,
@@ -188,13 +182,5 @@ describe('kept chat panes', () => {
     expect(panes).toContain('view:busy2');
     // Idle panes stay capped at MAX_KEPT_CHAT_PANES so memory stays bounded.
     expect(panes.filter((p) => p.startsWith('view:idle'))).toHaveLength(MAX_KEPT_CHAT_PANES);
-  });
-
-  it('uses desktop kept-pane limits at runtime', () => {
-    expect([keptFilePaneLimit(), keptChatPaneLimit(), protectedChatPaneLimit()]).toEqual([
-      DESKTOP_MAX_KEPT_FILE_PANES,
-      DESKTOP_MAX_KEPT_CHAT_PANES,
-      DESKTOP_MAX_PROTECTED_CHAT_PANES,
-    ]);
   });
 });

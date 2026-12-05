@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { APP_NAME, APP_SLUG } from '../../web/src/brand';
+import { NAME, SLUG } from '../../backend/shared/lib/brand';
 import { CONTRACT_LIMITS, HOST_ENDPOINT_LIST, HOST_ENDPOINTS, type HostMode, type HostPlatform } from '../../web/src/host/contract';
 import { channels } from './bridge';
 import {
@@ -49,6 +49,7 @@ import {
 } from './policy';
 import * as policy from './policy';
 import { WEB_APP_USER_AGENTS } from '../../backend/kernel/webapps/icons';
+import appAddress from '../../spec/vectors/app-address.json';
 
 const origin = APP_ORIGIN;
 test('only the exact app origin may navigate or open native windows', () => {
@@ -184,13 +185,13 @@ test('browserViewPreferences and vscodeViewPreferences harden native WebContents
 });
 
 test('browserUserAgent: standard strips Electron/ and the app name, embedded keeps Electron/ only; nothing else changes, whatever the address', () => {
-  const base = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ${APP_NAME}/0.7.0 Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36`;
-  const standard = browserUserAgent(base, 'standard', APP_NAME, APP_SLUG);
+  const base = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ${NAME}/0.7.0 Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36`;
+  const standard = browserUserAgent(base, 'standard', NAME, SLUG);
   assert.equal(
     standard,
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
   );
-  const embedded = browserUserAgent(base, 'embedded', APP_NAME, APP_SLUG);
+  const embedded = browserUserAgent(base, 'embedded', NAME, SLUG);
   assert.equal(
     embedded,
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36',
@@ -198,14 +199,14 @@ test('browserUserAgent: standard strips Electron/ and the app name, embedded kee
   // The slug spelling and a leading app token go too; the Chrome version and platform stay (Sec-CH-UA agrees).
   assert.equal(
     browserUserAgent(
-      `${APP_SLUG}/1.2.3 Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.0.0 Electron/38.0.0 Safari/537.36`,
+      `${SLUG}/1.2.3 Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.0.0 Electron/38.0.0 Safari/537.36`,
       'standard',
-      APP_NAME,
-      APP_SLUG,
+      NAME,
+      SLUG,
     ),
     'Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.0.0 Safari/537.36',
   );
-  assert.deepEqual(browserUserAgents(base, APP_NAME, APP_SLUG), { standard, embedded });
+  assert.deepEqual(browserUserAgents(base, NAME, SLUG), { standard, embedded });
   assert.equal(DEFAULT_BROWSER_USER_AGENT_MODE, 'standard');
   assert.deepEqual([...BROWSER_USER_AGENT_MODES], [...WEB_APP_USER_AGENTS], 'the modes are the Web App definition’s');
   assert.equal(isBrowserUserAgentMode('embedded'), true);
@@ -311,6 +312,15 @@ test("a guest never navigates to the app's own host or reserved subdomains", () 
   }
   // An origin that does not read is nobody's: nothing is allowed by it.
   for (const bad of ['', 'not an origin']) assert.equal(safeWebUrl('https://example.com/', bad), false, bad);
+});
+
+test('the app’s own address is the same as the UI’s and the hub’s (spec/vectors/app-address.json)', () => {
+  const fill = (s: string) => s.replaceAll('{slug}', SLUG).replaceAll('{SLUG}', SLUG.toUpperCase());
+  for (const w of appAddress.windows) {
+    const at = fill(w.origin);
+    for (const url of w.own) assert.equal(policy.leadsToHub(fill(url), at), true, `${url} from ${w.origin}`);
+    for (const url of w.other) assert.equal(policy.leadsToHub(fill(url), at), false, `${url} from ${w.origin}`);
+  }
 });
 
 test('a guest gets full screen and clipboard writes, and never reads the clipboard', () => {

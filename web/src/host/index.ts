@@ -116,11 +116,6 @@ export function hostCaps(): HostCaps {
   return capsOf(host());
 }
 
-/** True when the UI is running inside the desktop shell (always true at runtime). */
-export function isDesktopHost(): boolean {
-  return host().kind === 'desktop';
-}
-
 /** Active hub mode ('local' integrated hub vs 'remote' hub). */
 export function hostMode(): HostMode {
   return host().mode;

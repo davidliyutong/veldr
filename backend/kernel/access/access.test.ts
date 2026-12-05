@@ -43,8 +43,8 @@ describe('levels', () => {
 describe('Access evaluation & tag selectors', () => {
   test('the default grant makes every user admin', () => {
     const a = new Access(DEFAULT_GRANTS);
-    expect(a.levelOf({}, 'browser')).toBe('admin');
-    expect(a.levelOf({ user: 'ann' }, 'browser')).toBe('admin');
+    expect(a.levelOf({}, 'remote')).toBe('admin');
+    expect(a.levelOf({ user: 'ann' }, 'remote')).toBe('admin');
   });
 
   test("the desktop app's windows are admin whatever the grants or disabled users", () => {
@@ -60,9 +60,9 @@ describe('Access evaluation & tag selectors', () => {
   });
 
   test('without a grant that applies a browser has no level', () => {
-    expect(new Access([]).levelOf({ user: 'ann' }, 'browser')).toBeUndefined();
-    expect(new Access([{ subject: 'bob', tag: '*', level: 'admin' }]).levelOf({ user: 'ann' }, 'browser')).toBeUndefined();
-    expect(new Access([{ subject: 'ann', tag: '*', level: 'admin' }]).levelOf({}, 'browser')).toBeUndefined();
+    expect(new Access([]).levelOf({ user: 'ann' }, 'remote')).toBeUndefined();
+    expect(new Access([{ subject: 'bob', tag: '*', level: 'admin' }]).levelOf({ user: 'ann' }, 'remote')).toBeUndefined();
+    expect(new Access([{ subject: 'ann', tag: '*', level: 'admin' }]).levelOf({}, 'remote')).toBeUndefined();
   });
 
   test('the highest level among the grants of the user and of every user on the tags applies', () => {
@@ -72,10 +72,10 @@ describe('Access evaluation & tag selectors', () => {
       { subject: 'ann', tag: 'prod', level: 'admin' },
     ];
     const a = new Access(grants);
-    expect(a.levelOf({ user: 'ann' }, 'browser')).toBe('view');
-    expect(a.levelOf({ user: 'ann' }, 'browser', ['gpu'])).toBe('operate');
-    expect(a.levelOf({ user: 'ann' }, 'browser', ['gpu', 'prod'])).toBe('admin');
-    expect(a.levelOf({ user: 'bob' }, 'browser', ['gpu', 'prod'])).toBe('view');
+    expect(a.levelOf({ user: 'ann' }, 'remote')).toBe('view');
+    expect(a.levelOf({ user: 'ann' }, 'remote', ['gpu'])).toBe('operate');
+    expect(a.levelOf({ user: 'ann' }, 'remote', ['gpu', 'prod'])).toBe('admin');
+    expect(a.levelOf({ user: 'bob' }, 'remote', ['gpu', 'prod'])).toBe('view');
   });
 
   test('multi-tag conjunction selectors require all listed tags and canonicalize tag order', () => {
@@ -88,11 +88,11 @@ describe('Access evaluation & tag selectors', () => {
     const saved = a.setGrant({ subject: 'ann', tag: 'prod, gpu', level: 'operate' });
     expect(saved).toEqual({ subject: 'ann', tag: 'gpu,prod', level: 'operate' });
 
-    expect(a.levelOf({ user: 'ann' }, 'browser', ['gpu'])).toBe('view');
-    expect(a.levelOf({ user: 'ann' }, 'browser', ['prod'])).toBe('view');
-    expect(a.levelOf({ user: 'ann' }, 'browser', ['gpu', 'prod'])).toBe('operate');
-    expect(a.levelOf({ user: 'ann' }, 'browser', ['gpu', 'prod', 'us-east'])).toBe('operate');
-    expect(a.levelOf({ user: 'bob' }, 'browser', ['gpu', 'prod'])).toBe('view');
+    expect(a.levelOf({ user: 'ann' }, 'remote', ['gpu'])).toBe('view');
+    expect(a.levelOf({ user: 'ann' }, 'remote', ['prod'])).toBe('view');
+    expect(a.levelOf({ user: 'ann' }, 'remote', ['gpu', 'prod'])).toBe('operate');
+    expect(a.levelOf({ user: 'ann' }, 'remote', ['gpu', 'prod', 'us-east'])).toBe('operate');
+    expect(a.levelOf({ user: 'bob' }, 'remote', ['gpu', 'prod'])).toBe('view');
   });
 
   test('implicit resource tags and custom resource tags evaluate across machines, workspaces and plugins', () => {
@@ -106,7 +106,7 @@ describe('Access evaluation & tag selectors', () => {
     a.setGrant({ subject: 'ann', tag: 'plugin:git', level: 'operate' });
     a.setGrant({ subject: 'bob', tag: 'machine:*', level: 'operate' });
 
-    const annCaps = a.capabilitiesFor({ user: 'ann' }, 'browser', {
+    const annCaps = a.capabilitiesFor({ user: 'ann' }, 'remote', {
       machineIds: ['local', 'gpu-1'],
       workspaceIds: ['gpu-1/train'],
       pluginIds: ['git', 'files'],
@@ -139,13 +139,13 @@ describe('Access evaluation & tag selectors', () => {
       canAdmin: false,
     });
 
-    const bobCaps = a.capabilitiesFor({ user: 'bob' }, 'browser', { machineIds: ['local', 'gpu-1'] });
+    const bobCaps = a.capabilitiesFor({ user: 'bob' }, 'remote', { machineIds: ['local', 'gpu-1'] });
     expect(bobCaps.machines['local']?.canOperate).toBe(true);
     expect(bobCaps.machines['gpu-1']?.canOperate).toBe(true);
   });
 
   test('a grant of an unknown level is ignored', () => {
-    expect(new Access([{ subject: '*', tag: '*', level: 'root' as never }]).levelOf({}, 'browser')).toBeUndefined();
+    expect(new Access([{ subject: '*', tag: '*', level: 'root' as never }]).levelOf({}, 'remote')).toBeUndefined();
   });
 
   test('hasNamedSubjects distinguishes wildcard-only from per-user grants and access_users', () => {
@@ -181,20 +181,20 @@ describe('access_users CRUD & live effect', () => {
     expect(() => access.createUser({ id: '*' })).toThrow('invalid user id');
 
     access.deleteGrant('*', '*');
-    expect(access.levelOf({ user: 'alice' }, 'browser')).toBe('operate');
-    expect(access.levelOf({ user: 'bob' }, 'browser')).toBeUndefined();
+    expect(access.levelOf({ user: 'alice' }, 'remote')).toBe('operate');
+    expect(access.levelOf({ user: 'bob' }, 'remote')).toBeUndefined();
 
     // Update user to disabled -> immediately denied even if a wildcard grant exists!
     access.setGrant({ subject: '*', tag: '*', level: 'admin' });
-    expect(access.levelOf({ user: 'alice' }, 'browser')).toBe('admin');
+    expect(access.levelOf({ user: 'alice' }, 'remote')).toBe('admin');
 
     now += 1000;
     const disabled = access.updateUser('alice', { disabled: true, name: 'Alice (Disabled)' });
     expect(disabled.disabled).toBe(true);
     expect(disabled.name).toBe('Alice (Disabled)');
     expect(disabled.updatedAt).toBe(now);
-    expect(access.levelOf({ user: 'alice' }, 'browser')).toBeUndefined();
-    expect(access.hasAnyGrant({ user: 'alice' }, 'browser')).toBe(false);
+    expect(access.levelOf({ user: 'alice' }, 'remote')).toBeUndefined();
+    expect(access.hasAnyGrant({ user: 'alice' }, 'remote')).toBe(false);
     expect(access.evaluate({ user: 'alice', requiredLevel: 'view' })).toEqual({
       allowed: false,
       level: undefined,
@@ -204,29 +204,29 @@ describe('access_users CRUD & live effect', () => {
     // Re-enable -> immediate recovery.
     access.updateUser('alice', { disabled: false, defaultLevel: 'view' });
     access.deleteGrant('*', '*');
-    expect(access.levelOf({ user: 'alice' }, 'browser')).toBe('view');
+    expect(access.levelOf({ user: 'alice' }, 'remote')).toBe('view');
 
     // Add a tag grant for alice, then delete alice -> removes alice's grants atomically.
     access.setGrant({ subject: 'alice', tag: 'gpu', level: 'admin' });
-    expect(access.levelOf({ user: 'alice' }, 'browser', ['gpu'])).toBe('admin');
+    expect(access.levelOf({ user: 'alice' }, 'remote', ['gpu'])).toBe('admin');
 
     // Reopen from disk to confirm full persistence before delete.
     const reopened = Access.open(dbPath);
     expect(reopened.listUsers()).toHaveLength(1);
-    expect(reopened.levelOf({ user: 'alice' }, 'browser', ['gpu'])).toBe('admin');
+    expect(reopened.levelOf({ user: 'alice' }, 'remote', ['gpu'])).toBe('admin');
 
     access.deleteUser('alice');
     expect(access.getUser('alice')).toBeUndefined();
     expect(access.listGrants().filter((g) => g.subject === 'alice')).toEqual([]);
-    expect(access.levelOf({ user: 'alice' }, 'browser', ['gpu'])).toBeUndefined();
+    expect(access.levelOf({ user: 'alice' }, 'remote', ['gpu'])).toBeUndefined();
 
     // External DB edit picked up by reload() immediately.
     const db = openShared(dbPath);
     db.run(`INSERT INTO access_grants (subject, tag, level) VALUES ('charlie', 'prod', 'operate')`);
     db.close();
-    expect(access.levelOf({ user: 'charlie' }, 'browser', ['prod'])).toBeUndefined();
+    expect(access.levelOf({ user: 'charlie' }, 'remote', ['prod'])).toBeUndefined();
     access.reload();
-    expect(access.levelOf({ user: 'charlie' }, 'browser', ['prod'])).toBe('operate');
+    expect(access.levelOf({ user: 'charlie' }, 'remote', ['prod'])).toBe('operate');
 
     expect(events.map((e) => e.kind)).toEqual(['user', 'grant', 'grant', 'user', 'user', 'grant', 'grant', 'user', 'reload']);
     off();
@@ -289,7 +289,7 @@ describe('device class policy (desktop vs mobile)', () => {
       level: 'admin',
       reason: 'device_class_denied',
     });
-    expect(a.capabilitiesFor({ user: 'admin' }, 'browser', { deviceClass: 'mobile' }).canAdmin).toBe(false);
+    expect(a.capabilitiesFor({ user: 'admin' }, 'remote', { deviceClass: 'mobile' }).canAdmin).toBe(false);
 
     // Same user on desktop is allowed.
     expect(a.evaluate({ user: 'admin', deviceClass: 'desktop', requiredLevel: 'admin', operation: 'access' })).toEqual({

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // Port Forwards right-hand panel (`ForwardsPanel.tsx`):
 // - Defaults to current machine with toggle to All machines.

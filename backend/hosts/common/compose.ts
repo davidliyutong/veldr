@@ -32,8 +32,8 @@ import type { FeatureDef } from '#kernel/feature.ts';
 import { createHub, type Hub } from '#kernel/hub.ts';
 import type { Ctx } from '#kernel/http/env.ts';
 import type { Guard } from '#kernel/http/guard.ts';
-import { serveUI, uiRoutes } from '#kernel/ui/index.ts';
-import { payloads as payloadsOf, type Files, type Payloads } from '#kernel/payloads.ts';
+import { uiRoutes } from '#kernel/ui/index.ts';
+import { payloads as payloadsOf, type Payloads } from '#kernel/payloads.ts';
 import type { SpawnPty } from '#kernel/pty.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
@@ -165,7 +165,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
  * scripts/reference.ts, the registry's tests). */
 export function describedFeatures(): FeatureDef[] {
   return hubFeatures({
-    payloads: payloadsOf({ files: { get: async () => null }, web: null }),
+    payloads: payloadsOf({ files: { get: async () => null } }),
     controlDir: '/nonexistent',
     verifyKey: '',
     codeServer: { seedDirs: [], offline: false, idle: 0 },
@@ -173,7 +173,7 @@ export function describedFeatures(): FeatureDef[] {
 }
 
 /** The routes of the host beside the features': settings, keybindings,
- * web apps, the configuration, the web UI. Returns what stops the push
+ * web apps, the configuration. Returns what stops the push
  * subscriptions. */
 export function hostRoutes(
   hub: Hub,
@@ -184,16 +184,11 @@ export function hostRoutes(
     identity?: HubIdentity;
     devices?: PairedDevices;
     sshLogin: boolean;
-    web: Files | null;
     /** The hub's remote publishing (kernel/hublink/publisher.ts): its status
      * (/api/remote), Cloud actions and where pairing offers say it is reached. */
     remote?: { status(): RemoteStatus; offerEndpoints(): OfferEndpoints; cloud?: HubCloudActions };
     /** The ids of the paired devices with an open hublink session. */
     online?: () => readonly string[];
-    /** Whether to register static UI routes (GET/HEAD /*). Enabled for the
-     * built-in desktop hub and schema/contract checks; disabled on headless
-     * `serve` hubs which serve no browser WebUI. */
-    serveStaticUI?: boolean;
     pluginIds?: readonly string[];
   },
 ): () => void {
@@ -254,7 +249,6 @@ export function hostRoutes(
       capabilities: capabilitiesOf(c),
     }),
   );
-  if (o.serveStaticUI !== false) serveUI(hub.http.app, o.web);
   return () => {
     stopPairApproval();
     stopAccess();
@@ -287,16 +281,18 @@ function accessOf(settingsFile: string, logger: Logger): Access {
   try {
     return Access.open(db);
   } catch (e) {
-    logger(`grants: ${(e as Error).message}; browsers have no access until the hub can read them`);
+    logger(`grants: ${(e as Error).message}; paired devices have no access until the hub can read them`);
     return new Access([]);
   }
 }
 
-/** --local-only and --machine: which machines this run connects. */
-export function selectSpecs(specs: Spec[], localOnly: boolean, extraSSH: readonly string[], only: readonly string[]): Spec[] {
+/** Which machines this run connects: the local machine and this run's ssh
+ * targets only (localMachineOnly, the desktop app's development instances),
+ * and only those --machine names. */
+export function selectSpecs(specs: Spec[], localMachineOnly: boolean, extraSSH: readonly string[], only: readonly string[]): Spec[] {
   return specs.filter((s, i) => {
     const named = (list: readonly string[]) => list.some((v) => v === s.id || v === s.label || v === s.target);
-    if (localOnly && i !== 0 && !named(extraSSH)) return false;
+    if (localMachineOnly && i !== 0 && !named(extraSSH)) return false;
     return only.length === 0 || named(only);
   });
 }
@@ -312,16 +308,13 @@ export interface ComposeOptions {
   payloads: Payloads;
   controlDir: string;
   /** Connects the local machine only, and the ssh targets of ssh. */
-  localOnly: boolean;
+  localMachineOnly: boolean;
   /** ssh targets connected besides the stored machines (--ssh). */
   ssh?: readonly string[];
   /** Connects only the machines named (--machine). */
   only?: readonly string[];
   guard: Guard;
   audit: Audit;
-  /** Whether to serve static web UI routes (default true for built-in desktop
-   * hub; false for headless `serve` hubs). */
-  serveStaticUI?: boolean;
   /** Delay before running one-off old-database maintenance in a worker thread
    * so it does not compete with startup I/O and CPU (default 5000 ms). */
   maintenanceDelayMs?: number;
@@ -400,7 +393,7 @@ export function composeHub(o: ComposeOptions): Composed {
       logger(`machine ${s.id}: its ssh target is refused (invalid_target); it is shown in error and never connected`);
   const ssh = o.ssh ?? [];
   const extra = ssh.map((t) => ({ id: t, label: t, target: t, enabled: true }));
-  const specs = selectSpecs(loadSpecs(registry.specs(), extra, hostname()), o.localOnly, ssh, o.only ?? []);
+  const specs = selectSpecs(loadSpecs(registry.specs(), extra, hostname()), o.localMachineOnly, ssh, o.only ?? []);
 
   const builds = payloads.machine.bind(payloads);
   const downloadFailures = new DownloadFailures();
@@ -503,8 +496,6 @@ export function composeHub(o: ComposeOptions): Composed {
     remote: publisher,
     online: () => hublink.onlineDeviceIds(),
     sshLogin: controlDir !== '',
-    web: o.serveStaticUI === false ? null : payloads.web,
-    serveStaticUI: o.serveStaticUI,
     pluginIds: o.features.map((f) => f.id),
   });
 

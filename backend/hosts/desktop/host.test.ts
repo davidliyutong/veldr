@@ -173,15 +173,21 @@ function stdioHost(opts: { maxMessage?: number; maxFrame?: number; onParentDisco
   };
 }
 
-const sameOrigin = { 'sec-fetch-site': 'same-origin' };
+/** A page's request: the shell gives the hub the origin Electron reports
+ * for the frame that made it (desktop/src/protocol.ts). */
+const fromPage = { origin: ORIGIN };
 
 describe('requests of the app over stdio mux', () => {
   test('are the desktop client, on the hub host, of a trusted origin', async () => {
     const u = stdioHost();
     await u.start();
     expect(u.replies).toEqual([{ t: 'ready' }]);
-    const res = await u.fetch('/api/p/probe/who', { headers: sameOrigin });
+    const res = await u.fetch('/api/p/probe/who', { headers: fromPage });
     expect(await res.json()).toEqual({ client: 'desktop', sameHost: true, trustedOrigin: ORIGIN });
+    // Without an Origin (one the shell or the browser started) the origin
+    // is not vouched for, whatever Fetch Metadata the request carries.
+    const bare = await u.fetch('/api/p/probe/who', { headers: { 'sec-fetch-site': 'same-origin' } });
+    expect(await bare.json()).toEqual({ client: 'desktop', sameHost: true, trustedOrigin: '' });
   });
 
   test('the guard refuses another origin', async () => {
@@ -366,7 +372,7 @@ describe('channels of the app over stdio mux', () => {
     await waitFor('sibling echo', () => healthy.got.length === 1);
     expect(healthy.got[0]).toBe('still-alive');
     expect(healthy.ends).toEqual([]);
-    const res = await u.fetch('/api/p/probe/who', { headers: sameOrigin });
+    const res = await u.fetch('/api/p/probe/who', { headers: fromPage });
     expect(res.status).toBe(200);
     expect(u.exits).toEqual([]);
   });
@@ -396,7 +402,7 @@ describe('channels of the app over stdio mux', () => {
     for (let i = 0; i < total; i++) {
       const path = i % 10 === 0 ? '/api/p/probe/empty' : '/api/p/probe/who';
       const method = i % 15 === 0 ? 'HEAD' : 'GET';
-      const res = await u.fetch(path, { method, headers: sameOrigin });
+      const res = await u.fetch(path, { method, headers: fromPage });
       expect(res.status).toBe(200);
       await res.arrayBuffer();
     }
@@ -410,7 +416,7 @@ describe('start', () => {
   const good: HubStart = {
     instance: 'desktop',
     nodeInstance: '',
-    localOnly: false,
+    localMachineOnly: false,
     origin: ORIGIN,
     verifyKey: 'k'.repeat(64),
   };

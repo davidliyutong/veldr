@@ -19,14 +19,13 @@ import { EmptyState, Switch } from '../../ui';
 import { matchesText } from './helpers';
 import { DOMAIN_LABEL_KEYS, pluginSettingsPage, sectionDomain, SETTINGS_DOMAINS } from './pages';
 
-/** A plugin's switch (this kind of client's enable setting), or "Always on". */
+/** A plugin's switch (its enable setting), or "Always on". */
 export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly: boolean; onError(e: string | undefined): void }) {
   const values = useSettings((s) => s.values);
-  const client = useSettings((s) => s.client);
-  if (!enableSetting(p, client)) return <span className="muted small">{t('plugins.page.always')}</span>;
+  if (!enableSetting(p)) return <span className="muted small">{t('plugins.page.always')}</span>;
   return (
     <Switch
-      checked={pluginSwitch(p, values, client)}
+      checked={pluginSwitch(p, values)}
       disabled={viewOnly}
       aria-label={t(p.title)}
       onChange={async (on) => {
@@ -50,10 +49,9 @@ function SwitchNotes({ p }: { p: PluginDef }) {
  * says when it is off. */
 export function PluginHeader({ p, viewOnly, withSwitch = true }: { p: PluginDef; viewOnly: boolean; withSwitch?: boolean }) {
   const values = useSettings((s) => s.values);
-  const client = useSettings((s) => s.client);
   const [error, setError] = useState<string>();
   const Icon = p.icon;
-  const on = pluginSwitch(p, values, client);
+  const on = pluginSwitch(p, values);
   return (
     <div className={`plugin-header ${on ? '' : 'off'}`} data-plugin={p.id}>
       <div className="setting plugin-row">

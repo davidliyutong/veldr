@@ -566,7 +566,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     // A client that is no desktop app (no such client reaches the MCP route:
     // mobile devices are refused Collaboration) gets unsupported.
-    const asBrowser = { client: 'browser' as const, principal: DESKTOP_PRINCIPAL };
+    const asBrowser = { client: 'remote' as const, principal: DESKTOP_PRINCIPAL };
     const webuiBrowser = await h1.service.callTool('s1', 'read_browser', { viewId: 'v1' }, asBrowser);
     expect(webuiBrowser).toMatchObject({ status: 'unsupported', code: 'unsupported' });
 

@@ -14,8 +14,8 @@ import type {
   ViewRect,
 } from '../contract';
 
-/** Embedded browser host port backed by Electron native WebContentsView on
- * desktop (and reporting unavailable / iframe fallback in browser hosts). */
+/** Embedded browser host port backed by Electron native WebContentsViews
+ * (unavailable in a window without it). */
 export interface BrowserHostPort {
   /** Whether the host supports embedded arbitrary-origin browser panes. */
   readonly available: boolean;

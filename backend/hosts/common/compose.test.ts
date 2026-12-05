@@ -17,7 +17,7 @@ describe('selectSpecs', () => {
     expect(ids(selectSpecs(specs, false, [], []))).toEqual(['local', 'a1', 'b2', 'x@y']);
   });
 
-  test('--local-only keeps the local machine and the --ssh ones of this run', () => {
+  test('local machine only keeps the local machine and the --ssh ones of this run', () => {
     expect(ids(selectSpecs(specs, true, [], []))).toEqual(['local']);
     expect(ids(selectSpecs(specs, true, ['x@y'], []))).toEqual(['local', 'x@y']);
   });

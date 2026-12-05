@@ -1,7 +1,7 @@
 // Server and client WebSocket channel bridging over Hublink L1 streams.
 import type { HublinkSession } from '#shared/proto/hublink/session.ts';
 import type { Channel, ChannelHandlers, ChannelOpen } from '../../channel.ts';
-import { HublinkStreamPort } from './port.ts';
+import { HublinkStreamPort } from '#shared/proto/hublink/streamport.ts';
 import {
   ABNORMAL,
   ACK_BYTES,

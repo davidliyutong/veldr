@@ -8,7 +8,7 @@ import { defineModule, Settings } from '#kernel/config/settings/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
-import { localSpec, memoryAudit, running, testMachines } from '#kernel/testing.ts';
+import { localSpec, memoryAudit, running, TEST_HOST, TEST_ORIGIN, testMachines, testPeer } from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import { listModels, MAX_MODELS_ANSWER, readBoundedText } from './clients.ts';
 import { MAX_EXTERNAL_TEXT, sanitize } from '#shared/lib/redact.ts';
@@ -71,18 +71,15 @@ function makeHub(o: { level?: Level; dir?: string; fetch?: FetchLike } = {}) {
   });
   const stop = running(hub);
   const request = (method: string, path: string, body?: unknown) => {
-    const headers = new Headers({ Host: '127.0.0.1:7780', Origin: 'http://127.0.0.1:7780' });
+    const headers = new Headers({ Host: TEST_HOST, Origin: TEST_ORIGIN });
     if (body !== undefined) headers.set('Content-Type', 'application/json');
     return hub.fetch(
-      new Request(`http://127.0.0.1:7780/api/p/providers${path === '/' ? '' : path}`, {
+      new Request(`${TEST_ORIGIN}/api/p/providers${path === '/' ? '' : path}`, {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
       }),
-      {
-        remote: '127.0.0.1',
-        desktop: false,
-      },
+      testPeer(),
     );
   };
   return { hub, settings, audit, registry: feature.registry(), stop, request };

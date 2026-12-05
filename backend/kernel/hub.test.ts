@@ -125,9 +125,9 @@ describe('features', () => {
       features: [defineFeature({ id: 'vs', setup: (c) => void (ctx = c) })],
       settings: { 'plugins.vs.enabled': true },
     });
-    expect([ctx.enabledFor('desktop'), ctx.enabledFor('browser')]).toEqual([true, true]);
+    expect([ctx.enabledFor('desktop'), ctx.enabledFor('remote')]).toEqual([true, true]);
     t.settings['plugins.vs.enabled'] = false;
-    expect([ctx.enabledFor('desktop'), ctx.enabledFor('browser')]).toEqual([false, false]);
+    expect([ctx.enabledFor('desktop'), ctx.enabledFor('remote')]).toEqual([false, false]);
   });
 
   // Two features may not serve the same agent op.
@@ -295,7 +295,7 @@ describe('the rest of the context', () => {
     const t = testHub({ features: [f], machines: testMachines([localSpec()]) });
     const { a, b } = channelPair();
     const received: Message[] = [];
-    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: 'admin', who: {} }));
+    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: 'admin', who: {} }));
     b.adopt(() => ({ message: (m) => void received.push(m) }));
     ctx.broadcast({ hello: 1 }, 'm1');
     ctx.broadcast('two');

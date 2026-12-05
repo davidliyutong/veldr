@@ -33,6 +33,6 @@ export {
   type StreamPort,
   type Upgrade,
 } from './bridge/wire.ts';
-export { HublinkStreamPort } from './bridge/port.ts';
+export { HublinkStreamPort } from '#shared/proto/hublink/streamport.ts';
 export { sendHublinkRequest, serveHublinkRequest } from './bridge/http.ts';
 export { openHublinkChannel, serveHublinkChannel } from './bridge/channel.ts';

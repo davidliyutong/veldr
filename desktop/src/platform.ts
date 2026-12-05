@@ -4,7 +4,7 @@
 import { statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { APP_DOMAIN, APP_SLUG } from '../../web/src/brand';
+import { DOMAIN, SLUG } from '../../backend/shared/lib/brand';
 import type { OpenedFolders } from '../../web/src/host/contract';
 
 export type Platform = 'darwin' | 'win32' | 'linux';
@@ -13,7 +13,7 @@ export type Platform = 'darwin' | 'win32' | 'linux';
  * its notifications need) and the Linux desktop entry's name: the product's
  * domain reversed (veldr.app → app.veldr) and "desktop"; the same in
  * electron-builder.cjs, and helper/build.mjs's below it. */
-export const APP_ID = `${reverseDomain(APP_DOMAIN)}.desktop`;
+export const APP_ID = `${reverseDomain(DOMAIN)}.desktop`;
 
 /** A domain's labels in reverse order, as reverse-DNS identifiers have it. */
 export function reverseDomain(domain: string): string {
@@ -41,9 +41,7 @@ export function hubResources(
 ): { hub: string; machines: string; aiRuntime: string } {
   if (resources) {
     const hub =
-      platform === 'darwin'
-        ? join(resources, '..', 'Helpers', APP_SLUG)
-        : join(resources, 'bin', platform === 'win32' ? `${APP_SLUG}.exe` : APP_SLUG);
+      platform === 'darwin' ? join(resources, '..', 'Helpers', SLUG) : join(resources, 'bin', platform === 'win32' ? `${SLUG}.exe` : SLUG);
     const aiRuntime = platform === 'darwin' ? join(resources, '..', 'Helpers', 'ai-runtime') : join(resources, 'ai-runtime');
     return { hub, machines: join(resources, 'machines'), aiRuntime };
   }
@@ -51,10 +49,18 @@ export function hubResources(
   const cpu = arch === 'x64' ? 'amd64' : arch;
   const ext = platform === 'win32' ? '.exe' : '';
   return {
-    hub: join(repo, 'dist', `${APP_SLUG}-${os}-${cpu}${ext}`),
+    hub: join(repo, 'dist', `${SLUG}-${os}-${cpu}${ext}`),
     machines: join(repo, 'dist', 'release'),
     aiRuntime: join(repo, 'dist', 'ai-runtime'),
   };
+}
+
+/** Where the UI's built files (web/dist) are, which the shell serves its
+ * windows (uiAssets.ts): app.asar/ui inside the packaged app (appPath is
+ * app.getAppPath()), and the repository's web/dist when the app runs
+ * unpackaged from desktop/. */
+export function uiDir(appPath: string, packaged: boolean): string {
+  return packaged ? join(appPath, 'ui') : join(appPath, '..', 'web', 'dist');
 }
 
 /** Whether closing the main window quits: everywhere but macOS, where the

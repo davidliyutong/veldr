@@ -214,7 +214,7 @@ export type PolicyDenialReason = 'user_disabled' | 'no_grant' | 'insufficient_le
 export interface PolicyCheckInput {
   /** User id string or request Who object. */
   user?: string | Who;
-  /** Transport client kind ('desktop' for local built-in Hub; defaults to 'browser'). */
+  /** Transport client kind ('desktop' for local built-in Hub; defaults to 'remote'). */
   client?: Client;
   /** Caller device class (defaults to 'desktop'). */
   deviceClass?: DeviceClass;

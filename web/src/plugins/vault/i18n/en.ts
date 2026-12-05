@@ -210,8 +210,6 @@ export const en = {
   'vault.guard.label': 'Name, such as “Laptop”',
   'vault.guard.add': 'Add',
   'vault.guard.addWebauthn': 'Add Biometrics or a Security Key',
-  'vault.guard.ipHost': 'Browsers offer biometrics only on a page opened by name.',
-  'vault.guard.useLocalhost': 'Open it under localhost',
   'vault.guard.unavailable': 'This browser or connection has no biometrics (they need HTTPS or localhost).',
   'vault.guard.desktop': 'Approve and unlock with {way}',
   'vault.guard.desktopOn': 'Turn on {way}',

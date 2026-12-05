@@ -55,7 +55,7 @@ afterEach(() => {
 describe('whiteboard feature wiring and ownership', () => {
   test('uses plugins.whiteboard.enabled and tags all routes as backend', () => {
     const f = whiteboardFeature();
-    expect([f.id, enableSetting(f, 'browser'), enableSetting(f, 'desktop')]).toEqual(['whiteboard', SWITCH, SWITCH]);
+    expect([f.id, enableSetting(f, 'remote'), enableSetting(f, 'desktop')]).toEqual(['whiteboard', SWITCH, SWITCH]);
     expect(routeOwner('GET', '/api/p/whiteboard/boards')).toBe('backend');
     expect(routeOwner('POST', '/api/p/whiteboard/boards')).toBe('backend');
     expect(routeOwner('GET', '/api/p/whiteboard/boards/abc123')).toBe('backend');

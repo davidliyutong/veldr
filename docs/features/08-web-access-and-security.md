@@ -14,13 +14,13 @@ Headless `veldr serve` binds no TCP port by default and serves no browser WebUI:
 
 ### Guardrails
 
-In request order (`backend/kernel/http/guard.ts`, `app.ts`):
+In request order (`backend/kernel/http/guard.ts`, `app.ts`; the CSP is the shell's):
 
 1. **Security headers** (`nosniff`, `Referrer-Policy: same-origin`, `Cross-Origin-Opener-Policy`).
-2. **Host and Origin** against the built-in desktop origin (`https://<slug>.localhost`, or loopback/explicitly allowed desktop origins) using Electron's `initiatorOrigin` for desktop requests (refusing opaque sandboxed frames and cross-origin pages).
+2. **Host and Origin** against the built-in desktop origin (`https://<slug>.localhost`) and explicitly allowed origins, using Electron's `initiatorOrigin` for desktop requests, and, on authenticated hublink sessions only, a remote desktop window's own `https://<name>.localhost` matching its Host (refusing opaque sandboxed frames, cross-origin pages and every loopback page). A request without an Origin has no trusted origin; no Fetch Metadata stands in for one. A peer's address vouches for nothing: `sameHost` (forwards, Reveal in Finder) is the desktop app's built-in windows only.
 3. **Peer authentication & authorization** (`backend/kernel/hublink/`, `backend/kernel/access/`): remote requests carry `(Peer.user, Peer.deviceClass)` authenticated by Noise IK against `paired_devices`; a request whose user has no level is refused (`403 forbidden`, audited as `denied.access`), disallowed device classes get `403 device_class_denied`, and below `operate` every mutating route answers `403 forbidden` and terminals are observed only. Each feature's tests walk its routes as a viewer (`checkGuarded`), so an unguarded one fails.
 4. **Terminal protocol allowlist** (`backend/features/terminals/allowlist.ts`): new herdr-core methods are closed by default.
-5. **CSP** on the desktop app shell (`script-src 'self' 'wasm-unsafe-eval'`, `frame-ancestors 'self'`, `frame-src 'self'`).
+5. **CSP** on the UI's pages, which the desktop shell serves from its own resources (`desktop/src/uiAssets.ts`, `csp.ts`: `script-src 'self' 'wasm-unsafe-eval'`, `frame-ancestors 'self'`, `frame-src 'self'`); no hub serves pages.
 6. **Audit log** (`--audit-log`) of security-relevant events, naming the authenticated hublink user.
 
 The ssh control directory must be private ([02](02-multi-machine-transport.md)), and on machines nothing listens on TCP ([39](39-nodes.md#security)).

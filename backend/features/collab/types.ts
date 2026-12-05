@@ -332,7 +332,7 @@ export interface BrowserReadResult {
 
 /** Whom a browser call is for: what the browser bridges route by. */
 export interface BrowserCaller {
-  client: 'desktop' | 'browser';
+  client: 'desktop' | 'remote';
   /** A call a node relayed for an agent it runs. */
   viaNode?: boolean;
   /** The principal the call acts for: the caller itself for an HTTP route,

@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { discard } from '#shared/lib/log.ts';
 import { Op, writeLine, type Header } from '#shared/proto/agentproto/index.ts';
 import { enableSetting } from '#kernel/feature.ts';
-import { agentDialer, checkGuarded, localSpec, running, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { agentDialer, checkGuarded, localSpec, running, sshSpec, TEST_ORIGIN, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { refusal } from '#machine/dispatch.ts';
 import type { ActionContext, MachineEnv } from '#machine/feature.ts';
 import { databasesFeature, type DriverOpener } from './hub.ts';
@@ -15,7 +15,7 @@ import { SqliteDriver } from './drivers/sqlite.ts';
 import { databasesProtocol } from './protocol.ts';
 
 const SWITCH = 'plugins.databases.enabled';
-const ORIGIN = 'http://127.0.0.1:7780';
+const ORIGIN = TEST_ORIGIN;
 
 async function body<T = Record<string, unknown>>(res: Response): Promise<T> {
   return (await res.json()) as T;
@@ -63,7 +63,7 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
   test('is default OFF and returns 404 plugin_disabled until enabled', async () => {
     const f = databasesFeature();
     expect(f.defaultOff).toBe(true);
-    expect(enableSetting(f, 'browser')).toBe(SWITCH);
+    expect(enableSetting(f, 'remote')).toBe(SWITCH);
     expect(enableSetting(f, 'desktop')).toBe(SWITCH);
 
     const h = testHub({ features: [f], settings: {} });

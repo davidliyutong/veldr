@@ -40,7 +40,6 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
   const isLocal = () => modeOf() === 'local';
 
   return {
-    kind: 'desktop',
     get mode() {
       return modeOf();
     },

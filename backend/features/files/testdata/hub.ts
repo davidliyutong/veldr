@@ -89,7 +89,7 @@ export function testPage(hub: Hub) {
     buffered: 0,
     close() {},
   };
-  const h = hub.pages.connect(ch, { client: 'browser', level: 'admin', who: { remote: '127.0.0.1' } });
+  const h = hub.pages.connect(ch, { client: 'remote', level: 'admin', who: { remote: '127.0.0.1' } });
   const seen = new Map<string, number>();
   const events = (id: string) => sent.filter((m) => m.t === 'download' && m.id === id) as unknown as DownloadEvent[];
   return {

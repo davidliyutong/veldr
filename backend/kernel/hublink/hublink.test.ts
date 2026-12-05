@@ -116,7 +116,6 @@ function makeTestRig(
     devices,
     online: () => server.onlineDeviceIds(),
     sshLogin: false,
-    web: null,
   });
   const server: HublinkServer = new HublinkServer({
     hub,
@@ -277,6 +276,14 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
       headers: { Host: host, Origin: 'https://evil.example' },
     });
     expect(badOrigin.status).toBe(403);
+
+    // The hub serves no UI files: the desktop shell has them. A paired
+    // session gets no page, whatever the path.
+    for (const path of ['/', '/index.html', '/assets/app.js', '/m/m1/gui/1', '/licenses.md']) {
+      const page = await sendHublinkRequest(sess1, { method: 'GET', url: `https://${host}${path}`, headers: { Host: host } });
+      expect(page.status, path).toBe(404);
+      expect(((await page.json()) as { error: string }).error, path).toBe('not_found');
+    }
 
     // Mutating route rejected for viewer.
     const mutRes = await sendHublinkRequest(sess1, {

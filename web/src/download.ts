@@ -13,7 +13,7 @@
 // per browser (the last HISTORY_MAX, in localStorage; names and paths, no
 // contents).
 
-import { hostMode, isDesktopHost } from './host';
+import { hostMode } from './host';
 import { downloadUrl } from './lib/files';
 import { frameOfWindow } from './codeFrames';
 import { useStore } from './state/store';
@@ -23,9 +23,10 @@ import { codeText, errorText, plainFailure, request } from './lib/api';
 import { Speed, transferList } from './transferList';
 
 /** Whether files of machine m can be downloaded from this page: not the
- * desktop app's own machine, whose files are already on this computer. */
+ * desktop app's own machine (with its built-in hub), whose files are
+ * already on this computer. */
 export function canDownload(m: string): boolean {
-  return !(isDesktopHost() && hostMode() === 'local' && useStore.getState().machines[m]?.kind === 'local');
+  return !(hostMode() === 'local' && useStore.getState().machines[m]?.kind === 'local');
 }
 
 export type DownloadStatus = 'starting' | 'downloading' | 'done' | 'failed' | 'cancelled';

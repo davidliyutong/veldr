@@ -3,7 +3,6 @@
 import { app, ipcMain, MessageChannelMain, session, shell, systemPreferences, type Session } from 'electron';
 import { electronPort, refuseChannel, type ElectronPort } from '../../../backend/hosts/desktop/bridge';
 import { channels } from '../bridge';
-import { createViteProxy } from '../devMode';
 import { channelHead, isChannelId } from '../hub';
 import { parseRemoteHubOrigin, remoteHubOrigin, remoteHubPartition } from '../origin';
 import type { Platform } from '../platform';
@@ -39,7 +38,7 @@ export function installWindowPermissions(ses: Session, winOrigin: string, platfo
 }
 
 export function ensureRemoteHubRouter(state: MainState, hubId: string): RemoteWindowRouter | undefined {
-  if (!state.hub || !state.remoteHubs || hubId === DEFAULT_LOCAL_HUB_ID) return undefined;
+  if (!state.hub || !state.remoteHubs || !state.assets || hubId === DEFAULT_LOCAL_HUB_ID) return undefined;
   let router = state.remoteRouters.get(hubId);
   if (!router) {
     router = new RemoteWindowRouter({
@@ -56,7 +55,7 @@ export function ensureRemoteHubRouter(state: MainState, hubId: string): RemoteWi
     state.configuredHubSessions.add(ses);
     const hubOrigin = remoteHubOrigin(hubId);
     state.sessionOrigins.set(ses, { origin: hubOrigin, partition: part });
-    serveRemoteHub(ses, router, hubOrigin, state.devViteOrigin ? { devProxy: createViteProxy(state.devViteOrigin) } : undefined);
+    serveRemoteHub(ses, router, hubOrigin, { assets: state.assets });
     installWindowPermissions(ses, hubOrigin, state.platform);
   }
   return router;

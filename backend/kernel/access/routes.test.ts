@@ -78,7 +78,6 @@ function setupAccessHub(
     settings: new Settings('', { modules: [] }),
     keybindings: new Keybindings(''),
     sshLogin: true,
-    web: null,
     pluginIds: ['files', 'chat', 'git'],
     identity,
     ...(endpoints ? { remote: { status: () => ({ hubId: identity.hubId }) as RemoteStatus, offerEndpoints: endpoints } } : {}),
@@ -348,7 +347,7 @@ describe('access REST routes & live authorization', () => {
       hub.pages.on('check', (p) => {
         capturedPageLevel = p.level;
       });
-      a.adopt((ch) => hub.pages.connect(ch, { client: 'browser', level: 'operate', who: { user: 'alice' } }));
+      a.adopt((ch) => hub.pages.connect(ch, { client: 'remote', level: 'operate', who: { user: 'alice' } }));
 
       b.send(JSON.stringify({ t: 'check' }));
       await waitFor('initial check', () => capturedPageLevel === 'operate');
@@ -382,7 +381,7 @@ describe('access REST routes & live authorization', () => {
       const got: Array<Record<string, unknown>> = [];
       const { a, b } = channelPair();
       b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string) as Record<string, unknown>), close: () => {} }));
-      a.adopt((ch) => hub.pages.connect(ch, { client: 'browser', level: 'admin', who: { user: 'boss' } }));
+      a.adopt((ch) => hub.pages.connect(ch, { client: 'remote', level: 'admin', who: { user: 'boss' } }));
 
       // Nothing published: no code. SSH alone: a desktop code, never a phone's.
       const issue = (deviceClass: DeviceClass, user?: string) =>

@@ -88,7 +88,7 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         settings: ctx.settings,
         audit: ctx.audit,
         logger: ctx.logger,
-        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
+        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('remote'),
         broadcast: (data, m) => ctx.broadcast(data, m),
         publishAgent: (ev) => ctx.machines.publishAgent(ev),
         open:
@@ -111,7 +111,7 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
       });
       board = h;
       routes(ctx, h, timing, o.workspaceEnv, o.collabEnv);
-      const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('browser');
+      const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('remote');
       const kinds = new Set(agentkinds.chatKinds().map((k) => k.id));
       o.registry?.().extend('agent', {
         caps: (e) => (e.type === 'agent' && kinds.has(e.kind) ? [`chat:${e.kind}`] : []),

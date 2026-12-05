@@ -10,7 +10,7 @@
 //      outbound message literals scanned from backend sources) is tagged in
 //      WS_EVENTS, with /api/ui/ws restricted to owner 'ui'.
 //   4. UI-side modules (kernel/ownership.ts, kernel/ui/, kernel/config/ui/,
-//      kernel/config/keybindings/, kernel/http/static.ts) respect dependency
+//      kernel/config/keybindings/) respect dependency
 //      direction: ownership.ts has zero imports, and no UI-side module imports
 //      backend internal modules directly.
 //
@@ -68,7 +68,6 @@ export const UI_SIDE_PATHS: readonly string[] = [
   'backend/kernel/webapps',
   'backend/kernel/config/ui',
   'backend/kernel/config/keybindings',
-  'backend/kernel/http/static.ts',
 ];
 
 const PACKAGE_ALIASES: Record<string, string> = {
@@ -257,7 +256,7 @@ export function checkRouteOwnership(
   }
   // Verify matchRoute resolves every declared route's sample path to its declared owner.
   for (const rule of rules) {
-    const sample = rule.path === '/*' ? '/index.html' : rule.path.replace(/:([A-Za-z_]+)/g, 'sample').replace(/\/\*$/, '/nested/path');
+    const sample = rule.path.replace(/:([A-Za-z_]+)/g, 'sample').replace(/\/\*$/, '/nested/path');
     const method = rule.method === 'ALL' ? 'GET' : rule.method;
     const matched = matchRoute(method, sample);
     if (!matched || matched.owner !== rule.owner) {
@@ -382,7 +381,7 @@ export function runAllOwnershipChecks(root = REPO_ROOT): string[] {
     settings,
     features,
   });
-  const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true, web: null });
+  const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true });
   stop();
 
   return [

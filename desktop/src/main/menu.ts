@@ -1,6 +1,6 @@
 // Native application menu construction, command dispatch, and enabled-state syncing.
 import { BrowserWindow, Menu, type BaseWindow } from 'electron';
-import { APP_NAME } from '../../../web/src/brand';
+import { NAME } from '../../../backend/shared/lib/brand';
 import { channels } from '../bridge';
 import { DETACHED_COMMANDS, menuDisabledFor } from '../detached';
 import { menuCommands, menuTemplate } from '../menu';
@@ -50,7 +50,7 @@ export function syncMenuEnabled(state: MainState): void {
 export function buildAppMenu(state: MainState, showMain: () => void): void {
   const template = menuTemplate(
     state.bindings,
-    APP_NAME,
+    NAME,
     (key, vars) => translateFor(state, key, vars),
     (command) => (_item, focused) => runMenuCommand(state, command, focused, showMain),
     state.platform,

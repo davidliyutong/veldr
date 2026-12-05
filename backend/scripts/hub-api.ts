@@ -288,7 +288,7 @@ export function buildHubApiSnapshot(root = REPO_ROOT): HubApiSnapshot {
     settings,
     features,
   });
-  const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true, web: null });
+  const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: true });
   stop();
 
   const liveSet = new Set<string>();

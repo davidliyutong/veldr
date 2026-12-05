@@ -6,6 +6,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GuiSession } from '../gui/session';
 
+// The shell's channel, here the stand-in WebSocket of each test.
+vi.mock('../lib/transport', () => ({ openChannel: (path: string) => new globalThis.WebSocket(path) }));
+
 class FakeWS {
   static last: FakeWS;
   static readonly OPEN = 1;

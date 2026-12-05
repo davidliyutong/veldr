@@ -7,7 +7,7 @@
 import type { Logger } from '#shared/lib/log.ts';
 import type { Client } from '#kernel/http/env.ts';
 
-const CLIENTS: readonly Client[] = ['browser', 'desktop'];
+const CLIENTS: readonly Client[] = ['remote', 'desktop'];
 
 /** A client's own work, or preparations ("prepare"), which serve all. */
 type Key = Client | 'prepare';

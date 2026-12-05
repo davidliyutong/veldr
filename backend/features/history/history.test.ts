@@ -37,7 +37,7 @@ afterEach(async () => {
 
 test('feature', () => {
   const f = historyFeature();
-  expect([f.id, enableSetting(f, 'browser'), enableSetting(f, 'desktop')]).toEqual(['history', SWITCH, SWITCH]);
+  expect([f.id, enableSetting(f, 'remote'), enableSetting(f, 'desktop')]).toEqual(['history', SWITCH, SWITCH]);
   expect(newSettings().get(SWITCH)).toBe(true);
 });
 

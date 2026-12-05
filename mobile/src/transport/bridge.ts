@@ -1,6 +1,7 @@
 // The phone's side of hublink's stream bridge: HTTP requests and WebSocket
 // channels as L1 streams, in the wire format the Hub serves
-// (`backend/kernel/hublink/bridge.ts`, which the desktop's client speaks too):
+// (`backend/shared/proto/hublink/bridgewire.ts`, which the desktop's client
+// speaks too):
 //
 //   - OPEN payload (UTF-8 JSON): `{t: 'request', head: {method, url, headers, body}}`
 //     on a `request` stream, `{t: 'channel', head: {url, headers}}` on a
@@ -15,25 +16,24 @@
 // sends at most WINDOW unacknowledged ones), a channel's messages are
 // acknowledged by size as the Hub's `Channel.buffered` expects.
 
+import {
+  ABNORMAL,
+  ACK_BYTES,
+  AUX_BYTES,
+  AUX_CHUNK,
+  AUX_JSON,
+  AUX_TEXT,
+  CLOSE_WAIT_MS,
+} from '../../../backend/shared/proto/hublink/bridgewire.ts';
 import { CancelCode } from '../../../backend/shared/proto/hublink/frame.ts';
 import type { MuxStream, Multiplexer } from '../../../backend/shared/proto/hublink/mux.ts';
-
-export const AUX_JSON = 0;
-export const AUX_TEXT = 1;
-export const AUX_BYTES = 2;
-export const AUX_CHUNK = 3;
 
 /** The longest response body the phone buffers. */
 export const MAX_RESPONSE_BYTES = 8 << 20;
 /** The longest message a channel takes or sends. */
 export const MAX_CHANNEL_MESSAGE = 4 << 20;
-/** Acknowledge a channel's messages once this many bytes are unacknowledged
- * (else at the end of the task that received them). */
-const ACK_BYTES = 64 << 10;
-/** How long a closing channel waits for the Hub's close before ending. */
-const CLOSE_WAIT_MS = 5_000;
 /** The code of a channel that ended without a close (as a WebSocket's). */
-export const ABNORMAL_CLOSE = 1006;
+export const ABNORMAL_CLOSE = ABNORMAL;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
