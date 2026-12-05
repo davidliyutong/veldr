@@ -255,10 +255,10 @@ describe('hubs UI components & remote settings split', () => {
       (container.querySelector('[data-testid="hub-pair-toggle"]') as HTMLButtonElement).click();
     });
     // SSH first, with the remote command path.
-    expect(container.querySelector('[data-testid="hub-pair-tab-ssh"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector('.hub-pair-tabs [role="tab"][data-value="ssh"]')?.getAttribute('aria-selected')).toBe('true');
     expect(container.querySelector('#hub-pair-binary')).not.toBeNull();
     await act(async () => {
-      (container.querySelector('[data-testid="hub-pair-tab-code"]') as HTMLButtonElement).click();
+      (container.querySelector('.hub-pair-tabs [role="tab"][data-value="code"]') as HTMLButtonElement).click();
     });
     const form = () => container.querySelector('[data-testid="hub-pair-code-form"]') as HTMLFormElement;
     expect(form()).not.toBeNull();

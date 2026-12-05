@@ -1,10 +1,11 @@
 // The pairing requests waiting for an administrator (devices that reached
 // the hub over SSH and asked without a code, docs/features/08): approve
-// one for an active user, or reject it.
+// one for an active user (named as people know them), or reject it.
 import { useMemo, useState } from 'react';
 import { accessErrorText, approvePairRequest, rejectPairRequest, type AccessUser, type PendingPairRequest } from '../../accessApi';
 import { t } from '../../i18n';
-import { deviceClassLabel, formatExpiry, shortKey } from './labels';
+import { Select } from '../../ui';
+import { deviceClassLabel, formatExpiry, shortKey, userItems } from './labels';
 
 export function PendingRequests({
   requests,
@@ -20,6 +21,7 @@ export function PendingRequests({
   onChanged(): void;
 }) {
   const activeUsers = useMemo(() => users.filter((u) => !u.disabled), [users]);
+  const items = useMemo(() => userItems(activeUsers), [activeUsers]);
   const [chosen, setChosen] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string>();
   const userOf = (rid: string) => chosen[rid] ?? activeUsers[0]?.id ?? '';
@@ -62,22 +64,14 @@ export function PendingRequests({
             </td>
             <td>{formatExpiry(req.expiresAt)}</td>
             <td>
-              <select
-                aria-label={t('access.pairing.assignUser')}
-                value={userOf(req.id)}
+              <Select
+                items={items}
+                aria-label={t('access.pairing.assignUserFor', { device: req.deviceName })}
+                value={userOf(req.id) || undefined}
+                placeholder={t('access.pairing.noActiveUsers')}
                 disabled={readOnly || activeUsers.length === 0}
-                onChange={(e) => setChosen((s) => ({ ...s, [req.id]: e.target.value }))}
-              >
-                {activeUsers.length === 0 ? (
-                  <option value="">{t('access.pairing.noActiveUsers')}</option>
-                ) : (
-                  activeUsers.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.name && u.name !== u.id ? `${u.name} (${u.id})` : u.id}
-                    </option>
-                  ))
-                )}
-              </select>
+                onChange={(v) => setChosen((s) => ({ ...s, [req.id]: v }))}
+              />
             </td>
             <td>
               <div className="access-actions">

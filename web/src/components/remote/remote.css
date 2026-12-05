@@ -11,12 +11,10 @@
 .remote-page > .settings-page-title {
   margin-bottom: 0;
 }
-.remote-tabs,
+/* The page's tabs and the access tabs: as wide as their labels. */
+.remote-page > [data-remote-tabs],
 .access-tabs {
   align-self: flex-start;
-}
-.remote-tab-count {
-  margin-left: 6px;
 }
 .remote-tab {
   display: flex;
@@ -116,13 +114,6 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-/* A copy button with its label: the icon and the text apart, as the app's
-   buttons with both have them. */
-.remote-copy-text {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 .remote-inline .settings-input {
   flex: 1;
@@ -366,14 +357,159 @@
   min-width: 130px;
   flex: 1 1 140px;
 }
-.access-field label {
+.access-field label,
+.access-field-label {
   font-size: var(--fs-sm);
   color: var(--fg-dim);
 }
-.access-field input,
-.access-field select {
+.access-field > input {
   height: 28px;
   padding: 0 8px;
+}
+/* The field of chips takes the room of two. */
+.access-field-wide {
+  flex: 2 1 240px;
+}
+
+/* Tags as chips: the chips and the field typing the next one, in one box. */
+.access-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 2px 4px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  cursor: text;
+}
+.access-chips.focused {
+  border-color: var(--accent);
+}
+.access-chips.disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.access-chips input {
+  flex: 1 1 6rem;
+  min-width: 6rem;
+  height: 22px;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  outline: none;
+  font-family: var(--mono);
+}
+.access-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 0 2px 0 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--bg-2);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+}
+.access-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.access-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--fg-dim);
+}
+.access-chip-remove:hover,
+.access-chip-remove:focus-visible {
+  background: var(--line-2);
+  color: var(--fg);
+}
+.access-chip-remove .lucide {
+  width: 12px;
+  height: 12px;
+}
+
+/* Above a table: the field that filters it, and how many rows it shows. */
+.access-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.access-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 20rem;
+  min-width: 12rem;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  color: var(--fg-dim);
+}
+.access-filter .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.access-filter input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  outline: none;
+  color: var(--fg);
+}
+
+/* A header that sorts its table: the arrow shows how, faintly while it does not. */
+.access-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.access-sort:hover {
+  color: var(--fg);
+}
+.access-sort .lucide {
+  width: 12px;
+  height: 12px;
+}
+.access-sort-off {
+  opacity: 0.35;
+}
+.access-sort-on {
+  color: var(--accent);
+}
+
+/* Someone or something by name, its id beneath. */
+.access-who {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.access-who-name {
+  overflow-wrap: anywhere;
 }
 .access-table {
   width: 100%;

@@ -190,7 +190,7 @@ describe('remote host reboot and disable -> re-enable recovery', () => {
     });
     await flush();
     // Stuck on error while disabled, saved view state not lost, 409 neither poisons fileCache nor marks file gone.
-    expect(host.querySelector('.files-editor-note.error')).not.toBeNull();
+    expect(host.querySelector('.files-editor-note[data-note="error"]')).not.toBeNull();
     expect(editorSpy.restoredStates).toEqual([]);
     expect(getCachedFile('box', '/srv/app/main.ts')).toBeUndefined();
     expect(useGoneFiles.getState().gone).toEqual({});
@@ -199,7 +199,7 @@ describe('remote host reboot and disable -> re-enable recovery', () => {
     online = true;
     await act(async () => useStore.getState().upsertMachine(machine('box', 'ready', 'ready')));
     await flush();
-    expect(host.querySelector('.files-editor-note.error')).toBeNull();
+    expect(host.querySelector('.files-editor-note[data-note="error"]')).toBeNull();
     expect(editorSpy.model?.getValue()).toBe('export const ok = true;\n');
     expect(editorSpy.restoredStates).toEqual([savedCursor]);
 
@@ -248,13 +248,13 @@ describe('remote host reboot and disable -> re-enable recovery', () => {
     });
     await settle();
     expect(calls).toBe(1);
-    expect(host.querySelector('.files-editor-note.muted')).not.toBeNull();
+    expect(host.querySelector('.files-editor-note:not([data-note="error"])')).not.toBeNull();
 
     // Machine becomes ready BEFORE the stale offline HEAD (409) resolves.
     await act(async () => useStore.getState().upsertMachine(machine('box', 'ready', 'ready')));
     releaseStaleHead(new Response('machine not connected', { status: 409 }));
     await flush();
-    expect(host.querySelector('.files-editor-note.error')).toBeNull();
+    expect(host.querySelector('.files-editor-note[data-note="error"]')).toBeNull();
     expect(editorSpy.model?.getValue()).toBe('loaded after ready\n');
   });
 

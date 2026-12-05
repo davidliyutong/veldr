@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { loadCapabilities, subscribeAccessChanges, useAccess } from '../../access';
 import { accessErrorText, fetchAccessSnapshot, type AccessAdminSnapshot, type ApiResult } from '../../accessApi';
+import { TabPanel, Tabs } from '../../ui';
 import { t, type MessageKey } from '../../i18n';
 import { useStore } from '../../state/store';
 import { fetchPairedDevices, type PairedDevicesSnapshot } from '../hubs/devicesApi';
@@ -152,57 +153,56 @@ function RemoteAdmin({ visit }: { visit: number }) {
 
   return (
     <>
-      <div className="segmented remote-tabs" role="tablist" aria-label={t('settings.section.remote')}>
-        {REMOTE_TABS.map((id) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            data-tab={id}
-            aria-selected={tab === id}
-            className={tab === id ? 'on' : ''}
-            onClick={() => go(id)}
-          >
-            {t(`remote.tab.${id}` as MessageKey)}
-            {id === RemoteTab.Pairing && waiting > 0 && <span className="badge remote-tab-count">{waiting}</span>}
-          </button>
-        ))}
-      </div>
+      <Tabs<RemoteTab>
+        idBase="remote"
+        data-remote-tabs=""
+        tabs={REMOTE_TABS.map((id) => ({
+          value: id,
+          label: t(`remote.tab.${id}` as MessageKey),
+          ...(id === RemoteTab.Pairing && waiting > 0 ? { badge: waiting } : {}),
+        }))}
+        value={tab}
+        aria-label={t('settings.section.remote')}
+        onChange={go}
+      />
       {error && (
         <p className="error small" role="alert">
           {error}
         </p>
       )}
-      {tab === RemoteTab.Publishing ? (
-        <PublishingTab status={slots.status.value} error={slots.status.error} onChanged={() => load(['status'])} />
-      ) : tab === RemoteTab.Pairing ? (
-        <PairingTab
-          status={slots.status.value}
-          codes={slots.codes.value}
-          codesError={slots.codes.error}
-          accessError={slots.access.error}
-          access={slots.access.value}
-          onPair={() => setPairing(true)}
-          onError={setError}
-          onChanged={() => load()}
-        />
-      ) : tab === RemoteTab.Devices ? (
-        <DevicesTab
-          devices={slots.devices.value}
-          fingerprint={slots.status.value?.fingerprint}
-          error={slots.devices.error}
-          onChanged={() => load(['devices'])}
-        />
-      ) : (
-        <UsersAccess
-          snapshot={slots.access.value}
-          loadError={slots.access.error}
-          tab={sub}
-          onTab={setSub}
-          onError={setError}
-          onChanged={() => load(['access'])}
-        />
-      )}
+      <TabPanel idBase="remote" value={tab}>
+        {tab === RemoteTab.Publishing ? (
+          <PublishingTab status={slots.status.value} error={slots.status.error} onChanged={() => load(['status'])} />
+        ) : tab === RemoteTab.Pairing ? (
+          <PairingTab
+            status={slots.status.value}
+            codes={slots.codes.value}
+            codesError={slots.codes.error}
+            accessError={slots.access.error}
+            access={slots.access.value}
+            onPair={() => setPairing(true)}
+            onError={setError}
+            onChanged={() => load()}
+          />
+        ) : tab === RemoteTab.Devices ? (
+          <DevicesTab
+            devices={slots.devices.value}
+            users={slots.access.value?.users}
+            fingerprint={slots.status.value?.fingerprint}
+            error={slots.devices.error}
+            onChanged={() => load(['devices'])}
+          />
+        ) : (
+          <UsersAccess
+            snapshot={slots.access.value}
+            loadError={slots.access.error}
+            tab={sub}
+            onTab={setSub}
+            onError={setError}
+            onChanged={() => load(['access'])}
+          />
+        )}
+      </TabPanel>
       {pairing && (
         <PairDeviceDialog
           status={slots.status.value}

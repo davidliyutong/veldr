@@ -33,6 +33,7 @@ import { RemotePage } from '../components/remote/RemotePage';
 import type { AccessGrant, AccessUser, PendingPairRequest, ResourceTag } from '../accessApi';
 import { SettingsPage } from '../components/SettingsPage';
 import { builtinDefaults, useSettings, type SettingState } from '../settings';
+import { useDialog } from '../dialog';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 
@@ -311,7 +312,14 @@ describe('Remote Access: users and access', () => {
     await act(async () => {
       root.render(createElement(RemotePage, { viewOnly: false, visit: 0, section: () => null }));
     });
-    const tab = (id: string) => q<HTMLButtonElement>(`[role="tab"][data-tab="${id}"]`)!;
+    // Remote Access's tabs, and Users & Access's own (the kit's Tabs).
+    const tab = (id: string) => q<HTMLButtonElement>(`[role="tab"][data-tab="${id}"], [role="tab"][data-value="${id}"]`)!;
+    const choose = async (field: string, text: string) => {
+      await act(async () => q<HTMLButtonElement>(`[data-field="${field}"] .picker-button`)!.click());
+      const option = [...document.querySelectorAll<HTMLElement>('.picker [role=option]')].find((o) => o.textContent?.includes(text));
+      expect(option).toBeDefined();
+      await act(async () => option!.click());
+    };
     await act(async () => tab('access').click());
 
     // Users tab: create bob and disable alice.
@@ -325,32 +333,43 @@ describe('Remote Access: users and access', () => {
     });
     expect(q('[data-user-row="bob"]')).not.toBeNull();
 
+    // Disabling asks first.
     await act(async () => {
       q<HTMLButtonElement>('[data-user-row="alice"] button.sm')!.click();
     });
-    expect(q('[data-user-row="alice"]')?.textContent).toContain('Disabled');
-
-    // Grants tab: add a multi-tag grant for bob on gpu,prod.
-    await act(async () => tab('grants').click());
+    const req = useDialog.getState().current;
+    expect(req?.kind).toBe('confirm');
     await act(async () => {
-      setInput(q<HTMLInputElement>('#access-grant-subject')!, 'bob');
-      setInput(q<HTMLInputElement>('#access-grant-tag')!, 'gpu,prod');
-      setInput(q<HTMLSelectElement>('#access-grant-level')!, 'operate');
+      useDialog.setState({ current: undefined });
+      if (req?.kind === 'confirm') req.resolve(true);
     });
+    await vi.waitFor(() => expect(q('[data-user-row="alice"]')?.textContent).toContain('Disabled'));
+
+    // Grants tab: add a multi-tag grant for bob (picked by his name) on gpu and prod.
+    await act(async () => tab('grants').click());
+    await choose('subject', 'Bob');
+    await act(async () => {
+      setInput(q<HTMLInputElement>('#access-grant-tag')!, 'gpu,prod');
+    });
+    await act(async () => q<HTMLButtonElement>('[data-field="level"] [role="radio"][data-value="operate"]')!.click());
     await act(async () => {
       q<HTMLFormElement>('.access-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     expect(q('[data-grant-row="bob:gpu,prod"]')).not.toBeNull();
+    expect(calls.find((c) => c.url === '/api/access/grants')?.body).toEqual({ subject: 'bob', tag: 'gpu,prod', level: 'operate' });
 
-    // Resource Tags tab: update tags on gpu-1.
+    // Resource Tags tab: gpu-1, by its name, starts with its tags as chips; prod is added.
     await act(async () => tab('tags').click());
+    expect(q('[data-field="resource"] .picker-button')?.textContent).toContain('GPU Box');
+    expect([...host.querySelectorAll('[data-chip]')].map((c) => c.getAttribute('data-chip'))).toEqual(['gpu']);
     await act(async () => {
-      setInput(q<HTMLInputElement>('#access-tag-list')!, 'gpu, prod');
+      setInput(q<HTMLInputElement>('#access-tag-list')!, 'prod');
     });
     await act(async () => {
       q<HTMLFormElement>('.access-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     expect(q('[data-resource-tag-row="machine:gpu-1"]')?.textContent).toContain('prod');
+    expect(calls.find((c) => c.url === '/api/access/tags')?.body).toEqual({ kind: 'machine', resourceId: 'gpu-1', tags: ['gpu', 'prod'] });
 
     // Pairing tab: approve req-1 for active user bob.
     await act(async () => tab('pairing').click());

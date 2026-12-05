@@ -19,6 +19,29 @@ import {
 } from '../../host/contract';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { codeText } from '../../lib/api';
+import { confirmDialog } from '../../dialog';
+import { Badge, StatusBadge, StatusDot, TabPanel, Tabs, type Status } from '../../ui';
+
+/** What a hub's connection state means to the user (ui/status.ts): an
+ * unreachable hub is offline, not an error; what the user must act on
+ * (revoked, too old, a changed key) asks for them; only a failure is an
+ * error. */
+export function hubStatus(state: string): Status {
+  switch (state) {
+    case 'local':
+    case 'connected':
+      return 'running';
+    case 'connecting':
+    case 'pairing':
+      return 'busy';
+    case 'disconnected':
+      return 'offline';
+    case 'error':
+      return 'error';
+    default:
+      return 'attention';
+  }
+}
 import { useSecondTick } from '../../lib/scheduler';
 import './hubs.css';
 
@@ -46,7 +69,7 @@ export function countdownText(deadline: number, now: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
-function addressSummary(addr: HubAddress): string {
+export function addressSummary(addr: HubAddress): string {
   if (addr.kind === 'ssh' && typeof addr.target === 'string') {
     const inst = typeof addr.instance === 'string' && addr.instance ? ` (${addr.instance})` : '';
     return `ssh://${addr.target}${inst}`;
@@ -56,7 +79,7 @@ function addressSummary(addr: HubAddress): string {
   return `${addr.kind}`;
 }
 
-function stateLabel(state: HubConnectionState): string {
+export function stateLabel(state: HubConnectionState): string {
   const key = `hubs.state.${state}`;
   return hasMessage(key) ? t(key as MessageKey) : state;
 }
@@ -193,8 +216,18 @@ export function HubSwitcher() {
     }
   };
 
-  const onRemove = async (hubId: string) => {
+  const onRemove = async (hubId: string, name: string) => {
     if (busyId) return;
+    // Pairing again needs a new code an administrator approves.
+    if (
+      !(await confirmDialog({
+        title: t('hubs.removeTitle', { hub: name }),
+        message: t('hubs.removeMessage'),
+        confirm: t('hubs.remove'),
+        danger: true,
+      }))
+    )
+      return;
     setBusyId(hubId);
     try {
       await host().hubs.remove(hubId);
@@ -346,11 +379,9 @@ export function HubSwitcher() {
   );
   const feedback = pairFeedback && (
     <div role={pairFeedback.kind === 'error' ? 'alert' : 'status'} className="hub-switcher-meta" data-testid="hub-pair-feedback">
-      <span
-        className={pairFeedback.kind === 'error' ? 'hub-badge err' : pairFeedback.kind === 'success' ? 'hub-badge ok' : 'hub-badge warn'}
-      >
+      <Badge tone={pairFeedback.kind === 'error' ? 'danger' : pairFeedback.kind === 'success' ? 'success' : 'warning'}>
         {pairFeedback.message}
-      </span>
+      </Badge>
       {pairFeedback.stderr && <pre className="hub-pair-stderr">{pairFeedback.stderr}</pre>}
     </div>
   );
@@ -366,7 +397,7 @@ export function HubSwitcher() {
         onClick={() => setOpen((v) => !v)}
         title={t('hubs.switcherTitle')}
       >
-        <span className={`hub-switcher-dot state-${activeState}`} aria-hidden />
+        <StatusDot status={hubStatus(activeState)} />
         <Server size={12} aria-hidden />
         <span className="hub-switcher-name">{activeLabel}</span>
         {activeRemote?.build && <span className="hub-switcher-build">{activeRemote.build}</span>}
@@ -410,10 +441,10 @@ export function HubSwitcher() {
                   disabled={activeHubId === 'local' || busyId !== null}
                   onClick={() => void onSwitch('local')}
                 >
-                  <span className="hub-switcher-dot state-local" aria-hidden />
+                  <StatusDot status="running" />
                   <span className="hub-switcher-name">{t('hubs.local')}</span>
                 </button>
-                {activeHubId === 'local' && <span className="hub-badge ok">{t('hubs.active')}</span>}
+                {activeHubId === 'local' && <Badge tone="accent">{t('hubs.active')}</Badge>}
               </div>
               <div className="hub-switcher-meta">{t('hubs.localDescription')}</div>
             </div>
@@ -421,12 +452,6 @@ export function HubSwitcher() {
             {(snapshot?.hubs ?? []).map((hub) => {
               const isActive = activeHubId === hub.id;
               const unsupported = !hub.supportedAddress;
-              const isErr =
-                hub.state === 'revoked' ||
-                hub.state === 'upgrade_required' ||
-                hub.state === 'key_mismatch' ||
-                hub.state === 'unsupported_address' ||
-                hub.state === 'error';
               return (
                 <div key={hub.id} className={`hub-switcher-row ${isActive ? 'active' : ''}`} data-hub-id={hub.id}>
                   <div className="hub-switcher-row-top">
@@ -436,14 +461,12 @@ export function HubSwitcher() {
                       disabled={isActive || unsupported || busyId !== null}
                       onClick={() => void onSwitch(hub.id)}
                     >
-                      <span className={`hub-switcher-dot state-${hub.state}`} aria-hidden />
+                      <StatusDot status={hubStatus(hub.state)} />
                       <span className="hub-switcher-name">{hub.name}</span>
                     </button>
-                    {isActive && <span className="hub-badge ok">{t('hubs.active')}</span>}
-                    {unsupported && <span className="hub-badge warn">{t('hubs.updateDesktopApp')}</span>}
-                    {!unsupported && (
-                      <span className={`hub-badge ${isErr ? 'err' : hub.state === 'connected' ? 'ok' : ''}`}>{stateLabel(hub.state)}</span>
-                    )}
+                    {isActive && <Badge tone="accent">{t('hubs.active')}</Badge>}
+                    {unsupported && <Badge tone="warning">{t('hubs.updateDesktopApp')}</Badge>}
+                    {!unsupported && <StatusBadge status={hubStatus(hub.state)}>{stateLabel(hub.state)}</StatusBadge>}
                   </div>
                   <div className="hub-switcher-meta">
                     <span>{addressSummary(hub.address)}</span>
@@ -472,7 +495,7 @@ export function HubSwitcher() {
                       type="button"
                       className="sm danger"
                       disabled={busyId !== null}
-                      onClick={() => void onRemove(hub.id)}
+                      onClick={() => void onRemove(hub.id, hub.name || hub.id)}
                       aria-label={t('hubs.remove')}
                     >
                       <Trash2 size={12} aria-hidden /> {t('hubs.remove')}
@@ -487,144 +510,144 @@ export function HubSwitcher() {
 
           {showPair && (
             <div className="hub-pair">
-              <div className="segmented sm hub-pair-tabs" role="tablist" aria-label={t('hubs.pair.tabs')}>
-                {[PairTab.Ssh, PairTab.Code].map((id) => (
-                  <button
-                    key={id}
-                    type="button"
-                    role="tab"
-                    aria-selected={pairTab === id}
-                    className={pairTab === id ? 'on' : ''}
-                    data-testid={`hub-pair-tab-${id}`}
-                    disabled={pairing}
-                    onClick={() => {
-                      setPairTab(id);
-                      setPairFeedback(null);
-                    }}
-                  >
-                    {id === PairTab.Ssh ? t('hubs.pair.tabSsh') : t('hubs.pair.tabCode')}
-                  </button>
-                ))}
+              <div className="hub-pair-tabs">
+                <Tabs<PairTab>
+                  size="sm"
+                  idBase="hub-pair"
+                  aria-label={t('hubs.pair.tabs')}
+                  tabs={[
+                    { value: PairTab.Ssh, label: t('hubs.pair.tabSsh') },
+                    { value: PairTab.Code, label: t('hubs.pair.tabCode') },
+                  ]}
+                  value={pairTab}
+                  onChange={(id) => {
+                    // The way stays while a pairing runs.
+                    if (pairing) return;
+                    setPairTab(id);
+                    setPairFeedback(null);
+                  }}
+                />
               </div>
+              <TabPanel idBase="hub-pair" value={pairTab}>
+                {pairTab === PairTab.Ssh && (
+                  <form className="hub-pair-form" onSubmit={onSubmitPair} data-testid="hub-pair-form">
+                    {targetField}
+                    {nameField}
+                    {instanceField}
+                    {binaryField}
+                    <div className="hub-pair-field">
+                      <label htmlFor="hub-pair-pubkey">{t('hubs.pair.serverPubkey')}</label>
+                      <input
+                        id="hub-pair-pubkey"
+                        type="text"
+                        value={serverPubkey}
+                        onChange={(e) => setServerPubkey(e.target.value)}
+                        placeholder={t('hubs.pair.serverPubkeyPlaceholder')}
+                      />
+                    </div>
 
-              {pairTab === PairTab.Ssh && (
-                <form className="hub-pair-form" onSubmit={onSubmitPair} data-testid="hub-pair-form" role="tabpanel">
-                  {targetField}
-                  {nameField}
-                  {instanceField}
-                  {binaryField}
-                  <div className="hub-pair-field">
-                    <label htmlFor="hub-pair-pubkey">{t('hubs.pair.serverPubkey')}</label>
-                    <input
-                      id="hub-pair-pubkey"
-                      type="text"
-                      value={serverPubkey}
-                      onChange={(e) => setServerPubkey(e.target.value)}
-                      placeholder={t('hubs.pair.serverPubkeyPlaceholder')}
-                    />
-                  </div>
+                    {feedback}
 
-                  {feedback}
+                    <div className="hub-switcher-actions">
+                      <button type="submit" className="sm primary" disabled={pairing || !target.trim() || binaryInvalid}>
+                        {pairing ? t('hubs.pair.submitting') : t('hubs.pair.submit')}
+                      </button>
+                      <button type="button" className="sm" onClick={() => setShowPair(false)}>
+                        {t('hubs.cancel')}
+                      </button>
+                    </div>
+                  </form>
+                )}
 
-                  <div className="hub-switcher-actions">
-                    <button type="submit" className="sm primary" disabled={pairing || !target.trim() || binaryInvalid}>
-                      {pairing ? t('hubs.pair.submitting') : t('hubs.pair.submit')}
-                    </button>
-                    <button type="button" className="sm" onClick={() => setShowPair(false)}>
-                      {t('hubs.cancel')}
-                    </button>
+                {pairTab === PairTab.Code && waiting && (
+                  <div className="hub-pair-form" role="status" data-testid="hub-pair-waiting">
+                    <strong>{t('hubs.pairCode.waitingTitle')}</strong>
+                    <span className="hub-switcher-meta">{t('hubs.pairCode.compare')}</span>
+                    <div className="hub-pair-field">
+                      <span className="hub-pair-label">{t('hubs.pairCode.fingerprint')}</span>
+                      <code className="hub-pair-fingerprint" data-testid="hub-pair-fingerprint">
+                        {waiting.fingerprint}
+                      </code>
+                    </div>
+                    {waiting.decideBy !== undefined && (
+                      <span className="hub-switcher-meta" data-testid="hub-pair-countdown">
+                        {t('hubs.pairCode.countdown', { time: countdownText(waiting.decideBy, now) })}
+                      </span>
+                    )}
+                    <div className="hub-switcher-actions">
+                      <button type="button" className="sm" data-testid="hub-pair-cancel" onClick={onCancelCode}>
+                        {t('hubs.cancel')}
+                      </button>
+                    </div>
                   </div>
-                </form>
-              )}
+                )}
 
-              {pairTab === PairTab.Code && waiting && (
-                <div className="hub-pair-form hub-pair-waiting" role="status" data-testid="hub-pair-waiting">
-                  <strong>{t('hubs.pairCode.waitingTitle')}</strong>
-                  <span className="hub-switcher-meta">{t('hubs.pairCode.compare')}</span>
-                  <div className="hub-pair-field">
-                    <span className="hub-pair-label">{t('hubs.pairCode.fingerprint')}</span>
-                    <code className="hub-pair-fingerprint" data-testid="hub-pair-fingerprint">
-                      {waiting.fingerprint}
-                    </code>
-                  </div>
-                  {waiting.decideBy !== undefined && (
-                    <span className="hub-switcher-meta" data-testid="hub-pair-countdown">
-                      {t('hubs.pairCode.countdown', { time: countdownText(waiting.decideBy, now) })}
-                    </span>
-                  )}
-                  <div className="hub-switcher-actions">
-                    <button type="button" className="sm" data-testid="hub-pair-cancel" onClick={onCancelCode}>
-                      {t('hubs.cancel')}
-                    </button>
-                  </div>
-                </div>
-              )}
+                {pairTab === PairTab.Code && !waiting && (
+                  <form className="hub-pair-form" onSubmit={onSubmitCode} data-testid="hub-pair-code-form">
+                    <div className="hub-pair-field">
+                      <label htmlFor="hub-pair-offer">{t('hubs.pairCode.offer')}</label>
+                      <textarea
+                        id="hub-pair-offer"
+                        required
+                        rows={3}
+                        spellCheck={false}
+                        value={offerText}
+                        onChange={(e) => setOfferText(e.target.value)}
+                        placeholder={t('hubs.pairCode.offerPlaceholder')}
+                      />
+                    </div>
+                    {bareCode && (
+                      <>
+                        <span className="hub-switcher-meta">{t('hubs.pairCode.bareCodeHint')}</span>
+                        {targetField}
+                        <div className="hub-pair-field">
+                          <label htmlFor="hub-pair-hubkey">{t('hubs.pairCode.hubKey')}</label>
+                          <input
+                            id="hub-pair-hubkey"
+                            type="text"
+                            required
+                            value={hubKey}
+                            aria-invalid={hubKeyInvalid}
+                            onChange={(e) => setHubKey(e.target.value)}
+                            placeholder={t('hubs.pairCode.hubKeyPlaceholder')}
+                          />
+                          {hubKeyInvalid && <span className="hub-pair-invalid">{t('hubs.pairCode.hubKeyInvalid')}</span>}
+                        </div>
+                        {instanceField}
+                        {binaryField}
+                      </>
+                    )}
+                    <div className="hub-pair-field">
+                      <label htmlFor="hub-pair-device">{t('hubs.pairCode.deviceName')}</label>
+                      <input
+                        id="hub-pair-device"
+                        type="text"
+                        value={deviceName}
+                        onChange={(e) => setDeviceName(e.target.value)}
+                        placeholder={t('hubs.pairCode.deviceNamePlaceholder')}
+                      />
+                    </div>
+                    {nameField}
 
-              {pairTab === PairTab.Code && !waiting && (
-                <form className="hub-pair-form" onSubmit={onSubmitCode} data-testid="hub-pair-code-form" role="tabpanel">
-                  <div className="hub-pair-field">
-                    <label htmlFor="hub-pair-offer">{t('hubs.pairCode.offer')}</label>
-                    <textarea
-                      id="hub-pair-offer"
-                      required
-                      rows={3}
-                      spellCheck={false}
-                      value={offerText}
-                      onChange={(e) => setOfferText(e.target.value)}
-                      placeholder={t('hubs.pairCode.offerPlaceholder')}
-                    />
-                  </div>
-                  {bareCode && (
-                    <>
-                      <span className="hub-switcher-meta">{t('hubs.pairCode.bareCodeHint')}</span>
-                      {targetField}
-                      <div className="hub-pair-field">
-                        <label htmlFor="hub-pair-hubkey">{t('hubs.pairCode.hubKey')}</label>
-                        <input
-                          id="hub-pair-hubkey"
-                          type="text"
-                          required
-                          value={hubKey}
-                          aria-invalid={hubKeyInvalid}
-                          onChange={(e) => setHubKey(e.target.value)}
-                          placeholder={t('hubs.pairCode.hubKeyPlaceholder')}
-                        />
-                        {hubKeyInvalid && <span className="hub-pair-invalid">{t('hubs.pairCode.hubKeyInvalid')}</span>}
-                      </div>
-                      {instanceField}
-                      {binaryField}
-                    </>
-                  )}
-                  <div className="hub-pair-field">
-                    <label htmlFor="hub-pair-device">{t('hubs.pairCode.deviceName')}</label>
-                    <input
-                      id="hub-pair-device"
-                      type="text"
-                      value={deviceName}
-                      onChange={(e) => setDeviceName(e.target.value)}
-                      placeholder={t('hubs.pairCode.deviceNamePlaceholder')}
-                    />
-                  </div>
-                  {nameField}
+                    {feedback}
 
-                  {feedback}
-
-                  <div className="hub-switcher-actions">
-                    <button
-                      type="submit"
-                      className="sm primary"
-                      disabled={
-                        pairing || !offerText.trim() || hubKeyInvalid || (bareCode && (!target.trim() || !cleanHubKey || binaryInvalid))
-                      }
-                    >
-                      {pairing ? t('hubs.pairCode.connecting') : t('hubs.pairCode.submit')}
-                    </button>
-                    <button type="button" className="sm" onClick={() => (pairing ? onCancelCode() : setShowPair(false))}>
-                      {t('hubs.cancel')}
-                    </button>
-                  </div>
-                </form>
-              )}
+                    <div className="hub-switcher-actions">
+                      <button
+                        type="submit"
+                        className="sm primary"
+                        disabled={
+                          pairing || !offerText.trim() || hubKeyInvalid || (bareCode && (!target.trim() || !cleanHubKey || binaryInvalid))
+                        }
+                      >
+                        {pairing ? t('hubs.pairCode.connecting') : t('hubs.pairCode.submit')}
+                      </button>
+                      <button type="button" className="sm" onClick={() => (pairing ? onCancelCode() : setShowPair(false))}>
+                        {t('hubs.cancel')}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </TabPanel>
             </div>
           )}
         </div>

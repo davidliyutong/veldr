@@ -9,6 +9,7 @@
 // confirms via POST /api/remote/cloud/pair/:sid/confirm.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CheckCircle2, X, XCircle } from 'lucide-react';
+import { Segmented, Select } from '../../ui';
 import { subscribeAccessChanges, useAccess, type DeviceClass, type Level } from '../../access';
 import { accessErrorText, createAccessUser, type AccessGrant, type AccessUser } from '../../accessApi';
 import { useClosable } from '../../dialogClose';
@@ -341,23 +342,21 @@ function ChooseStep({
       <div className="dialog-body form remote-pair-choose">
         <label>
           <span>{t('remote.pair.user')}</span>
-          <select value={user} autoFocus aria-label={t('remote.pair.user')} onChange={(e) => setUser(e.target.value)}>
-            {choices.map((id) => {
-              const u = active.find((x) => x.id === id);
-              return (
-                <option key={id} value={id}>
-                  {u
-                    ? u.name && u.name !== u.id
-                      ? `${u.name} (${u.id})`
-                      : u.id
-                    : id === OWNER_USER
-                      ? t('remote.pair.ownerNew', { id })
-                      : id}
-                </option>
-              );
-            })}
-            <option value={NEW_USER}>{t('remote.pair.newUser')}</option>
-          </select>
+          <Select
+            items={[
+              ...choices.map((id) => {
+                const u = active.find((x) => x.id === id);
+                // The user's name, its id beside it when they differ.
+                return u
+                  ? { value: id, label: u.name || u.id, ...(u.name && u.name !== u.id ? { description: u.id } : {}) }
+                  : { value: id, label: id === OWNER_USER ? t('remote.pair.ownerNew', { id }) : id };
+              }),
+              { value: NEW_USER, label: t('remote.pair.newUser') },
+            ]}
+            value={user}
+            aria-label={t('remote.pair.user')}
+            onChange={setUser}
+          />
         </label>
         {creating && (
           <div className="remote-inline">
@@ -383,40 +382,24 @@ function ChooseStep({
         )}
         <div className="remote-row">
           <span className="remote-label">{t('remote.pair.class')}</span>
-          <div className="segmented sm" role="radiogroup" aria-label={t('remote.pair.class')}>
-            {DEVICE_CLASSES.map((c) => (
-              <button
-                key={c}
-                type="button"
-                role="radio"
-                data-value={c}
-                aria-checked={cls === c}
-                className={cls === c ? 'on' : ''}
-                onClick={() => setCls(c)}
-              >
-                {deviceClassLabel(c)}
-              </button>
-            ))}
-          </div>
+          <Segmented<DeviceClass>
+            size="sm"
+            options={DEVICE_CLASSES.map((c) => ({ value: c, label: deviceClassLabel(c) }))}
+            value={cls}
+            aria-label={t('remote.pair.class')}
+            onChange={setCls}
+          />
         </div>
         {showMobileMethod && (
           <div className="remote-row" data-testid="pair-mobile-method">
             <span className="remote-label">{t('remote.pair.method')}</span>
-            <div className="segmented sm" role="radiogroup" aria-label={t('remote.pair.method')}>
-              {MOBILE_METHODS.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  role="radio"
-                  data-value={m}
-                  aria-checked={mobileMethod === m}
-                  className={mobileMethod === m ? 'on' : ''}
-                  onClick={() => setMobileMethod(m)}
-                >
-                  {t(`remote.pair.method.${m}` as MessageKey)}
-                </button>
-              ))}
-            </div>
+            <Segmented<MobileMethod>
+              size="sm"
+              options={MOBILE_METHODS.map((m) => ({ value: m, label: t(`remote.pair.method.${m}` as MessageKey) }))}
+              value={mobileMethod}
+              aria-label={t('remote.pair.method')}
+              onChange={setMobileMethod}
+            />
           </div>
         )}
         {target && (

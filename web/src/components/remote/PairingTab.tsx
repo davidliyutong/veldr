@@ -2,6 +2,7 @@
 // devices may ask to pair (one-time codes, requests over SSH), the codes
 // open now, every administrator's, and the requests waiting for a
 // decision.
+import { Switch } from '../../ui';
 import { useState } from 'react';
 import { Plus } from 'lucide-react';
 import { accessErrorText, type AccessAdminSnapshot } from '../../accessApi';
@@ -43,14 +44,11 @@ function ModeSwitch({
       <div className="setting-head">
         <span className="setting-title">{label}</span>
         <span className="spacer" />
-        <button
-          type="button"
-          role="switch"
-          className="switch"
-          aria-checked={on}
+        <Switch
+          checked={on}
           aria-label={label}
           disabled={disabled || state?.locked === true}
-          onClick={() => void setSetting(setting, !on).then(setError)}
+          onChange={(next) => void setSetting(setting, next).then(setError)}
         />
       </div>
       <div className="setting-desc">{desc}</div>

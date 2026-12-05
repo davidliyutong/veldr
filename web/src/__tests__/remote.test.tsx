@@ -319,12 +319,19 @@ const settle = () =>
   act(async () => {
     for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0));
   });
-const tab = (id: string) => q<HTMLButtonElement>(`[role="tab"][data-tab="${id}"]`)!;
+// Remote Access's tabs, and Users & Access's own (the kit's Tabs).
+const tab = (id: string) => q<HTMLButtonElement>(`[role="tab"][data-tab="${id}"], [role="tab"][data-value="${id}"]`)!;
 const dialog = (sel = '') => q<HTMLElement>(`[data-testid="pair-dialog"] ${sel}`.trim());
 const click = async (el: HTMLElement | null) => {
   expect(el).not.toBeNull();
   await act(async () => el!.click());
   await settle();
+};
+/** Chooses the user a code is for in the pair dialog's list (the kit's Select). */
+const pickUser = async (id: string) => {
+  await act(async () => dialog('.picker-button')!.click());
+  const row = [...document.body.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent?.includes(id));
+  await act(async () => row!.click());
 };
 const type = async (el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) => {
   const proto =
@@ -416,7 +423,7 @@ describe('Settings › Remote Access', () => {
   it('gives an admin the tabs, the SSH command as the hub says it, and the authorized_keys line of a pasted key', async () => {
     fakeHub();
     await renderPage();
-    expect([...host.querySelectorAll('[role="tablist"].remote-tabs [role="tab"]')].map((b) => b.getAttribute('data-tab'))).toEqual([
+    expect([...host.querySelectorAll('[data-remote-tabs] [role="tab"]')].map((b) => b.getAttribute('data-value'))).toEqual([
       'publishing',
       'pairing',
       'devices',
@@ -511,7 +518,7 @@ describe('Settings › Remote Access', () => {
     expect(dialog()).not.toBeNull();
     // The default grant makes everyone an administrator.
     expect(dialog()!.textContent).toContain('Every user is an administrator');
-    await type(dialog('select')! as HTMLSelectElement, 'alice');
+    await pickUser('alice');
     expect(dialog('[data-testid="pair-level"]')?.textContent).toContain('Admin');
     // A phone needs Cloud or WSS, both of which are off.
     await click(dialog('[role="radio"][data-value="mobile"]'));
@@ -535,7 +542,7 @@ describe('Settings › Remote Access', () => {
     const copyOffer =
       [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === 'Copy Pairing Text') ?? null;
     // Its icon and label apart, as in the app's other buttons with both.
-    expect(copyOffer?.classList.contains('remote-copy-text')).toBe(true);
+    expect(copyOffer?.classList.contains('ui-copy-text')).toBe(true);
     await click(copyOffer);
     expect(writeText).toHaveBeenCalledWith(offer);
     expect(dialog('[data-testid="pair-countdown"]')?.textContent).toMatch(/Expires in [45]:\d\d/);
@@ -802,11 +809,7 @@ describe('Settings › Remote Access', () => {
     await flush();
     await act(async () => q<HTMLButtonElement>('[data-action="pair"]')!.click());
     await flush();
-    await act(async () => {
-      const sel = dialog('select') as HTMLSelectElement;
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sel, 'alice');
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await pickUser('alice');
     await act(async () => dialog('[role="radio"][data-value="mobile"]')!.click());
     await flush();
 
@@ -1024,7 +1027,7 @@ describe('admin-only setting rows', () => {
       useStore.getState().openSettings({ page: 'remote' });
       root.render(createElement(SettingsPage));
     });
-    const box = () => q<HTMLInputElement>('[data-key="remote.pairing.code"] input[type="checkbox"]')!;
+    const box = () => q<HTMLButtonElement>('[data-key="remote.pairing.code"] [role="switch"]')!;
     expect(box().disabled).toBe(true);
     expect(q('[data-key="remote.pairing.code"] [data-admin-only]')?.textContent).toContain('Only an administrator of the Hub');
 

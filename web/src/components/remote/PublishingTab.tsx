@@ -4,6 +4,7 @@
 // key to it) and the WSS direct endpoint, each with its settings
 // (remote.*, written like any setting) and what the hub reports of it
 // (GET /api/remote).
+import { Segmented, Switch } from '../../ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ExternalLink, Lock, X } from 'lucide-react';
 import { APP_SLUG } from '../../brand';
@@ -203,22 +204,14 @@ function SshCard({ status, onChanged }: { status: RemoteStatus; onChanged(): voi
         <>
           <div className="remote-row">
             <span className="remote-label">{t('remote.ssh.setting')}</span>
-            <div className="segmented sm" role="radiogroup" aria-label={t('remote.ssh.setting')}>
-              {SSH_SETTINGS.map((o: SshSetting) => (
-                <button
-                  key={o}
-                  type="button"
-                  role="radio"
-                  data-value={o}
-                  aria-checked={setting.value === o}
-                  className={setting.value === o ? 'on' : ''}
-                  disabled={setting.locked}
-                  onClick={() => setting.value !== o && void save(RemoteSetting.Ssh, o)}
-                >
-                  {t(`settings.remote.ssh.${o}` as MessageKey)}
-                </button>
-              ))}
-            </div>
+            <Segmented<SshSetting>
+              size="sm"
+              options={SSH_SETTINGS.map((o: SshSetting) => ({ value: o, label: t(`settings.remote.ssh.${o}` as MessageKey) }))}
+              value={setting.value as SshSetting}
+              disabled={setting.locked}
+              aria-label={t('remote.ssh.setting')}
+              onChange={(o) => setting.value !== o && void save(RemoteSetting.Ssh, o)}
+            />
           </div>
           <p className="setting-desc">{t(status.headless ? 'remote.ssh.autoHeadless' : 'remote.ssh.autoDesktop')}</p>
           {setting.locked && <Locked />}
@@ -365,14 +358,11 @@ function WssCard({ status, onChanged }: { status: RemoteStatus; onChanged(): voi
     <Card title={t('remote.wss.title')} badges={badges} desc={t('remote.wss.desc')} testId="remote-wss">
       <div className="remote-row">
         <span className="remote-label">{t('remote.wss.enable')}</span>
-        <button
-          type="button"
-          role="switch"
-          className="switch"
-          aria-checked={on}
+        <Switch
+          checked={on}
           aria-label={t('remote.wss.enable')}
           disabled={locked || !!nextProblem}
-          onClick={() => void save(RemoteSetting.WssListen, on ? '' : next)}
+          onChange={() => void save(RemoteSetting.WssListen, on ? '' : next)}
         />
       </div>
       {locked && <Locked />}
@@ -452,7 +442,7 @@ function WssCard({ status, onChanged }: { status: RemoteStatus; onChanged(): voi
 
 function WssStatus({ wss }: { wss: RemoteStatus['wss'] }) {
   return (
-    <div className="remote-fields remote-status" data-testid="remote-wss-status">
+    <div className="remote-fields" data-testid="remote-wss-status">
       {wss.urls.length > 0 && (
         <>
           <span className="remote-label">{t('remote.wss.urls')}</span>
@@ -754,7 +744,7 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
               <div className="remote-inline">
                 <button
                   type="button"
-                  className="sm primary remote-copy-text"
+                  className="sm primary ui-copy-text"
                   data-action="cloud-open-verify"
                   disabled={pendingExpired}
                   onClick={() => openVerificationUrl(pending.verificationUrlComplete)}
@@ -817,15 +807,12 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
           </div>
           <div className="remote-row">
             <span className="remote-label">{t('remote.cloud.publish')}</span>
-            <button
-              type="button"
-              role="switch"
-              className="switch"
+            <Switch
               data-testid="remote-cloud-publish-switch"
-              aria-checked={publishOn}
+              checked={publishOn}
               aria-label={t('remote.cloud.publish')}
               disabled={publishState?.locked === true || busy}
-              onClick={() => void togglePublish()}
+              onChange={() => void togglePublish()}
             />
           </div>
           <p className="setting-desc">{t('remote.cloud.publishDesc')}</p>

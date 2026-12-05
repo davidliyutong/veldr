@@ -36,33 +36,6 @@
   border-color: var(--line);
 }
 
-.hub-switcher-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--fg-mute);
-  flex-shrink: 0;
-}
-
-.hub-switcher-dot.state-local,
-.hub-switcher-dot.state-connected {
-  background: var(--done);
-}
-
-.hub-switcher-dot.state-connecting,
-.hub-switcher-dot.state-pairing {
-  background: var(--warning);
-}
-
-.hub-switcher-dot.state-disconnected,
-.hub-switcher-dot.state-revoked,
-.hub-switcher-dot.state-upgrade_required,
-.hub-switcher-dot.state-unsupported_address,
-.hub-switcher-dot.state-key_mismatch,
-.hub-switcher-dot.state-error {
-  background: var(--error);
-}
-
 .hub-switcher-build {
   color: var(--fg-mute);
   font-family: var(--mono);
@@ -171,33 +144,6 @@
   flex-wrap: wrap;
 }
 
-.hub-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--bg-2);
-  color: var(--fg);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-}
-
-.hub-badge.warn {
-  border-color: var(--warning);
-  color: var(--warning);
-}
-
-.hub-badge.err {
-  border-color: var(--error);
-  color: var(--error);
-}
-
-.hub-badge.ok {
-  border-color: var(--done);
-  color: var(--done);
-}
-
 .hub-pair {
   display: flex;
   flex-direction: column;
@@ -254,7 +200,7 @@
   border-radius: var(--radius);
   background: var(--bg);
   font-family: var(--mono);
-  font-size: 20px;
+  font-size: calc(var(--fs-xl) * 1.25);
   letter-spacing: 0.08em;
   text-align: center;
   user-select: all;
