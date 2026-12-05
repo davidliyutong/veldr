@@ -9,9 +9,9 @@
 // partitions `persist:code-<hubLabel>_<machineLabel>` so workbench scripts
 // and extensions cannot read the UI origin or other machines' workbenches.
 // Kept free of Node-only imports so sandboxed preloads can import it directly.
-import { APP_SLUG } from '../../web/src/brand';
+import { SLUG } from '../../backend/shared/lib/brand';
 
-export const APP_HOST = `${APP_SLUG}.localhost`;
+export const APP_HOST = `${SLUG}.localhost`;
 export const APP_ORIGIN = `https://${APP_HOST}`;
 
 export const HUB_PARTITION_PREFIX = 'persist:hub-';

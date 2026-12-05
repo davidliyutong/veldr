@@ -6,6 +6,7 @@
 // address (the UI is at the desktop app's https://<slug>.localhost here).
 
 import { describe, expect, it } from 'vitest';
+import appAddress from '../../../spec/vectors/app-address.json';
 import { APP_SLUG } from '../brand';
 import { isLoopbackName, isOwnAddress, safeWebUrl } from '../lib/webUrl';
 import { forwardedSrc, hostPort, loopbackSrc, meantUrl, parseAddress } from '../plugins/browser/api';
@@ -106,36 +107,24 @@ describe('the address field', () => {
   });
 });
 
-describe('the app’s own address', () => {
-  const app = { origin: `https://${APP_SLUG}.localhost`, hostname: `${APP_SLUG}.localhost`, port: '', protocol: 'https:' };
+describe('the app’s own address (spec/vectors/app-address.json)', () => {
+  const fill = (s: string) => s.replaceAll('{slug}', APP_SLUG).replaceAll('{SLUG}', APP_SLUG.toUpperCase());
 
-  it('is the page’s origin, and the app’s host and the names below it under any scheme and port', () => {
-    for (const own of [
-      `https://${APP_SLUG}.localhost/`,
-      `http://${APP_SLUG}.localhost/`,
-      `https://${APP_SLUG}.localhost:8443/api/x`,
-      `https://${APP_SLUG}.localhost./`,
-      `http://${APP_SLUG}.localhost.:8443/api/x`,
-      `https://${APP_SLUG.toUpperCase()}.LOCALHOST../`,
-      `https://h1.hub.${APP_SLUG}.localhost/`,
-    ]) {
-      expect(isOwnAddress(new URL(own), app), own).toBe(true);
-      expect(isOwnAddress(new URL(own), undefined), own).toBe(true);
-      expect(safeWebUrl(own), own).toBeUndefined();
+  for (const w of appAddress.windows) {
+    it(`from ${w.origin}`, () => {
+      const o = new URL(fill(w.origin));
+      const at = { origin: o.origin, hostname: o.hostname, port: o.port, protocol: o.protocol };
+      for (const url of w.own) expect(isOwnAddress(new URL(fill(url)), at), url).toBe(true);
+      for (const url of w.other) expect(isOwnAddress(new URL(fill(url)), at), url).toBe(false);
+    });
+  }
+
+  it('is never opened from a text, whatever page reads it', () => {
+    for (const url of appAddress.windows[0].own) {
+      expect(isOwnAddress(new URL(fill(url)), undefined), url).toBe(true);
+      expect(safeWebUrl(fill(url)), url).toBeUndefined();
     }
-    for (const other of [
-      'https://localhost/',
-      'https://127.0.0.1/',
-      'http://localhost:443/',
-      'http://0.0.0.0:5173/',
-      'http://[::]:5173/',
-      'https://other.localhost/',
-      `https://${APP_SLUG}.localhost.example.com/`,
-      `https://x${APP_SLUG}.localhost/`,
-    ]) {
-      expect(isOwnAddress(new URL(other), app), other).toBe(false);
-    }
-    // A page of another origin (a remote hub's window) has its own too.
+    // A page of another origin has its own too.
     const remote = { origin: 'https://ide.example.com', hostname: 'ide.example.com', port: '', protocol: 'https:' };
     expect(isOwnAddress(new URL('https://ide.example.com/api/x'), remote)).toBe(true);
     expect(isOwnAddress(new URL('https://ide.example.com./api/x'), remote)).toBe(true);

@@ -271,7 +271,7 @@ case "$mode" in
 esac
 [[ "$mode" == install ]] || exit 0
 
-name=$(sed -n "s/^export const APP_NAME = '\\(.*\\)';$/\\1/p" web/src/brand.ts)
+name=$(sed -n "s/^export const NAME = '\\(.*\\)';$/\\1/p" backend/shared/lib/brand.ts)
 built=dist/desktop/mac$([[ "$DESKTOP_ARCH" == x64 ]] || echo "-$DESKTOP_ARCH")/$name.app
 dest=$INSTALL_DIR/$name.app
 if [[ ! -d "$built" ]]; then

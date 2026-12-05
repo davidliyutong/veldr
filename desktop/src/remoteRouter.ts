@@ -8,16 +8,15 @@
 //         files never reach the router: the shell serves them itself at the
 //         window's origin (protocol.ts serveRemoteHub, uiAssets.ts).
 //       * Every `backend`-owned route, WebSocket channel, and code-server proxy
-//         routes over the window's remote hublink session speaking the desktop
-//         bridge framing (`AUX_JSON=0, AUX_TEXT=1, AUX_BYTES=2, AUX_CHUNK=3`).
+//         routes over the window's remote hublink session speaking the stream
+//         bridge's wire (`backend/shared/proto/hublink/bridgewire.ts`) through
+//         the shared `HublinkStreamPort` (`streamport.ts`).
 //   - Checks negotiated `api` version compatibility and surfaces `upgrade_required`
 //     (426) or `device_revoked` (401) cleanly when out of window or revoked.
 //   - Also provides `RemoteHubEndpoint` for `VscodeHost` so isolated-origin
 //     VS Code panes for a remote Hub tunnel over that Hub's hublink session.
 import {
-  bytes as asBytes,
   channelClient,
-  MAX_MESSAGE,
   pipePort,
   refuseChannel,
   request as bridgeRequest,
@@ -34,151 +33,12 @@ import {
   type MuxStream,
   type StreamKind,
 } from '../../backend/shared/proto/hublink/index';
+import { HublinkStreamPort } from '../../backend/shared/proto/hublink/streamport';
 import type { HubConnectionState } from '../../web/src/host/contract';
 import { APP_HOST, APP_ORIGIN, remoteHubOrigin } from './origin';
 
-export const AUX_JSON = 0;
-export const AUX_TEXT = 1;
-export const AUX_BYTES = 2;
-export const AUX_CHUNK = 3;
-
 export const SUPPORTED_API_MIN = HUBLINK_API_VERSION;
 export const SUPPORTED_API_MAX = HUBLINK_API_VERSION;
-
-const OVERSIZE_JSON = Buffer.from(JSON.stringify({ t: 'oversize' }), 'utf8');
-
-/** Adapts a client-side hublink L1 `MuxStream` to the desktop bridge `Port`
- * interface, matching `backend/kernel/hublink/bridge.ts` frame tags exactly. */
-export class HublinkStreamPort implements Port {
-  private readonly stream: MuxStream;
-  private readonly maxMessage: number;
-  private onMessage?: (data: unknown) => void;
-  private onClose?: () => void;
-  private readonly pending: unknown[] = [];
-  private localClosed = false;
-  private remoteClosed = false;
-  private closeDelivered = false;
-  private _closeReason = '';
-
-  constructor(stream: MuxStream, maxMessage: number = MAX_MESSAGE) {
-    this.stream = stream;
-    this.maxMessage = maxMessage;
-    stream.onMessage((payload, aux) => this.deliver(aux, payload));
-    stream.onEnd(() => this.remoteClose());
-    stream.onCancel((_code, reason) => {
-      if (reason) this._closeReason = reason;
-      this.remoteClose();
-    });
-  }
-
-  get closeReason(): string {
-    return this._closeReason;
-  }
-
-  post(msg: unknown): void {
-    if (this.localClosed || this.remoteClosed) return;
-    if (typeof msg === 'string') {
-      if (msg.length > this.maxMessage) {
-        this.stream.trySend(OVERSIZE_JSON, { aux: AUX_JSON });
-        return;
-      }
-      const buf = Buffer.from(msg, 'utf8');
-      if (buf.byteLength > this.maxMessage) {
-        this.stream.trySend(OVERSIZE_JSON, { aux: AUX_JSON });
-        return;
-      }
-      this.stream.trySend(buf, { aux: AUX_TEXT });
-      return;
-    }
-    if (msg instanceof Uint8Array || msg instanceof ArrayBuffer || ArrayBuffer.isView(msg)) {
-      const b = asBytes(msg);
-      if (b.byteLength > this.maxMessage) {
-        this.stream.trySend(OVERSIZE_JSON, { aux: AUX_JSON });
-        return;
-      }
-      this.stream.trySend(b, { aux: AUX_BYTES });
-      return;
-    }
-    if (typeof msg === 'object' && msg !== null && (msg as { t?: unknown }).t === 'chunk') {
-      const b = asBytes((msg as { data?: unknown }).data);
-      if (b.byteLength > this.maxMessage) {
-        this.close();
-        return;
-      }
-      this.stream.trySend(b, { aux: AUX_CHUNK });
-      return;
-    }
-    const json = Buffer.from(JSON.stringify(msg), 'utf8');
-    if (json.byteLength > this.maxMessage) {
-      this.close();
-      return;
-    }
-    this.stream.trySend(json, { aux: AUX_JSON });
-  }
-
-  listen(message: (data: unknown) => void, closed: () => void): void {
-    this.onMessage = message;
-    this.onClose = closed;
-    while (this.pending.length > 0 && !this.localClosed) {
-      message(this.pending.shift());
-    }
-    if ((this.remoteClosed || this.localClosed) && !this.closeDelivered) {
-      this.closeDelivered = true;
-      queueMicrotask(closed);
-    }
-  }
-
-  private deliver(aux: number, payload: Uint8Array): void {
-    if (this.localClosed || this.remoteClosed) return;
-    let msg: unknown;
-    switch (aux) {
-      case AUX_TEXT:
-        msg = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8');
-        break;
-      case AUX_BYTES:
-        msg = payload.slice();
-        break;
-      case AUX_CHUNK:
-        msg = { t: 'chunk', data: payload.slice() };
-        break;
-      case AUX_JSON:
-        try {
-          msg = JSON.parse(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8'));
-        } catch {
-          return;
-        }
-        break;
-      default:
-        return;
-    }
-    if (this.onMessage) this.onMessage(msg);
-    else this.pending.push(msg);
-  }
-
-  private remoteClose(): void {
-    if (this.remoteClosed) return;
-    this.remoteClosed = true;
-    if (!this.localClosed) {
-      this.localClosed = true;
-      this.stream.end();
-    }
-    if (this.onClose && !this.closeDelivered) {
-      this.closeDelivered = true;
-      this.onClose();
-    }
-  }
-
-  close(): void {
-    if (this.localClosed) return;
-    this.localClosed = true;
-    this.pending.length = 0;
-    this.stream.end();
-    if (this.onClose && !this.closeDelivered) {
-      this.closeDelivered = true;
-      queueMicrotask(this.onClose);
-    }
-  }
-}
 
 /** Selects the hublink L1 stream kind (and therefore lane pair) for an HTTP
  * request (PLAN.md §6.2): uploads use bulk outbound, downloads use bulk inbound,
@@ -206,7 +66,7 @@ export async function sendHublinkRequest(session: HublinkSession, req: Request):
   const openPayload = Buffer.from(JSON.stringify({ t: 'request', head }), 'utf8');
   const kind = chooseRequestStreamKind(req.method, u.pathname);
   const stream = session.openStream({ kind, payload: openPayload });
-  const port = new HublinkStreamPort(stream);
+  const port = new HublinkStreamPort('client', stream);
   return await bridgeRequest(port, head, hasBody ? req.body : null, req.signal);
 }
 
@@ -221,7 +81,7 @@ export function connectHublinkChannel(session: HublinkSession, head: ChannelHead
   };
   const openPayload = Buffer.from(JSON.stringify({ t: 'channel', head: normalized }), 'utf8');
   const stream = session.openStream({ kind: 'channel', payload: openPayload });
-  const streamPort = new HublinkStreamPort(stream);
+  const streamPort = new HublinkStreamPort('client', stream);
   pipePort(framePort, streamPort);
 }
 
@@ -239,7 +99,7 @@ export function openHublinkChannel(session: HublinkSession, path: string, on: Pa
   };
   const openPayload = Buffer.from(JSON.stringify({ t: 'channel', head }), 'utf8');
   const stream = session.openStream({ kind: 'channel', payload: openPayload });
-  const port = new HublinkStreamPort(stream);
+  const port = new HublinkStreamPort('client', stream);
   return channelClient(port, on);
 }
 

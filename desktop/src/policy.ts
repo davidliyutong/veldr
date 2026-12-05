@@ -1,4 +1,5 @@
 import type { ConfigureHostResolverOptions, WebPreferences } from 'electron';
+import { APP_HOST } from './origin';
 
 // Only the owned hub may be shown in native windows. External HTTP(S) links
 // leave the app; file:, javascript:, custom schemes and credential URLs do not.
@@ -251,17 +252,21 @@ export const hostResolver: ConfigureHostResolverOptions = { enableBuiltInResolve
 
 const normalizeHost = (host: string) => host.toLowerCase().replace(/\.+$/, '');
 
-/** Whether url names the app's own host (or any reserved subdomain below
- * `<slug>.localhost`, such as isolated VS Code origins or remote hub origins),
- * under any scheme and port (including trailing-dot FQDN spellings); an origin
- * that does not read counts as the app's, so that nothing is taken for another
- * page by mistake. */
-function leadsToHub(url: string, origin: string): boolean {
+/** Whether url names the app's own host `<slug>.localhost` or a name below
+ * it (remote hubs' and isolated VS Code origins), or the window origin's host
+ * or a name below it, under any scheme and port (including trailing-dot
+ * spellings); a URL or origin that does not read counts as the app's, so that
+ * nothing is taken for another page by mistake. The same rule as the UI's
+ * (web/src/lib/webUrl.ts isOwnAddress) and the hub's
+ * (backend/kernel/webapps/url.ts isHubAddress), run against
+ * spec/vectors/app-address.json. */
+export function leadsToHub(url: string, origin: string): boolean {
   try {
     const targetHost = normalizeHost(new URL(url).hostname);
-    const appHost = normalizeHost(new URL(origin).hostname);
-    if (!targetHost || !appHost) return true;
-    return targetHost === appHost || targetHost.endsWith(`.${appHost}`);
+    const windowHost = normalizeHost(new URL(origin).hostname);
+    if (!targetHost || !windowHost) return true;
+    const below = (host: string) => targetHost === host || targetHost.endsWith(`.${host}`);
+    return below(APP_HOST) || below(windowHost);
   } catch {
     return true;
   }

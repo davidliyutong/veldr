@@ -7,7 +7,7 @@
 
 import * as nodeFs from 'node:fs';
 import { join, resolve } from 'node:path';
-import { APP_SLUG } from '../../web/src/brand';
+import { SLUG } from '../../backend/shared/lib/brand';
 import type { Platform } from './platform';
 
 /** System Settings at Privacy & Security › Full Disk Access. */
@@ -24,7 +24,7 @@ export function terminalCoreExecutable(
   instance: string,
   fs: Pick<typeof import('node:fs'), 'readdirSync' | 'statSync'> = nodeFs,
 ): string {
-  const hosts = join(home, `.${APP_SLUG}${instance ? `-${instance}` : ''}`, 'hosts');
+  const hosts = join(home, `.${SLUG}${instance ? `-${instance}` : ''}`, 'hosts');
   let best = '';
   let at = -1;
   let names: string[];

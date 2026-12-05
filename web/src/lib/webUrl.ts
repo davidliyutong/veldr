@@ -41,7 +41,9 @@ const APP_HOST = `${APP_SLUG}.localhost`;
  * trailing-dot spellings), or `<slug>.localhost` or a name below it under
  * any scheme and port, which the desktop shell answers. No hub listens on
  * a loopback port for pages: every other loopback address is another
- * program's. */
+ * program's. The same rule as the desktop shell's (desktop/src/policy.ts
+ * leadsToHub) and the hub's (backend/kernel/webapps/url.ts isHubAddress),
+ * run against spec/vectors/app-address.json. */
 export function isOwnAddress(u: URL, page: PageAddress | undefined = globalThis.location): boolean {
   const targetHost = normalizeHost(u.hostname);
   if (targetHost === APP_HOST || targetHost.endsWith(`.${APP_HOST}`)) return true;

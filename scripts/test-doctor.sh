@@ -128,12 +128,7 @@ else
 fi
 
 if [[ -d e2e/node_modules/@playwright ]]; then
-  chromium=$(pnpm -C e2e exec playwright install --dry-run --no-shell chromium 2>/dev/null | sed -n 's/^ *Install location: *//p' | head -1 || true)
-  if [[ -n "$chromium" && -f "$chromium/INSTALLATION_COMPLETE" ]]; then
-    ok "playwright-chromium" "$chromium"
-  else
-    warn "playwright-chromium" "not downloaded yet (make e2e installs it on first run)"
-  fi
+  ok "e2e-deps" "Playwright in e2e/node_modules (it drives the desktop app's Electron)"
 else
   warn "e2e-deps" "e2e/node_modules missing (run make deps)"
 fi

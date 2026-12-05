@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { APP_SLUG } from '../../web/src/brand';
+import { SLUG } from '../../backend/shared/lib/brand';
 import {
   CODESIGN,
   codeIdentity,
@@ -123,8 +123,8 @@ function launchSafe(mac: ReturnType<typeof fakeMac>['mac'], build: string): Safe
 async function appData(t: { after(fn: () => unknown): void }) {
   const root = await mkdtemp(join(tmpdir(), 'keychain-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const own = join(root, `${APP_SLUG}-desktop`);
-  const dev = join(root, `${APP_SLUG}-desktop-dev`);
+  const own = join(root, `${SLUG}-desktop`);
+  const dev = join(root, `${SLUG}-desktop-dev`);
   await mkdir(own);
   await mkdir(dev);
   return { root, own, dev, record: join(root, KEYCHAIN_RECORD) };
@@ -501,20 +501,20 @@ test("the instances' files: the app's user data directories in app data, never l
   const root = await mkdtemp(join(tmpdir(), 'keychain-instances-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   for (const name of [
-    `${APP_SLUG}-desktop`,
-    `${APP_SLUG}-desktop-dev`,
-    `${APP_SLUG}-desktop-work-2`,
-    `${APP_SLUG}-desktop-Bad`,
-    `${APP_SLUG}-desktopx`,
+    `${SLUG}-desktop`,
+    `${SLUG}-desktop-dev`,
+    `${SLUG}-desktop-work-2`,
+    `${SLUG}-desktop-Bad`,
+    `${SLUG}-desktopx`,
     'other',
   ])
     await mkdir(join(root, name));
   await writeFile(join(root, KEYCHAIN_RECORD), '{}');
-  if (process.platform !== 'win32') await symlink(join(root, 'other'), join(root, `${APP_SLUG}-desktop-link`));
+  if (process.platform !== 'win32') await symlink(join(root, 'other'), join(root, `${SLUG}-desktop-link`));
   assert.deepEqual(await instanceFiles(root), [
-    join(root, `${APP_SLUG}-desktop`, UNLOCK_FILE),
-    join(root, `${APP_SLUG}-desktop-dev`, UNLOCK_FILE),
-    join(root, `${APP_SLUG}-desktop-work-2`, UNLOCK_FILE),
+    join(root, `${SLUG}-desktop`, UNLOCK_FILE),
+    join(root, `${SLUG}-desktop-dev`, UNLOCK_FILE),
+    join(root, `${SLUG}-desktop-work-2`, UNLOCK_FILE),
   ]);
   assert.deepEqual(await instanceFiles(join(root, 'missing')), []);
 });

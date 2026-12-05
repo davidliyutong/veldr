@@ -10,7 +10,7 @@ Goals: one definition of the name, copied where it cannot be imported; one renam
 
 ## Design
 
-- **Definitions**: `backend/shared/lib/brand.ts`, `web/src/brand.ts` (with namespaced `storage`), `extensions/veldr-bridge/src/brand.ts`; display name and slug apart, so the visible name changes without touching identifiers. The reversed domain begins the desktop app's id; a new id is a new app to macOS, whose permissions are granted again.
+- **Definitions**: `backend/shared/lib/brand.ts` (the hub's, the desktop shell's and their build scripts'), `web/src/brand.ts` (the renderer's copy, with namespaced `storage`), `extensions/veldr-bridge/src/brand.ts`; display name and slug apart, so the visible name changes without touching identifiers. The reversed domain begins the desktop app's id; a new id is a new app to macOS, whose permissions are granted again.
 - **Consistency**: `backend/shared/lib/brand.test.ts` checks the copies against the hub's, and `scripts/check.sh` fails on slug literals in TypeScript elsewhere. Everything else (data directories, sessions, `VELDR_*` variables, headers, storage keys, notice methods, the build's names) derives from them.
 - **Rename**: `scripts/rename.sh NEW [--name "Display"] [--dry-run]` replaces slug and env prefix in tracked text files (not `CHANGELOG.md`), moves `extensions/<slug>-bridge`, sets the display name and runs the brand test. The renamed version is a namespace of its own: what the old name left is not read, moved or removed.
 

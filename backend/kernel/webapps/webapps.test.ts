@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
+import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { Access, type Level } from '../access/index.ts';
 import { Http } from '../http/app.ts';
 import { Guard } from '../http/guard.ts';
 import { Pages } from '../pages.ts';
 import { memoryAudit } from '../testing.ts';
 import {
+  isHubAddress,
   isWebAppIconDataUrl,
   MAX_WEB_APP_ICON_BYTES,
   MAX_WEB_APPS,
@@ -96,6 +98,18 @@ describe('safeWebUrl', () => {
     // An origin the request names is the app's own too.
     expect(safeWebUrl('https://ide.example.com/x', { origins: ['https://ide.example.com'] })).toBeUndefined();
     expect(safeWebUrl('http://ide.example.com/x', { origins: ['https://ide.example.com'] })).toBe('http://ide.example.com/x');
+  });
+
+  test('takes the app’s own address as the UI and the desktop shell do (spec/vectors/app-address.json)', () => {
+    const vectors = JSON.parse(readFileSync(join(REPO_ROOT, 'spec/vectors/app-address.json'), 'utf8')) as {
+      windows: { origin: string; own: string[]; other: string[] }[];
+    };
+    const fill = (s: string) => s.replaceAll('{slug}', SLUG).replaceAll('{SLUG}', SLUG.toUpperCase());
+    for (const w of vectors.windows) {
+      const ctx = { origins: [fill(w.origin)] };
+      for (const url of w.own) expect([w.origin, url, isHubAddress(new URL(fill(url)), ctx)]).toEqual([w.origin, url, true]);
+      for (const url of w.other) expect([w.origin, url, isHubAddress(new URL(fill(url)), ctx)]).toEqual([w.origin, url, false]);
+    }
   });
 });
 

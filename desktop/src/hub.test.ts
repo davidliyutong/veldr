@@ -18,7 +18,7 @@ import {
   type ToHub,
 } from '../../backend/hosts/desktop/bridge';
 import { muxChild } from '../../backend/hosts/desktop/mux';
-import { APP_SLUG } from '../../web/src/brand';
+import { SLUG } from '../../backend/shared/lib/brand';
 import {
   channelHead,
   ENV_PREFIX,
@@ -100,8 +100,8 @@ test('PATH gains the usual installations on macOS and Linux; Windows keeps its o
 });
 
 test("the app's origin: https under .localhost, named after the product", () => {
-  assert.equal(APP_HOST, `${APP_SLUG}.localhost`);
-  assert.equal(APP_ORIGIN, `https://${APP_SLUG}.localhost`);
+  assert.equal(APP_HOST, `${SLUG}.localhost`);
+  assert.equal(APP_ORIGIN, `https://${SLUG}.localhost`);
 });
 
 test('the key of the system prompts: 32 random bytes as hex, for one launch', () => {
@@ -524,9 +524,9 @@ test('HubHost.restart cancels a pending crash-backoff retry without forking a du
 
 test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority across platforms and degrades gracefully', () => {
   const rtcEnvKey = `${ENV_PREFIX}RTC_BIN`;
-  const envPath = `/custom/${APP_SLUG}-rtc`;
-  const macHubBin = `/Applications/App.app/Contents/Helpers/${APP_SLUG}`;
-  const macSibling = `/Applications/App.app/Contents/Helpers/${APP_SLUG}-rtc`;
+  const envPath = `/custom/${SLUG}-rtc`;
+  const macHubBin = `/Applications/App.app/Contents/Helpers/${SLUG}`;
+  const macSibling = `/Applications/App.app/Contents/Helpers/${SLUG}-rtc`;
   const devPath = '/repo/dist/native/rtc-darwin-arm64';
 
   // 1. Explicit env var wins when present and existing.
@@ -559,18 +559,18 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority acros
   assert.equal(
     resolveRtcBin({
       env: { [rtcEnvKey]: '   ' },
-      hubBin: `/opt/app/resources/bin/${APP_SLUG}`,
+      hubBin: `/opt/app/resources/bin/${SLUG}`,
       repoRoot: '/repo',
       isPackaged: true,
       platform: 'linux',
-      exists: (p) => p === `/opt/app/resources/bin/${APP_SLUG}-rtc`,
+      exists: (p) => p === `/opt/app/resources/bin/${SLUG}-rtc`,
     }),
-    `/opt/app/resources/bin/${APP_SLUG}-rtc`,
+    `/opt/app/resources/bin/${SLUG}-rtc`,
   );
 
   // 3. Windows uses .exe extension and win32 path semantics.
-  const winHubBin = `C:\\Program Files\\App\\resources\\bin\\${APP_SLUG}.exe`;
-  const winSibling = `C:\\Program Files\\App\\resources\\bin\\${APP_SLUG}-rtc.exe`;
+  const winHubBin = `C:\\Program Files\\App\\resources\\bin\\${SLUG}.exe`;
+  const winSibling = `C:\\Program Files\\App\\resources\\bin\\${SLUG}-rtc.exe`;
   const winDev = 'C:\\repo\\dist\\native\\rtc-windows-amd64.exe';
   assert.equal(
     resolveRtcBin({

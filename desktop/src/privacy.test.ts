@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { APP_SLUG } from '../../web/src/brand';
+import { SLUG } from '../../backend/shared/lib/brand';
 import { bundleOf, FULL_DISK_ACCESS_URL, privacyActions, reopenCommand, terminalCoreExecutable, type PrivacyOptions } from './privacy';
 
-const exe = `/Users/u/.${APP_SLUG}-desktop/hosts/mac-1/hc/herdr-core`;
-const app = `/Applications/${APP_SLUG}.app`;
+const exe = `/Users/u/.${SLUG}-desktop/hosts/mac-1/hc/herdr-core`;
+const app = `/Applications/${SLUG}.app`;
 
 /** The privacy actions of a platform, with every effect recorded. */
 function actions(over: Partial<PrivacyOptions> = {}, exists = true) {
@@ -51,8 +51,8 @@ test(
     // The newest host directory's executable (a renamed Mac has two).
     const files: Record<string, number> = {
       [exe]: 2,
-      [`/Users/u/.${APP_SLUG}-desktop/hosts/old-1/hc/herdr-core`]: 1,
-      [`/Users/u/.${APP_SLUG}/hosts/mac-1/hc/herdr-core`]: 3,
+      [`/Users/u/.${SLUG}-desktop/hosts/old-1/hc/herdr-core`]: 1,
+      [`/Users/u/.${SLUG}/hosts/mac-1/hc/herdr-core`]: 3,
     };
     const fs = {
       readdirSync: (dir: string) => {
@@ -70,7 +70,7 @@ test(
       },
     } as never;
     assert.equal(terminalCoreExecutable('/Users/u', 'desktop', fs), exe);
-    assert.equal(terminalCoreExecutable('/Users/u', '', fs), `/Users/u/.${APP_SLUG}/hosts/mac-1/hc/herdr-core`);
+    assert.equal(terminalCoreExecutable('/Users/u', '', fs), `/Users/u/.${SLUG}/hosts/mac-1/hc/herdr-core`);
     assert.equal(terminalCoreExecutable('/Users/u', 'fda', fs), '');
     const { a, done } = actions();
     a.revealTerminalCore();
@@ -85,7 +85,7 @@ test(
   'the packaged app reopens through Launch Services after it quit, development through Electron',
   { skip: process.platform === 'win32' && 'POSIX paths: macOS only' },
   () => {
-    assert.equal(bundleOf(`${app}/Contents/MacOS/${APP_SLUG}`), app);
+    assert.equal(bundleOf(`${app}/Contents/MacOS/${SLUG}`), app);
     for (const path of ['/usr/local/bin/electron', '/Applications/x/Contents/MacOS/x', '/a.app/Contents/Resources/x'])
       assert.equal(bundleOf(path), '', path);
     const [file, args] = reopenCommand(4242, app);

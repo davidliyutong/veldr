@@ -1,57 +1,32 @@
 // Shared wire constants, frame/head types, validation parsers and byte helpers
 // for the Hublink L1 stream bridge (`backend/kernel/hublink/bridge.ts`).
+import type { BridgeFrame, ChannelControl, ChannelHead, RequestHead } from '#shared/proto/hublink/bridgewire.ts';
 import { MAX_FRAME_PAYLOAD } from '#shared/proto/hublink/frame.ts';
 import type { ChannelOpen } from '../../channel.ts';
 
-export const WINDOW = 8;
-export const ACK_BYTES = 64 << 10;
-export const ABNORMAL = 1006;
-export const INTERNAL = 1011;
-export const TOO_BIG = 1009;
-export const MAX_MESSAGE = 64 << 20;
+export {
+  ABNORMAL,
+  ACK_BYTES,
+  AUX_BYTES,
+  AUX_CHUNK,
+  AUX_JSON,
+  AUX_TEXT,
+  CLOSE_WAIT_MS,
+  INTERNAL,
+  MAX_MESSAGE,
+  TOO_BIG,
+  WINDOW,
+  asBytes,
+  type BridgeFrame,
+  type ChannelControl,
+  type ChannelHead,
+  type Port as StreamPort,
+  type RequestHead,
+  type ResponseHead,
+} from '#shared/proto/hublink/bridgewire.ts';
+
 /** Maximum bytes per HTTP body `AUX_CHUNK` frame (<= 64 KiB, fitting in one L1 DATA frame). */
 export const MAX_BODY_CHUNK = MAX_FRAME_PAYLOAD;
-export const CLOSE_WAIT_MS = 5000;
-
-export const AUX_JSON = 0;
-export const AUX_TEXT = 1;
-export const AUX_BYTES = 2;
-export const AUX_CHUNK = 3;
-
-export interface RequestHead {
-  method: string;
-  url: string;
-  headers: [string, string][];
-  body: boolean;
-}
-
-export interface ResponseHead {
-  status: number;
-  statusText: string;
-  headers: [string, string][];
-}
-
-export interface ChannelHead {
-  url: string;
-  headers: [string, string][];
-}
-
-export type BridgeFrame =
-  | { t: 'head'; head: ResponseHead }
-  | { t: 'chunk'; data: Uint8Array }
-  | { t: 'end' }
-  | { t: 'error'; message: string }
-  | { t: 'credit'; n: number }
-  | { t: 'abort' };
-
-export type ChannelControl =
-  { t: 'open'; protocol: string } | { t: 'close'; code: number; reason: string } | { t: 'ack'; n: number } | { t: 'oversize' };
-
-export interface StreamPort {
-  post(msg: unknown): void;
-  listen(message: (data: unknown) => void, closed: () => void): void;
-  close(): void;
-}
 
 export type Upgrade = (open: ChannelOpen, opts?: { compress?: boolean }) => Response;
 
@@ -62,19 +37,11 @@ export interface HublinkChannelClient {
 
 export const NULL_BODY = new Set([101, 103, 204, 205, 304]);
 const utf8Encoder = new TextEncoder();
-export const OVERSIZE_JSON = Buffer.from(JSON.stringify({ t: 'oversize' } satisfies ChannelControl), 'utf8');
 
 export function later(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
   const t = setTimeout(fn, ms);
   (t as { unref?: () => void }).unref?.();
   return t;
-}
-
-export function asBytes(data: unknown): Uint8Array {
-  if (data instanceof Uint8Array) return data;
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  return new Uint8Array(0);
 }
 
 export function compact(b: Uint8Array): Uint8Array {

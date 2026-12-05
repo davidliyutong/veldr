@@ -3,8 +3,7 @@
 import { app, nativeTheme, safeStorage, type BrowserWindow, type BrowserWindowConstructorOptions, type WebContents } from 'electron';
 import { join } from 'node:path';
 import tokens from '../../../spec/tokens.json';
-import { detectLocale, translate } from '../../../web/src/i18n';
-import type { MessageKey } from '../../../web/src/i18n/en';
+import { detectLocale, translateShell, type ShellKey } from '../../../web/src/i18n/shell';
 import { runBounded } from '../enclave';
 import type { ShellSettings } from '../follow';
 import { DesktopError } from '../hub';
@@ -41,8 +40,8 @@ export function keychainStep(platform: Platform): (() => Promise<Prepared>) | un
   });
 }
 
-export function translateFor(state: MainState, key: MessageKey, vars?: Record<string, string>): string {
-  return translate(detectLocale(state.language === 'auto' ? null : state.language, app.getPreferredSystemLanguages()), key, vars);
+export function translateFor(state: MainState, key: ShellKey, vars?: Record<string, string>): string {
+  return translateShell(detectLocale(state.language === 'auto' ? null : state.language, app.getPreferredSystemLanguages()), key, vars);
 }
 
 export function describeError(state: MainState, error: unknown): string {

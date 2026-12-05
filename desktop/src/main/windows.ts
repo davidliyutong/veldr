@@ -1,7 +1,7 @@
 // Main window & detached tab window creation, hub switching, and sequential quit coordination.
 import { app, BrowserWindow, dialog, nativeTheme, screen } from 'electron';
 import { join } from 'node:path';
-import { APP_NAME } from '../../../web/src/brand';
+import { NAME } from '../../../backend/shared/lib/brand';
 import type { CloseReason, OpenTabWindowOptions } from '../../../web/src/host/contract';
 import { channels } from '../bridge';
 import { closeGuard, type CloseGuard } from '../closeGuard';
@@ -170,7 +170,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     const winOrigin = windowOriginFor(state, state.mainHubId);
     const winPartition = windowPartitionFor(state.mainHubId);
     const win = new BrowserWindow({
-      title: APP_NAME,
+      title: NAME,
       ...(!state.screenshotMode.enabled && { x: opts?.bounds?.x, y: opts?.bounds?.y }),
       width: state.screenshotMode.enabled ? state.screenshotMode.width : (opts?.bounds?.width ?? 1440),
       height: state.screenshotMode.enabled ? state.screenshotMode.height : (opts?.bounds?.height ?? 900),
@@ -328,7 +328,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     const detPartition = windowPartitionFor(callerHubId);
     if (callerHubId !== DEFAULT_LOCAL_HUB_ID) ensureRemoteHubRouter(state, callerHubId);
     const win = new BrowserWindow({
-      title: req.title || APP_NAME,
+      title: req.title || NAME,
       x: bounds.x,
       y: bounds.y,
       width: bounds.width,

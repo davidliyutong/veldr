@@ -147,7 +147,9 @@ jobs:
         run: |
           pnpm -C desktop install --frozen-lockfile
           pnpm -C e2e install --frozen-lockfile
-          pnpm -C e2e exec playwright install --with-deps --no-shell chromium
+          # Playwright drives Electron: no browser to download, only the
+          # system libraries Chromium (and so Electron) needs.
+          pnpm -C e2e exec playwright install-deps chromium
           command -v xvfb-run >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb)
       - name: Run E2E under Xvfb
         run: xvfb-run -a -s "-screen 0 2200x1300x24" make e2e

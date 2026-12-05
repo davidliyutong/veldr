@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import kek from '../../spec/vectors/vault-unlock/kek.json';
-import { APP_SLUG } from '../../web/src/brand';
-import { translate } from '../../web/src/i18n';
+import { SLUG } from '../../backend/shared/lib/brand';
+import { translateShell } from '../../web/src/i18n/shell';
 import type { AgreeResult, Enclave } from './enclave';
 import type { Platform } from './platform';
 import { openRelay, relayKey } from './relay';
@@ -60,7 +60,7 @@ function setup(
       fetched.push(n);
       return 'purpose' in over ? over.purpose : { for: 'session', answer: '' };
     },
-    t: (k, vars) => translate('en', k, vars),
+    t: (k, vars) => translateShell('en', k, vars),
   };
   return { v: verifier(over.key ?? key, deps), prompts, fetched };
 }
@@ -411,7 +411,7 @@ function unlockSetup(over: UnlockOver = {}) {
     },
     purpose: async () =>
       'purpose' in over ? over.purpose : sessionLocked(enclaveEntry(otherId, otherInstall), enclaveEntry(ownId, install)),
-    t: (k, vars) => translate('en', k, vars),
+    t: (k, vars) => translateShell('en', k, vars),
     enclave,
     helloKeys,
     unlockStore,
@@ -464,7 +464,7 @@ test('unlock on Windows: this install’s Hello key signs the entry’s challeng
   const got = await v.unlock(nonce);
   assert.ok(got && got !== 'none');
   assert.equal(got.id, ownId);
-  assert.deepEqual(signed, [{ name: `${APP_SLUG}-vault-${install}`, challenge: challenge.toString('base64url') }]);
+  assert.deepEqual(signed, [{ name: `${SLUG}-vault-${install}`, challenge: challenge.toString('base64url') }]);
   assert.deepEqual(opened('session', ownId, got.relay), {
     signature: signature.toString('base64url'),
     shellSecret: shellSecret.toString('base64url'),
@@ -566,7 +566,7 @@ test('unlock takes only a session nonce of a locked vault with entries of exactl
   }
   const hello = helloEntry(ownId, install);
   for (const purpose of [
-    sessionLocked({ ...hello, hello: { ...hello.hello, keyName: `${APP_SLUG}-vault-${otherInstall}` } }),
+    sessionLocked({ ...hello, hello: { ...hello.hello, keyName: `${SLUG}-vault-${otherInstall}` } }),
     sessionLocked({ ...hello, hello: { ...hello.hello, keyName: 'any-key' } }),
     sessionLocked({ ...hello, hello: { ...hello.hello, challenge: Buffer.alloc(31).toString('base64url') } }),
     sessionLocked({ ...hello, hello: { keyName: hello.hello.keyName } }),
@@ -613,7 +613,7 @@ test('enroll on Windows: the Hello key of this install is made and signs the cha
   const got = await v.enroll(nonce);
   assert.ok(got);
   assert.equal(got.mac, proofMac(key, nonce, { for: 'register' }));
-  const name = `${APP_SLUG}-vault-${install}`;
+  const name = `${SLUG}-vault-${install}`;
   assert.deepEqual(log, ['loadOrCreate', `hello-create ${name}`, `hello-sign ${name}`]);
   assert.deepEqual(signed, [{ name, challenge: challenge.toString('base64url') }]);
   assert.deepEqual(opened('register', '', got.relay), {

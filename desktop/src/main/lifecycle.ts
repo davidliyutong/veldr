@@ -16,7 +16,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { electronPort, type ElectronPort } from '../../../backend/hosts/desktop/bridge';
-import { APP_NAME, APP_SLUG } from '../../../web/src/brand';
+import { NAME, SLUG } from '../../../backend/shared/lib/brand';
 import type { OpenedFolders } from '../../../web/src/host/contract';
 import { BrowserCdpController } from '../browserCdp';
 import { BrowserExtractor } from '../browserExtractor';
@@ -98,7 +98,7 @@ export async function failApp(state: MainState, error: unknown): Promise<void> {
   if (state.quitting) return;
   await dialog.showMessageBox({
     type: 'error',
-    title: APP_NAME,
+    title: NAME,
     message: translateFor(state, 'desktop.failed'),
     detail: `${translateFor(state, 'desktop.failureHelp')}\n\n${describeError(state, error)}\n${state.hub?.diagnostics ?? ''}`,
     buttons: [translateFor(state, 'desktop.quit')],
@@ -393,8 +393,8 @@ export async function bootApp(
 
   const browserHost = new BrowserHost({
     origin,
-    appName: APP_NAME,
-    appSlug: APP_SLUG,
+    appName: NAME,
+    appSlug: SLUG,
     userAgents: state.browserAgents,
     blockWebAuthn: blocksWebAuthn(platform),
     onAppFavicon: (appId, dataUrl) => state.webAppIcons?.noteFavicon(appId, dataUrl),
@@ -463,7 +463,7 @@ export async function bootApp(
 
   if (!app.isPackaged) app.dock?.setIcon(join(app.getAppPath(), 'assets', 'icon.png'));
   // Windows and Linux show these in About (macOS reads its bundle).
-  app.setAboutPanelOptions({ applicationName: APP_NAME, applicationVersion: app.getVersion() });
+  app.setAboutPanelOptions({ applicationName: NAME, applicationVersion: app.getVersion() });
   const rebuildMenu = () => buildAppMenu(state, windows.showMain);
   rebuildMenu();
   const gate = startupGate(() => {

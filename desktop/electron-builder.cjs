@@ -4,16 +4,16 @@ const { join } = require('node:path');
 const { Arch } = require('electron-builder');
 
 // Packaging reads the same brand definitions imported by the launcher.
-const source = readFileSync(join(__dirname, '../web/src/brand.ts'), 'utf8');
+const source = readFileSync(join(__dirname, '../backend/shared/lib/brand.ts'), 'utf8');
 function brand(key) {
   const value = source.match(new RegExp(`export const ${key} = '([^']+)'`))?.[1];
   if (!value) throw new Error(`Missing brand constant: ${key}`);
   return value;
 }
-const slug = brand('APP_SLUG');
-const name = brand('APP_NAME');
+const slug = brand('SLUG');
+const name = brand('NAME');
 // The same as APP_ID in src/platform.ts: the domain reversed and "desktop".
-const appId = `${brand('APP_DOMAIN').split('.').reverse().join('.')}.desktop`;
+const appId = `${brand('DOMAIN').split('.').reverse().join('.')}.desktop`;
 const arch = process.env.DESKTOP_ARCH || process.arch;
 if (!['arm64', 'x64'].includes(arch)) throw new Error(`Unsupported architecture: ${arch}`);
 

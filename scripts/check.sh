@@ -164,6 +164,88 @@ if [[ "$contract_bad" -ne 0 ]]; then
   fail=1
 fi
 
+echo "==> cross references between the renderer, the shell, the hub and the Mobile PWA"
+# web/ (the renderer), desktop/ (the shell), backend/ (the hub) and mobile/
+# (the Mobile PWA) meet at named modules only. The shell takes from the
+# renderer the host contract, the key parser (keys), the PortSocket it hands
+# the pages (lib/portSocket) and its own messages (i18n/shell); keys and
+# portSocket import nothing, i18n/shell only its dictionaries. The renderer
+# takes nothing of the hub, the shell or the Mobile PWA (spec/'s JSON is
+# shared data); the hub and the Mobile PWA take nothing of the renderer or
+# the shell. Runtime code only: tests, their helpers and testdata, and the
+# build's scripts (backend/scripts, which write web/src's generated files)
+# may reach further.
+xref_bad=0
+# The repository path of spec relative to file f's directory.
+xref_resolve() {
+  local IFS=/ part
+  local -a parts out=()
+  read -ra parts <<< "$(dirname "$1")/$2"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      '' | .) ;;
+      ..) [[ ${#out[@]} -gt 0 ]] && unset 'out[${#out[@]}-1]' ;;
+      *) out+=("$part") ;;
+    esac
+  done
+  echo "${out[*]}"
+}
+# "file:line:spec" of every relative import, export-from, import() and
+# require() of the files on stdin, comments aside.
+xref_specs() {
+  xargs grep -HnE "(\bfrom[[:space:]]+|^[[:space:]]*import[[:space:]]+|import\(|require\()[[:space:]]*['\"]\.[^'\"]*['\"]" 2>/dev/null \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)' \
+    | sed -E "s/^([^:]+:[0-9]+):.*(from[[:space:]]+|import[[:space:]]+|import\(|require\()[[:space:]]*['\"](\.[^'\"]*)['\"].*/\1:\3/"
+}
+xref_runtime() { grep -vE '(\.test\.tsx?$|/__tests__/|/testdata/|/testing\.ts$|/node_modules/)'; }
+while IFS= read -r entry; do
+  f=${entry%%:*}; rest=${entry#*:}; line=${rest%%:*}; spec=${rest#*:}
+  target=$(xref_resolve "$f" "$spec")
+  case "$f" in
+    desktop/*)
+      if [[ "$target" == web/* && ! "$target" =~ ^web/src/(host/contract(\.ts|/[A-Za-z0-9_-]+(\.ts)?)?|keys(\.ts)?|lib/portSocket(\.ts)?|i18n/shell(\.ts)?)$ ]]; then
+        echo "$f:$line: the shell imports '$spec' of the renderer (only host/contract, keys, lib/portSocket and i18n/shell)"
+        xref_bad=1
+      fi ;;
+    web/*)
+      if [[ "$target" =~ ^(backend|desktop|mobile)/ || ( "$target" == spec/* && "$target" != *.json ) ]]; then
+        echo "$f:$line: the renderer imports '$spec' (nothing of backend/, desktop/ or mobile/; spec/'s JSON only)"
+        xref_bad=1
+      fi ;;
+    backend/* | mobile/*)
+      if [[ "$target" =~ ^(web|desktop)/ ]]; then
+        echo "$f:$line: '$spec' is the renderer's or the shell's (the hub and the Mobile PWA import neither)"
+        xref_bad=1
+      fi ;;
+  esac
+done < <(
+  {
+    find desktop/src desktop/helper -type f \( -name '*.ts' -o -name '*.mjs' \) 2>/dev/null
+    ls desktop/*.cjs desktop/*.mjs 2>/dev/null
+    find web/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
+    find backend -type f -name '*.ts' -not -path 'backend/scripts/*' -not -path '*/node_modules/*' 2>/dev/null
+    find mobile/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
+  } | xref_runtime | sort | xref_specs | grep -E ":[^:]*(^|/)(web|desktop|backend|mobile|spec)/[^:]*$"
+)
+for f in web/src/keys.ts web/src/lib/portSocket.ts; do
+  hits=$(grep -nE "(\bfrom[[:space:]]+|^[[:space:]]*import[[:space:]]|import\(|require\()" "$f" | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' || true)
+  if [[ -n "$hits" ]]; then
+    echo "$f imports (the shell takes it as it is: it imports nothing):"
+    echo "$hits"
+    xref_bad=1
+  fi
+done
+while IFS= read -r entry; do
+  spec=${entry##*:}
+  if [[ ! "$spec" =~ ^\./shell\.(en|zh-CN)$ ]]; then
+    echo "${entry%:*}: the shell's messages import '$spec' (only ./shell.en and ./shell.zh-CN)"
+    xref_bad=1
+  fi
+done < <(ls web/src/i18n/shell.ts web/src/i18n/shell.en.ts web/src/i18n/shell.zh-CN.ts | xref_specs)
+if [[ "$xref_bad" -ne 0 ]]; then
+  fail=1
+fi
+
 echo "==> flags and endpoints documented"
 # Every flag of the command line and every route of the hub, composed as
 # serve composes it (backend/scripts/reference.ts).

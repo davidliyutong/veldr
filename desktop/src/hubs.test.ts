@@ -47,7 +47,9 @@ import { hubPartition, HUB_DIR_PREFIX } from './policy';
 import { serveRemoteHub } from './protocol';
 import { openRelay, relayKey } from './relay';
 import { RemoteForwardsManager } from './remoteForwards';
-import { AUX_JSON, HublinkStreamPort, RemoteWindowRouter, sendHublinkRequest } from './remoteRouter';
+import { AUX_JSON } from '../../backend/shared/proto/hublink/bridgewire';
+import { HublinkStreamPort } from '../../backend/shared/proto/hublink/streamport';
+import { RemoteWindowRouter, sendHublinkRequest } from './remoteRouter';
 import { RemoteVaultRouter } from './remoteVault';
 import { proofMac, verifier } from './verify';
 
@@ -155,7 +157,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
 
             if (stream.kind === 'request' || stream.kind === 'upload' || stream.kind === 'download') {
               const parsed = JSON.parse(rawOpen) as { t: string; head: RequestHead };
-              const port = new HublinkStreamPort(stream);
+              const port = new HublinkStreamPort('server', stream);
               void serveRequest(port, parsed.head, async (req) => {
                 const u = new URL(req.url);
                 const body = await req.text();
@@ -172,7 +174,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
 
             if (stream.kind === 'channel') {
               const parsed = JSON.parse(rawOpen) as { t: string; head: ChannelHead };
-              const port = new HublinkStreamPort(stream);
+              const port = new HublinkStreamPort('server', stream);
               const path = new URL(parsed.head.url).pathname;
               void serveChannel(port, parsed.head, async (_req, upgrade) =>
                 upgrade((ch) => {

@@ -32,18 +32,18 @@ import {
 import { muxParent } from '../../backend/hosts/desktop/mux';
 import { nativeDevFile } from '../../backend/shared/lib/nativefile';
 import { withoutForeignRuntimeVars } from '../../backend/shared/lib/bunenv';
-import { APP_SLUG } from '../../web/src/brand';
-import type { MessageKey } from '../../web/src/i18n/en';
+import { ENV_PREFIX, SLUG } from '../../backend/shared/lib/brand';
+import type { ShellKey } from '../../web/src/i18n/shell';
 import { APP_HOST, APP_ORIGIN } from './origin';
 import type { Platform } from './platform';
 
-export const ENV_PREFIX = APP_SLUG.toUpperCase().replaceAll('-', '_') + '_';
+export { ENV_PREFIX };
 
 // A failure the launcher explains in the UI language; detail is technical
 // (an exit code, the hub's message) and shown as is.
 export class DesktopError extends Error {
   constructor(
-    readonly key: MessageKey,
+    readonly key: ShellKey,
     readonly detail = '',
   ) {
     super(detail ? `${key} (${detail})` : key);
@@ -147,7 +147,7 @@ export function resolveRtcBin(opts: ResolveRtcBinOptions = {}): string | undefin
   const platform = opts.platform ?? (process.platform as Platform);
   const pathMod = platform === 'win32' ? win32 : posix;
   const ext = platform === 'win32' ? '.exe' : '';
-  const binName = `${APP_SLUG}-rtc${ext}`;
+  const binName = `${SLUG}-rtc${ext}`;
   const exists = opts.exists ?? isExistingFile;
 
   const fromEnv = opts.env?.[`${ENV_PREFIX}RTC_BIN`]?.trim();

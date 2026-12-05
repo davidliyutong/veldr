@@ -4,7 +4,9 @@
 // origin: the desktop app's `<slug>.localhost` or a name below it, under any
 // scheme and port, or an origin the request names. No hub has a loopback
 // address of its own (none listens on TCP for pages), so loopback addresses
-// are other programs' and allowed.
+// are other programs' and allowed. The UI (web/src/lib/webUrl.ts
+// isOwnAddress) and the desktop shell (desktop/src/policy.ts leadsToHub) take
+// the same addresses for the app's, as spec/vectors/app-address.json says.
 import { SLUG } from '#shared/lib/brand.ts';
 
 export const MAX_WEB_URL_LEN = 2048;

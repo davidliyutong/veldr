@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
-import { APP_NAME, APP_SLUG } from '../../web/src/brand';
+import { NAME, SLUG } from '../../backend/shared/lib/brand';
 import {
   CONTRACT_LIMITS,
   type BrowserNavState,
@@ -38,7 +38,7 @@ import { BROWSER_PARTITION, POPUP_LIMIT, POPUP_WINDOW_MS, WEBAUTHN_DENY_POLICY }
 import { FREEZE_AFTER_MS, MAX_KEPT_APP_TABS, MAX_UNFROZEN_HIDDEN, UNLOAD_AFTER_MS, scaleBounds } from './viewLifecycle';
 import { FaviconCache, ProfileWhitelist } from './webApps';
 
-const BASE_UA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ${APP_NAME}/0.7.0 Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36`;
+const BASE_UA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ${NAME}/0.7.0 Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36`;
 const STANDARD_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
 const EMBEDDED_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Electron/45.4.1 Safari/537.36';
@@ -304,8 +304,8 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
 
   const host = new BrowserHost({
     origin: APP_ORIGIN,
-    appName: APP_NAME,
-    appSlug: APP_SLUG,
+    appName: NAME,
+    appSlug: SLUG,
     blockWebAuthn: o.blockWebAuthn,
     onAppFavicon: o.onAppFavicon,
     profiles,
@@ -866,7 +866,7 @@ test("an embedded Web App's profile has Electron's token (never the app's name) 
   f.host.place('main', 'd', { x: 0, y: 0, width: 400, height: 300 });
   const work = f.sessions.get('persist:profile-work')!;
   assert.equal(work.ua, EMBEDDED_UA);
-  assert.equal(work.ua.includes(`${APP_NAME}/`), false);
+  assert.equal(work.ua.includes(`${NAME}/`), false);
   assert.equal(f.sessions.get('persist:profile-personal')!.ua, STANDARD_UA);
   assert.equal(f.sessions.get(BROWSER_PARTITION)!.ua, STANDARD_UA, 'the Default partition keeps one user agent');
 
