@@ -283,7 +283,7 @@ describe('usage session item', () => {
     Object.defineProperty(e, 'pointerType', { value: 'mouse' });
     await set(() => void anchor.dispatchEvent(e));
     await advance(HOVER_OPEN_MS);
-    const card = host.querySelector<HTMLElement>('.usage-session-hover')!;
+    const card = host.querySelector<HTMLElement>('[data-session-hover]')!;
     expect(card.getAttribute('role')).toBe('tooltip');
     expect(item()!.getAttribute('aria-describedby')).toBe(card.id);
     const facts = [...card.querySelectorAll('dt')].map((dt) => [dt.textContent, dt.nextElementSibling!.textContent]);
@@ -307,7 +307,7 @@ describe('usage session item', () => {
     await set(() => item()!.click());
     expect(useStore.getState().panel).toBe('usage');
     expect(useUsage.getState().tab).toBe('claude');
-    expect(host.querySelector('.usage-session-hover')).toBeNull();
+    expect(host.querySelector('[data-session-hover]')).toBeNull();
   });
 
   it('says when a model has no price and lists the reasoning when there is some', async () => {
@@ -319,7 +319,7 @@ describe('usage session item', () => {
     Object.defineProperty(e, 'pointerType', { value: 'mouse' });
     await set(() => void anchor.dispatchEvent(e));
     await advance(HOVER_OPEN_MS);
-    const card = host.querySelector<HTMLElement>('.usage-session-hover')!;
+    const card = host.querySelector<HTMLElement>('[data-session-hover]')!;
     const facts = Object.fromEntries([...card.querySelectorAll('dt')].map((dt) => [dt.textContent, dt.nextElementSibling!.textContent]));
     expect(facts.Model).toBeUndefined();
     expect(facts['Cost at API prices']).toBe('— · a model has no price');
@@ -821,7 +821,7 @@ describe('usage session reads', () => {
     Object.defineProperty(over, 'pointerType', { value: 'mouse' });
     await set(() => void anchor.dispatchEvent(over));
     await advance(HOVER_OPEN_MS + 10);
-    expect(host.querySelector('.usage-session-hover')).not.toBeNull();
+    expect(host.querySelector('[data-session-hover]')).not.toBeNull();
     // Transient foreground pid change does not change targetKey, refetch, or close the hover card.
     await set(() =>
       show(
@@ -838,7 +838,7 @@ describe('usage session reads', () => {
       ),
     );
     expect(reads).toEqual(['grok:/work/g']);
-    expect(host.querySelector('.usage-session-hover')).not.toBeNull();
+    expect(host.querySelector('[data-session-hover]')).not.toBeNull();
 
     // P2-16: hover card passes cost report to AccountLine so hybrid member sub-row shows blended 50% (not raw 100%).
     const cHyb = account('claude:hyb', ['m1'], [], {

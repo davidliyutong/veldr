@@ -68,6 +68,8 @@ describe('the AI usage settings page', () => {
   const shown = (key: string) => q(`[data-key="${key}"]`) !== null;
   /** A provider's row as it reads: its name and whether it is on. */
   const says = (p: string) => [...providerRow(p).querySelectorAll('span:not(.ai-logo):not(.provider-row-text)')].map((s) => s.textContent);
+  // Whether it is read: its switch says so, and nothing beside it repeats it.
+  const switchOf = (p: string) => providerRow(p).querySelector('[role="switch"]')?.getAttribute('aria-checked');
 
   const open = async (view: { page?: string; row?: string }, values = state(), viewOnly = false) => {
     await ensurePluginLoaded('usage');
@@ -132,8 +134,8 @@ describe('the AI usage settings page', () => {
     ]);
     const rows = [...host.querySelectorAll<HTMLElement>('.provider-row')];
     expect(rows.map((r) => r.dataset.provider)).toEqual(['claude', 'codex', 'opencode']);
-    expect(says('claude')).toEqual([t('usage.provider.claude'), t('settings.on')]);
-    expect(says('codex')).toEqual([t('usage.provider.codex'), t('settings.off')]);
+    expect(says('claude')).toEqual([t('usage.provider.claude')]);
+    expect([switchOf('claude'), switchOf('codex')]).toEqual(['true', 'false']);
     expect(providerRow('codex').classList.contains('off')).toBe(true);
     // A changed setting of a provider marks its row, as a changed row is.
     expect(providerRow('claude').classList.contains('modified')).toBe(true);
@@ -143,7 +145,7 @@ describe('the AI usage settings page', () => {
   it('opens a provider’s settings and goes back to the list', async () => {
     await open({ page: 'usage' });
     await act(async () => providerRow('claude').click());
-    expect(q('.usage-settings-provider')?.dataset.provider).toBe('claude');
+    expect(q('[data-usage-provider-page]')?.getAttribute('data-usage-provider-page')).toBe('claude');
     // A page of its own: a Back button, the provider's name, and no header
     // of the plugin (its switch is on the first page).
     expect(q('[data-action="back"]')?.textContent?.trim()).toBe(t('aiProviders.back'));
@@ -152,34 +154,34 @@ describe('the AI usage settings page', () => {
     expect(shown('usage.providers.claude') && shown('usage.claudeKeychain')).toBe(true);
     expect(shown('usage.refresh') || shown('usage.codexHomes') || q('.provider-row') !== null).toBe(false);
     // The heading names the provider: no group heading of its own.
-    expect(host.querySelectorAll('.usage-settings-provider .settings-group')).toHaveLength(0);
+    expect(host.querySelectorAll('[data-usage-provider-page] .settings-group')).toHaveLength(0);
     // Its switch, set here, shows in the list.
-    await act(async () => q<HTMLInputElement>('[data-key="usage.providers.claude"] input[type="checkbox"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-key="usage.providers.claude"] [role="switch"]')!.click());
     await vi.waitFor(() => expect(useSettings.getState().values['usage.providers.claude']?.value).toBe(false));
     await act(async () => q<HTMLButtonElement>('[data-action="back"]')!.click());
-    expect(q('.usage-settings-provider')).toBeNull();
-    expect(says('claude')).toEqual([t('usage.provider.claude'), t('settings.off')]);
+    expect(q('[data-usage-provider-page]')).toBeNull();
+    expect(switchOf('claude')).toBe('false');
   });
 
   it('shows the list again when AI Usage is chosen in the tab’s list', async () => {
     await open({ page: 'usage' });
     await act(async () => providerRow('codex').click());
-    expect(q('.usage-settings-provider')?.dataset.provider).toBe('codex');
+    expect(q('[data-usage-provider-page]')?.getAttribute('data-usage-provider-page')).toBe('codex');
     const nav = [...host.querySelectorAll<HTMLButtonElement>('.settings-nav button, nav button')].find(
       (b) => b.textContent?.trim() === t('settings.section.usage'),
     )!;
     await act(async () => nav.click());
-    expect(q('.usage-settings-provider')).toBeNull();
+    expect(q('[data-usage-provider-page]')).toBeNull();
     expect(providerRow('codex')).not.toBeNull();
   });
 
   it('opens at a provider’s setting on that provider’s page', async () => {
     await open({ page: 'usage', row: 'usage.codexHomes' });
-    expect(q('.usage-settings-provider')?.dataset.provider).toBe('codex');
+    expect(q('[data-usage-provider-page]')?.getAttribute('data-usage-provider-page')).toBe('codex');
     expect(q('[data-key="usage.codexHomes"]')?.classList.contains('asked')).toBe(true);
     // A setting of no provider (the spend's link to the prices): the list.
     await act(async () => useStore.getState().openSettings({ page: 'usage', row: 'usage.prices' }));
-    expect(q('.usage-settings-provider')).toBeNull();
+    expect(q('[data-usage-provider-page]')).toBeNull();
     expect(q('[data-key="usage.prices"]')?.classList.contains('asked')).toBe(true);
   });
 
@@ -193,7 +195,8 @@ describe('the AI usage settings page', () => {
     });
     expect(shown('usage.claudeKeychain')).toBe(true);
     expect(q('.provider-row')).toBeNull();
-    expect(q('.settings-section .settings-group')?.textContent).toBe(t('settings.group.usageClaude'));
+    // Under "AI Usage › Claude": its page and its provider's group.
+    expect(q('.settings-section [data-crumb]')?.textContent).toBe(` › ${t('settings.group.usageClaude')}`);
   });
 
   it('edits the prices as a form of rows under the columns’ headings', async () => {
@@ -281,7 +284,7 @@ describe('the AI usage settings page', () => {
     expect(sw().getAttribute('aria-checked')).toBe('true');
     await act(async () => sw().click());
     await vi.waitFor(() => expect(useSettings.getState().values['usage.providers.codex']?.value).toBe(false));
-    expect(q('.usage-settings-provider')).toBeNull();
+    expect(q('[data-usage-provider-page]')).toBeNull();
     expect(sw().getAttribute('aria-checked')).toBe('false');
     expect(providerRow('codex').classList.contains('off')).toBe(true);
   });
@@ -290,6 +293,6 @@ describe('the AI usage settings page', () => {
     await open({ page: 'usage' }, state(), true);
     expect(providerRow('opencode').querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(true);
     await act(async () => providerRow('opencode').click());
-    expect(q<HTMLInputElement>('[data-key="usage.providers.opencode"] input')!.disabled).toBe(true);
+    expect(q<HTMLButtonElement>('[data-key="usage.providers.opencode"] [role="switch"]')!.disabled).toBe(true);
   });
 });

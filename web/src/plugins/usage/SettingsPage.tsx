@@ -48,7 +48,7 @@ export function UsageSettings({ defs, rows, lead, viewOnly, visit }: PluginSetti
   const page = providers.find((p) => p.id === open);
   if (page)
     return (
-      <div className="usage-settings-provider" data-provider={page.id}>
+      <div data-usage-provider-page={page.id}>
         <ProviderPageHead logo={page.id} name={providerName(page.id)} onBack={() => setOpen(undefined)} />
         {/* The heading names the group. */}
         {rows(page.defs.map((d) => ({ ...d, group: undefined })))}
@@ -62,7 +62,6 @@ export function UsageSettings({ defs, rows, lead, viewOnly, visit }: PluginSetti
       id: p.id,
       logo: p.id,
       name: providerName(p.id),
-      summary: t(on ? 'settings.on' : 'settings.off'),
       on,
       locked: viewOnly || !!values[p.switch.key]?.locked,
       modified: p.defs.some((d) => values[d.key]?.source === 'global'),
@@ -74,7 +73,6 @@ export function UsageSettings({ defs, rows, lead, viewOnly, visit }: PluginSetti
       {rows(defs.filter((d) => !own.has(d)))}
       {providers.length > 0 && <h4 className="settings-group">{t('settings.group.usageProviders')}</h4>}
       <ProviderRows
-        className="usage-settings-providers"
         rows={list}
         onOpen={setOpen}
         onToggle={(id, on) => {

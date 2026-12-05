@@ -11,14 +11,17 @@
 //     (cost.ts), with an ETag;
 //   - POST /api/p/usage/refresh: a poll as soon as the gap since the last
 //     allows (202 {queued, at});
+//   - POST /api/m/:id/p/usage/agy-read: the same poll, reading Antigravity
+//     with agy on that machine once (the user confirmed what agy does to
+//     its sign-in), whether usage.antigravityCli is on or not;
 //   - PUT  /api/m/:id/p/usage/deepseek-key {key}: writes ("" removes) the
 //     machine's DeepSeek key file, never audited or returned;
 //   - GET  /api/m/:id/p/usage/session?kind=&session=: what a coding agent's
 //     session there used, at the user's prices: only reads, so a viewer
 //     gets it, unaudited.
 //
-// The refresh and the key change state: refused below operate, audited
-// as usage.refresh and usage.deepseek_key.
+// The refresh, the read with agy and the key change state: refused below
+// operate, audited as usage.refresh, usage.agy_read and usage.deepseek_key.
 import { z } from 'zod';
 import { byId, validSessionId } from '#shared/agents/kinds.ts';
 import { CoalesceCache } from '#shared/lib/cache.ts';
@@ -27,6 +30,7 @@ import { Fail, offline } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import type { Ctx } from '#kernel/http/env.ts';
 import { usageProtocol } from './protocol.ts';
+import { SESSION_PROVIDERS } from './providers.ts';
 import { settings } from './settings.ts';
 import { hubDBFile } from './store.ts';
 import { WorkerStore } from './store-worker.ts';
@@ -42,12 +46,9 @@ export const MAX_SESSION_READS = 8;
 export const SESSION_CACHE_FRESH = 5_000;
 const SESSION_CACHE_MAX = 256;
 
-/** The providers whose sessions can be priced on the machines. */
-export const SESSION_PROVIDERS: ReadonlySet<string> = new Set(['claude', 'codex', 'grok', 'kimi', 'antigravity', 'opencode']);
-
 /** The provider whose prices a kind's sessions are priced with: every
- * coding agent whose logs or databases the spend reads (Claude Code,
- * Codex, Grok, Kimi Code, Antigravity, OpenCode). */
+ * coding agent whose logs or databases the spend reads (providers.ts
+ * SESSION_PROVIDERS). */
 export function sessionProvider(kind: string): string | undefined {
   const p = byId(kind)?.usageProvider;
   return p && SESSION_PROVIDERS.has(p) ? p : undefined;
@@ -151,6 +152,10 @@ export const usageFeature = (o: UsageOptions = {}) =>
       });
 
       ctx.api.post('/refresh', ctx.mutating('refresh'), (c) => c.json({ queued: true, at: Math.floor(usage.refresh() / 1000) }, 202));
+
+      ctx.machineApi.post('/agy-read', ctx.mutating('agy_read'), (c) =>
+        c.json({ queued: true, at: Math.floor(usage.refresh(c.var.machine.id) / 1000) }, 202),
+      );
 
       ctx.machineApi.put('/deepseek-key', ctx.mutating('deepseek_key'), async (c) => {
         const body = await readJSON(c, 4096, keyBody);

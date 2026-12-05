@@ -236,6 +236,9 @@ export class Usage {
   readonly working = new Set<string>();
   private refreshPending = false;
   private forceRefresh = false;
+  /** The machines the next forced poll asks to read Antigravity with agy
+   * once, the setting usage.antigravityCli on or not (refresh(agy)). */
+  private readonly agyOnce = new Set<string>();
   /** The machines connected, and those that connected since the last
    * poll, asked on their own immediately. */
   private readonly readyNow = new Set<string>();
@@ -374,8 +377,11 @@ export class Usage {
   }
 
   /** Asks for a poll as soon as MIN_REFRESH_GAP since the last one allows,
-   * and returns when that is (ms); requests before then share it. */
-  refresh(): number {
+   * and returns when that is (ms); requests before then share it. agy: a
+   * machine where that poll reads Antigravity with agy, which the user
+   * asked for after being told what agy does to its sign-in. */
+  refresh(agy?: string): number {
+    if (agy) this.agyOnce.add(agy);
     const now = this.now();
     let at = now;
     if (this.polling) at = now + MIN_REFRESH_GAP;
@@ -522,9 +528,11 @@ export class Usage {
     const showStart = this.updatedAt === 0 || this.refreshPending || watching;
     const force = !joined && this.forceRefresh;
     const ready = only ?? this.d.ready();
+    const agyNow = new Set(force ? this.agyOnce : []);
     if (!joined) {
       this.refreshPending = false;
       this.forceRefresh = false;
+      this.agyOnce.clear();
       this.joined.clear();
     }
     if (ready.length === 0) return;
@@ -574,7 +582,7 @@ export class Usage {
           skip: skip.length ? [...skip] : undefined,
           skipLocal: local.get(m),
           kimiRefresh: o.kimiRefresh || undefined,
-          antigravityCli: allowAntigravityCli || undefined,
+          antigravityCli: allowAntigravityCli || agyNow.has(m) || undefined,
           watching: watching || undefined,
           ...(force ? { force: true } : {}),
         };
@@ -623,7 +631,7 @@ export class Usage {
       const named: [string, Account][] = [];
       // Machines where a provider's program is not running (not_running):
       // its accounts there keep their last numbers and say why.
-      const notRunning: [string, string][] = [];
+      const notRunning: [string, string, boolean][] = [];
       // Unnamed non-ok provider failures on machines that already host a named
       // account of that provider: attached as issues rather than spawning a
       // duplicate empty provider:@machine card.
@@ -645,7 +653,7 @@ export class Usage {
         const ambiguous = new Set<string>();
         for (const a of outcome.accounts) {
           if (a.status === 'missing') {
-            if (a.code === 'not_running') notRunning.push([m, a.provider]);
+            if (a.code === 'not_running') notRunning.push([m, a.provider, !!a.cli]);
             else if (a.code !== 'keychain' && !(a.provider === 'claude' && claudeKeychainDeferred && !a.code)) provs.add(a.provider);
             continue;
           }
@@ -701,10 +709,10 @@ export class Usage {
       const upsertIssue = (a: Kept, issue: Issue) => {
         a.issues = [...(a.issues ?? []).filter((i) => i.machine !== issue.machine), issue];
       };
-      for (const [m, provider] of notRunning)
+      for (const [m, provider, cli] of notRunning)
         for (const [k, a] of this.accounts) {
           if (read.has(k) || a.account.provider !== provider || !a.machines.includes(m)) continue;
-          upsertIssue(a, { machine: m, status: 'missing', code: 'not_running' });
+          upsertIssue(a, { machine: m, status: 'missing', code: 'not_running', ...(cli ? { cli: true } : {}) });
         }
       for (const [m, ua] of unnamedIssues)
         for (const [k, a] of this.accounts) {

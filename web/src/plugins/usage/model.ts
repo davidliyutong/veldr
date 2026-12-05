@@ -4,6 +4,7 @@
 // coding agent's session used.
 export {
   PROVIDERS,
+  STATUS_BAR_PROVIDERS,
   SLOT_SEC,
   SUMMARY_WINDOW_ID,
   isMergedAccount,

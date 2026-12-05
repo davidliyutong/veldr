@@ -28,6 +28,7 @@ import {
   parseThresholds,
   previewAccounts,
   providerName,
+  STATUS_BAR_PROVIDERS,
   statusBarSelection,
   tightestWindow,
   tokens,
@@ -136,7 +137,7 @@ export function AccountLine({
 }
 
 const VALID_WINDOWS = new Set<StatusBarWindowMode>(['auto', '5h', '7d', 'both']);
-const VALID_PROVIDERS = new Set<StatusBarProvider>(['auto', 'claude', 'codex', 'grok', 'antigravity', 'kimi']);
+const VALID_PROVIDERS = new Set<StatusBarProvider>(STATUS_BAR_PROVIDERS);
 
 /** Formats the status bar button label for the selected window(s) and mode. */
 export function formatStatusBarLabel(

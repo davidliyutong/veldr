@@ -27,6 +27,7 @@ import { Bar, KindBreakdown, MetricSwitch, ModelBreakdown, Stat, clampShown, lev
 import { AccountCard } from './AccountCard';
 import { ProviderDiagnostics } from './ProviderDiagnostics';
 import { DailyBars } from './UsageChart';
+import { Select } from '../../../ui';
 
 export function ProviderView({
   provider,
@@ -183,17 +184,16 @@ function DeepseekKey() {
     if (!err) setKey('');
   };
   return (
-    <section className="usage-card usage-deepseek">
+    <section className="usage-card" data-deepseek="">
       <div className="usage-heading">{t('usage.deepseek.title')}</div>
       <p className="usage-footnote muted">{t('usage.deepseek.about')}</p>
       <div className="usage-deepseek-form">
-        <select value={target} onChange={(e) => setM(e.target.value)} aria-label={t('usage.deepseek.machine')}>
-          {machines.map((x) => (
-            <option key={x.id} value={x.id}>
-              {x.label}
-            </option>
-          ))}
-        </select>
+        <Select
+          items={machines.map((x) => ({ value: x.id, label: x.label }))}
+          value={target}
+          onChange={setM}
+          aria-label={t('usage.deepseek.machine')}
+        />
         <input
           className="input"
           type="password"

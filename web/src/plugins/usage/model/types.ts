@@ -1,4 +1,5 @@
 // Core types and shared constants of the AI usage plugin (backend/features/usage).
+import { AGENT_KINDS } from '../../../conversation/kinds';
 
 export type WindowKind = 'session' | 'weekly' | 'monthly' | 'model';
 
@@ -55,6 +56,8 @@ export interface MachineProbeDiagnostic {
   machine: string;
   status: string;
   code?: string;
+  /** Its CLI could read the account there (agy for Antigravity). */
+  cli?: boolean;
 }
 
 export interface UsageAccount {
@@ -80,7 +83,7 @@ export interface UsageAccount {
   staleReason?: StaleReason;
   /** Machines whose answer was not ok in the poll that last read it,
    * while its numbers come from the best answer. */
-  issues?: { machine: string; status: string; code?: string }[];
+  issues?: { machine: string; status: string; code?: string; cli?: boolean }[];
 }
 
 export interface StatusPage {
@@ -167,8 +170,9 @@ export interface CostReport {
 /** Which rate-limit window(s) the status bar item shows. */
 export type StatusBarWindowMode = 'auto' | '5h' | '7d' | 'both';
 
-/** The default provider the status bar shows when no agent pane is active. */
-export type StatusBarProvider = 'auto' | 'claude' | 'codex' | 'grok' | 'antigravity' | 'kimi';
+/** The default provider the status bar shows when no agent pane is active:
+ * auto, or one of STATUS_BAR_PROVIDERS. */
+export type StatusBarProvider = string;
 
 /** Monetary-value and tier-weight estimate of one account's quota capacity and
  * remaining availability. Subscription capacity is expressed in USD only when
@@ -240,8 +244,27 @@ export function isMergedAccount(a: UsageAccount): a is MergedUsageAccount {
   return 'accountCount' in a && typeof (a as MergedUsageAccount).accountCount === 'number' && (a as MergedUsageAccount).accountCount > 1;
 }
 
-/** In the hub's order (usage.Providers); OpenCode has spend only. */
-export const PROVIDERS = ['claude', 'codex', 'grok', 'antigravity', 'kimi', 'deepseek', 'opencode'] as const;
+/** Providers that are no coding agent's: DeepSeek's API balance
+ * (backend/features/usage/providers.ts OTHER_PROVIDERS). */
+export const OTHER_PROVIDERS: readonly string[] = ['deepseek'];
+
+const agentProviders = AGENT_KINDS.filter((k) => k.usageProvider);
+
+/** The providers whose subscriptions' rate limits are read (a kind's
+ * usageLimits), in the order of the kinds. */
+export const LIMITS_PROVIDERS: readonly string[] = agentProviders.filter((k) => k.usageLimits).map((k) => k.usageProvider!);
+
+/** In the hub's order (backend/features/usage/providers.ts PROVIDERS): the
+ * agents' whose rate limits are read, those that are no agent's, then the
+ * agents' with spend only (OpenCode). */
+export const PROVIDERS: readonly string[] = [
+  ...LIMITS_PROVIDERS,
+  ...OTHER_PROVIDERS,
+  ...agentProviders.filter((k) => !k.usageLimits).map((k) => k.usageProvider!),
+];
+
+/** The status bar's choices of a provider (the setting usage.statusBarProvider). */
+export const STATUS_BAR_PROVIDERS: readonly StatusBarProvider[] = ['auto', ...LIMITS_PROVIDERS];
 
 /** Whether a window is a synthesized combined multi-account summary entry. */
 export const SUMMARY_WINDOW_ID = '__merged_summary__';

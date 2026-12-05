@@ -8,7 +8,7 @@ import { loadPref, savePref } from '../../state/store';
 import { dispatchNotification } from '../../notify';
 import { settingValue } from '../../settings';
 import { storage } from '../../brand';
-import { apiFailure, ApiError, ClientCode, failureCode, jsonBody, jsonInit } from '../../lib/api';
+import { ApiError, ClientCode, apiFailure, codeText, failureCode, jsonBody, jsonInit } from '../../lib/api';
 import { alertText, type CostReport, type SessionUsage, type UsageAlert, type UsageSnapshot } from './model';
 
 /** The panel shows the overview or one service (its id). */
@@ -195,6 +195,18 @@ export async function fetchSnapshot(watch = false): Promise<void> {
 }
 
 /** Asks the hub to poll now; an error code when it refuses. */
+/** Reads Antigravity with agy on machine m once, in the next poll (the
+ * user confirmed what agy does to its sign-in); the error code, if any. */
+export async function agyReadNow(m: string): Promise<string | undefined> {
+  try {
+    const r = await fetch(`/api/m/${encodeURIComponent(m)}/p/usage/agy-read`, { method: 'POST' });
+    if (r.ok) return undefined;
+    return codeText(failureCode(r, await jsonBody(r)));
+  } catch {
+    return codeText(ClientCode.Network);
+  }
+}
+
 export async function refreshNow(): Promise<string | undefined> {
   try {
     const r = await fetch('/api/p/usage/refresh', { method: 'POST' });

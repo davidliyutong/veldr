@@ -415,7 +415,8 @@ describe('agy', () => {
   test('never by default: neither a poll nor a manual refresh runs it', async () => {
     const h = agyHome(agyOut);
     for (const o of [{}, { force: true }, poll]) {
-      expect(await one(h.e, o)).toMatchObject({ status: 'missing', code: 'not_running' });
+      // It says agy could read it here, which the UIs offer to do once.
+      expect(await one(h.e, o)).toMatchObject({ status: 'missing', code: 'not_running', cli: true });
     }
     expect(h.runs()).toBe(0);
   });
@@ -440,7 +441,10 @@ describe('agy', () => {
 
   test('does not launch agy when no Antigravity state exists in HOME, avoiding browser OAuth prompts', async () => {
     const h = agyHome(agyOut, { state: false });
-    expect(await one(h.e, cli)).toMatchObject({ status: 'missing', code: 'not_running' });
+    const missing = await one(h.e, cli);
+    expect(missing).toMatchObject({ status: 'missing', code: 'not_running' });
+    // Nothing for agy to read with: not offered.
+    expect(missing.cli).toBeUndefined();
     expect(h.runs()).toBe(0);
     // Once local Antigravity state appears (e.g. after the user signs in), a manual refresh runs agy.
     write(join(h.home, '.gemini/antigravity-cli/cache/onboarding.json'), '{"onboardingComplete":true}\n');

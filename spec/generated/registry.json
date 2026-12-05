@@ -4,6 +4,7 @@
       "id": "claude",
       "title": "Claude Code",
       "usageProvider": "claude",
+      "usageLimits": true,
       "start": [
         "claude"
       ],
@@ -22,13 +23,21 @@
       ],
       "transcript": "claude",
       "chat": {
-        "adapter": "claude"
+        "adapter": "claude",
+        "modes": [
+          "default",
+          "acceptEdits",
+          "plan",
+          "full"
+        ],
+        "isolation": "strict"
       }
     },
     {
       "id": "codex",
       "title": "Codex",
       "usageProvider": "codex",
+      "usageLimits": true,
       "start": [
         "codex"
       ],
@@ -44,13 +53,21 @@
       ],
       "transcript": "codex",
       "chat": {
-        "adapter": "codex"
+        "adapter": "codex",
+        "modes": [
+          "default",
+          "acceptEdits",
+          "plan",
+          "full"
+        ],
+        "isolation": "strict"
       }
     },
     {
       "id": "agy",
       "title": "Antigravity",
       "usageProvider": "antigravity",
+      "usageLimits": true,
       "start": [
         "agy"
       ],
@@ -65,7 +82,14 @@
       ],
       "transcript": "agy",
       "chat": {
-        "adapter": "acp"
+        "adapter": "acp",
+        "modes": [
+          "default",
+          "acceptEdits",
+          "plan",
+          "full"
+        ],
+        "isolation": "opt_in"
       }
     },
     {
@@ -97,6 +121,7 @@
       "id": "kimi",
       "title": "Kimi Code",
       "usageProvider": "kimi",
+      "usageLimits": true,
       "start": [
         "kimi"
       ],
@@ -111,13 +136,20 @@
       ],
       "transcript": "kimi",
       "chat": {
-        "adapter": "acp"
+        "adapter": "acp",
+        "modes": [
+          "default",
+          "plan",
+          "full"
+        ],
+        "isolation": "ephemeral_home"
       }
     },
     {
       "id": "grok",
       "title": "Grok",
       "usageProvider": "grok",
+      "usageLimits": true,
       "start": [
         "grok"
       ],
@@ -132,7 +164,13 @@
       ],
       "transcript": "grok",
       "chat": {
-        "adapter": "acp"
+        "adapter": "acp",
+        "modes": [
+          "default",
+          "acceptEdits",
+          "full"
+        ],
+        "isolation": "ephemeral_home"
       }
     },
     {
@@ -775,38 +813,7 @@
     "settings.chat.maxTotalMB",
     "settings.chat.minimap",
     "settings.chat.permissionMode",
-    "settings.chat.permissionMode.acceptEdits",
-    "settings.chat.permissionMode.agy",
-    "settings.chat.permissionMode.agy.acceptEdits",
-    "settings.chat.permissionMode.agy.default",
-    "settings.chat.permissionMode.agy.full",
-    "settings.chat.permissionMode.agy.inherit",
-    "settings.chat.permissionMode.agy.plan",
-    "settings.chat.permissionMode.claude",
-    "settings.chat.permissionMode.claude.acceptEdits",
-    "settings.chat.permissionMode.claude.default",
-    "settings.chat.permissionMode.claude.full",
-    "settings.chat.permissionMode.claude.inherit",
-    "settings.chat.permissionMode.claude.plan",
-    "settings.chat.permissionMode.codex",
-    "settings.chat.permissionMode.codex.acceptEdits",
-    "settings.chat.permissionMode.codex.default",
-    "settings.chat.permissionMode.codex.full",
-    "settings.chat.permissionMode.codex.inherit",
-    "settings.chat.permissionMode.codex.plan",
-    "settings.chat.permissionMode.default",
-    "settings.chat.permissionMode.full",
-    "settings.chat.permissionMode.grok",
-    "settings.chat.permissionMode.grok.acceptEdits",
-    "settings.chat.permissionMode.grok.default",
-    "settings.chat.permissionMode.grok.full",
-    "settings.chat.permissionMode.grok.inherit",
-    "settings.chat.permissionMode.kimi",
-    "settings.chat.permissionMode.kimi.default",
-    "settings.chat.permissionMode.kimi.full",
-    "settings.chat.permissionMode.kimi.inherit",
-    "settings.chat.permissionMode.kimi.plan",
-    "settings.chat.permissionMode.plan",
+    "settings.chat.permissionMode.$agent",
     "settings.chat.retentionDays",
     "settings.codeServer.install",
     "settings.codeServer.install.download",
@@ -824,8 +831,6 @@
     "settings.deps.channel.beta",
     "settings.deps.channel.pinned",
     "settings.deps.channel.stable",
-    "settings.deps.fallbackProvider",
-    "settings.deps.fallbackToAcp",
     "settings.deps.manifestUrl",
     "settings.files.confirmTrash",
     "settings.files.exclude",
@@ -864,12 +869,14 @@
     "settings.group.aiSubscriptions",
     "settings.group.aiTranslate",
     "settings.group.behavior",
-    "settings.group.chatModels",
+    "settings.group.chatAgents",
+    "settings.group.chatLimits",
+    "settings.group.chatPermissions",
     "settings.group.chatPurposes",
+    "settings.group.chatView",
     "settings.group.clipboard",
     "settings.group.cursor",
     "settings.group.depsChannel",
-    "settings.group.depsFallback",
     "settings.group.text",
     "settings.group.usageAlerts",
     "settings.group.usageAntigravity",
@@ -942,11 +949,7 @@
     "settings.purpose.ai.review",
     "settings.purpose.ai.speech",
     "settings.purpose.ai.translate",
-    "settings.purpose.chat.agy",
-    "settings.purpose.chat.claude",
-    "settings.purpose.chat.codex",
-    "settings.purpose.chat.grok",
-    "settings.purpose.chat.kimi",
+    "settings.purpose.chat.$agent",
     "settings.remote.cloud.publish",
     "settings.remote.cloud.url",
     "settings.remote.pairing.code",
@@ -1053,13 +1056,7 @@
     "settings.usage.costRefresh",
     "settings.usage.kimiRefresh",
     "settings.usage.prices",
-    "settings.usage.providers.antigravity",
-    "settings.usage.providers.claude",
-    "settings.usage.providers.codex",
-    "settings.usage.providers.deepseek",
-    "settings.usage.providers.grok",
-    "settings.usage.providers.kimi",
-    "settings.usage.providers.opencode",
+    "settings.usage.providers.$usageProvider",
     "settings.usage.refresh",
     "settings.usage.refresh.1",
     "settings.usage.refresh.15",
@@ -1098,7 +1095,11 @@
     "settings.window.material.glass",
     "settings.window.material.opaque",
     "settings.window.opacity",
-    "settings.window.zoom"
+    "settings.window.zoom",
+    "vocab.chat.mode.acceptEdits",
+    "vocab.chat.mode.default",
+    "vocab.chat.mode.full",
+    "vocab.chat.mode.plan"
   ],
   "keybindings": {
     "linux": [
@@ -1904,6 +1905,542 @@
       }
     ]
   },
+  "sections": {
+    "ai": {
+      "domain": "ai",
+      "order": 76
+    },
+    "aiproviders": {
+      "domain": "ai",
+      "order": 75
+    },
+    "appearance": {
+      "domain": "general",
+      "order": 10
+    },
+    "browser": {
+      "domain": "plugins",
+      "order": 64
+    },
+    "chat": {
+      "domain": "ai",
+      "order": 77
+    },
+    "codeServer": {
+      "domain": "plugins",
+      "order": 65
+    },
+    "collab": {
+      "domain": "ai",
+      "order": 79
+    },
+    "colors": {
+      "domain": "terminal",
+      "order": 40
+    },
+    "databases": {
+      "domain": "plugins",
+      "order": 67
+    },
+    "deps": {
+      "domain": "system",
+      "order": 92
+    },
+    "files": {
+      "domain": "plugins",
+      "order": 61
+    },
+    "git": {
+      "domain": "plugins",
+      "order": 62
+    },
+    "gui": {
+      "domain": "plugins",
+      "order": 66
+    },
+    "history": {
+      "domain": "terminal",
+      "order": 71
+    },
+    "layout": {
+      "domain": "general",
+      "order": 20
+    },
+    "machines": {
+      "domain": "system",
+      "order": 95
+    },
+    "monitor": {
+      "domain": "plugins",
+      "order": 69
+    },
+    "notifications": {
+      "domain": "general",
+      "order": 50
+    },
+    "performance": {
+      "domain": "system",
+      "order": 90
+    },
+    "plugins": {
+      "domain": "plugins",
+      "order": 60
+    },
+    "remote": {
+      "domain": "remote",
+      "order": 80
+    },
+    "search": {
+      "domain": "plugins",
+      "order": 63
+    },
+    "terminal": {
+      "domain": "terminal",
+      "order": 30
+    },
+    "usage": {
+      "domain": "ai",
+      "order": 78
+    },
+    "vault": {
+      "domain": "plugins",
+      "order": 68
+    }
+  },
+  "settingHints": {
+    "ai.commit.maxDiffKiB": {
+      "advanced": true
+    },
+    "ai.complete.contextTokens": {
+      "advanced": true
+    },
+    "ai.complete.debounceMs": {
+      "advanced": true
+    },
+    "appearance.language": {
+      "effect": "reload"
+    },
+    "chat.handoffMaxKB": {
+      "advanced": true
+    },
+    "chat.maxChatMB": {
+      "atMost": "chat.maxTotalMB"
+    },
+    "chat.permissionMode": {
+      "effect": "newChats",
+      "vocab": "chat.mode",
+      "control": "select",
+      "optionRequires": {
+        "full": [
+          {
+            "key": "chat.allowFullAccess",
+            "values": [
+              true
+            ]
+          }
+        ]
+      }
+    },
+    "chat.permissionMode.agy": {
+      "effect": "newChats",
+      "entity": {
+        "kind": "agent",
+        "id": "agy"
+      },
+      "vocab": "chat.mode",
+      "control": "select",
+      "inheritsFrom": "chat.permissionMode",
+      "optionRequires": {
+        "full": [
+          {
+            "key": "chat.allowFullAccess",
+            "values": [
+              true
+            ]
+          }
+        ]
+      }
+    },
+    "chat.permissionMode.claude": {
+      "effect": "newChats",
+      "entity": {
+        "kind": "agent",
+        "id": "claude"
+      },
+      "vocab": "chat.mode",
+      "control": "select",
+      "inheritsFrom": "chat.permissionMode",
+      "optionRequires": {
+        "full": [
+          {
+            "key": "chat.allowFullAccess",
+            "values": [
+              true
+            ]
+          }
+        ]
+      }
+    },
+    "chat.permissionMode.codex": {
+      "effect": "newChats",
+      "entity": {
+        "kind": "agent",
+        "id": "codex"
+      },
+      "vocab": "chat.mode",
+      "control": "select",
+      "inheritsFrom": "chat.permissionMode",
+      "optionRequires": {
+        "full": [
+          {
+            "key": "chat.allowFullAccess",
+            "values": [
+              true
+            ]
+          }
+        ]
+      }
+    },
+    "chat.permissionMode.grok": {
+      "effect": "newChats",
+      "entity": {
+        "kind": "agent",
+        "id": "grok"
+      },
+      "vocab": "chat.mode",
+      "control": "select",
+      "inheritsFrom": "chat.permissionMode",
+      "optionRequires": {
+        "full": [
+          {
+            "key": "chat.allowFullAccess",
+            "values": [
+              true
+            ]
+          }
+        ]
+      }
+    },
+    "chat.permissionMode.kimi": {
+      "effect": "newChats",
+      "entity": {
+        "kind": "agent",
+        "id": "kimi"
+      },
+      "vocab": "chat.mode",
+      "control": "select",
+      "inheritsFrom": "chat.permissionMode",
+      "optionRequires": {
+        "full": [
+          {
+            "key": "chat.allowFullAccess",
+            "values": [
+              true
+            ]
+          }
+        ]
+      }
+    },
+    "codeServer.path": {
+      "requires": [
+        {
+          "key": "codeServer.install",
+          "values": [
+            "existing"
+          ]
+        }
+      ],
+      "advanced": true
+    },
+    "deps.manifestUrl": {
+      "advanced": true
+    },
+    "git.graphPageSize": {
+      "advanced": true
+    },
+    "gui.display": {
+      "requires": [
+        {
+          "key": "gui.enabled",
+          "values": [
+            true
+          ]
+        }
+      ],
+      "advanced": true
+    },
+    "gui.gpu": {
+      "requires": [
+        {
+          "key": "gui.enabled",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "gui.gpuPick": {
+      "requires": [
+        {
+          "key": "gui.enabled",
+          "values": [
+            true
+          ]
+        }
+      ],
+      "advanced": true
+    },
+    "gui.video": {
+      "requires": [
+        {
+          "key": "gui.enabled",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "history.days": {
+      "requires": [
+        {
+          "key": "history.capture",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "history.interval": {
+      "requires": [
+        {
+          "key": "history.capture",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "history.lines": {
+      "requires": [
+        {
+          "key": "history.capture",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "history.maxTerminals": {
+      "requires": [
+        {
+          "key": "history.capture",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "history.maxTotalMB": {
+      "requires": [
+        {
+          "key": "history.capture",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "machines.transport": {
+      "effect": "reconnect",
+      "advanced": true
+    },
+    "purpose.chat.agy": {
+      "entity": {
+        "kind": "agent",
+        "id": "agy"
+      }
+    },
+    "purpose.chat.claude": {
+      "entity": {
+        "kind": "agent",
+        "id": "claude"
+      }
+    },
+    "purpose.chat.codex": {
+      "entity": {
+        "kind": "agent",
+        "id": "codex"
+      }
+    },
+    "purpose.chat.grok": {
+      "entity": {
+        "kind": "agent",
+        "id": "grok"
+      }
+    },
+    "purpose.chat.kimi": {
+      "entity": {
+        "kind": "agent",
+        "id": "kimi"
+      }
+    },
+    "terminal.cursorWidth": {
+      "requires": [
+        {
+          "key": "terminal.cursorStyle",
+          "values": [
+            "bar",
+            "underline"
+          ]
+        }
+      ]
+    },
+    "usage.antigravityCli": {
+      "requires": [
+        {
+          "key": "usage.providers.antigravity",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "usage.claudeKeychain": {
+      "requires": [
+        {
+          "key": "usage.providers.claude",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "usage.codexHomes": {
+      "requires": [
+        {
+          "key": "usage.providers.codex",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "usage.kimiRefresh": {
+      "requires": [
+        {
+          "key": "usage.providers.kimi",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "usage.providers.antigravity": {
+      "entity": {
+        "kind": "usageProvider",
+        "id": "antigravity"
+      }
+    },
+    "usage.providers.claude": {
+      "entity": {
+        "kind": "usageProvider",
+        "id": "claude"
+      }
+    },
+    "usage.providers.codex": {
+      "entity": {
+        "kind": "usageProvider",
+        "id": "codex"
+      }
+    },
+    "usage.providers.deepseek": {
+      "entity": {
+        "kind": "usageProvider",
+        "id": "deepseek"
+      }
+    },
+    "usage.providers.grok": {
+      "entity": {
+        "kind": "usageProvider",
+        "id": "grok"
+      }
+    },
+    "usage.providers.kimi": {
+      "entity": {
+        "kind": "usageProvider",
+        "id": "kimi"
+      }
+    },
+    "usage.providers.opencode": {
+      "entity": {
+        "kind": "usageProvider",
+        "id": "opencode"
+      }
+    },
+    "usage.refreshIdle": {
+      "requires": [
+        {
+          "key": "usage.refresh",
+          "values": [
+            "adaptive"
+          ]
+        }
+      ]
+    },
+    "usage.refreshOpen": {
+      "requires": [
+        {
+          "key": "usage.refresh",
+          "values": [
+            "adaptive"
+          ]
+        }
+      ]
+    },
+    "usage.refreshWorking": {
+      "requires": [
+        {
+          "key": "usage.refresh",
+          "values": [
+            "adaptive"
+          ]
+        }
+      ]
+    },
+    "usage.statusBarProvider": {
+      "requires": [
+        {
+          "key": "usage.statusBar",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "usage.statusBarWindow": {
+      "requires": [
+        {
+          "key": "usage.statusBar",
+          "values": [
+            true
+          ]
+        }
+      ]
+    },
+    "vault.runTimeout": {
+      "atMost": "vault.runMaxTimeout"
+    },
+    "window.opacity": {
+      "requires": [
+        {
+          "key": "window.material",
+          "values": [
+            "glass"
+          ]
+        }
+      ]
+    }
+  },
   "settingOwners": {
     "ai.allowOptInSubscriptions": "backend",
     "ai.commit.format": "backend",
@@ -1956,8 +2493,6 @@
     "databases.sessionIdle": "backend",
     "deps.autoCheck": "backend",
     "deps.channel": "backend",
-    "deps.fallbackProvider": "backend",
-    "deps.fallbackToAcp": "backend",
     "deps.manifestUrl": "backend",
     "files.confirmTrash": "ui",
     "files.exclude": "ui",
@@ -2150,8 +2685,6 @@
     "databases.sessionIdle": 10,
     "deps.autoCheck": false,
     "deps.channel": "pinned",
-    "deps.fallbackProvider": "",
-    "deps.fallbackToAcp": true,
     "deps.manifestUrl": "",
     "files.confirmTrash": false,
     "files.exclude": [

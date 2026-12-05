@@ -12,6 +12,7 @@ import { RefreshCw } from 'lucide-react';
 import { setSetting, useSettings } from '../../settings';
 import { t } from '../../i18n';
 import { codeText } from '../../lib/api';
+import { ErrorState, PanelActions, Segmented, Select, Spinner } from '../../ui';
 import { startVisiblePolling, useMinuteClock } from '../../lib/scheduler';
 import { costStale, fetchCost, fetchSnapshot, refreshNow, setView, useUsage, type UsageTab } from './state';
 import {
@@ -161,17 +162,29 @@ function Tiles({
 const REFRESH_MODES = ['adaptive', 'manual', '1', '2', '5', '15', '30', '60'] as const;
 
 /** When the numbers were read, the used/left switch, how often to read
- * (usage.refresh) and Refresh. */
+ * (usage.refresh); Refresh in the panel's header. */
 function Meta({ now }: { now: number }) {
   const snapshot = useUsage((s) => s.snapshot);
   const remaining = useUsage((s) => s.remaining);
   const viewOnly = useSettings((s) => s.viewOnly);
   const mode = useSettings((s) => String(s.values['usage.refresh']?.value ?? snapshot?.refresh ?? 'adaptive'));
   const [error, setError] = useState<string>();
+  // A refresh asked here says when it is done (the time read changed).
+  const [asked, setAsked] = useState<number>();
+  const refreshed = asked !== undefined && !!snapshot?.updatedAt && snapshot.updatedAt * 1000 >= asked && !snapshot.polling;
+  useEffect(() => {
+    if (!refreshed) return;
+    const id = setTimeout(() => setAsked(undefined), 4000);
+    return () => clearTimeout(id);
+  }, [refreshed]);
   const refresh = async () => {
     setError(undefined);
+    setAsked(Date.now() - 1000);
     const err = await refreshNow();
-    if (err) setError(t('usage.refreshFailed', { error: codeText(err) }));
+    if (err) {
+      setAsked(undefined);
+      setError(t('usage.refreshFailed', { error: codeText(err) }));
+    }
     void fetchCost();
   };
   return (
@@ -181,48 +194,42 @@ function Meta({ now }: { now: number }) {
           {snapshot?.updatedAt ? t('usage.updated', { ago: duration(now - snapshot.updatedAt) }) : t('usage.never')}
           {snapshot?.nextAt ? ` · ${t('usage.next', { in: duration(snapshot.nextAt - now) })}` : ''}
           {snapshot?.refresh === 'manual' ? ` · ${t('usage.manual')}` : ''}
+          {refreshed ? ` · ${t('usage.refreshed')}` : ''}
         </span>
         <span className="spacer" />
-        <div className="segmented sm" role="radiogroup" aria-label={t('usage.showRemaining')}>
-          {([false, true] as const).map((r) => (
-            <button
-              key={String(r)}
-              role="radio"
-              aria-checked={remaining === r}
-              className={remaining === r ? 'on' : ''}
-              onClick={() => setView({ remaining: r })}
-            >
-              {t(r ? 'usage.showRemaining' : 'usage.showUsed')}
-            </button>
-          ))}
-        </div>
-        <select
+        <Segmented<'used' | 'left'>
+          size="sm"
+          options={[
+            { value: 'used', label: t('usage.showUsed') },
+            { value: 'left', label: t('usage.showRemaining') },
+          ]}
+          value={remaining ? 'left' : 'used'}
+          aria-label={t('usage.showRemaining')}
+          onChange={(v) => setView({ remaining: v === 'left' })}
+        />
+        <Select
           className="usage-interval"
-          title={t('usage.interval')}
-          aria-label={t('usage.interval')}
+          items={REFRESH_MODES.map((m) => ({ value: m, label: t(`settings.usage.refresh.${m}` as 'settings.usage.refresh.manual') }))}
           value={mode}
           disabled={viewOnly}
-          onChange={(e) => {
-            void setSetting('usage.refresh', e.target.value).then((err) => err && setError(err));
-          }}
-        >
-          {REFRESH_MODES.map((m) => (
-            <option key={m} value={m}>
-              {t(`settings.usage.refresh.${m}` as 'settings.usage.refresh.manual')}
-            </option>
-          ))}
-        </select>
+          aria-label={t('usage.interval')}
+          onChange={(v) => void setSetting('usage.refresh', v).then((err) => err && setError(err))}
+        />
+      </div>
+      <PanelActions>
         <button
-          className="icon sm usage-refresh"
+          className="icon"
+          data-action="refresh"
           title={t('usage.refresh')}
           aria-label={t('usage.refresh')}
+          aria-busy={!!snapshot?.polling}
           disabled={viewOnly || snapshot?.polling}
           onClick={() => void refresh()}
         >
-          <RefreshCw className={snapshot?.polling ? 'spin' : ''} />
+          {snapshot?.polling ? <Spinner /> : <RefreshCw />}
         </button>
-      </div>
-      {error && <div className="callout error">{error}</div>}
+      </PanelActions>
+      {error && <ErrorState onRetry={() => void refresh()}>{error}</ErrorState>}
     </>
   );
 }

@@ -7,14 +7,15 @@ import * as L from '../../term/layout';
 import { directoryOf, isLive, type TerminalRecord } from '../../term/protocol';
 import { agentOf, agentStatus, UNAMBIGUOUS_SESSION_SOURCES, type AgentStatus } from '../../lib/machine';
 import { rememberedSession } from '../../restore';
-import { chatAdapter, isSessionId, usageProvider } from '../../conversation/kinds';
+import { AGENT_KINDS, chatAdapter, isSessionId, usageProvider } from '../../conversation/kinds';
 import { useUsage } from './state';
 import { targetKey } from './session';
 
 /** Agent kinds whose session usage can be matched by working directory when
- * the detector has no confirmed UUID session (Claude Code, Grok, Kimi Code,
- * OpenCode, Antigravity, plus Codex for extra Codex homes / resumed sessions). */
-const CWD_SESSION_KINDS = new Set(['claude', 'grok', 'kimi', 'opencode', 'agy', 'codex']);
+ * the detector has no confirmed UUID session: those whose sessions are
+ * priced (a usage provider and transcripts that are read; Codex for extra
+ * Codex homes / resumed sessions). */
+const CWD_SESSION_KINDS = new Set(AGENT_KINDS.filter((k) => k.usageProvider && k.transcript).map((k) => k.id));
 const OPENCODE_SESSION_ID = /^ses_[A-Za-z0-9_-]{4,128}$/;
 const CONFIRMED_SOURCES: ReadonlySet<string> = UNAMBIGUOUS_SESSION_SOURCES;
 

@@ -31,7 +31,7 @@ test('guards', async () => {
     });
   const { problems, checked } = await checkGuarded(hub('admin'), hub('view'), { machine: 'x' });
   expect(problems).toEqual([]);
-  expect(checked.sort()).toEqual(['POST /api/p/usage/refresh', 'PUT /api/m/:id/p/usage/deepseek-key']);
+  expect(checked.sort()).toEqual(['POST /api/m/:id/p/usage/agy-read', 'POST /api/p/usage/refresh', 'PUT /api/m/:id/p/usage/deepseek-key']);
 });
 
 test('the kinds whose sessions are priced', () => {
@@ -325,6 +325,29 @@ test('session cache key is injective across codexHomes and prices', async () => 
   st.set('usage.codexHomes', '', ['/a']);
   const r2 = (await (await request('GET', '/api/m/box/p/usage/session?kind=codex&cwd=/work')).json()) as { model: string };
   expect([r1.model, r2.model]).toEqual(['model-1', 'model-2']);
+});
+
+// Reading Antigravity with agy, which the user asked for on one machine
+// (usage.antigravityCli off): that machine, in the next forced poll, once.
+test('a read with agy is asked of one machine, once', async () => {
+  let now = 1_800_000_000_000;
+  const { request, of } = await withHub(answers, 'admin', { now: () => now, useEventDriven: true });
+  await waitFor('startup poll', () => of('limits').length >= 2);
+  now += 60_000;
+  const res = await request('POST', '/api/m/box/p/usage/agy-read');
+  expect(res.status).toBe(202);
+  await waitFor('the poll with agy', () => of('limits').length >= 4);
+  const poll = of('limits').slice(2, 4);
+  expect(poll.every((p) => p.force === true)).toBe(true);
+  expect(poll.filter((p) => p.antigravityCli === true)).toHaveLength(1);
+  now += 60_000;
+  await request('POST', '/api/p/usage/refresh');
+  await waitFor('the next poll', () => of('limits').length >= 6);
+  expect(
+    of('limits')
+      .slice(4, 6)
+      .some((p) => p.antigravityCli === true),
+  ).toBe(false);
 });
 
 test('event-driven hub scheduler omits claudeKeychain at startup and enables it on manual refresh', async () => {

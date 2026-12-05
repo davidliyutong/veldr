@@ -6,7 +6,7 @@ import { useSettings } from '../../../settings';
 import { t } from '../../../i18n';
 import { codeText } from '../../../lib/api';
 import { usePluginOn } from '../../registry';
-import { setView, useUsage } from '../state';
+import { fetchCost, setView, useUsage } from '../state';
 import {
   accountStaleReason,
   accountUsedPct,
@@ -32,7 +32,18 @@ import {
   type UsageWindow,
 } from '../model';
 import { ProviderLogo, providerColor } from '../logos';
-import { Bar, KindBreakdown, MetricSwitch, ModelBreakdown, clampShown, levelPct, mergedTooltip, shownProviders } from './shared';
+import {
+  AccountStatusBadge,
+  Bar,
+  KindBreakdown,
+  MetricSwitch,
+  ModelBreakdown,
+  clampShown,
+  levelPct,
+  mergedTooltip,
+  shownProviders,
+} from './shared';
+import { EmptyState, ErrorState, LoadingState, Segmented } from '../../../ui';
 import { DailyBars } from './UsageChart';
 
 export function OverviewView({ accounts, cost, now }: { accounts: UsageAccount[]; cost?: CostReport; now: number }) {
@@ -45,7 +56,7 @@ export function OverviewView({ accounts, cost, now }: { accounts: UsageAccount[]
   return (
     <>
       <Spend />
-      {snapshot && accounts.length === 0 && <div className="empty-note">{t('usage.empty')}</div>}
+      {snapshot && accounts.length === 0 && <EmptyState>{t('usage.empty')}</EmptyState>}
       {noDeepseek && (
         <button className="link usage-add-key" onClick={() => setView({ tab: 'deepseek' })}>
           {t('usage.deepseek.add')}
@@ -118,9 +129,7 @@ function AccountRow({
           {merged && <span className="muted">{t('usage.accountCount', { n: a.accountCount })}</span>}
           {!merged && a.email && showEmail && <span className="muted ellipsis">{a.email}</span>}
           {!merged && a.plan && <span className="muted">{a.plan}</span>}
-          {effectiveStatus !== 'ok' && (
-            <span className={`tag usage-status ${effectiveStatus}`}>{t(`usage.status.${effectiveStatus}` as 'usage.status.stale')}</span>
-          )}
+          <AccountStatusBadge a={a} status={effectiveStatus} />
         </span>
         {subtitle && <span className="usage-row-window muted ellipsis">{subtitle}</span>}
       </span>
@@ -162,22 +171,16 @@ function Spend() {
         <span className="usage-heading">{t(isTokens ? 'usage.tokens.title' : 'usage.spend.title', { days: costDays })}</span>
         <span className="spacer" />
         <MetricSwitch />
-        <div className="segmented sm" role="radiogroup" aria-label={t('usage.spend.days')}>
-          {([7, 30, 90] as const).map((d) => (
-            <button
-              key={d}
-              role="radio"
-              aria-checked={costDays === d}
-              className={costDays === d ? 'on' : ''}
-              onClick={() => setView({ costDays: d })}
-            >
-              {t('usage.cost.days', { n: d })}
-            </button>
-          ))}
-        </div>
+        <Segmented<'7' | '30' | '90'>
+          size="sm"
+          aria-label={t('usage.spend.days')}
+          value={String(costDays) as '7' | '30' | '90'}
+          onChange={(d) => setView({ costDays: Number(d) as 7 | 30 | 90 })}
+          options={(['7', '30', '90'] as const).map((d) => ({ value: d, label: t('usage.cost.days', { n: Number(d) }) }))}
+        />
       </div>
-      {costError && <div className="callout error">{t('usage.cost.failed', { error: codeText(costError) })}</div>}
-      {!cost && costLoading && <div className="muted usage-loading">{t('usage.cost.loading')}</div>}
+      {costError && <ErrorState onRetry={() => void fetchCost()}>{t('usage.cost.failed', { error: codeText(costError) })}</ErrorState>}
+      {!cost && costLoading && <LoadingState>{t('usage.cost.loading')}</LoadingState>}
       {cost &&
         (() => {
           const rows = cost.rows;
@@ -229,13 +232,13 @@ function Spend() {
               <div className="usage-card-line">
                 <span className="usage-heading">{t('usage.spend.top')}</span>
                 <span className="spacer" />
-                <div className="segmented sm" role="radiogroup" aria-label={t('usage.spend.top')}>
-                  {(['model', 'project', 'machine'] as const).map((b) => (
-                    <button key={b} role="radio" aria-checked={by === b} className={by === b ? 'on' : ''} onClick={() => setBy(b)}>
-                      {t(`usage.cost.by.${b}`)}
-                    </button>
-                  ))}
-                </div>
+                <Segmented<RankBy>
+                  size="sm"
+                  aria-label={t('usage.spend.top')}
+                  value={by}
+                  onChange={setBy}
+                  options={(['model', 'project', 'machine'] as const).map((b) => ({ value: b, label: t(`usage.cost.by.${b}`) }))}
+                />
               </div>
               {by === 'model' && <ModelBreakdown rows={rows} days={costDays} isTokens={isTokens} />}
               {by !== 'model' && (

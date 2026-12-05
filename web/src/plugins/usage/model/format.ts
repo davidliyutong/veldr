@@ -1,6 +1,7 @@
 // Formatting helpers for durations, labels, alerts, thresholds, currency and tokens.
-import { t } from '../../../i18n';
-import { PROVIDERS, type MergedUsageAccount, type UsageAlert, type UsageWindow } from './types';
+import { AGENT_KINDS } from '../../../conversation/kinds';
+import { hasMessage, t, type MessageKey } from '../../../i18n';
+import type { MergedUsageAccount, UsageAlert, UsageWindow } from './types';
 
 /** Formatted monetary value summary for a merged multi-account provider
  * (used in tiles, overview row, provider detail bar, and status bar hover). */
@@ -46,8 +47,12 @@ export function cycleWindowLabel(w: UsageWindow, grouped = false): string {
   return w.label && !grouped ? `${w.label} · ${kind}` : kind;
 }
 
+/** A provider's name: its own word, else the name of the coding agent
+ * whose provider it is (a kind's usageProvider), else its id. */
 export function providerName(p: string): string {
-  return (PROVIDERS as readonly string[]).includes(p) ? t(`usage.provider.${p}` as 'usage.provider.claude') : p;
+  const own = `usage.provider.${p}`;
+  if (hasMessage(own)) return t(own as MessageKey);
+  return AGENT_KINDS.find((k) => k.usageProvider === p)?.title ?? p;
 }
 
 /** The thresholds setting as numbers, ascending. */

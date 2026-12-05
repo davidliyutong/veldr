@@ -245,7 +245,10 @@ export async function antigravityAccounts(e: UsageEnv, o: LimitsOptions): Promis
   const a = o.antigravityCli ? await agyUsage(e, o, stamp) : null;
   if (a) return [a.id && skips(o, 'antigravity', a.id) ? skipped(a) : a];
   if (lsRes.error) return [{ provider: 'antigravity', status: 'error', code: 'no_answer' }];
-  return [{ provider: 'antigravity', status: 'missing', code: 'not_running' }];
+  // Whether agy could read it here (its sign-in's state and agy itself),
+  // which the UIs offer to do once.
+  const cli = !!stamp && !!(await lookPath(e, 'agy'));
+  return [{ provider: 'antigravity', status: 'missing', code: 'not_running', ...(cli ? { cli: true } : {}) }];
 }
 
 /** The agent's user's language servers, from ps (-axww avoids 80-column

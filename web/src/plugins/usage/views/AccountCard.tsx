@@ -22,7 +22,12 @@ import {
   type WindowSpend,
 } from '../model';
 import { ProviderLogo } from '../logos';
-import { Bar, clampShown, issueReason, level, levelPct } from './shared';
+import { AccountStatusBadge, Bar, accountStatus, clampShown, issueReason, level, levelPct } from './shared';
+import type { Status } from '../../../ui';
+
+/** The look of the note that says what an account's state means. */
+const HINT_TONE: Partial<Record<Status, string>> = { attention: 'warning', error: 'error' };
+import { Unavailable } from './Unavailable';
 
 /** Windows by the group of models they count (a labelled session or weekly
  * window, as Antigravity's), the unlabelled first; in a group, the
@@ -169,7 +174,10 @@ export function AccountCard({
   const allDisabled = a.machines.length > 0 && a.machines.every(isDisabled);
   const bad = incident?.indicator && incident.indicator !== 'none';
   const groups = groupWindows(a.windows ?? []);
-  const activeIssues = (a.issues ?? []).filter((i) => !isDisabled(i.machine));
+  // Machines where its source is not there (an app not open) are said
+  // apart from those where reading it failed: a fact, not a problem.
+  const activeIssues = (a.issues ?? []).filter((i) => !isDisabled(i.machine) && i.code !== 'not_running');
+  const unavailable = (a.issues ?? []).filter((i) => !isDisabled(i.machine) && i.code === 'not_running');
   const disabledIssueMachines = [...new Set((a.issues ?? []).filter((i) => isDisabled(i.machine)).map((i) => i.machine))];
   const headlineUsed = accountUsedPct(a, now, cost);
   const headlineShown = headlineUsed !== undefined ? clampShown(headlineUsed, remaining) : undefined;
@@ -205,11 +213,7 @@ export function AccountCard({
               <div className="usage-card-line">
                 <b className="usage-account-name ellipsis">{accountLabel}</b>
                 {a.plan && <span className="usage-plan muted">{a.plan}</span>}
-                {effectiveStatus !== 'ok' && (
-                  <span className={`tag usage-status ${effectiveStatus}`}>
-                    {t(`usage.status.${effectiveStatus}` as 'usage.status.stale')}
-                  </span>
-                )}
+                <AccountStatusBadge a={a} status={effectiveStatus} />
                 <span className="spacer" />
                 {headlineShown !== undefined ? (
                   <b className={`usage-card-pct level-${headlineLevel}`}>
@@ -233,11 +237,7 @@ export function AccountCard({
           <div className="usage-card-title">
             <div className="usage-card-line">
               <b className="usage-provider-name">{providerName(a.provider)}</b>
-              {effectiveStatus !== 'ok' && (
-                <span className={`tag usage-status ${effectiveStatus}`}>
-                  {t(`usage.status.${effectiveStatus}` as 'usage.status.stale')}
-                </span>
-              )}
+              <AccountStatusBadge a={a} status={effectiveStatus} />
               <span className="spacer" />
               {a.email && <span className="usage-email ellipsis">{a.email}</span>}
             </div>
@@ -271,7 +271,7 @@ export function AccountCard({
                 </p>
               )}
               {effectiveStatus !== 'ok' && !allDisabled && (
-                <div className={`callout ${effectiveStatus === 'stale' ? 'warning' : 'error'} usage-hint`}>
+                <div className={`callout ${HINT_TONE[accountStatus({ status: effectiveStatus, code: a.code })] ?? ''}`} data-hint="">
                   <span>
                     <b>{t(`usage.status.${effectiveStatus}` as 'usage.status.stale')}</b> · {hint(a, staleReason)}
                   </span>
@@ -291,6 +291,7 @@ export function AccountCard({
           {a.machines.length > 0 && (
             <div className="usage-machines muted">{t('usage.seenOn', { machines: a.machines.map(labelOf).join(', ') })}</div>
           )}
+          {unavailable.length > 0 && <Unavailable account={a} issues={unavailable} labelOf={labelOf} />}
           {issueGroups(activeIssues).map(([reason, ms]) => (
             <div key={reason} className="usage-issues">
               <AlertTriangle />

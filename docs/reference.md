@@ -119,6 +119,10 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `layout.undoClose` | integer, 3–120 | `5` | – | – | `ui` |
 | `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
 | `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
+| `notifications.sound` | `true`, `false` | `true` | – | – | `ui` |
+| `notifications.system` | `true`, `false` | `true` | – | – | `ui` |
+| `notifications.badge` | `true`, `false` | `true` | – | – | `ui` |
+| `notifications.mutedAgents` | list of strings | `["droid"]` | – | – | `ui` |
 | `terminal.fontFamily` | string | `""` | – | – | `ui` |
 | `terminal.cjkFontFamily` | string | `""` | – | – | `ui` |
 | `terminal.fontSize` | number, 6–40 | `13` | – | – | `ui` |
@@ -147,111 +151,12 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `terminal.colors.light.cursor` | color `#rrggbb` | `"#0a0a0a"` | – | – | `ui` |
 | `terminal.colors.light.selection` | color `#rrggbb` | `"#b6d4fe"` | – | – | `ui` |
 | `terminal.colors.light.palette` | 16 colors | 16 colors of `spec/tokens.json` | – | – | `ui` |
-| `notifications.sound` | `true`, `false` | `true` | – | – | `ui` |
-| `notifications.system` | `true`, `false` | `true` | – | – | `ui` |
-| `notifications.badge` | `true`, `false` | `true` | – | – | `ui` |
-| `notifications.mutedAgents` | list of strings | `["droid"]` | – | – | `ui` |
-| `codeServer.install` | `push`, `download`, `existing` | `"push"` | `--code-server-install` | per machine | `backend` |
-| `codeServer.path` | string | `""` | `--code-server-path` | per machine | `backend` |
-| `plugins.vscode.enabled` | `true`, `false` | `false` | – | – | `backend` |
-| `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – | `ui` |
-| `plugins.browser.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `browser.forwardIdle` | integer, 0–1440 | `30` | – | – | `backend` |
-| `plugins.files.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.search.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.git.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.monitor.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.usage.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.vault.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.agents.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.chat.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.history.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.ai.enabled` | `true`, `false` | `false` | – | – | `backend` |
-| `plugins.whiteboard.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.databases.enabled` | `true`, `false` | `false` | – | – | `backend` |
-| `plugins.collab.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `files.showHidden` | `true`, `false` | `false` | – | – | `ui` |
-| `search.respectIgnoreFiles` | `true`, `false` | `true` | – | – | `ui` |
-| `files.exclude` | list of strings | `[".git",".svn",".hg","CVS",".DS_Store","Thumbs.db"]` | – | – | `ui` |
-| `files.sortOrder` | `default`, `mixed`, `filesFirst`, `type`, `modified` | `"default"` | – | – | `ui` |
-| `files.followFocus` | `true`, `false` | `true` | – | – | `ui` |
-| `files.confirmTrash` | `true`, `false` | `false` | – | – | `ui` |
-| `files.openLinks` | `editor`, `vscode` | `"editor"` | – | – | `ui` |
-| `files.wordWrap` | `true`, `false` | `false` | – | – | `ui` |
-| `git.mixedLineEndings` | `keep`, `unify`, `readOnly` | `"keep"` | – | – | `ui` |
-| `git.changesView` | `list`, `tree` | `"list"` | – | – | `ui` |
-| `git.untrackedChanges` | `mixed`, `separate` | `"mixed"` | – | – | `ui` |
-| `git.diffCollapseUnchanged` | `true`, `false` | `true` | – | – | `ui` |
-| `git.diffInline` | `true`, `false` | `false` | – | – | `ui` |
-| `git.diffWordWrap` | `true`, `false` | `false` | – | – | `ui` |
-| `git.autoFetch` | integer, 0–240 | `0` | – | – | `ui` |
-| `git.confirmSync` | `true`, `false` | `false` | – | – | `ui` |
-| `git.graphPageSize` | integer, 50–1000 | `300` | – | – | `ui` |
-| `monitor.refreshSeconds` | integer, 1–30 | `2` | – | – | `ui` |
-| `usage.refresh` | `manual`, `1`, `2`, `5`, `15`, `30`, `60`, `adaptive` | `"adaptive"` | – | – | `backend` |
-| `usage.refreshOpen` | integer, 1–60 | `5` | – | – | `backend` |
-| `usage.refreshWorking` | integer, 1–120 | `10` | – | – | `backend` |
-| `usage.refreshIdle` | integer, 5–240 | `30` | – | – | `backend` |
-| `usage.costRefresh` | integer, 1–1440 | `15` | – | – | `ui` |
-| `usage.statusBar` | `true`, `false` | `true` | – | – | `ui` |
-| `usage.statusBarWindow` | `auto`, `5h`, `7d`, `both` | `"auto"` | – | – | `ui` |
-| `monitor.statusBar` | `true`, `false` | `true` | – | – | `ui` |
-| `usage.statusBarProvider` | `auto`, `claude`, `codex`, `grok`, `antigravity`, `kimi` | `"auto"` | – | – | `ui` |
-| `usage.alerts` | `true`, `false` | `true` | – | – | `backend` |
-| `usage.thresholds` | list of strings | `["80","95"]` | – | – | `backend` |
-| `usage.prices` | list of strings | `[]` | – | – | `backend` |
-| `monitor.confirmKill` | `true`, `false` | `true` | – | – | `ui` |
-| `usage.providers.claude` | `true`, `false` | `true` | – | – | `backend` |
-| `usage.claudeKeychain` | `true`, `false` | `true` | – | – | `backend` |
-| `usage.providers.codex` | `true`, `false` | `true` | – | – | `backend` |
-| `usage.codexHomes` | list of strings | `[]` | – | – | `backend` |
-| `usage.providers.grok` | `true`, `false` | `true` | – | – | `backend` |
-| `usage.providers.antigravity` | `true`, `false` | `true` | – | – | `backend` |
-| `usage.antigravityCli` | `true`, `false` | `false` | – | – | `backend` |
-| `usage.providers.kimi` | `true`, `false` | `true` | – | – | `backend` |
-| `usage.kimiRefresh` | `true`, `false` | `true` | – | – | `backend` |
-| `usage.providers.deepseek` | `true`, `false` | `true` | – | – | `backend` |
-| `usage.providers.opencode` | `true`, `false` | `true` | – | – | `backend` |
-| `vault.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
-| `vault.autoLock` | integer, 0–1440 | `60` | – | – | `backend` |
-| `vault.passphraseDays` | integer, 1–90 | `14` | – | – | `backend` |
-| `vault.sessionIdle` | integer, 1–240 | `30` | – | – | `backend` |
-| `vault.sessionMax` | integer, 1–24 | `12` | – | – | `backend` |
-| `vault.runTimeout` | integer, 5–3600 | `120` | – | – | `backend` |
-| `vault.runMaxTimeout` | integer, 5–3600 | `600` | – | – | `backend` |
-| `vault.runOutput` | integer, 4–1024 | `64` | – | – | `backend` |
-| `gui.enabled` | `true`, `false` | `true` | `--gui` | per remote machine | `backend` |
-| `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine | `backend` |
-| `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine | `backend` |
-| `gui.gpuPick` | `true`, `false` | `false` | `--gui-gpu-pick` | per remote machine | `backend` |
-| `gui.video` | `true`, `false` | `true` | `--gui-video` | per remote machine | `backend` |
 | `history.capture` | `true`, `false` | `false` | `--history-capture` | per machine | `backend` |
 | `history.interval` | integer, 10–600 | `30` | – | per machine | `backend` |
 | `history.lines` | integer, 100–10000 | `2000` | – | per machine | `backend` |
 | `history.maxTerminals` | integer, 1–128 | `32` | – | per machine | `backend` |
 | `history.maxTotalMB` | integer, 1–512 | `64` | – | per machine | `backend` |
 | `history.days` | integer, 1–30 | `7` | – | per machine | `backend` |
-| `chat.permissionMode` | `default`, `acceptEdits`, `plan`, `full` | `"default"` | – | per machine | `backend` |
-| `chat.allowFullAccess` | `true`, `false` | `false` | – | per machine | `backend` |
-| `chat.idleStopMinutes` | integer, 5–1440 | `30` | – | per machine | `backend` |
-| `chat.maxLive` | integer, 1–32 | `8` | – | per machine | `backend` |
-| `chat.maxChats` | integer, 50–2000 | `500` | – | per machine | `backend` |
-| `chat.retentionDays` | integer, 1–365 | `30` | – | per machine | `backend` |
-| `chat.maxTotalMB` | integer, 64–2048 | `512` | – | per machine | `backend` |
-| `chat.maxChatMB` | integer, 8–256 | `64` | – | per machine | `backend` |
-| `chat.handoffMaxKB` | integer, 16–512 | `96` | – | – | `ui` |
-| `chat.compactOptions` | `true`, `false` | `false` | – | – | `ui` |
-| `chat.minimap` | `true`, `false` | `true` | – | – | `ui` |
-| `chat.permissionMode.claude` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
-| `chat.permissionMode.codex` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
-| `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
-| `chat.permissionMode.kimi` | `inherit`, `default`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
-| `chat.permissionMode.grok` | `inherit`, `default`, `acceptEdits`, `full` | `"inherit"` | – | per machine | `backend` |
-| `chat.lastModel.claude` | string | `""` | – | – | `backend` |
-| `chat.lastModel.codex` | string | `""` | – | – | `backend` |
-| `chat.lastModel.agy` | string | `""` | – | – | `backend` |
-| `chat.lastModel.kimi` | string | `""` | – | – | `backend` |
-| `chat.lastModel.grok` | string | `""` | – | – | `backend` |
 | `purpose.chat.claude` | string | `"claude/"` | – | – | `backend` |
 | `purpose.chat.codex` | string | `"codex/"` | – | – | `backend` |
 | `purpose.chat.agy` | string | `"agy/"` | – | – | `backend` |
@@ -276,13 +181,107 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `ai.complete.contextTokens` | integer, 256–3072 | `1024` | – | – | `ui` |
 | `ai.complete.maxTokens` | integer, 16–256 | `64` | – | – | `backend` |
 | `ai.complete.multiline` | `auto`, `never`, `always` | `"auto"` | – | – | `ui` |
-| `databases.sessionIdle` | integer, 1–1440 | `10` | – | – | `backend` |
+| `chat.allowFullAccess` | `true`, `false` | `false` | – | per machine | `backend` |
+| `chat.permissionMode` | `default`, `acceptEdits`, `plan`, `full` | `"default"` | – | per machine | `backend` |
+| `chat.idleStopMinutes` | integer, 5–1440 | `30` | – | per machine | `backend` |
+| `chat.maxLive` | integer, 1–32 | `8` | – | per machine | `backend` |
+| `chat.maxChats` | integer, 50–2000 | `500` | – | per machine | `backend` |
+| `chat.retentionDays` | integer, 1–365 | `30` | – | per machine | `backend` |
+| `chat.maxTotalMB` | integer, 64–2048 | `512` | – | per machine | `backend` |
+| `chat.maxChatMB` | integer, 8–256 | `64` | – | per machine | `backend` |
+| `chat.handoffMaxKB` | integer, 16–512 | `96` | – | – | `ui` |
+| `chat.compactOptions` | `true`, `false` | `false` | – | – | `ui` |
+| `chat.minimap` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.permissionMode.claude` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.codex` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.kimi` | `inherit`, `default`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.grok` | `inherit`, `default`, `acceptEdits`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.lastModel.claude` | string | `""` | – | – | `backend` |
+| `chat.lastModel.codex` | string | `""` | – | – | `backend` |
+| `chat.lastModel.agy` | string | `""` | – | – | `backend` |
+| `chat.lastModel.kimi` | string | `""` | – | – | `backend` |
+| `chat.lastModel.grok` | string | `""` | – | – | `backend` |
+| `usage.refresh` | `manual`, `1`, `2`, `5`, `15`, `30`, `60`, `adaptive` | `"adaptive"` | – | – | `backend` |
+| `usage.refreshOpen` | integer, 1–60 | `5` | – | – | `backend` |
+| `usage.refreshWorking` | integer, 1–120 | `10` | – | – | `backend` |
+| `usage.refreshIdle` | integer, 5–240 | `30` | – | – | `backend` |
+| `usage.costRefresh` | integer, 1–1440 | `15` | – | – | `ui` |
+| `usage.statusBar` | `true`, `false` | `true` | – | – | `ui` |
+| `usage.statusBarWindow` | `auto`, `5h`, `7d`, `both` | `"auto"` | – | – | `ui` |
+| `usage.statusBarProvider` | `auto`, `claude`, `codex`, `antigravity`, `kimi`, `grok` | `"auto"` | – | – | `ui` |
+| `usage.alerts` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.thresholds` | list of strings | `["80","95"]` | – | – | `backend` |
+| `usage.prices` | list of strings | `[]` | – | – | `backend` |
+| `usage.providers.claude` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.claudeKeychain` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.codex` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.codexHomes` | list of strings | `[]` | – | – | `backend` |
+| `usage.providers.antigravity` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.antigravityCli` | `true`, `false` | `false` | – | – | `backend` |
+| `usage.providers.kimi` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.kimiRefresh` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.grok` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.deepseek` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.opencode` | `true`, `false` | `true` | – | – | `backend` |
 | `collab.mcp.default` | `true`, `false` | `false` | – | – | `backend` |
-| `databases.maxSessions` | integer, 1–64 | `16` | – | – | `backend` |
 | `collab.managedConfig.default` | `true`, `false` | `false` | – | – | `backend` |
 | `collab.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
 | `collab.waitTimeout` | integer, 1–120 | `30` | – | – | `backend` |
-| `performance.keptTerminals` | integer, 0–64 | `12` | – | – | `ui` |
+| `plugins.vscode.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.browser.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.files.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.search.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.git.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.monitor.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.usage.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.vault.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.agents.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.chat.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.history.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.ai.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.whiteboard.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.databases.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.collab.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `files.showHidden` | `true`, `false` | `false` | – | – | `ui` |
+| `files.exclude` | list of strings | `[".git",".svn",".hg","CVS",".DS_Store","Thumbs.db"]` | – | – | `ui` |
+| `files.sortOrder` | `default`, `mixed`, `filesFirst`, `type`, `modified` | `"default"` | – | – | `ui` |
+| `files.followFocus` | `true`, `false` | `true` | – | – | `ui` |
+| `files.confirmTrash` | `true`, `false` | `false` | – | – | `ui` |
+| `files.openLinks` | `editor`, `vscode` | `"editor"` | – | – | `ui` |
+| `files.wordWrap` | `true`, `false` | `false` | – | – | `ui` |
+| `git.mixedLineEndings` | `keep`, `unify`, `readOnly` | `"keep"` | – | – | `ui` |
+| `git.changesView` | `list`, `tree` | `"list"` | – | – | `ui` |
+| `git.untrackedChanges` | `mixed`, `separate` | `"mixed"` | – | – | `ui` |
+| `git.diffCollapseUnchanged` | `true`, `false` | `true` | – | – | `ui` |
+| `git.diffInline` | `true`, `false` | `false` | – | – | `ui` |
+| `git.diffWordWrap` | `true`, `false` | `false` | – | – | `ui` |
+| `git.autoFetch` | integer, 0–240 | `0` | – | – | `ui` |
+| `git.confirmSync` | `true`, `false` | `false` | – | – | `ui` |
+| `git.graphPageSize` | integer, 50–1000 | `300` | – | – | `ui` |
+| `search.respectIgnoreFiles` | `true`, `false` | `true` | – | – | `ui` |
+| `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – | `ui` |
+| `browser.forwardIdle` | integer, 0–1440 | `30` | – | – | `backend` |
+| `codeServer.install` | `push`, `download`, `existing` | `"push"` | `--code-server-install` | per machine | `backend` |
+| `codeServer.path` | string | `""` | `--code-server-path` | per machine | `backend` |
+| `gui.enabled` | `true`, `false` | `true` | `--gui` | per remote machine | `backend` |
+| `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine | `backend` |
+| `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine | `backend` |
+| `gui.gpuPick` | `true`, `false` | `false` | `--gui-gpu-pick` | per remote machine | `backend` |
+| `gui.video` | `true`, `false` | `true` | `--gui-video` | per remote machine | `backend` |
+| `databases.sessionIdle` | integer, 1–1440 | `10` | – | – | `backend` |
+| `databases.maxSessions` | integer, 1–64 | `16` | – | – | `backend` |
+| `vault.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
+| `vault.autoLock` | integer, 0–1440 | `60` | – | – | `backend` |
+| `vault.passphraseDays` | integer, 1–90 | `14` | – | – | `backend` |
+| `vault.sessionIdle` | integer, 1–240 | `30` | – | – | `backend` |
+| `vault.sessionMax` | integer, 1–24 | `12` | – | – | `backend` |
+| `vault.runTimeout` | integer, 5–3600 | `120` | – | – | `backend` |
+| `vault.runMaxTimeout` | integer, 5–3600 | `600` | – | – | `backend` |
+| `vault.runOutput` | integer, 4–1024 | `64` | – | – | `backend` |
+| `monitor.refreshSeconds` | integer, 1–30 | `2` | – | – | `ui` |
+| `monitor.statusBar` | `true`, `false` | `true` | – | – | `ui` |
+| `monitor.confirmKill` | `true`, `false` | `true` | – | – | `ui` |
 | `remote.ssh` | `auto`, `on`, `off` | `"auto"` | – | – | `backend` |
 | `remote.wss.listen` | string | `""` | `--wss-listen` | – | `backend` |
 | `remote.wss.cert` | string | `""` | `--wss-cert` | – | `backend` |
@@ -292,13 +291,12 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `remote.pairing.requests` | `true`, `false` | `true` | – | – | `backend` |
 | `remote.cloud.url` | string | `""` | `--cloud-url` | – | `backend` |
 | `remote.cloud.publish` | `true`, `false` | `false` | – | – | `backend` |
-| `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
-| `machines.transport` | `auto`, `quic`, `yamux` | `"auto"` | – | per remote machine | `backend` |
+| `performance.keptTerminals` | integer, 0–64 | `12` | – | – | `ui` |
 | `deps.channel` | `pinned`, `stable`, `beta` | `"pinned"` | – | – | `backend` |
 | `deps.manifestUrl` | string | `""` | – | – | `backend` |
 | `deps.autoCheck` | `true`, `false` | `false` | – | – | `backend` |
-| `deps.fallbackToAcp` | `true`, `false` | `true` | – | – | `backend` |
-| `deps.fallbackProvider` | string | `""` | – | – | `backend` |
+| `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
+| `machines.transport` | `auto`, `quic`, `yamux` | `"auto"` | – | per remote machine | `backend` |
 
 <!-- end of make tokens: settings -->
 
@@ -507,7 +505,7 @@ Backend-owned authorization endpoints ([08](features/08-web-access-and-security.
 | `GET /api/ssh/hosts` | writes | Host aliases of the hub host's ssh configuration not yet machines (`[{"alias", "hostname"?, "user"?}]`) ([02](features/02-multi-machine-transport.md)). |
 | `DELETE /api/m/{id}` | writes | Removes a stored machine. |
 | `PUT /api/m/{id}/label` | writes | Renames a machine. |
-| `PUT /api/m/{id}/target` | writes | Replaces an SSH machine's target atomically with a new id at the same position in the order (keeping a custom label; forgets the old id in every feature including vault grants). |
+| `PUT /api/m/{id}/target` | writes | Replaces an SSH machine's target atomically with a new id at the same position in the order (keeping a custom label and the machine's own settings, which move to the new id; forgets the old id in every feature including vault grants). |
 | `PUT /api/m/{id}/enabled` | writes | Enables or disables a machine. |
 | `GET /api/m/{id}/auth` | writes | Interactive ssh login (WebSocket, `?cols=&rows=`); `501 ssh_login_unsupported` on Windows. |
 | `GET /api/m/{id}/hc` | – | Terminal core: installed, running, version. The machine's management (category `machines`): refused to mobile devices. |
@@ -568,6 +566,7 @@ Plugin routes answer `404 plugin_disabled` while their plugin is off; changes ar
 | `GET /api/p/usage` | – | AI usage snapshot (accounts, windows, pace, status pages, alerts); `?watch=1` marks a panel open; `ETag` ([29](features/29-ai-usage.md)). |
 | `GET /api/p/usage/cost` | – | Log cost at API prices by day, provider, model, project and machine (`?days=` 1–90, `&tz=`), and each machine's quarters of an hour with spend since `recentSince` (8 days back) by provider; `ETag`. |
 | `POST /api/p/usage/refresh` | writes | Polls every machine now, at most every 30 s (`202 {queued, at}`). |
+| `POST /api/m/{id}/p/usage/agy-read` | writes | The same poll, reading Antigravity with `agy` on that machine once, whatever `usage.antigravityCli` says (`202 {queued, at}`). |
 | `PUT /api/m/{id}/p/usage/deepseek-key` | writes | Writes the machine's DeepSeek key (`{"key"}`, `""` removes); never read back. |
 | `GET /api/m/{id}/p/usage/session` | – | One agent session's use at API prices (`?kind=claude\|codex\|grok\|kimi\|agy\|opencode`, `&session=` UUID or OpenCode `ses_*`, or unambiguous `&cwd=` and optional `&pid=`). |
 | `GET /api/m/{id}/p/agents/resolve` | – | Whether a session's transcript exists and ran in a directory (`?kind=&session=&cwd=`): `{ok}` or `{ok: false, code}` ([33](features/33-workspace-restore.md)). |
@@ -667,9 +666,9 @@ Semantics (sessions, proofs, unlock entries, approvals, exemptions) are in [30](
 | `GET /api/p/ai/cache` | – | Review explanation cache totals and per-machine/repository breakdown; with `?machine=&repo=` also that repository's files (`files`: `path`, `entries`, `bytes`, `lastAccessedAt`, at most 500, `filesTruncated`), only the given ones with `&path=` (repeated, at most 64). |
 | `DELETE /api/p/ai/cache` | writes | Clears review cache entries by scope (`all`, `machine`, `repo`, `file`, `hunk`); propagates store/worker failures (`403 read_only`, `503 busy`/`service_unavailable`, `504 timeout`, `500 io`) instead of returning `removed: 0`. |
 | `GET /api/p/ai/models` | – | Lists the pinned local AI model catalog with version, size, license, SHA-256 and install/download state. |
-| `POST /api/p/ai/models/{id}/install` | writes | Starts a single-flight download (or verified `--seed-dir` install when `--offline`) and SHA-256 verification for a pinned catalog model (`202`; `409 already_downloading` if already in progress). |
+| `POST /api/p/ai/models/{id}/install` | writes | Starts a single-flight download (or verified `--seed-dir` install when `--offline`) and SHA-256 verification for a pinned catalog model, with the models it requires that are not installed (`sensevoice-int8`: `silero-vad`) as the same download (`202`; `409 already_downloading` if already in progress). |
 | `DELETE /api/p/ai/models/{id}/install` | writes | Cancels an in-progress model download and removes temporary staging files. |
-| `DELETE /api/p/ai/models/{id}` | writes | Unloads any native worker holding the model and removes its files from disk. |
+| `DELETE /api/p/ai/models/{id}` | writes | Unloads any native worker holding the model and removes its files from disk, with the models it requires that no other installed model requires. |
 | `POST /api/p/ai/runtime/install` | writes | Starts a single-flight download (or verified `--seed-dir` install when `--offline`) and SHA-256 verification for this host's pinned Hub-only `veldr-ai-runtime` (`202` `RuntimeInstallStatus`; `409 already_downloading` or `conflict` when bundled, `503 offline`, `400 unsupported` on musl/unsupported platforms). |
 | `DELETE /api/p/ai/runtime/install` | writes | Cancels an in-progress Hub AI runtime download and cleans temporary staging files (`{ok, cancelled}`). |
 | `DELETE /api/p/ai/runtime` | writes | Stops active native AI workers and removes the Hub-downloaded AI runtime directory (`{ok, removed}`; `409 conflict` when bundled/external). |
@@ -740,11 +739,11 @@ Always-on Hub feature (`backend/features/deps/`, `owner: "backend"`, operation c
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
-| `GET /api/p/deps/status` | – | Active update channel (`pinned` \| `stable` \| `beta`), custom mirror URL, auto-check/offline flags, latest verified manifest metadata (`seq`, `publishedAt`, `expiresAt`), admin overrides, effective pins for all 5 managed dependencies (`claude-agent-sdk`, `subscription-gates`, `code-server`, `ai-runtime`, `model-catalog`), and offline ACP fallback policy. Read-only; never reads macOS Keychain or spawns CLIs. |
+| `GET /api/p/deps/status` | – | Active update channel (`pinned` \| `stable` \| `beta`), custom mirror URL, auto-check/offline flags, latest verified manifest metadata (`seq`, `publishedAt`, `expiresAt`), admin overrides, and effective pins for all 5 managed dependencies (`claude-agent-sdk`, `subscription-gates`, `code-server`, `ai-runtime`, `model-catalog`). Read-only; never reads macOS Keychain or spawns CLIs. |
 | `POST /api/p/deps/check` | admin | Fetches and verifies the signed `deps-manifest.v1.json` + `.sig` pair for the configured channel or custom HTTPS mirror (refused in `pinned` mode without a mirror URL or when `--offline`), persists the verified manifest and monotonic `lastSeq` in `<data>/artifacts/manifest-cache.json`, and returns changed pins (`deps.check`). |
 | `PUT /api/p/deps/override` | admin | Pins an explicit manual version and cryptographic digest override for a managed dependency in `deps-overrides.json` (`0600`), superseding manifest and compiled pins immediately on the next session; optional `resolveFromRegistry: true` for `claude-agent-sdk` requires `confirmUnverifiedPin: true` and caches the verified tarball in `<data>/artifacts/` (`deps.override`). |
 | `DELETE /api/p/deps/override/{id}` | admin | Atomically removes the manual override for `{id}` (or restores the previous override when `?toPrevious=1`) so resolution returns to the verified manifest or compiled pin immediately (`deps.rollback`). |
-| `GET /api/p/deps/doctor` | – | Read-only Dependency Doctor matrix across all 5 managed dependencies, Hub AI providers (with isolation tiers), offline fallback candidates, and cached machine SDK/CLI states; never reads macOS Keychain or spawns external CLIs. |
+| `GET /api/p/deps/doctor` | – | Read-only Dependency Doctor matrix across all 5 managed dependencies, Hub AI providers (with isolation tiers), and cached machine SDK/CLI states; never reads macOS Keychain or spawns external CLIs. |
 
 ## Environment variables
 

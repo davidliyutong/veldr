@@ -28,7 +28,7 @@ Coding agents run on several machines, signed in (often to the same account) to 
 | Kimi Code   | `$KIMI_CODE_HOME` or `~/.kimi-code/credentials/`                                                                                 | `api.kimi.com/coding/v1/usages` (`machine/kimi.ts`)                                                             |
 | DeepSeek    | the panel's key file, `DEEPSEEK_API_KEY`, or Claude Code's settings pointing at `deepseek.com`                                   | `api.deepseek.com/user/balance` (balances only)                                                                 |
 
-OpenCode has only spend. URLs are fixed in `machine/env.ts`. Tokens are read at each poll, sent only to their provider's host and never returned; an expired one is not sent. Requests honor `HTTPS_PROXY`/`NO_PROXY` and follow no redirect; programs (`security`, `ps`, `lsof`, `agy`) run in process groups of their own (`machine/run.ts`), `agy` only as below. Each provider has its settings group (`usage.providers.<id>` and its options) under **Providers** on the plugin's settings page (`SettingsPage.tsx`, [27](27-plugins.md)).
+OpenCode has only spend. The providers and their order come from the kinds of coding agents (`providers.ts`: a kind's `usageProvider`, `usageLimits` and `transcript`, [35](35-agent-native-view.md)): the agents' whose rate limits are read, in the kinds' order, then DeepSeek, then OpenCode; the status bar's choices (`usage.statusBarProvider`) are the first, the sessions priced the agents' whose transcripts are read. URLs are fixed in `machine/env.ts`. Tokens are read at each poll, sent only to their provider's host and never returned; an expired one is not sent. Requests honor `HTTPS_PROXY`/`NO_PROXY` and follow no redirect; programs (`security`, `ps`, `lsof`, `agy`) run in process groups of their own (`machine/run.ts`), `agy` only as below. Each provider has its settings group (`usage.providers.<id>` and its options) under **Providers** on the plugin's settings page (`SettingsPage.tsx`, [27](27-plugins.md)).
 
 ### Antigravity's quotas, read only
 
@@ -36,7 +36,12 @@ Antigravity's quotas are read only from a running Antigravity app or IDE: its la
 
 `agy -p /usage` is not a reader. Every run loads the one sign-in all agy processes share (on macOS the keychain item `gemini` / `antigravity`), renews the access token when it is about to end and writes it back, and when it cannot confirm the sign-in (a network error during the renewal) it starts Google's sign-in in the browser. A write-back from a process that loaded an older account puts that account back, and a sign-in the user completes in that browser page signs agy in with whatever account was picked: either changes the account every agy session (and the next probe) uses. Agy's log of each run (`~/.gemini/antigravity-cli/log/cli-*.log`) records them: `token refreshed`, `Print mode: triggering interactive OAuth`, and the account in `applyAuthResult`.
 
-So `agy` runs only with `usage.antigravityCli` on (off by default), only for a manual refresh (`force`), never while an Antigravity language server runs (one that does not answer is `no_answer`), and only when local Antigravity state exists under `~/.gemini/antigravity*` (in a fresh home agy would start the sign-in). The polls within 10 minutes of that run get its answer while the state files (`cli.log`, `antigravity_state.pbtxt`, `jetski_state.pbtxt`, `onboarding.json`) are unchanged; a failure stands for 30 minutes. Otherwise the machine answers `missing` with `not_running`: the hub keeps the account's last numbers and lists the machine among its issues, which the panel shows as "Antigravity's app or IDE is not open there". The trade-off: without the setting, a machine where only the agy CLI runs shows no fresh Antigravity numbers.
+So `agy` runs only when the user asked for it, never while an Antigravity language server runs (one that does not answer is `no_answer`), and only when local Antigravity state exists under `~/.gemini/antigravity*` (in a fresh home agy would start the sign-in). The user asks in one of two ways:
+
+- With `usage.antigravityCli` on (off by default): on a manual refresh (`force`), and while the AI usage panel is open (`watching`) at most every 10 minutes; an unattended poll (startup, the background cadence) never runs it.
+- Once, on one machine: the panel's **Read with agy Once…** (`POST /api/m/{id}/p/usage/agy-read`) asks that machine in the next forced poll whatever the setting says. Its confirmation says what agy does to the sign-in, and a box in it turns the setting on for later.
+
+The polls within 10 minutes of a run get its answer while the state files (`cli.log`, `antigravity_state.pbtxt`, `jetski_state.pbtxt`, `onboarding.json`) are unchanged; a failure stands for 30 minutes. Otherwise the machine answers `missing` with `not_running`, and `cli` when agy and that state are there. The hub keeps the account's last numbers and lists the machine among its issues with that `cli`. The panel says so plainly, not as a problem: Antigravity is not open there, the numbers update once it is, and Refresh cannot read them sooner. It offers **Read with agy Once…** where `cli` says agy could, else a way to the setting. The trade-off: without either, a machine where only the agy CLI runs shows no fresh Antigravity numbers.
 
 ### Renewing Kimi Code's sign-in
 
@@ -79,7 +84,7 @@ Each release runs `bun backend/scripts/pricecheck.ts` ([RELEASING.md](../../RELE
 
 ### Web UI
 
-`web/src/plugins/usage`: the panel **AI Usage** (`view.panel.usage`, `UsagePanel.tsx`; logic in `model.ts`, state in `state.ts`).
+`web/src/plugins/usage`: the panel **AI Usage** (`view.panel.usage`, `UsagePanel.tsx`; logic in `model.ts`, state in `state.ts`), Refresh in its header. An account's state is a badge in the tone of what it means ([52](52-ui-components.md)): signed out or a sign-in to renew waits for the user, an error failed, numbers that are only old are shown with when they were read.
 
 - **Overview**: the spend of the last 7, 30 or 90 days at API prices or in tokens, by day, project, machine and model, then a row per service; reread after `usage.costRefresh` and when `usage.prices` or a provider's switch changes.
 - **A service**: per account its windows with reset countdown, even pace and projected run-out, and what each window has cost so far at API prices (`windowSpend`, from the quarters of an hour since its start); credits, balances, machines, and the service's spend.
@@ -111,8 +116,8 @@ With `usage.alerts` on, the hub (`alerts.ts`) fires after a poll for a window re
 - A provider changes its response: an unreadable answer is `bad_response`, the last numbers stay.
 - Expired token: `stale` with `token_expired` and a hint to run the CLI; nothing is sent.
 - 429: the account is skipped until its `Retry-After`.
-- Antigravity's app or IDE not open: `not_running`; its accounts keep their last numbers and list the machine among their issues.
-- `agy` fails (with `usage.antigravityCli`, on a manual refresh): `agy_failed`, last numbers stay.
+- Antigravity's app or IDE not open: `not_running` (with `cli` where agy could read it); its accounts keep their last numbers and list the machine among their issues, shown as a fact with what can be done rather than as a warning.
+- `agy` fails (asked for as above): `agy_failed`, last numbers stay.
 - A redirect: not followed (`http_3xx`), so credentials reach only the fixed hosts.
 - Unreadable log or database, or a machine offline: last numbers stay; the spend names the machine.
 - macOS keychain over ssh: `security` cannot prompt; the provider counts as missing.
@@ -122,7 +127,7 @@ With `usage.alerts` on, the hub (`alerts.ts`) fires after a poll for a window re
 
 [SECURITY.md](../../SECURITY.md)'s AI usage rows are the threat model (credential files, hosts asked, the language server, Kimi Code's renewal, the DeepSeek key file, databases, transcripts); resources and retention: [deployment](../deployment.md#remote-resources).
 
-Invariants: tokens are sent only to their provider's fixed host, never redirected, never returned to the hub; the only credential written is Kimi Code's, in place and under its lock, and only with `usage.kimiRefresh` on; no background poll runs a program that renews or switches a sign-in (`agy` runs only on a manual refresh with `usage.antigravityCli` on); foreign databases are read by bounded, read-only code that never holds their writer up.
+Invariants: tokens are sent only to their provider's fixed host, never redirected, never returned to the hub; the only credential written is Kimi Code's, in place and under its lock, and only with `usage.kimiRefresh` on; no unattended poll runs a program that renews or switches a sign-in (`agy` runs only when the user asked: with `usage.antigravityCli` on, on a manual refresh or while the panel is open, or once on one machine after a confirmation); foreign databases are read by bounded, read-only code that never holds their writer up.
 
 ## Testing
 

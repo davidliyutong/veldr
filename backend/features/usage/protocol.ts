@@ -82,6 +82,7 @@ export const account = z.object({
   asOf: optNum,
   retryAfter: optNum,
   home: optText,
+  cli: optFlag,
 });
 export type Account = z.output<typeof account>;
 

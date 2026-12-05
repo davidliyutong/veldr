@@ -55,6 +55,8 @@ export interface Issue {
   machine: string;
   status: string;
   code?: string;
+  /** Its CLI could read the account there (Account.cli). */
+  cli?: boolean;
 }
 
 /** The ids of an account's windows: kind|label, and after another | the

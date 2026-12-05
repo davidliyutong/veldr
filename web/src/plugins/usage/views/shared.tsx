@@ -21,6 +21,7 @@ import {
   type UsageWindow,
 } from '../model';
 import { ProviderLogo } from '../logos';
+import { Segmented, StatusBadge, type Status } from '../../../ui';
 
 export const clampShown = (used: number, remaining: boolean) =>
   Math.min(100, Math.max(0, Number.isFinite(used) ? (remaining ? 100 - used : used) : 0));
@@ -126,13 +127,32 @@ export const kindColor = (k: Kind) => `var(--usage-kind-${k})`;
 export function MetricSwitch() {
   const metric = useUsage((s) => s.metric);
   return (
-    <div className="segmented sm" role="group" aria-label={t('usage.metric')}>
-      {(['spend', 'tokens'] as const).map((m) => (
-        <button key={m} aria-pressed={metric === m} className={metric === m ? 'on' : ''} onClick={() => setView({ metric: m })}>
-          {t(`usage.metric.${m}`)}
-        </button>
-      ))}
-    </div>
+    <Segmented<'spend' | 'tokens'>
+      size="sm"
+      aria-label={t('usage.metric')}
+      value={metric}
+      onChange={(m) => setView({ metric: m })}
+      options={(['spend', 'tokens'] as const).map((m) => ({ value: m, label: t(`usage.metric.${m}`) }))}
+    />
+  );
+}
+
+/** An account's state as the UI reads it: a sign-in to renew waits for the
+ * user, a failure failed; numbers that are only old (the service or the
+ * machines did not answer) are shown with when they were read. */
+export function accountStatus(a: Pick<UsageAccount, 'status' | 'code'>): Status {
+  if (a.status === 'error') return 'error';
+  if (a.status === 'unauth' || a.code === 'token_expired' || a.code === 'auth_failed') return 'attention';
+  return a.status === 'ok' ? 'ready' : 'unavailable';
+}
+
+/** An account's state beside its name (none while it is fine). */
+export function AccountStatusBadge({ a, status }: { a: Pick<UsageAccount, 'code'>; status: UsageAccount['status'] }) {
+  if (status === 'ok') return null;
+  return (
+    <StatusBadge status={accountStatus({ status, code: a.code })} data-account-status={status}>
+      {t(`usage.status.${status}` as 'usage.status.stale')}
+    </StatusBadge>
   );
 }
 
