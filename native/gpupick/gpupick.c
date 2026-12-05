@@ -18,6 +18,18 @@
 //                    taken with that set
 //   GPUPICK_DISPLAY  the minor of the GPU the display itself draws with,
 //                    when it is an NVIDIA one
+//   GPUPICK_DEFAULT  a UUID of the table: the GPU a program that names
+//                    none gets (the machine's or the pane's choice)
+//   GPUPICK_BLOCK    UUIDs of the table, comma-separated: GPUs a program
+//                    gets only when its CUDA_VISIBLE_DEVICES names them
+//
+// A program that names no GPU (no CUDA_VISIBLE_DEVICES) gets the default
+// GPU, or every GPU but the blocked ones: CUDA_VISIBLE_DEVICES is set to
+// their UUIDs, so that CUDA in the program agrees, and GPUPICK_IMPLIED to
+// the same value. A CUDA_VISIBLE_DEVICES equal to GPUPICK_IMPLIED counts as
+// unset: a program started from such a one gets the default again, and one
+// started with a CUDA_VISIBLE_DEVICES of its own gets what it names. The
+// pane is never pinned (no GPUPICK_KEEP) by what it was given.
 //
 // What the first program of a tree works out is passed on:
 //
@@ -69,6 +81,22 @@ static int number(const char *s, const char *end, int *out) {
     return 1;
 }
 
+// in reports whether the UUID prefix p (n bytes) names table entry i.
+static int named(const char *p, size_t n, const char *uuid, size_t uuidlen) {
+    return n >= 5 && n <= uuidlen && !strncmp(p, uuid, n);
+}
+
+// listed reports whether the comma-separated list names table entry i.
+static int listed(const char *list, const char *uuid, size_t uuidlen) {
+    for (const char *p = list; p && *p;) {
+        const char *e = strchr(p, ',');
+        if (!e) e = p + strlen(p);
+        if ((size_t)(e - p) == uuidlen && !strncmp(p, uuid, uuidlen)) return 1;
+        p = *e ? e + 1 : e;
+    }
+    return 0;
+}
+
 static void resolve(void) {
     const char *inherited = getenv("GPUPICK_KEEP");
     if (inherited && *inherited) {
@@ -84,7 +112,13 @@ static void resolve(void) {
     }
     const char *visible = getenv("CUDA_VISIBLE_DEVICES");
     const char *table = getenv("GPUPICK_TABLE");
-    if (!visible || !*visible || !table || !*table) return;
+    const char *implied = getenv("GPUPICK_IMPLIED");
+    // Ours, from a program before: as if unset.
+    if (visible && implied && !strcmp(visible, implied)) visible = NULL;
+    const char *def = getenv("GPUPICK_DEFAULT");
+    const char *block = getenv("GPUPICK_BLOCK");
+    int implicit = !visible && ((def && *def) || (block && *block));
+    if (!table || !*table || (!implicit && (!visible || !*visible))) return;
 
     // The table: UUIDs (pointing into the variable) and minors.
     const char *uuid[MAX_GPUS];
@@ -101,6 +135,27 @@ static void resolve(void) {
         p = *e ? e + 1 : e;
     }
     if (n < 2) return;
+    if (implicit) {
+        // The default GPU unless blocked, else all but the blocked ones.
+        int take[MAX_GPUS], ntake = 0, d = -1;
+        for (int i = 0; i < n && def; i++)
+            if ((size_t)strlen(def) == uuidlen[i] && !strncmp(def, uuid[i], uuidlen[i]) && !(block && listed(block, uuid[i], uuidlen[i]))) d = i;
+        for (int i = 0; i < n; i++)
+            if (d >= 0 ? i == d : !(block && listed(block, uuid[i], uuidlen[i]))) take[ntake++] = i;
+        if (ntake == 0 || ntake == n) return; // nothing to hide, or nothing left
+        char list[MAX_GPUS * 72];
+        size_t l = 0;
+        for (int i = 0; i < ntake; i++) {
+            int w = snprintf(list + l, sizeof list - l, "%s%.*s", i ? "," : "", (int)uuidlen[take[i]], uuid[take[i]]);
+            if (w < 0 || (size_t)w >= sizeof list - l) return;
+            l += (size_t)w;
+            keep[i] = minor[take[i]];
+        }
+        nkeep = ntake;
+        setenv("CUDA_VISIBLE_DEVICES", list, 1);
+        setenv("GPUPICK_IMPLIED", list, 1);
+        return;
+    }
     const char *order = getenv("CUDA_DEVICE_ORDER");
     int indices = !getenv("GPUPICK_MIXED") || (order && !strcmp(order, "PCI_BUS_ID"));
 
@@ -123,7 +178,7 @@ static void resolve(void) {
             // A UUID, or the start of one that only one GPU has.
             if (b - a < 5 || strncmp(a, "GPU-", 4)) return;
             for (int i = 0; i < n; i++) {
-                if ((size_t)(b - a) <= uuidlen[i] && !strncmp(a, uuid[i], (size_t)(b - a))) {
+                if (named(a, (size_t)(b - a), uuid[i], uuidlen[i])) {
                     if (idx >= 0) return;
                     idx = i;
                 }
