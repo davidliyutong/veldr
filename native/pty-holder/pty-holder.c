@@ -33,6 +33,11 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#  include <dlfcn.h>
+#  include <spawn.h>
+extern char **environ;
+/* dyld's; declared here for the same reason as openpty below. */
+int _NSGetExecutablePath(char *buf, uint32_t *bufsize);
 /* Declared here rather than from <util.h>, which zig cc's macOS headers
  * lack: the build then reads no SDK, and its bytes do not depend on the
  * host (libSystem exports openpty). */
@@ -1404,6 +1409,9 @@ typedef struct {
     size_t ring_bytes;
     uint32_t exit_grace_ms;
     bool detach;
+    /* Internal: the detached holder's readiness pipe, when a launcher
+     * started it as a process of its own (macOS, spawn_disclaimed). */
+    int ready_fd;
     char **child_argv;
 } Options;
 
@@ -1427,6 +1435,7 @@ static void print_usage(FILE *f) {
 
 static int parse_args(int argc, char **argv, Options *opts) {
     memset(opts, 0, sizeof(*opts));
+    opts->ready_fd = -1;
     opts->cols = (uint16_t)PTY_HOLDER_DEFAULT_COLS;
     opts->rows = (uint16_t)PTY_HOLDER_DEFAULT_ROWS;
     opts->ring_bytes = PTY_HOLDER_DEFAULT_RING_BYTES;
@@ -1450,6 +1459,16 @@ static int parse_args(int argc, char **argv, Options *opts) {
         if (strcmp(arg, "--detach") == 0) {
             opts->detach = true;
             i++;
+            continue;
+        }
+        if (strcmp(arg, "--ready-fd") == 0) {
+            uint64_t v = 0;
+            if (i + 1 >= argc || !parse_u64(argv[i + 1], &v) || v < 3u || v > 1024u) {
+                fprintf(stderr, "pty-holder: --ready-fd is internal\n");
+                return -1;
+            }
+            opts->ready_fd = (int)v;
+            i += 2;
             continue;
         }
         if (strcmp(arg, "--sock") == 0) {
@@ -1665,11 +1684,72 @@ fail:
     return 1;
 }
 
+#if defined(__APPLE__)
+/* The fd the readiness pipe has in a holder spawn_disclaimed starts. */
+#  define SPAWNED_READY_FD 3
+
+/* Starts this executable again as the detached holder, with argv but
+ * --ready-fd instead of --detach, disclaiming responsibility: macOS then
+ * makes the holder its own responsible process, so the privacy grants a
+ * terminal's programs get are those of this executable's fixed path (the
+ * user grants Full Disk Access to it once), not of whatever started the
+ * node. -1 when that cannot be done (an older macOS): the caller forks. */
+static pid_t spawn_disclaimed(int argc, char **argv, int ready_wfd) {
+    typedef int (*disclaim_fn)(posix_spawnattr_t *, int);
+    disclaim_fn disclaim = (disclaim_fn)dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
+    if (!disclaim) return -1;
+    char exe[PATH_MAX];
+    uint32_t size = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &size) != 0) return -1;
+
+    char **args = calloc((size_t)argc + 3, sizeof(char *));
+    if (!args) return -1;
+    char fdarg[16];
+    snprintf(fdarg, sizeof(fdarg), "%d", SPAWNED_READY_FD);
+    int n = 0;
+    args[n++] = exe;
+    args[n++] = "--ready-fd";
+    args[n++] = fdarg;
+    bool in_child_argv = false;
+    for (int i = 1; i < argc; i++) {
+        if (!in_child_argv && strcmp(argv[i], "--") == 0) in_child_argv = true;
+        if (!in_child_argv && strcmp(argv[i], "--detach") == 0) continue;
+        args[n++] = argv[i];
+    }
+    args[n] = NULL;
+
+    pid_t pid = -1;
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t fa;
+    bool attr_ok = posix_spawnattr_init(&attr) == 0;
+    bool fa_ok = posix_spawn_file_actions_init(&fa) == 0;
+    if (attr_ok && fa_ok && disclaim(&attr, 1) == 0 && posix_spawn_file_actions_adddup2(&fa, ready_wfd, SPAWNED_READY_FD) == 0) {
+        if (posix_spawn(&pid, exe, &fa, &attr, args, environ) != 0) pid = -1;
+    }
+    if (fa_ok) posix_spawn_file_actions_destroy(&fa);
+    if (attr_ok) posix_spawnattr_destroy(&attr);
+    free(args);
+    return pid;
+}
+#endif
+
 int main(int argc, char **argv) {
     Options opts;
     int prc = parse_args(argc, argv, &opts);
     if (prc > 0) return 0;
     if (prc < 0) return 2;
+
+    if (opts.ready_fd >= 0) {
+        /* Started by a launcher (spawn_disclaimed): detach as the forked
+         * holder below does. */
+        (void)set_cloexec(opts.ready_fd);
+        if (setsid() < 0) {
+            report_startup_error(opts.ready_fd, "setsid(--detach) failed", errno);
+            close(opts.ready_fd);
+            return 1;
+        }
+        return run_holder(&opts, opts.ready_fd);
+    }
 
     if (!opts.detach) {
         return run_holder(&opts, -1);
@@ -1683,7 +1763,23 @@ int main(int argc, char **argv) {
     (void)set_cloexec(ready_pipe[0]);
     (void)set_cloexec(ready_pipe[1]);
 
-    pid_t pid = fork();
+    pid_t pid = -1;
+#if defined(__APPLE__)
+    {
+        /* Above any fd spawn_disclaimed moves it to. */
+        int w = fcntl(ready_pipe[1], F_DUPFD_CLOEXEC, 10);
+        if (w >= 0) {
+            pid = spawn_disclaimed(argc, argv, w);
+            close(w);
+        }
+        if (pid > 0) {
+            close(ready_pipe[1]);
+            ready_pipe[1] = -1;
+        }
+    }
+    if (pid < 0)
+#endif
+    pid = fork();
     if (pid < 0) {
         fprintf(stderr, "pty-holder: fork(--detach) failed: %s\n", strerror(errno));
         close(ready_pipe[0]);
@@ -1703,7 +1799,7 @@ int main(int argc, char **argv) {
     }
 
     /* Launcher parent: wait for readiness JSON line from the detached holder. */
-    close(ready_pipe[1]);
+    if (ready_pipe[1] >= 0) close(ready_pipe[1]);
     char buf[1024];
     size_t used = 0;
     while (used < sizeof(buf) - 1) {

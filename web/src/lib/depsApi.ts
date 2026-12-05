@@ -129,6 +129,7 @@ export interface MachineDepDoctorItem {
   label: string;
   status: string;
   platform?: string;
+  core?: { kind: 'internal' | 'herdr-core'; version?: string };
   sdk: {
     state: 'ready' | 'failed' | 'unknown';
     version?: string;

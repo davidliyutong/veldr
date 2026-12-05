@@ -40,6 +40,7 @@ function setupEnv() {
     expand,
     environ: () => ({}),
     hcSocket: '',
+    coreKind: async () => null,
     runHidden: async () => {},
     killHidden: async () => false,
     sessions: () => [],

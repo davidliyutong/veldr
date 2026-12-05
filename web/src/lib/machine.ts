@@ -28,7 +28,14 @@ export interface MachineHC {
   state: 'starting' | 'ready' | 'error';
   code?: string;
   version?: string;
+  /** The core that answers: the node's own (built-in) or herdr-core, kept
+   * for one release; absent until one answers. */
+  kind?: 'internal' | 'herdr-core';
 }
+
+/** The version a core reports, without the built-in core's prefix
+ * (internal-<build>). */
+export const coreVersion = (version: string | undefined): string => (version ?? '').replace(/^internal-/, '');
 
 /** What a connecting machine's dial is doing (the hub's State.deploy):
  * probing it, the machine downloading its build, the hub uploading it

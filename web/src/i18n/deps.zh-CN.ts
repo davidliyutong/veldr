@@ -86,6 +86,7 @@ export const depsZhCN: Record<DepsMessageKey, string> = {
   'deps.doctor.machine': '机器',
   'deps.doctor.connection': '连接',
   'deps.doctor.platform': '平台',
+  'deps.doctor.core': '终端服务',
   'deps.doctor.sdk': 'Agent SDK',
   'deps.doctor.clis': '已缓存 CLI',
   'deps.doctor.noMachines': '暂未配置机器。',

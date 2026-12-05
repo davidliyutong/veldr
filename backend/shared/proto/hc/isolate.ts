@@ -22,6 +22,12 @@
 /** The variables of the core's session and socket. */
 export const CORE_VARS: readonly string[] = ['HC_SESSION', 'HC_SOCKET'];
 
+/** The variables every terminal core gives its terminals' programs: the
+ * core's socket (whose directory has the node's sockets: env.sock,
+ * open.sock) and the terminal's address. herdr-core names them so; the
+ * node's own core sets the same. */
+export const TERMINAL_VARS = { socket: 'HC_TERMINAL_SOCKET', id: 'HC_TERMINAL_ID' } as const;
+
 /** The program that starts another without some variables. */
 export const ENV_BIN = '/usr/bin/env';
 

@@ -13,11 +13,13 @@
 // the release's download URL), the bridge extension (--ext <bridge>.vsix),
 // and the Linux video encoders (--encoder encoder-linux-{amd64,arm64}.gz,
 // embedded in every hub executable so any hub can provision remote Linux
-// machines, and read directly by a Linux machine's carriedEncoder()). A
-// build for Linux also carries the GUI helper of its architecture
-// (gui-helper.gz) and the GPU selection library (gpupick.so), from
+// machines, and read directly by a Linux machine's carriedEncoder()). From
 // --native (dist/native, built by native/build.sh and checked against its
-// SHA256SUMS).
+// SHA256SUMS) it carries its platform's pty-holder (pty-holder.gz, which the
+// node installs for its own terminal core) and QUIC helper (quic.gz, for the
+// node's side of the QUIC transport and a headless hub's), and a build for
+// Linux the GUI helper of its architecture (gui-helper.gz) and the GPU
+// selection library (gpupick.so).
 //
 // Every executable is compiled without autoloading a .env or bunfig.toml
 // of the directory it runs in, and reproducibly for one output path (what
@@ -81,12 +83,18 @@ entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
 // Without one (tests), its node installs none and runs the machine's.
 if (key && hcs[ownPlatform]) extra['herdr-core.gz'] = readFileSync(join(o.hc, `hc-${ownPlatform}.gz`));
 else if (key) console.warn(`${o.out}: no herdr-core for ${ownPlatform} (--hc)`);
-if (ownPlatform.startsWith('linux-') && o.native) {
-  const arch = ownPlatform.slice('linux-'.length);
+if (key && o.native) {
   const sums = readNativeSums(o.native);
-  extra['gui-helper.gz'] = gzipSync(verified(o.native, nativeFile('gui-helper', `linux-${arch}`), sums), { level: 9 });
-  extra['gpupick.so'] = verified(o.native, nativeFile('gpupick', `linux-${arch}`), sums);
-}
+  // musl builds get the static musl pty-holder; Go's QUIC helper is static
+  // on Linux and serves both.
+  extra['pty-holder.gz'] = gzipSync(verified(o.native, nativeFile('pty-holder', key), sums), { level: 9 });
+  extra['quic.gz'] = gzipSync(verified(o.native, nativeFile('quic', ownPlatform), sums), { level: 9 });
+  if (ownPlatform.startsWith('linux-')) {
+    const arch = ownPlatform.slice('linux-'.length);
+    extra['gui-helper.gz'] = gzipSync(verified(o.native, nativeFile('gui-helper', `linux-${arch}`), sums), { level: 9 });
+    extra['gpupick.so'] = verified(o.native, nativeFile('gpupick', `linux-${arch}`), sums);
+  }
+} else if (key) console.warn(`${o.out}: no native helpers (--native): its node runs no terminal core of its own`);
 if (o.ext) for (const name of readdirSync(o.ext)) if (name.endsWith('.vsix')) entries[`ext/${name}`] = readFileSync(join(o.ext, name));
 if (o.encoder) {
   if (!existsSync(o.encoder)) throw new Error(`${o.encoder} is missing; run 'bun backend/scripts/fetch-deps.ts'`);

@@ -8,7 +8,7 @@
 import type { z } from 'zod';
 import type { Reader } from '#shared/lib/streamio.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import type { Header, NodeInfo, Reply } from '#shared/proto/agentproto/index.ts';
+import type { CoreKind, Header, NodeInfo, Reply } from '#shared/proto/agentproto/index.ts';
 import type { Action, Protocol } from '#shared/proto/protocol.ts';
 import type { MuxStream } from '#shared/proto/mux.ts';
 import type { Conn } from './stream.ts';
@@ -51,6 +51,9 @@ export interface MachineEnv {
   environ(): Record<string, string>;
   /** The instance's terminal core's socket. */
   readonly hcSocket: string;
+  /** The kind of the terminal core that answers on hcSocket, null when
+   * none does (core.ts). */
+  coreKind(signal?: AbortSignal): Promise<CoreKind | null>;
   /** Runs argv as a terminal of the instance's terminal core that no
    * client shows (hidden.ts); fails with code no_terminal_core when none
    * answers. */

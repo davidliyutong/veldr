@@ -10,7 +10,7 @@ import { HUB_BIN } from '#shared/lib/brand.ts';
 import { dirsFor } from '#shared/host/hostdirs.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 import { dialNode, stopNodes } from '#machine/dial.ts';
-import { TerminalCore } from '#machine/hc.ts';
+import { TerminalCore } from '#machine/core.ts';
 import { runNode } from '#machine/node.ts';
 import { buildFile, compiled } from '#machine/self.ts';
 import { machineFeatures } from './features.ts';
@@ -48,7 +48,7 @@ export async function nodeCommand(argv: string[]): Promise<number> {
         const n = await stopNodes(instance);
         process.stdout.write(`stopped ${n} node(s)\n`);
         if (flags['terminal-core']) {
-          if (await new TerminalCore(instance, dirsFor(instance)).stopIfRunning()) process.stdout.write('stopped the terminal core\n');
+          if (await new TerminalCore(instance, dirsFor(instance), { logger }).stop()) process.stdout.write('stopped the terminal core\n');
         }
         return 0;
       } catch (e) {

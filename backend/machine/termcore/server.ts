@@ -1,4 +1,5 @@
-// In-node `hc` Generation 1 wire protocol server (`InternalTerminalCore`).
+// The node's own terminal core: an in-node `hc` Generation 1 wire protocol
+// server (`InternalCoreServer`, run by backend.ts's `InternalCore`).
 // Serves `<run>/hc.sock` (0600, same-UID peer-checked) in-process on top of
 // detached per-PTY native `pty-holder` processes (`<run>/pty/<addr>.sock`) and
 // a persistent SQLite WAL database (`<base>/termcore-<hostid>.db`), enabling
@@ -15,16 +16,25 @@ import { GENERATION, Kind, encodeFrame } from '#shared/proto/hc/wire.ts';
 import { defaultShell } from '../shell.ts';
 import { inode, listenUnix } from '../sockets.ts';
 import { peerCred, socketFd } from '../sys/proc.ts';
-import { discoverAndAttachHolders, execMachineCommand, stopHoldersAndOrphans } from './detached.ts';
 import * as wire from './events.ts';
-import { PTY_ALLOWED_SIGNALS, spawnPtyHolder, type PtyExit, type PtyHolderClient, type PtySignalName } from './holder.ts';
+import {
+  discoverAndAttachHolders,
+  execInHolder,
+  PTY_ALLOWED_SIGNALS,
+  spawnPtyHolder,
+  stopHoldersAndOrphans,
+  type PtyExit,
+  type PtyHolderClient,
+  type PtySignalName,
+} from './holder.ts';
+import { TERMINAL_VARS } from '#shared/proto/hc/isolate.ts';
 import * as db from './store.ts';
 import { VtTracker, resolveForeground, sameForeground } from './vt.ts';
 
 const DEFAULT_FG_POLL_MS = 1000;
 const ALLOWED_SIGNALS_SET: ReadonlySet<string> = new Set(PTY_ALLOWED_SIGNALS);
 
-export interface InternalTerminalCoreOptions {
+export interface InternalCoreServerOptions {
   dirs: Dirs;
   session: string;
   ptyHolderBin: string;
@@ -78,14 +88,14 @@ const toRecord = (t: ManagedTerminal): Terminal => {
 };
 
 /** In-node `hc` Generation 1 terminal core backed by native `pty-holder`s and SQLite. */
-export class InternalTerminalCore {
+export class InternalCoreServer {
   readonly socketPath: string;
   readonly ptyDir: string;
   readonly dbPath: string;
   readonly session: string;
   readonly version: string;
 
-  private readonly opts: InternalTerminalCoreOptions;
+  private readonly opts: InternalCoreServerOptions;
   private readonly logger: Logger;
   private readonly readPeerCred: (s: Socket) => { pid: number; uid: number };
   private readonly fgPollMs: number;
@@ -100,7 +110,7 @@ export class InternalTerminalCore {
   private started = false;
   private stopping = false;
 
-  constructor(opts: InternalTerminalCoreOptions) {
+  constructor(opts: InternalCoreServerOptions) {
     this.opts = opts;
     this.session = opts.session;
     this.socketPath = opts.socketPath ?? join(opts.dirs.run, 'hc.sock');
@@ -506,7 +516,14 @@ export class InternalTerminalCore {
         if (!Array.isArray(p.argv) || p.argv.length === 0 || !p.argv.every((x): x is string => typeof x === 'string')) {
           return cli.fail(id, 'usage', 'argv is required');
         }
-        return cli.reply(id, await execMachineCommand(p.argv, this.opts.dirs.home, typeof p.timeout === 'number' ? p.timeout : 10));
+        return cli.reply(
+          id,
+          await execInHolder(this.opts.ptyHolderBin, p.argv, {
+            cwd: this.opts.dirs.home,
+            execDir: join(this.opts.dirs.run, 'pty-exec'),
+            timeoutSec: typeof p.timeout === 'number' ? p.timeout : 10,
+          }),
+        );
       }
       cli.fail(id, 'unsupported', `unknown method ${JSON.stringify(method)}`, -32601);
     } catch (e) {
@@ -533,7 +550,10 @@ export class InternalTerminalCore {
         cols: r.cols,
         rows: r.rows,
         cwd: r.cwd,
-        env: { TERM: 'xterm-256color', ...(r.env ?? {}) },
+        // The core's socket and the terminal, as herdr-core gives its
+        // terminals' programs (term-env, the product's command and the chat
+        // host find the node's sockets beside the core's by them).
+        env: { TERM: 'xterm-256color', ...(r.env ?? {}), [TERMINAL_VARS.socket]: this.socketPath, [TERMINAL_VARS.id]: address },
         exitGraceMs: this.opts.exitGraceMs,
         ringBytes: this.opts.ringBytes,
       });

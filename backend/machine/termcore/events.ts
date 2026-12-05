@@ -1,5 +1,5 @@
 // Monotonic `seq` event bus, credit-windowed stream channel, and `hc` wire
-// connection framing for `InternalTerminalCore`: handles handshake/hello,
+// connection framing for `InternalCoreServer`: handles handshake/hello,
 // framed dispatch, SubscribeParams filtering, bounded queues with `missed`
 // snapshot fallback on overflow, and `WINDOW` credit accounting.
 import type { Socket } from 'node:net';
@@ -553,7 +553,7 @@ export class EventSubscription {
   }
 }
 
-/** Monotonic event bus shared across all `InternalTerminalCore` clients. */
+/** Monotonic event bus shared across all `InternalCoreServer` clients. */
 export class EventBus {
   private _seq = 0;
   private readonly subs = new Set<EventSubscription>();

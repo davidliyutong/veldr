@@ -16,7 +16,7 @@ export type SettingType = 'bool' | 'number' | 'string' | 'enum' | 'color' | 'lis
 export type SettingValue = boolean | number | string | string[];
 
 /** When a change applies, when not at once (backend settings/define.ts). */
-export type SettingEffect = 'reload' | 'newTerminals' | 'newPanes' | 'newChats' | 'reconnect' | 'restart';
+export type SettingEffect = 'reload' | 'newTerminals' | 'newPanes' | 'newChats' | 'reconnect' | 'restart' | 'coreStart';
 
 /** A setting matters only while another one has one of values. */
 export interface Requirement {

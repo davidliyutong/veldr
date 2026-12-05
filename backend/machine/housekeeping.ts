@@ -8,7 +8,8 @@
 // is never followed: what it names is not this data directory's.
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
-import { AGENT_DIR, DATA_DIR_NAME } from '#shared/lib/brand.ts';
+import { AGENT_DIR, DATA_DIR_NAME, SLUG } from '#shared/lib/brand.ts';
+import * as hostid from '#shared/host/hostid.ts';
 import { buildFile } from './self.ts';
 import { HOSTS_DIR } from '#shared/host/hostdirs.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -59,6 +60,33 @@ async function entries(dir: string): Promise<string[]> {
   }
 }
 
+/** Entries of another host's directory kept as long as the directory. */
+const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', 'pty-holder', `${SLUG}-quic`]);
+
+/** The node's own terminal core's state (termcore/store.ts): one database
+ * per host id beside the hosts' directories; another host's goes once it
+ * has not been used for HOST_RETENTION_MS. */
+const TERMCORE_DB = /^termcore-(.+)\.db(-wal|-shm)?$/;
+
+export async function pruneTermcoreDBs(base: string, mine: string, now: Date, logger: Logger): Promise<void> {
+  for (const name of await entries(base)) {
+    const m = TERMCORE_DB.exec(name);
+    if (!m) continue;
+    const p = posix.join(base, name);
+    if (m[1] === mine) {
+      await touch(p, now);
+      continue;
+    }
+    try {
+      const st = await fsp.lstat(p);
+      if (!st.isFile() || now.getTime() - st.mtimeMs < HOST_RETENTION_MS) continue;
+      await fsp.rm(p, { force: true });
+    } catch (e) {
+      logger(`prune ${name}: ${(e as Error).message}`);
+    }
+  }
+}
+
 /** Applies the retention rules once. */
 export async function housekeepOnce(base: string, host: string, logger: Logger, now = new Date(), own = ownDirs()): Promise<void> {
   for (const d of own) await touch(d, now);
@@ -70,6 +98,7 @@ export async function housekeepOnce(base: string, host: string, logger: Logger, 
   await pruneOlder(posix.join(base, 'uploads'), now.getTime() - UPLOAD_RETENTION_MS, logger);
   await pruneOlder(posix.join(host, 'cs-data', 'logs'), now.getTime() - UPLOAD_RETENTION_MS, logger);
   await pruneHosts(posix.join(base, HOSTS_DIR), posix.basename(host), now, logger);
+  await pruneTermcoreDBs(base, hostid.id(), now, logger);
   await pruneStaged([posix.join(home, AGENT_DIR)], now.getTime() - STAGING_RETENTION_MS, logger);
 }
 
@@ -97,7 +126,10 @@ export async function pruneHosts(dir: string, mine: string, now: Date, logger: L
       continue;
     }
     for (const f of await entries(p)) {
-      if (f === 'hc') continue;
+      // The executables a host's terminals run from (its pty-holders, a
+      // herdr-core) stay with the host's directory: removing one under a
+      // terminal would leave nothing to restart it from.
+      if (HOST_EXECUTABLES.has(f)) continue;
       try {
         await fsp.rm(posix.join(p, f), { recursive: true, force: true });
       } catch (e) {

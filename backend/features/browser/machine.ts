@@ -8,7 +8,7 @@ import { CoalesceCache } from '#shared/lib/cache.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { defineMachine } from '#machine/feature.ts';
-import { pipe } from '#machine/hcop.ts';
+import { pipe } from '#machine/pipe.ts';
 import { browserProtocol, MAX_PROBE_PORTS } from './protocol.ts';
 import { listening, tidy, type Port } from './machine/listening.ts';
 import { probePorts } from './machine/probe.ts';

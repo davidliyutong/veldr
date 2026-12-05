@@ -9,8 +9,17 @@
 import type { Duplex } from 'node:stream';
 import type { Logger } from '#shared/lib/log.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
-import { isChatHostName, Op } from '#shared/proto/agentproto/index.ts';
-import { Conn, type CoreInfo, type Events, type Hello, type Notification, type Stream, type Subscribed } from '#shared/proto/hc/index.ts';
+import { isChatHostName, Op, type CoreChoice, type CoreKind } from '#shared/proto/agentproto/index.ts';
+import {
+  Conn,
+  coreKindOf,
+  type CoreInfo,
+  type Events,
+  type Hello,
+  type Notification,
+  type Stream,
+  type Subscribed,
+} from '#shared/proto/hc/index.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
@@ -61,6 +70,8 @@ export interface BackendDeps extends LifecycleDeps {
   onSessionsChange: (changed: () => void) => () => void;
   /** Told whether the machine's terminal core is ready, at each state. */
   onReady?: (m: Machine, ready: boolean) => void;
+  /** The terminal core a machine's setting asks for when none runs. */
+  coreChoice?: (m: Machine) => CoreChoice;
   timing: Timing;
   /** Ends every backend: the hub stops. */
   signal: AbortSignal;
@@ -122,6 +133,7 @@ export class Backend implements AgentHost {
   private state: BackendState = 'starting';
   private code = '';
   private version = '';
+  private kind: CoreKind | '' = '';
   /** The machine was removed: the backend publishes nothing more (a machine
    * added again under the same id has a backend of its own). */
   private gone = false;
@@ -207,7 +219,14 @@ export class Backend implements AgentHost {
   // Subscribers
 
   private stateMsg(): object {
-    return { t: 'backend', m: this.id, state: this.state, code: this.code, version: this.version };
+    return {
+      t: 'backend',
+      m: this.id,
+      state: this.state,
+      code: this.code,
+      version: this.version,
+      ...(this.kind ? { kind: this.kind } : {}),
+    };
   }
 
   private snapshotMsg(): object {
@@ -281,7 +300,11 @@ export class Backend implements AgentHost {
     return this.coreAction(async () => {
       const m = this.d.machines.get(this.id);
       if (!m || signal.aborted) return Code.Offline;
-      return ensure(m, { restart, stopped: () => this.stopped, id: this.id, signal, timeoutMs: this.d.timing.ensureMs }, this.d);
+      return ensure(
+        m,
+        { restart, stopped: () => this.stopped, id: this.id, core: this.d.coreChoice?.(m), signal, timeoutMs: this.d.timing.ensureMs },
+        this.d,
+      );
     });
   }
 
@@ -304,7 +327,12 @@ export class Backend implements AgentHost {
   private publish(): void {
     if (this.gone) return;
     const st: HCState | undefined = this.run
-      ? { state: this.state, ...(this.code ? { code: this.code } : {}), ...(this.version ? { version: this.version } : {}) }
+      ? {
+          state: this.state,
+          ...(this.code ? { code: this.code } : {}),
+          ...(this.version ? { version: this.version } : {}),
+          ...(this.kind ? { kind: this.kind } : {}),
+        }
       : undefined;
     const m = this.d.machines.get(this.id);
     if (!m) return;
@@ -418,6 +446,7 @@ export class Backend implements AgentHost {
       if (signal.aborted) return '';
       this.conn = conn;
       this.version = hello.version ?? '';
+      this.kind = coreKindOf(hello);
       this.core = hello.core ?? { id: '', name: '' };
       ({ terms: this.terms, hidden: this.hidden } = indexTerminals(subscribed.terminals ?? []));
       this.agents.reset();

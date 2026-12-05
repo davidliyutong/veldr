@@ -34,6 +34,7 @@ import {
 import { useDismissedVersion } from '../dismissedAttention';
 import {
   backendText,
+  coreVersion,
   machineCodeText,
   failureText,
   isMachineAttempting,
@@ -775,7 +776,16 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
           actions.startRename('machine', m.id, m.id);
         }}
         onContextMenu={(e) => !renamingMachine && openMenu(e, machineMenuFor(m.id))}
-        title={[viewOnly ? m.label : t('sidebar.machineHint', { label: m.label }), machineProblem(m) || m.platform]
+        title={[
+          viewOnly ? m.label : t('sidebar.machineHint', { label: m.label }),
+          machineProblem(m) || m.platform,
+          m.hc?.kind
+            ? t('sidebar.coreLine', {
+                core: t(m.hc.kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore'),
+                version: coreVersion(m.hc.version),
+              }).trim()
+            : '',
+        ]
           .filter(Boolean)
           .join('\n')}
       >

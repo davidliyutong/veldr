@@ -836,3 +836,76 @@ export async function discoverHolders(ptyDir: string, opts: DiscoverHoldersOptio
 
   return results.filter((item): item is DiscoveredHolder => item !== null);
 }
+
+/** Attaches to every live `pty-holder` socket in `ptyDir` (stale ones removed). */
+export async function discoverAndAttachHolders(
+  ptyDir: string,
+  logger: (line: string) => void,
+): Promise<Array<{ discovered: DiscoveredHolder; client: PtyHolderClient }>> {
+  const found = await discoverHolders(ptyDir, { pruneStale: true });
+  const attached: Array<{ discovered: DiscoveredHolder; client: PtyHolderClient }> = [];
+  for (const discovered of found) {
+    try {
+      const client = await attachPtyHolder(discovered.sockPath, { timeoutMs: 3000 });
+      attached.push({ discovered, client });
+    } catch (e) {
+      logger(`termcore: adopt ${discovered.addr}: ${(e as Error).message}`);
+    }
+  }
+  return attached;
+}
+
+/** Stops live `pty-holder` clients plus any orphaned holders remaining under `ptyDir`. */
+export async function stopHoldersAndOrphans(holders: readonly PtyHolderClient[], ptyDir: string): Promise<void> {
+  await Promise.allSettled(holders.map((h) => h.stop()));
+  const leftovers = await discoverHolders(ptyDir, { pruneStale: true }).catch(() => []);
+  await Promise.allSettled(
+    leftovers.map(async (d) => {
+      try {
+        await (await attachPtyHolder(d.sockPath, { timeoutMs: 1000 })).stop();
+      } catch {
+        // already gone
+      }
+    }),
+  );
+}
+
+/** Runs a bounded one-shot command for `machine.exec` (the macOS privacy
+ * probe) in a pty-holder of its own under execDir, as the terminals' programs
+ * run: macOS attributes its file accesses to the pty-holder, which the
+ * terminals' Full Disk Access is granted to. The output is the terminal's
+ * (stdout and stderr together); the holder is gone when it returns. */
+export async function execInHolder(
+  bin: string,
+  argv: readonly string[],
+  o: { cwd: string; execDir: string; timeoutSec: number; env?: Record<string, string> },
+): Promise<{ code: number | null; stdout: string; stderr: string; timed_out: boolean }> {
+  const ms = Math.max(1, Math.min(60, o.timeoutSec || 10)) * 1000;
+  await mkdir(o.execDir, { recursive: true, mode: 0o700 });
+  const sockPath = posix.join(o.execDir, `${process.pid}-${Math.random().toString(36).slice(2, 10)}.sock`);
+  let client: PtyHolderClient;
+  try {
+    client = await spawnPtyHolder(bin, { sockPath, argv: [...argv], cwd: o.cwd, cols: 200, rows: 50, exitGraceMs: 2000, env: o.env });
+  } catch {
+    return { code: null, stdout: '', stderr: '', timed_out: false };
+  }
+  const out: Uint8Array[] = [];
+  client.onData((d) => out.push(d));
+  const exit = await new Promise<PtyExit | null>((resolve) => {
+    const t = setTimeout(() => resolve(null), ms);
+    t.unref?.();
+    if (client.info.exited) {
+      clearTimeout(t);
+      resolve({ exit_code: client.info.exit_code, signal: client.info.signal });
+    }
+    client.onExit((e) => {
+      clearTimeout(t);
+      resolve(e);
+    });
+  });
+  await client.stop().catch(() => {});
+  await rm(sockPath, { force: true }).catch(() => {});
+  const stdout = Buffer.concat(out).toString('utf8');
+  if (!exit) return { code: null, stdout, stderr: '', timed_out: true };
+  return { code: exit.signal > 0 ? null : exit.exit_code, stdout, stderr: '', timed_out: false };
+}

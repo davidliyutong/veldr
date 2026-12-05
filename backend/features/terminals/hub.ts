@@ -5,11 +5,12 @@
 // connection to the machine's terminal core (backend.ts). The terminal
 // core's status, its start, stop and restart from the UI, and what macOS's
 // Full Disk Access lets a machine's processes do are routes of their own.
-import { Op, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
+import { Op, type CoreChoice, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { SSH_ENV } from '#kernel/config/ui/index.ts';
+import { TERMINAL_CORE } from '#features/machines/settings.ts';
 import type { Client } from '#kernel/http/env.ts';
 import { Backend } from './backend.ts';
 import { Switchboard } from './switchboard.ts';
@@ -73,6 +74,15 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
     audit: 'term',
     setup(ctx) {
       const timing: Timing = { ...DEFAULT_TIMING, ...o.timing };
+      // The machines feature's setting; a hub without it starts auto.
+      const coreChoice = (m: Machine): CoreChoice => {
+        try {
+          const v = ctx.settings.string(TERMINAL_CORE, m.id);
+          return v === 'internal' || v === 'herdr-core' ? v : 'auto';
+        } catch {
+          return 'auto';
+        }
+      };
       // A setting the hub does not have takes its default: on.
       const setting = (key: string, machine = '') => {
         try {
@@ -98,6 +108,7 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
             if (changes.some((c) => c.key === 'plugins.agents.enabled' && c.machine === '')) changed();
           }),
         onReady: o.onReady,
+        coreChoice,
         timing,
         maxBuffered: o.maxBuffered ?? 64 << 20,
       });
@@ -119,7 +130,7 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         const m = c.var.machine;
         mustBeOnline(m);
         try {
-          return c.json(await hcStatus(m, bounded(c.req.raw, timing.statusMs), timing.statusMs));
+          return c.json(await hcStatus(m, bounded(c.req.raw, timing.statusMs), timing.statusMs, coreChoice(m)));
         } catch {
           throw new Fail('transport', 502);
         }
@@ -151,7 +162,7 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         ctx.audit.log(c.var.who, `hc.${action}`, { machine: m.id, ...(code ? { error: code } : {}) });
         if (code) throw new Fail(code, 502);
         try {
-          return c.json(await hcStatus(m, signal, timing.actionMs));
+          return c.json(await hcStatus(m, signal, timing.actionMs, coreChoice(m)));
         } catch {
           throw new Fail('transport', 502);
         }

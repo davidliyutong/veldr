@@ -9,6 +9,7 @@ import type { Logger } from '#shared/lib/log.ts';
 import { writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { StreamMux } from '#shared/proto/mux.ts';
 import { QuicMux } from '#shared/proto/quicmux.ts';
+import { carriedFile, ExecutableFile, type Carried } from './exefile.ts';
 import type { Conn } from './stream.ts';
 
 const SPKI_HEX_RE = /^[0-9a-fA-F]{64}$/;
@@ -28,7 +29,8 @@ function isRegularFile(path: string): boolean {
 /** Resolves the node-side QUIC transport helper executable in priority order:
  * 1. Explicit `opts.quicBin`
  * 2. `${ENV_PREFIX}QUIC_BIN` environment variable
- * 3. `<hostDir>/quic` (falling back to `<hostDir>/<slug>-quic`)
+ * 3. `<hostDir>/<slug>-quic`, which installCarriedQuic puts there (falling
+ *    back to `<hostDir>/quic`)
  */
 export function resolveNodeQuicBinary(opts: {
   readonly quicBin?: string;
@@ -41,10 +43,18 @@ export function resolveNodeQuicBinary(opts: {
   if (explicit) return exists(explicit) ? explicit : undefined;
   const fromEnv = (opts.env ?? process.env)[brandEnv('QUIC_BIN')]?.trim();
   if (fromEnv) return exists(fromEnv) ? fromEnv : undefined;
-  for (const candidate of [posix.join(opts.hostDir, 'quic'), posix.join(opts.hostDir, `${SLUG}-quic`)]) {
+  for (const candidate of [posix.join(opts.hostDir, `${SLUG}-quic`), posix.join(opts.hostDir, 'quic')]) {
     if (exists(candidate)) return candidate;
   }
   return undefined;
+}
+
+/** Puts the QUIC helper this build carries (quic.gz, native/quic) at
+ * <hostDir>/<slug>-quic, checked by its SHA-256, unless it is there; a
+ * helper that runs keeps the file it started from. */
+export async function installCarriedQuic(hostDir: string, carried?: Carried | null): Promise<void> {
+  const c = carried === undefined ? await carriedFile('quic.gz') : carried;
+  if (c) await new ExecutableFile(posix.join(hostDir, `${SLUG}-quic`)).ensure(c);
 }
 
 function clampAcceptTimeout(ms?: number): number {
@@ -105,6 +115,7 @@ export async function serveTransportUpgrade(conn: Conn, h: Header, opts: ServeTr
     return;
   }
 
+  await installCarriedQuic(opts.hostDir).catch((e) => opts.logger(`quic: install: ${(e as Error).message}`));
   const bin = resolveNodeQuicBinary({ quicBin: opts.quicBin, hostDir: opts.hostDir });
   if (!bin) {
     await writeLine(conn.stream, {

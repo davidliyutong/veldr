@@ -17,7 +17,7 @@ import { Conn, type Terminal } from '#shared/proto/hc/index.ts';
 import { closeStream, pairDuplex } from '#shared/proto/yamux.ts';
 import { Session } from '#kernel/machines/transport/session.ts';
 import { Agent } from './agent.ts';
-import { hcSession } from './hc.ts';
+import { hcSession } from './core.ts';
 import { dialHC } from './hidden.ts';
 
 const BIN = process.env.HC_TEST_BIN || Bun.which('hc') || '';
@@ -49,7 +49,7 @@ beforeAll(() => {
 afterAll(async () => {
   if (!BIN) return;
   try {
-    await agent?.hc.stopIfRunning();
+    await agent?.hc.stop();
   } finally {
     session?.close();
     await agent?.close();

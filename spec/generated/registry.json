@@ -915,6 +915,10 @@
     "settings.layout.swipeTools.standard",
     "settings.layout.undoClose",
     "settings.machines.download",
+    "settings.machines.terminalCore",
+    "settings.machines.terminalCore.auto",
+    "settings.machines.terminalCore.herdr-core",
+    "settings.machines.terminalCore.internal",
     "settings.machines.transport",
     "settings.machines.transport.auto",
     "settings.machines.transport.quic",
@@ -2250,6 +2254,10 @@
         }
       ]
     },
+    "machines.terminalCore": {
+      "effect": "coreStart",
+      "advanced": true
+    },
     "machines.transport": {
       "effect": "reconnect",
       "advanced": true
@@ -2525,6 +2533,7 @@
     "layout.swipeTools": "ui",
     "layout.undoClose": "ui",
     "machines.download": "backend",
+    "machines.terminalCore": "backend",
     "machines.transport": "backend",
     "monitor.confirmKill": "ui",
     "monitor.refreshSeconds": "ui",
@@ -2724,7 +2733,8 @@
     "layout.swipeTools": "auto",
     "layout.undoClose": 5,
     "machines.download": true,
-    "machines.transport": "auto",
+    "machines.terminalCore": "auto",
+    "machines.transport": "yamux",
     "monitor.confirmKill": true,
     "monitor.refreshSeconds": 2,
     "monitor.statusBar": true,

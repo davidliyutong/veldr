@@ -680,6 +680,7 @@ export const en = {
   'settings.effect.newChats': 'Applies to new chats',
   'settings.effect.reconnect': 'Applies on the next connection',
   'settings.effect.restart': 'Applies after a restart',
+  'settings.effect.coreStart': 'Applies when the terminal service next starts',
   'settings.alsoSetOn': 'Set separately on other machines ({n})',
   'settings.details': 'Details',
   'settings.lessDetails': 'Less',
@@ -728,11 +729,11 @@ export const en = {
   'fda.denied': 'Not granted',
   'fda.unknown': 'Unknown',
   'fda.open': 'Open System Settings…',
-  'fda.reveal': 'Show herdr-core in Finder',
+  'fda.reveal': 'Show {program} in Finder',
   'fda.howTo':
-    'In the list, turn on {app}. Terminals run in herdr-core, which macOS treats as an app of its own: add it with + or drag it into the list from Finder.',
+    'In the list, turn on {app}. Terminals run in {program}, which macOS treats as an app of its own: add it with + or drag it into the list from Finder.',
   'fda.afterTerminals':
-    'Once herdr-core is on, restart the terminal service and open new terminals: terminals opened before keep running without it until you close them.',
+    'Once {program} is on, restart the terminal service and open new terminals: terminals opened before keep running without it until you close them.',
   'fda.afterFiles': 'Once {app} is on, quit and reopen it; your terminals keep running.',
   'fda.relaunch': 'Quit and Reopen…',
   'fda.relaunchTitle': 'Quit and reopen {app}?',
@@ -911,10 +912,27 @@ export const en = {
     'A machine that lacks the machine build of this version downloads it from the release itself (checked by its digest), sparing this computer’s upload. Off, or when it cannot, this computer uploads it over ssh.',
   'settings.machines.transport': 'Connection transport',
   'settings.machines.transport.desc':
-    'How the hub multiplexes streams to remote SSH machines. Automatic upgrades to QUIC over UDP when available and falls back silently to SSH+Yamux if UDP is blocked.',
+    'How the hub multiplexes streams to remote SSH machines. Automatic upgrades to QUIC over UDP when available and falls back silently to SSH+Yamux if UDP is blocked; until QUIC has been tried for a release, the default is SSH+Yamux.',
   'settings.machines.transport.auto': 'Automatic (QUIC with SSH fallback)',
   'settings.machines.transport.quic': 'Prefer QUIC (UDP)',
   'settings.machines.transport.yamux': 'SSH+Yamux only',
+  'settings.machines.terminalCore': 'Terminal service',
+  'settings.machine.core': 'Terminal service',
+  'sidebar.coreLine': 'Terminal service: {core} {version}',
+  'core.kind.internal': 'Built-in',
+  'core.kind.herdrCore': 'herdr-core',
+  'core.state.ready': 'Running',
+  'core.state.starting': 'Starting',
+  'core.state.error': 'Not running',
+  'core.pending':
+    'This machine is set to start the other terminal service. It applies when the terminal service next starts: stop it in Troubleshooting and start it again (stopping ends its terminals).',
+  'core.fallbackNote':
+    'herdr-core is the external terminal service of earlier releases, kept as a fallback for this release only. The next release runs the built-in one.',
+  'settings.machines.terminalCore.desc':
+    'Which terminal service a machine starts when none runs. Built-in keeps each terminal in a small process of its own, so terminals outlive the machine’s agent; herdr-core is the external service of earlier releases, kept for this release only. A running service is kept: stop it in Troubleshooting to switch, which ends its terminals.',
+  'settings.machines.terminalCore.auto': 'Automatic (built-in)',
+  'settings.machines.terminalCore.internal': 'Built-in',
+  'settings.machines.terminalCore.herdr-core': 'herdr-core',
   'settings.performance.keptTerminals': 'Terminals kept in the background',
   'settings.performance.keptTerminals.desc':
     'Terminals that stay connected after you switch away, so they come back at once where you left them. Each takes memory; 0 keeps none.',

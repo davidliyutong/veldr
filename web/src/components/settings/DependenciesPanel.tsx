@@ -33,6 +33,7 @@ import {
   type PinSource,
 } from '../../lib/depsApi';
 import { hasMessage, locale, t } from '../../i18n';
+import { coreVersion } from '../../lib/machine';
 import { ago, Dialog, StatusBadge, type Status } from '../../ui';
 import { depsEn, type DepsMessageKey } from '../../i18n/deps.en';
 import { registerPageItems } from './pages';
@@ -754,6 +755,9 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
                     {dt('deps.doctor.platform')}
                   </th>
                   <th scope="col" style={thStyle}>
+                    {dt('deps.doctor.core')}
+                  </th>
+                  <th scope="col" style={thStyle}>
                     {dt('deps.doctor.sdk')}
                   </th>
                   <th scope="col" style={thStyle}>
@@ -770,6 +774,11 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
                     </td>
                     <td style={tdStyle} className="mono">
                       {m.platform ?? '–'}
+                    </td>
+                    <td style={tdStyle} data-doctor-core={m.core?.kind ?? ''}>
+                      {m.core
+                        ? `${t(m.core.kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore')} ${coreVersion(m.core.version)}`.trim()
+                        : '–'}
                     </td>
                     <td style={tdStyle} data-doctor-sdk={m.sdk.state}>
                       <StatusBadge status={SDK_STATUS[m.sdk.state] ?? 'unavailable'}>

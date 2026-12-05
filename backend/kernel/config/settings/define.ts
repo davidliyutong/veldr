@@ -29,7 +29,7 @@ export type SettingOwner = 'ui' | 'backend';
 export type SettingValue = boolean | number | string | string[];
 
 /** When a change applies, when not at once: the UIs say so beside it. */
-export type Effect = 'reload' | 'newTerminals' | 'newPanes' | 'newChats' | 'reconnect' | 'restart';
+export type Effect = 'reload' | 'newTerminals' | 'newPanes' | 'newChats' | 'reconnect' | 'restart' | 'coreStart';
 
 /** A setting matters only while another one has one of values (canonical
  * form): the UIs grey it out and say which. */

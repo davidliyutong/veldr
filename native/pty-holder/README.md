@@ -2,7 +2,7 @@
 
 Minimal, zero-dependency POSIX C11 per-PTY persistence daemon.
 
-Each `pty-holder` process owns exactly one PTY master file descriptor, one child process group, one bounded circular output ring buffer (default 2 MiB), and one private unix domain socket (`0600`). Because it runs detached at a fixed host path (`<hostDir>/pty-holder`), restarting, upgrading, or recovering the machine node leaves live user terminals untouched (and preserves macOS TCC attribution), and the replacement node immediately hot-reattaches to `<run>/pty/<addr>.sock` with ring-buffer replay.
+Each `pty-holder` process owns exactly one PTY master file descriptor, one child process group, one bounded circular output ring buffer (default 2 MiB), and one private unix domain socket (`0600`). Because it runs detached from the node that started it, restarting, upgrading, or recovering the machine node leaves live user terminals untouched, and the replacement node reattaches to `<run>/pty/<addr>.sock` with ring-buffer replay. The node installs it at a fixed path per host (`<hostDir>/pty-holder`, by its SHA-256, from the copy its build carries); on macOS a detached holder starts itself again with `posix_spawn` and `responsibility_spawnattrs_setdisclaim`, so macOS holds the holder, not the node, responsible for the terminal's programs, and the Full Disk Access granted to that path is what they get. It is the per-terminal half of the node's own terminal core ([21](../../docs/features/21-terminal-core.md)).
 
 ## CLI
 
@@ -19,7 +19,7 @@ pty-holder --sock <path> [--cols <N>] [--rows <N>] [--cwd <dir>] \
 | `--cwd <dir>` | inherited | Working directory for the child process (`chdir` before `execvp`). |
 | `--ring-bytes <N>` | `2097152` | Ring buffer capacity in bytes, clamped to `65536..4194304` (64 KiB .. 4 MiB). |
 | `--exit-grace-ms <N>` | `5000` | How long the socket stays open after child exit so a late-reconnecting node can observe the exit status and replay final output (`0..300000`). |
-| `--detach` | off | Forks a detached session leader (`setsid()`), waits until the child has exec'd and the socket is bound, prints a single readiness JSON line to stdout (`{"ok":true,"holder_pid":...,"pid":...,"pgid":...,"cols":...,"rows":...,"sock":"..."}`), and exits the launcher parent with code `0`. |
+| `--detach` | off | Starts a detached session leader (`setsid()`; on macOS a disclaimed `posix_spawn` of itself with the internal `--ready-fd`, else `fork()`), waits until the child has exec'd and the socket is bound, prints a single readiness JSON line to stdout (`{"ok":true,"holder_pid":...,"pid":...,"pgid":...,"cols":...,"rows":...,"sock":"..."}`), and exits the launcher parent with code `0`. |
 | `-- <argv...>` | required | Command and arguments executed in the PTY child session (`setsid`, `TIOCSCTTY`, `execvp`). |
 
 ## Wire Protocol (`protocol.h`)

@@ -5,8 +5,8 @@ import { Access } from '#shared/proto/agentproto/index.ts';
 import { dirsOf } from '#shared/host/hostdirs.ts';
 import { discard } from '#shared/lib/log.ts';
 import { cleanEnv, hiddenEnv } from './env.ts';
-import { TerminalCore } from './hc.ts';
-import { housekeepOnce, ownDirs, pruneHosts, pruneOlder, pruneStaged } from './housekeeping.ts';
+import { TerminalCore } from './core.ts';
+import { housekeepOnce, ownDirs, pruneHosts, pruneOlder, pruneStaged, pruneTermcoreDBs } from './housekeeping.ts';
 import { FDA_SCRIPT, accessOf, filesAccess, privacyStatus, terminalsAccess } from './privacy.ts';
 import { FakeCore } from './testdata/fakehc.ts';
 import { tempHome } from './testing.ts';
@@ -42,17 +42,32 @@ describe('housekeeping', () => {
     const dir = join(h.home, 'hosts');
     for (const name of ['me', 'idle', 'gone', 'recent']) mkdirSync(join(dir, name, 'hc'), { recursive: true });
     for (const name of ['idle', 'gone']) writeFileSync(join(dir, name, 'node.log'), '');
+    writeFileSync(join(dir, 'idle', 'pty-holder'), '');
     age(join(dir, 'idle'), 40 * DAY);
     age(join(dir, 'gone'), 200 * DAY);
     age(join(dir, 'me'), 400 * DAY);
     await pruneHosts(dir, 'me', new Date(), discard);
     expect(existsSync(join(dir, 'idle', 'hc'))).toBe(true);
+    expect(existsSync(join(dir, 'idle', 'pty-holder'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'node.log'))).toBe(false);
     expect(Date.now() - statSync(join(dir, 'idle')).mtimeMs).toBeGreaterThan(39 * DAY);
     expect(existsSync(join(dir, 'gone'))).toBe(false);
     expect(existsSync(join(dir, 'me'))).toBe(true);
     expect(existsSync(join(dir, 'recent'))).toBe(true);
   });
+});
+
+test("another host's terminal core state goes after 30 days unused; this host's is touched", async () => {
+  const base = join(h.home, '.tc');
+  mkdirSync(base, { recursive: true });
+  for (const f of ['termcore-me.db', 'termcore-me.db-wal', 'termcore-old.db', 'termcore-old.db-shm', 'termcore-new.db'])
+    writeFileSync(join(base, f), '');
+  for (const f of ['termcore-me.db', 'termcore-old.db', 'termcore-old.db-shm']) age(join(base, f), 40 * DAY);
+  await pruneTermcoreDBs(base, 'me', new Date(), discard);
+  expect(existsSync(join(base, 'termcore-old.db'))).toBe(false);
+  expect(existsSync(join(base, 'termcore-old.db-shm'))).toBe(false);
+  expect(existsSync(join(base, 'termcore-new.db'))).toBe(true);
+  expect(Date.now() - statSync(join(base, 'termcore-me.db')).mtimeMs).toBeLessThan(DAY);
 });
 
 describe('housekeeping follows no link', () => {
@@ -159,6 +174,11 @@ describe('Full Disk Access', () => {
       core.close();
     }
     const hc = new TerminalCore('', dirsOf(join(h.home, '.p')));
-    expect(await privacyStatus(h.home, hc, undefined, 'linux')).toEqual({ files: Access.Unknown, terminals: Access.Unknown, hc: hc.bin });
+    expect(await privacyStatus(h.home, hc, undefined, 'linux')).toEqual({
+      files: Access.Unknown,
+      terminals: Access.Unknown,
+      hc: hc.herdr.bin,
+      kind: 'herdr-core',
+    });
   });
 });

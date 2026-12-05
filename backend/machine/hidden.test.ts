@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
 import { discard } from '#shared/lib/log.ts';
@@ -93,21 +92,4 @@ test("the terminal core's other errors are its own; without one the code says so
   const err = await runHidden(CHAT_HOST_NAME, argv, { ...o, sock: join(h.home, 'none.sock') }).catch((e) => e);
   expect(err).toBeInstanceOf(Fail);
   expect((err as Fail).code).toBe('no_terminal_core');
-});
-
-test.skipIf(process.platform === 'win32')('detached mode runs and kills helpers directly without touching hc.sock', async () => {
-  const runDir = join(h.home, 'run-det');
-  mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  const detOpts: HiddenOptions = {
-    ...o,
-    sock: join(h.home, 'nonexistent.sock'),
-    detached: { runDir, useDetached: true },
-  };
-  const helperArgv = ['/bin/sh', '-c', '/bin/sleep 60'];
-  await runHidden(CHAT_HOST_NAME, helperArgv, detOpts);
-  expect(core.calls.filter((c) => c.method === 'terminal.run')).toHaveLength(0);
-  expect(existsSync(join(runDir, 'helpers', `${CHAT_HOST_NAME}.json`))).toBe(true);
-  expect(await killHidden(CHAT_HOST_NAME, helperArgv, false, detOpts)).toBe(true);
-  expect(await killHidden(CHAT_HOST_NAME, helperArgv, true, detOpts)).toBe(true);
-  expect(await killHidden(CHAT_HOST_NAME, helperArgv, false, detOpts)).toBe(false);
 });

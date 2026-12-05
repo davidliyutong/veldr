@@ -304,6 +304,7 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
       expand,
       environ: () => ({}),
       hcSocket: '',
+      coreKind: async () => null,
       runHidden: async () => {},
       killHidden: async () => false,
       sessions: () => [],

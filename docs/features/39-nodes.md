@@ -20,7 +20,7 @@ One executable, the hub's, is also its platform's machine build ([42](42-typescr
 
 - **Socket**: `node.sock`, 0600 in the namespace's 0700 runtime directory ([40](40-shared-homes.md)); a peer of another uid is closed. A connection's first line (`agentproto.NodeHello`) names the client's wish (`serve`, `stop`, `takeover`), hub and build; `serve` then carries one yamux session of the agent protocol.
 - **One per namespace and host** (`node.lock`), started in a session of its own when none answers (log `<data>/hosts/<host>/node.log`), ending shortly after its last client, on `node stop` or once taken over.
-- **Terminals do not depend on it**: herdr-core runs as a service of its own, which the node starts and stops (op `hc`) but never links, so a node crash or upgrade ends no terminal and macOS privacy grants stay with herdr-core's executable ([16](16-desktop-packaging.md#full-disk-access-macos)).
+- **Terminals do not depend on it**: every terminal of the node's own core lives in a detached `pty-holder` process of its own, which the next node adopts ([21](21-terminal-core.md)); herdr-core, kept for one release, runs as a service of its own, which the node starts and stops (op `hc`) but never links. Either way a node crash or upgrade ends no terminal, and macOS privacy grants stay with the core's program, the `pty-holder` at its fixed path or herdr-core's executable ([16](16-desktop-packaging.md#full-disk-access-macos)).
 
 ### Several hubs
 
@@ -41,7 +41,7 @@ A hub whose build a machine does not have yet does not wait for it: it connects 
 | Alternative | Why not |
 | --- | --- |
 | The local agent in the hub's process | The machine's service would end with one UI. |
-| herdr-core inside the node | A node crash or upgrade would end every terminal. |
+| Terminals as the node's children | A node crash or upgrade would end every terminal; the node's own core serves them from detached `pty-holder`s instead. |
 | `ssh -L` forwarding of the node's socket | Often disabled; cannot start a node. |
 | systemd or launchd units for the node | Takeover needs two nodes at once. |
 | Vault values on the node | Values would leave the UI hosts where they were entered. |

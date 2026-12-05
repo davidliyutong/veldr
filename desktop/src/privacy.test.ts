@@ -53,6 +53,9 @@ test(
       [exe]: 2,
       [`/Users/u/.${APP_SLUG}-desktop/hosts/old-1/hc/herdr-core`]: 1,
       [`/Users/u/.${APP_SLUG}/hosts/mac-1/hc/herdr-core`]: 3,
+      // The node's own core started last on this instance: its pty-holder.
+      [`/Users/u/.${APP_SLUG}-pty/hosts/mac-1/hc/herdr-core`]: 1,
+      [`/Users/u/.${APP_SLUG}-pty/hosts/mac-1/pty-holder`]: 5,
     };
     const fs = {
       readdirSync: (dir: string) => {
@@ -72,6 +75,7 @@ test(
     assert.equal(terminalCoreExecutable('/Users/u', 'desktop', fs), exe);
     assert.equal(terminalCoreExecutable('/Users/u', '', fs), `/Users/u/.${APP_SLUG}/hosts/mac-1/hc/herdr-core`);
     assert.equal(terminalCoreExecutable('/Users/u', 'fda', fs), '');
+    assert.equal(terminalCoreExecutable('/Users/u', 'pty', fs), `/Users/u/.${APP_SLUG}-pty/hosts/mac-1/pty-holder`);
     const { a, done } = actions();
     a.revealTerminalCore();
     assert.deepEqual(done, [`showItemInFolder ${exe}`]);

@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-基于 [herdr-core](https://github.com/herdrdev/herdr-core) 终端核心的桌面优先、多机器、智能体原生 IDE：在一个桌面应用里使用本机与远端所有机器的工作区和终端，独立隔离的 VS Code（code-server）窗格点一下就能打开，并可通过端到端加密的 hublink 连接远端无头 hub。
+自带终端核心（沿用 [herdr-core](https://github.com/herdrdev/herdr-core) 的协议）的桌面优先、多机器、智能体原生 IDE：在一个桌面应用里使用本机与远端所有机器的工作区和终端，独立隔离的 VS Code（code-server）窗格点一下就能打开，并可通过端到端加密的 hublink 连接远端无头 hub。
 
 > 英文版 README 为主版本，本文与其保持相同的章节结构。
 > 参数、快捷键等参考资料统一维护在英文文档 [docs/reference.md](docs/reference.md) 中。
@@ -20,7 +20,9 @@
   两种滑动的方向都可以在“设置 › 窗格与标签页”中反转。
 - **按键留给程序**：默认快捷键很少，几乎不占用终端里程序要用的按键；`ctrl+b` 把键盘焦点从编辑器移到窗格标题栏，再按一次移回；在终端里它仍归程序（如 tmux）。
   所有快捷键都可以重新绑定或取消，包括组合键。
-- **自带终端核心**：第一次显示某台机器的终端时自动把 herdr-core 装到那台机器上；机器上不需要预先安装任何东西，也不需要外网。
+- **自带终端核心**：每个终端由机器上一个独立的小进程托管，第一次显示某台机器的终端时自动安装；机器上不需要预先安装任何东西，也不需要外网。
+桌面应用、hub 或机器端代理停止或升级时，程序都会继续运行。
+之前版本的终端核心 herdr-core 在本版本中仍可使用（设置 → 机器 → 终端服务）。
   退出桌面应用或停止 hub（控制端）后，程序继续运行。
 - **工作区自动恢复**：机器重启后，标签页恢复为各自文件夹里的 shell。
   Claude Code、Codex 和 Antigravity 经机器确认后回到各自原来的会话（`claude --resume <id>`、`codex resume <id>`、`agy --resume <id>`），否则接着该文件夹里最近的一次对话继续（[33](docs/features/33-workspace-restore.md)）。

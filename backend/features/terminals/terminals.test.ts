@@ -116,7 +116,7 @@ describe('protocol', () => {
     r.feature.existing('x')!.wakeUp();
     while ((await c.until('backend')).state !== 'ready');
     await c.until('snapshot');
-    expect(r.machines.get('x')!.state().hc).toEqual({ state: 'ready', version: '9.9.9' });
+    expect(r.machines.get('x')!.state().hc).toEqual({ state: 'ready', version: '9.9.9', kind: 'herdr-core' });
   });
 
   test('messages of the wrong types are ignored', async () => {

@@ -13,9 +13,10 @@
 // `wss: {url, spkiPin}` with the WSS endpoint) on stdout after binding
 // `client.sock` and stops when stdin closes. The desktop app's built-in hub
 // runs via `<slug> desktop` (desktop.ts) instead.
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { env as brandEnv, HUB_BIN, NAME, validInstance } from '#shared/lib/brand.ts';
+import { env as brandEnv, HUB_BIN, NAME, SLUG, validInstance } from '#shared/lib/brand.ts';
 import { stderrLogger, type Logger } from '#shared/lib/log.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { parseDuration } from '#shared/lib/times.ts';
@@ -29,6 +30,8 @@ import { validTarget, MAX_TARGET_LEN } from '#kernel/machines/spec.ts';
 import { controlDir as makeControlDir } from '#kernel/machines/transport/controldir.ts';
 import { composeHub, hubFeatures } from '#hosts/common/compose.ts';
 import { openPayloads } from './payloads.ts';
+import { dirsFor } from '#shared/host/hostdirs.ts';
+import { installCarriedQuic } from '#machine/quic.ts';
 import { auditFile } from './audit-file.ts';
 import { createBunSubscriptionRunner } from './ai-subscriptions.ts';
 import { bunPty } from './pty.ts';
@@ -197,6 +200,10 @@ export async function serve(argv: string[]): Promise<void> {
   if (badCloud) fatal(logger, badCloud);
 
   const audit = f['audit-log'] ? await auditFile(f['audit-log'], logger) : undefined;
+  // The QUIC helper this executable carries, put beside the hub's state
+  // (its host's directory) for the hub's side of the QUIC transport;
+  // <ENV_PREFIX>QUIC_BIN names another.
+  const quicBin = process.env[brandEnv('QUIC_BIN')]?.trim() || (await carriedQuicBin(dirsFor(nodeInstance).host, logger));
   const guard = new Guard({ logger });
   const { specs, identity, hublink, publisher, run } = composeHub({
     nodeInstance,
@@ -212,6 +219,7 @@ export async function serve(argv: string[]): Promise<void> {
     serveStaticUI: false,
     publish: { headless: true, strictFlags: true },
     rtcBin: process.env[brandEnv('RTC_BIN')]?.trim() || undefined,
+    ...(quicBin ? { quicBin } : {}),
     logger,
   });
 
@@ -254,4 +262,18 @@ export async function serve(argv: string[]): Promise<void> {
   await running;
   await audit?.close();
   process.exit(0);
+}
+
+/** The QUIC helper this executable carries, installed at <hostDir>/<slug>-quic;
+ * undefined in a run from the sources or a build without one (the hub then
+ * looks beside its executable and in dist/native). */
+async function carriedQuicBin(hostDir: string, logger: Logger): Promise<string | undefined> {
+  try {
+    await installCarriedQuic(hostDir);
+  } catch (e) {
+    logger(`quic: ${(e as Error).message}`);
+    return undefined;
+  }
+  const bin = resolve(hostDir, `${SLUG}-quic`);
+  return existsSync(bin) ? bin : undefined;
 }

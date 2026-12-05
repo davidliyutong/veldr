@@ -204,6 +204,10 @@ export interface Header {
   digest?: string;
   /** hc ensure: restart a core even when its build is already installed. */
   restart?: boolean;
+  /** hc ensure, start: the terminal core the hub's setting asks for when
+   * none runs (terminals.core); a core that already answers is adopted
+   * whatever it is. Absent (older hubs): auto. */
+  core?: CoreChoice;
   // plugin
   plugin?: string;
   params?: unknown;
@@ -278,7 +282,12 @@ export const Access = { Granted: 'granted', Denied: 'denied', Unknown: 'unknown'
 export interface PrivacyStatus {
   files: string;
   terminals: string;
+  /** The program the terminals' Full Disk Access is granted to: the
+   * pty-holder of the node's own core, or herdr-core's executable. */
   hc: string;
+  /** The core it belongs to; absent from nodes of earlier releases
+   * (herdr-core). */
+  kind?: CoreKind;
 }
 
 export interface Info {
@@ -331,18 +340,35 @@ export interface CSStatus {
   digest?: string;
 }
 
+/** The terminal cores a node runs: its own (one pty-holder per terminal,
+ * the node serving the hc protocol) or herdr-core, kept for one release as
+ * a fallback. */
+export type CoreKind = 'internal' | 'herdr-core';
+/** What the hub asks for when no core runs (terminals.core). */
+export type CoreChoice = 'auto' | CoreKind;
+
 export interface HCStatus {
   /** The node can install and start or restart under one lock. */
   atomic_ensure?: boolean;
+  /** herdr-core's executable, installed: set only when the core that runs,
+   * or would start, is herdr-core, so that a hub of an earlier release,
+   * which knows herdr-core alone, checks it only then. */
   digest?: string;
   /** The SHA-256 of the herdr-core the machine build carries, which action
    * install-embedded installs; absent when it carries none and the hub
-   * uploads one (install). */
+   * uploads one (install). Set like digest. */
   embedded?: string;
   running: boolean;
   version?: string;
   session: string;
   socket: string;
+  /** The core that runs, else the one a start would run; absent from nodes
+   * of earlier releases (herdr-core). */
+  kind?: CoreKind;
+  /** The node's pty-holder (internal core): installed and carried. */
+  pty_holder?: { digest?: string; embedded?: string };
+  /** herdr-core's executable whatever runs: installed and carried. */
+  herdr_core?: { digest?: string; embedded?: string };
 }
 
 /** Codes of failed OpHC actions. */

@@ -1,42 +1,62 @@
-# 21 · herdr-core terminal core
+# 21 · Terminal core
 
 ## Context
 
-herdr-core (`hc`, github.com/herdrdev/herdr-core) is a terminal server: it keeps terminals and their programs alive, hands viewers a terminal's raw output and stores small JSON documents; it knows nothing of workspaces, tabs or panes. What the design relies on (the release pinned in `backend/scripts/hcdist.ts`, checked by the integration tests):
+A machine's terminals live in a terminal core: a server that keeps terminals and their programs alive, hands viewers a terminal's raw output and stores small JSON documents (the clients' layout); it knows nothing of workspaces, tabs or panes. Two cores speak the same protocol on the same socket, `<run>/hc.sock`, so the hub and the clients do not tell them apart:
 
-- JSON-RPC 2.0 on a unix socket, switched to frames by `hello`; protocol generation 1, which only grows.
+- **The node's own** (`backend/machine/termcore`, `native/pty-holder`), the default. One small detached C process per terminal, the pty-holder, owns the terminal's PTY, its program's process group and a bounded ring of its output, behind a private socket (`<run>/pty/<address>.sock`). The node serves the protocol in its own process (`InternalCoreServer`) over them, keeps the terminals' records and documents in SQLite (`<data>/termcore-<host id>.db`) and adopts the live pty-holders again whenever it starts, so terminals outlive the node: its exit, its replacement by a newer build, its crash.
+- **herdr-core** (`hc`, github.com/herdrdev/herdr-core), the external server earlier releases ran, kept for this release as a fallback; the next release removes it (below).
+
+What the design relies on in the protocol (generation 1, which only grows; herdr-core's release pinned in `backend/scripts/hcdist.ts`):
+
+- JSON-RPC 2.0 on a unix socket, switched to frames by `hello`. The node's own core says `internal` among the hello's features and in its version (`internal-<build>`); herdr-core reports its own version.
 - `terminal.attach` sends a first paint (clearing the screen, not the scrollback; no end marker), then the program's output, against 256 KiB of credit per channel that the viewer returns as it passes bytes on; a viewer 4 MiB behind gets a new paint. Viewers encode their own input; an observing attach is invisible.
-- `terminal.read` with `lines` on a program on the alternate screen scrolls the program, which every viewer sees.
-- A terminal takes the size of the non-observing viewer active last, else the headless size of the user's own `config.toml`, which the product never writes.
+- `terminal.read` with `lines` on a program on the alternate screen scrolls the program in herdr-core, which every viewer sees; the node's own core reads its scrollback without touching the program.
+- A terminal takes the size of the non-observing viewer active last.
 - `events.subscribe` gives a snapshot, then events; `missed` carries a new complete snapshot for a subscriber that fell behind.
-- Terminals started with `keep: true` get a new shell at the same address when the core runs again ([33](33-workspace-restore.md)); documents persist.
-- `HC_SESSION` selects the core and its state; the core runs detached (systemd user service, launchd job), and holder processes keep programs running across its restart.
+- Terminals started with `keep: true` come back as a new shell at the same address when the core runs again ([33](33-workspace-restore.md)); documents persist.
+- Every program of a terminal gets `HC_TERMINAL_SOCKET` (the core's socket, whose directory holds the node's sockets) and `HC_TERMINAL_ID` (the terminal's address): `term-env`, the product's command ([49](49-terminal-command.md)) and the chat host find the node by them.
 
 ## Goals / non-goals
 
-Goals: a terminal core per machine owned by the instance, sharing nothing with a herdr-core the user runs; its executable delivered with the machine build and verified; backpressure from the slowest hop to the program.
+Goals: a terminal core per machine owned by the instance, sharing nothing with a herdr-core the user runs; terminals that outlive the node; its programs delivered with the machine build and verified; backpressure from the slowest hop to the program; the UI saying which core a machine runs.
 
-Non-goals: emulating terminals ([26](26-web-terminals.md)); the client protocol ([22](22-terminal-protocol.md)); herdr-core's own machine links ([02](02-multi-machine-transport.md)); the core on Windows.
+Non-goals: emulating terminals ([26](26-web-terminals.md)); the client protocol ([22](22-terminal-protocol.md)); the core on Windows.
 
 ## Design
 
 **Client** (`backend/shared/proto/hc`). A reply that opens a channel registers it before the next frame is read, since the channel's frames follow at once. A stream's `ack` returns credit only when the caller has passed bytes on, so a slow browser slows the core instead of filling memory along the way.
 
-**Delivery** (`backend/scripts/hcdist.ts`, `fetch-hc.ts`, `backend/kernel/payloads.ts`). The build verifies the pinned archives (Linux and macOS, amd64 and arm64) and never runs them; each executable embeds its platform's herdr-core and records the digests of all ([42](42-typescript-backend.md#the-machine-side)).
+**Which core runs** (`backend/machine/core.ts`). Whichever core answers on `hc.sock` is adopted, whatever is asked for: starting the other over it would leave its terminals unreachable. Without one, live pty-holders of the instance make it the node's own (it adopts them). Otherwise the machine's setting `machines.terminalCore` (`auto`, `internal`, `herdr-core`; [13](13-settings-and-appearance.md)), which the hub sends with op `hc` (`Header.core`), chooses; `auto` is the node's own wherever the build carries a pty-holder, else herdr-core, which the hub can upload. Nothing records which core runs: the socket and the pty-holders tell. A restart keeps the kind; switching means stopping the core (which ends its terminals) and starting it again. Before herdr-core stops for good, its layout document is copied into the node's own core's state and the next addresses there follow herdr-core's, so the clients' layouts carry over.
 
-**Agent** (`backend/machine/hc.ts`, `hcop.ts`). The session is `veldr[-<instance>]-<host id>`, so hosts sharing a home keep their cores apart ([40](40-shared-homes.md)); the socket `hc.sock` is 0600. Op `hc`'s `ensure` holds one lock through status, install and start: the node installs its own copy only when its digest is the one the hub's release recorded, renaming it over the installed file as herdr-core's updater does, restarts a running core after an install (the successor adopts the programs), and hashes the file again before every start. Only the UI's "stop terminal core" ([02](02-multi-machine-transport.md)) or `veldr node stop --terminal-core` stops a core.
+**The two cores behind one facade.** `TerminalCore` (`core.ts`) chooses, reports and stops; `InternalCore` (`termcore/backend.ts`) and `HerdrCore` (`herdrcore.ts`) start and stop their kind; op `hc` (`coreop.ts`) runs on them without branching on the kind elsewhere. `HCStatus` (`backend/shared/proto/agentproto`) carries `kind` and the executables of both (`pty_holder`, `herdr_core`); its older `digest` and `embedded` are set only while herdr-core runs or would start, so a hub of an earlier release, which checks them, accepts the node's own core. The hub records the kind from each core's hello (`HCState.kind`, also for nodes of earlier releases) and shows it in the machine's settings, the sidebar's tooltip and the dependency doctor; the hub's digest checks of herdr-core (`backend/features/terminals/lifecycle.ts`) apply only to herdr-core and to nodes that report no kind.
 
-**Hidden terminals** (`backend/machine/hidden.ts`). The chat host ([37](37-agent-chats.md)) runs as a terminal of the instance's core, so it outlives the agent. Its reserved name and the label `veldr.hidden` together (`hidden` of `backend/shared/proto/agentproto`) hide it from clients, agent detection and history; a label alone hides nothing.
+**The node's own core** (`backend/machine/termcore`). `<run>/termcore.lock` (flock) keeps one server per instance and host: a node handing over to a newer build lets go of its core before it gives up its socket, and the newer node waits for the lock and adopts the terminals. The pty-holder spawns the terminal's program in a session of its own and keeps draining its output into the ring while no node is attached; a node that attaches replays the ring and takes over, a client that stalls is dropped rather than blocking the program ([native/pty-holder/README.md](../../native/pty-holder/README.md)). `machine.exec` (the privacy probe, [16](16-desktop-packaging.md)) runs its command in a pty-holder of its own under `<run>/pty-exec/`, as the terminals' programs run.
+
+**Delivery.** Each executable carries its platform's pty-holder (`pty-holder.gz`, from `native/build.sh`, checked against `dist/native/SHA256SUMS` by `backend/scripts/build.ts`; musl builds carry the static musl one). Before each start of its core the node brings `<hostDir>/pty-holder` to that digest, renaming a fresh copy over the file (`backend/machine/exefile.ts`): pty-holders that run keep the file they started from. The path is fixed per host: on macOS each pty-holder disclaims the node as its responsible process (`posix_spawn` with `responsibility_spawnattrs_setdisclaim`), so the terminals' Full Disk Access is what that file was granted. Runs from the sources and tests name a pty-holder with `<ENV_PREFIX>PTY_HOLDER_BIN`. herdr-core is delivered as before: each executable embeds its platform's and records the digests of all ([42](42-typescript-backend.md#the-machine-side)); the node installs its copy only when its digest is the one the hub's release recorded, restarts a running herdr-core after an install (its successor adopts the programs), and hashes the file again before every start.
+
+**Stopping.** Only the UI's "stop terminal service" ([02](02-multi-machine-transport.md)) or `veldr node stop --terminal-core` stops a core: herdr-core with its own `server stop`, the node's own by ending every pty-holder (it is started first when only pty-holders are left).
+
+**Hidden terminals** (`backend/machine/hidden.ts`). The chat host ([37](37-agent-chats.md)) runs as a terminal of the instance's core, either kind, so it outlives the node. Its reserved name and the label `veldr.hidden` together (`hidden` of `backend/shared/proto/agentproto`) hide it from clients, agent detection and history; a label alone hides nothing.
 
 **Environment** (`backend/machine/env.ts`). The core starts without `HC_*`, `HERDR_*`, multiplexers' variables and coding agents' session markers (`cleanEnv`), so shells do not take themselves for nested sessions and Claude Code saves its transcripts ([35](35-agent-native-view.md)). Terminals of ssh machines get `SSH_CONNECTION` and `SSH_CLIENT` (`terminal.sshEnv`): programs then know the clipboard and browser are elsewhere.
 
-**The core stays the instance's** (`backend/shared/proto/hc/isolate.ts`). herdr-core gives every program of its terminals `HC_SESSION` (and `HC_SOCKET`, inherited from the node that started it), by which a herdr-core client run there (an app with a core of its own, such as herdr's, or `hc`) would take this core for its own: its terminals would be started in it, outside every layout, and a newer herdr-core would take the session over with its own executable (`server restart`, `update`). The hub therefore starts each terminal's program through `/usr/bin/env -u HC_SESSION -u HC_SOCKET` (`isolatedRun`): the argv given, a line as the core runs one (`sh -c`), or the shell the core would choose, which the node names in its hello (`Info.shell`: herdr-core's `config.toml` shell, else `$SHELL`, a login shell on macOS); the `term-env` trampoline drops them for terminals with vault presets. `HC_SCOPE`, `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` stay: the core's sweep finds programs by the first, and a client uses the others only for the core it targets. A replacement shell the core starts for a kept terminal after a restart gets `HC_SESSION` again, and so does a terminal of a node of an earlier release, which names no shell. When the node names the directory of the product's command (`Info.cli_dir`), the program is started through `/bin/sh` after that, which puts the directory first in its `PATH` and `exec`s it (`withPath`, [49](49-terminal-command.md)); clients see the program's argv without that shell.
+**The core stays the instance's** (`backend/shared/proto/hc/isolate.ts`). herdr-core gives every program of its terminals `HC_SESSION` (and `HC_SOCKET`, inherited from the node that started it), by which a herdr-core client run there (an app with a core of its own, such as herdr's, or `hc`) would take this core for its own: its terminals would be started in it, outside every layout, and a newer herdr-core would take the session over with its own executable (`server restart`, `update`). The hub therefore starts each terminal's program through `/usr/bin/env -u HC_SESSION -u HC_SOCKET` (`isolatedRun`): the argv given, a line as the core runs one (`sh -c`), or the shell the core would choose, which the node names in its hello (`Info.shell`: herdr-core's `config.toml` shell, read for this release, else `$SHELL`, a login shell on macOS); the `term-env` trampoline drops them for terminals with vault presets. `HC_SCOPE` and the terminal's variables (`TERMINAL_VARS`) stay. A replacement shell herdr-core starts for a kept terminal after a restart gets `HC_SESSION` again, and so does a terminal of a node of an earlier release, which names no shell. When the node names the directory of the product's command (`Info.cli_dir`), the program is started through `/bin/sh` after that, which puts the directory first in its `PATH` and `exec`s it (`withPath`, [49](49-terminal-command.md)); clients see the program's argv without that shell.
+
+**Retention** ([deployment](../deployment.md#remote-resources)). Finished terminals' records go after a day; another host's `termcore-<host id>.db` after 30 days unused; another host's directory keeps its `pty-holder` and `hc/` as long as the directory (180 days unused); installs that did not finish go after an hour.
+
+### The next release
+
+The next release removes herdr-core as a core the node starts or installs: `backend/scripts/fetch-hc.ts` and `hcdist.ts`, `build.ts --hc` and the executables' `herdr-core.gz` and `machine/hc.json`, `backend/machine/herdrcore.ts` and the agent's `carryHC`, the hub's herdr-core install and upload (`lifecycle.ts`'s `HCSource`, `install`, `sendExecutable`, `embeddedHC`), history's reading of herdr-core's `restore_screen` and the `config.toml` shell, the herdr-core branch of the Full Disk Access status and the desktop's, the setting's `herdr-core` value, and the integration runs against a real herdr-core. It keeps adopting a herdr-core that still answers on `hc.sock` (stopped with its own `server stop` while its executable is there), answers older hubs' `ensure` and `install` harmlessly, and keeps housekeeping's `hc/` exception.
 
 ## Alternatives considered
 
 | Option | Why not |
 | --- | --- |
 | A multiplexer that renders panes (tmux) | Must be installed everywhere; renders for one client. |
+| herdr-core alone | An external executable per platform, its session state outside the product's, and its own update and takeover rules; the node's own core needs only a small C program. |
+| Terminals as the node's children | They would end with the node, which is replaced with each release. |
+| The pty-holders' socket discovery stored in a file | The sockets themselves are the record; a file can disagree with them. |
 | herdr-core's default session | Would share terminals and restarts with the user's own herdr-core. |
 | Downloading herdr-core on the machine | Machines often have no internet ([09](09-air-gapped-installs.md)). |
 | Acknowledging output as soon as read | A slow browser's backlog would grow inside the core. |
@@ -44,17 +64,21 @@ Non-goals: emulating terminals ([26](26-web-terminals.md)); the client protocol 
 ## Failure modes
 
 - **Archive missing or digest mismatch** → the build fails.
-- **No herdr-core in the machine build and none installed** → `not_bundled`; another one than the release recorded → `install_failed`; an executable changed after install → `bad_digest`.
-- **Core does not start** → `start_failed` with herdr-core's output.
-- **Connection lost** → clients resubscribe and take the new snapshot; after a reboot kept terminals come back as shells ([33](33-workspace-restore.md)).
-- **A herdr-core of another release took the session over** (a herdr app run in a terminal started before the core's variables were dropped, or in a kept terminal's replacement shell) → the core runs on with that executable, its programs kept; the node does not move it back on its own, since a core of an earlier release adopting a newer one's programs is not something herdr-core promises. Its terminals of that app are in none of the layouts, and the UI asks nothing of them ([07](07-agent-native-workflow.md)).
+- **No pty-holder and no herdr-core in the machine build, none installed** → `not_bundled`; another herdr-core than the release recorded → `install_failed`; an executable changed after install → `bad_digest`.
+- **Core does not start** → `start_failed` with its output; another node of the instance still holding the node's own core → `start_failed` after 15 s.
+- **The node ends or is replaced** → the terminals keep running in their pty-holders; the next node adopts them and replays their output.
+- **A pty-holder ends without the node** (killed, the machine rebooted) → its terminal is `holder_lost`; kept terminals come back as shells ([33](33-workspace-restore.md)).
+- **Connection lost** → clients resubscribe and take the new snapshot.
+- **A herdr-core of another release took the session over** (a herdr app run in a terminal started before the core's variables were dropped, or in a kept terminal's replacement shell) → the core runs on with that executable, its programs kept; the node does not move it back on its own. Its terminals of that app are in none of the layouts, and the UI asks nothing of them ([07](07-agent-native-workflow.md)).
 
 ## Security
 
-Whoever reaches the core's socket gets the user's shell: the socket is 0600 in a private directory, and the executable is verified against the build's digest before every start. See [SECURITY.md](../../SECURITY.md).
+Whoever reaches the core's socket or a pty-holder's gets the user's shell: the sockets are 0600 in private directories and check the peer's user id; pty-holders accept only a fixed set of signals. The pty-holder and herdr-core are verified by their digests before they run. See [SECURITY.md](../../SECURITY.md).
 
 ## Testing
 
-- `backend/scripts/fetch-hc.test.ts`, `backend/kernel/payloads.test.ts`: archive extraction and recorded digests; `backend/shared/proto/hc/hc.test.ts`: the client against a scripted core.
-- `backend/machine/agent.test.ts`, `hidden.test.ts`, `housekeeping.test.ts`: install and digest checks, hidden helpers, the environment.
+- `backend/machine/termcore/holder.test.ts`, `termcore.test.ts` (build a pty-holder for the host with `native/build.sh host`): the pty-holder's protocol, adoption after the node lets go, the terminals' variables, `machine.exec`, the choice of core and the one-server lock.
+- `backend/scripts/fetch-hc.test.ts`, `backend/scripts/native.test.ts`, `backend/kernel/payloads.test.ts`: archives, the native matrix and recorded digests; `backend/shared/proto/hc/hc.test.ts`: the client against a scripted core.
+- `backend/machine/agent.test.ts`, `hidden.test.ts`, `housekeeping.test.ts`: install and digest checks, hidden helpers, retention, the privacy status.
+- `backend/features/terminals/terminals.test.ts`: the hub's state with the kind of core; `web/src/__tests__/machineCore.test.tsx`, `fullDiskAccess.test.ts`: what the UI shows.
 - `make it`: `backend/machine/integration.test.ts`, `backend/features/terminals/integration.test.ts` against a real herdr-core.

@@ -91,6 +91,7 @@ export const depsEn = {
   'deps.doctor.machine': 'Machine',
   'deps.doctor.connection': 'Connection',
   'deps.doctor.platform': 'Platform',
+  'deps.doctor.core': 'Terminal service',
   'deps.doctor.sdk': 'Agent SDK',
   'deps.doctor.clis': 'Cached CLIs',
   'deps.doctor.noMachines': 'No machines configured.',

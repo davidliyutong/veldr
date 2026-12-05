@@ -2,6 +2,7 @@
 // machine a client followed, kept until the machine is removed or the hub
 // stops; a client per channel.
 import type { Logger } from '#shared/lib/log.ts';
+import type { CoreChoice } from '#shared/proto/agentproto/index.ts';
 import type { Caller } from '#kernel/access/caller.ts';
 import type { Audit } from '#kernel/audit.ts';
 import { CloseCode, type Channel, type ChannelHandlers } from '#kernel/channel.ts';
@@ -29,6 +30,7 @@ export interface SwitchboardDeps {
   sessions: () => boolean;
   onSessionsChange: (changed: () => void) => () => void;
   onReady?: (m: Machine, ready: boolean) => void;
+  coreChoice?: (m: Machine) => CoreChoice;
   timing: Timing;
   maxBuffered: number;
 }

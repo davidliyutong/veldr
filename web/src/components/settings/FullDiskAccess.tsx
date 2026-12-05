@@ -1,10 +1,11 @@
 // The Full Disk Access row of the settings (the Terminal page's Permissions
-// group; the desktop app on macOS only): whether terminals (herdr-core) and
-// the file browser and VS Code (the app) have it, as the hub finds them,
-// read again whenever the window comes back to the front, as it does from
-// System Settings; buttons for System Settings at the list and for
-// herdr-core in Finder, and, while one of them lacks it, what to restart
-// once it is turned on, with that action.
+// group; the desktop app on macOS only): whether terminals (their terminal
+// service's program: the built-in one's pty-holder, or herdr-core) and the
+// file browser and VS Code (the app) have it, as the hub finds them, read
+// again whenever the window comes back to the front, as it does from System
+// Settings; buttons for System Settings at the list and for that program in
+// Finder, and, while one of them lacks it, what to restart once it is
+// turned on, with that action.
 
 import { useEffect, useRef, useState } from 'react';
 import { APP_NAME } from '../../brand';
@@ -17,7 +18,7 @@ import { useStore } from '../../state/store';
 /** Whether a settings search finds the row. */
 export function fullDiskAccessMatches(q: string): boolean {
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const text = [t('fda.title'), t('fda.desc'), t('settings.group.permissions'), 'herdr-core'].join(' ').toLowerCase();
+  const text = [t('fda.title'), t('fda.desc'), t('settings.group.permissions'), 'pty-holder', 'herdr-core'].join(' ').toLowerCase();
   return words.length > 0 && words.every((w) => text.includes(w));
 }
 
@@ -62,6 +63,9 @@ function FullDiskAccessRow({ m, privacy, viewOnly }: { m: string; privacy: FullD
   }, [shown]);
 
   const granted = state?.terminals === 'granted' && state.files === 'granted';
+  // The program macOS grants the terminals' access to (the hub names its
+  // path); before the hub answered, the built-in core's.
+  const program = state?.hc ? state.hc.slice(state.hc.lastIndexOf('/') + 1) : 'pty-holder';
   const terminalsDenied = state?.terminals === 'denied';
   const filesDenied = state?.files === 'denied';
   const restart = async () => {
@@ -78,20 +82,20 @@ function FullDiskAccessRow({ m, privacy, viewOnly }: { m: string; privacy: FullD
         <div className="setting-desc">{t('fda.desc')}</div>
         <div className="fda-access">
           <span>{t('fda.terminals')}</span>
-          <code title={state?.hc || undefined}>herdr-core</code>
+          <code title={state?.hc || undefined}>{program}</code>
           <AccessState a={state?.terminals} />
           <span>{t('fda.files')}</span>
           <code>{APP_NAME}</code>
           <AccessState a={state?.files} />
         </div>
-        {!granted && <div className="setting-desc">{t('fda.howTo', { app: APP_NAME })}</div>}
+        {!granted && <div className="setting-desc">{t('fda.howTo', { app: APP_NAME, program })}</div>}
         <div className="setting-control row-gap">
           <button onClick={() => privacy.openFullDiskAccess()}>{t('fda.open')}</button>
-          {state?.terminals !== 'granted' && <button onClick={() => privacy.revealTerminalCore()}>{t('fda.reveal')}</button>}
+          {state?.terminals !== 'granted' && <button onClick={() => privacy.revealTerminalCore()}>{t('fda.reveal', { program })}</button>}
         </div>
         {(terminalsDenied || filesDenied) && (
           <div className="fda-after">
-            {terminalsDenied && <div className="setting-desc">{t('fda.afterTerminals')}</div>}
+            {terminalsDenied && <div className="setting-desc">{t('fda.afterTerminals', { program })}</div>}
             {filesDenied && <div className="setting-desc">{t('fda.afterFiles', { app: APP_NAME })}</div>}
             <div className="setting-control row-gap">
               {terminalsDenied && (

@@ -1,25 +1,21 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { posix } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type { Dirs } from '#shared/host/hostdirs.ts';
-import { env as brandEnv } from '#shared/lib/brand.ts';
-import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Conn, HCError, probe, type Hello, type Notification, type Terminal } from '#shared/proto/hc/index.ts';
 import { WINDOW } from '#shared/proto/hc/wire.ts';
 import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
-import { cleanEnv } from '../env.ts';
-import { TerminalCore, resolveTermCoreMode } from '../hc.ts';
-import { serveHC } from '../hcop.ts';
+import { TerminalCore } from '../core.ts';
+import { serveHC } from '../coreop.ts';
 import { FakeCore } from '../testdata/fakehc.ts';
-import { helperMetaPath, killDetachedHelper, runDetachedHelper } from './detached.ts';
 import { EventBus } from './events.ts';
-import { InternalTerminalCore } from './server.ts';
+import { InternalCoreServer } from './server.ts';
 import { VtTracker } from './vt.ts';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
@@ -92,11 +88,11 @@ async function callServeHC(hc: TerminalCore, header: Header): Promise<Reply> {
   }
 }
 
-describe.skipIf(process.platform === 'win32')('InternalTerminalCore', () => {
+describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
   let tmpRoot = '';
   let holderBin = '';
   let caseSeq = 0;
-  const cleanupCores: InternalTerminalCore[] = [];
+  const cleanupCores: InternalCoreServer[] = [];
   const cleanupTcs: TerminalCore[] = [];
 
   const nextDirs = (tag: string): Dirs => makeDirs(tmpRoot, `${tag}${++caseSeq}`);
@@ -110,7 +106,7 @@ describe.skipIf(process.platform === 'win32')('InternalTerminalCore', () => {
 
   afterEach(async () => {
     for (const c of cleanupCores.splice(0)) await c.stop({ killTerminals: true }).catch(() => {});
-    for (const tc of cleanupTcs.splice(0)) await tc.stopInternal(true).catch(() => {});
+    for (const tc of cleanupTcs.splice(0)) await tc.internal.stop().catch(() => {});
   });
 
   afterAll(() => {
@@ -119,7 +115,7 @@ describe.skipIf(process.platform === 'win32')('InternalTerminalCore', () => {
 
   test('1. handshake Hello, doc.set / doc.get + CAS conflict + doc subscription event, templates.list', async () => {
     const dirs = nextDirs('h');
-    const core = new InternalTerminalCore({ dirs, session: 'sess-doc', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    const core = new InternalCoreServer({ dirs, session: 'sess-doc', ptyHolderBin: holderBin, heartbeatMs: 0 });
     cleanupCores.push(core);
     await core.start();
 
@@ -181,7 +177,7 @@ describe.skipIf(process.platform === 'win32')('InternalTerminalCore', () => {
 
   test('2. terminal.run, list, get, label, keep, read, OSC 0 title & OSC 7501 status + events.subscribe', async () => {
     const dirs = nextDirs('r');
-    const core = new InternalTerminalCore({ dirs, session: 'sess-run', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    const core = new InternalCoreServer({ dirs, session: 'sess-run', ptyHolderBin: holderBin, heartbeatMs: 0 });
     cleanupCores.push(core);
     await core.start();
 
@@ -281,7 +277,7 @@ describe.skipIf(process.platform === 'win32')('InternalTerminalCore', () => {
 
   test('3. terminal.attach interactive echo, resize, credit-window backpressure, and clean Exit frame on exit 7', async () => {
     const dirs = nextDirs('a');
-    const core = new InternalTerminalCore({ dirs, session: 'sess-att', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    const core = new InternalCoreServer({ dirs, session: 'sess-att', ptyHolderBin: holderBin, heartbeatMs: 0 });
     cleanupCores.push(core);
     await core.start();
 
@@ -356,7 +352,7 @@ describe.skipIf(process.platform === 'win32')('InternalTerminalCore', () => {
 
   test('4. Hot-Restart Survival: node restart preserves live PTYs, ring-buffer replay, and live continuation', async () => {
     const dirs = nextDirs('hr');
-    const core1 = new InternalTerminalCore({ dirs, session: 'sess-hot', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    const core1 = new InternalCoreServer({ dirs, session: 'sess-hot', ptyHolderBin: holderBin, heartbeatMs: 0 });
     cleanupCores.push(core1);
     await core1.start();
 
@@ -400,7 +396,7 @@ describe.skipIf(process.platform === 'win32')('InternalTerminalCore', () => {
     expect(() => process.kill(childPid, 0)).not.toThrow();
 
     // Start core #2 on the exact same dirs (SQLite + `<run>/pty/*.sock`).
-    const core2 = new InternalTerminalCore({ dirs, session: 'sess-hot', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    const core2 = new InternalCoreServer({ dirs, session: 'sess-hot', ptyHolderBin: holderBin, heartbeatMs: 0 });
     cleanupCores.push(core2);
     await core2.start();
 
@@ -444,113 +440,122 @@ describe.skipIf(process.platform === 'win32')('InternalTerminalCore', () => {
     }
   });
 
-  test('5. Direct detached helper (detached.ts): start, idempotent re-run, PID-reuse safety, clean kill', async () => {
-    const dirs = nextDirs('d');
-    const argv = ['/bin/sh', '-c', 'sleep 60'];
-    const opts = {
-      runDir: dirs.run,
-      home: dirs.home,
-      environ: cleanEnv({ HOME: dirs.home, PATH: '/usr/bin:/bin', SECRET_TOKEN: 'must-not-leak' }),
-      logger: discard,
-    };
+  test("5. the terminal's variables and machine.exec in a pty-holder of its own", async () => {
+    const dirs = nextDirs('v');
+    const core = new InternalCoreServer({ dirs, session: 'sess-var', ptyHolderBin: holderBin, heartbeatMs: 0 });
+    cleanupCores.push(core);
+    await core.start();
+    const { conn } = await dialCore(core.socketPath);
+    try {
+      const out = posix.join(dirs.home, 'vars.txt');
+      const t = await conn.call<Terminal>('terminal.run', {
+        argv: ['/bin/sh', '-c', `printf '%s|%s' "$HC_TERMINAL_SOCKET" "$HC_TERMINAL_ID" > ${out}`],
+        cwd: dirs.home,
+      });
+      await waitFor(() => existsSync(out) && readFileSync(out, 'utf8').includes('|'), 5000, 'the variables');
+      expect(readFileSync(out, 'utf8')).toBe(`${core.socketPath}|${t.address}`);
 
-    await runDetachedHelper('chat-host', argv, opts);
-    const metaFile = helperMetaPath(dirs.run, 'chat-host');
-    expect(existsSync(metaFile)).toBe(true);
-    expect(statSync(metaFile).mode & 0o777).toBe(0o600);
-    const firstRec = JSON.parse(readFileSync(metaFile, 'utf8')) as { pid: number; proc_start: number | null };
-    expect(firstRec.pid).toBeGreaterThan(0);
-
-    // Idempotent re-run keeps the exact same PID.
-    await runDetachedHelper('chat-host', argv, opts);
-    const secondRec = JSON.parse(readFileSync(metaFile, 'utf8')) as { pid: number };
-    expect(secondRec.pid).toBe(firstRec.pid);
-
-    // Non-killing check reports true, then kill terminates cleanly.
-    expect(await killDetachedHelper('chat-host', argv, false, opts)).toBe(true);
-    expect(await killDetachedHelper('chat-host', argv, true, opts)).toBe(true);
-    expect(existsSync(metaFile)).toBe(false);
-    expect(await killDetachedHelper('chat-host', argv, false, opts)).toBe(false);
-
-    // PID-reuse safety: metadata pointing at current test process with a bogus
-    // `proc_start` must be treated as stale and NEVER signalled!
-    const fakeMeta = helperMetaPath(dirs.run, 'reused-pid');
-    mkdirSync(posix.dirname(fakeMeta), { recursive: true, mode: 0o700 });
-    writeFileSync(
-      fakeMeta,
-      JSON.stringify({ name: 'reused-pid', pid: process.pid, argv, started_ms: 1, proc_start: 1, proc_name: 'other' }),
-      { mode: 0o600 },
-    );
-    expect(await killDetachedHelper('reused-pid', argv, true, opts)).toBe(false);
-    expect(existsSync(fakeMeta)).toBe(false);
+      const res = await conn.call<{ code: number | null; stdout: string; timed_out: boolean }>('machine.exec', {
+        argv: ['/bin/sh', '-c', 'echo probe-ok; exit 3'],
+        timeout: 10,
+      });
+      expect(res.code).toBe(3);
+      expect(res.timed_out).toBe(false);
+      expect(res.stdout).toContain('probe-ok');
+    } finally {
+      conn.close();
+    }
   });
 
-  test('6. auto mode coexistence: preserves running legacy hc server, activates internal when absent', async () => {
-    expect(resolveTermCoreMode(undefined, {})).toBe('auto');
-    expect(resolveTermCoreMode(undefined, { [brandEnv('TERMCORE')]: 'internal' })).toBe('internal');
-    expect(resolveTermCoreMode(undefined, { [brandEnv('TERMCORE')]: 'legacy' })).toBe('legacy');
-
-    // Case A: legacy external hc already answers on hc.sock -> auto mode coexists without clobbering!
-    const dirsLegacy = nextDirs('lg');
-    const legacy = new FakeCore();
-    await legacy.listen(posix.join(dirsLegacy.run, 'hc.sock'));
+  test('6. which core: a running herdr-core is adopted, else the choice; the node lets go and adopts again', async () => {
+    // A herdr-core already answers on hc.sock: it is adopted whatever the
+    // hub asks for, and nothing is started over it.
+    const dirsH = nextDirs('lg');
+    const herdr = new FakeCore();
+    await herdr.listen(posix.join(dirsH.run, 'hc.sock'));
     try {
-      const tc = new TerminalCore('test', dirsLegacy, undefined, { mode: 'auto', ptyHolderBin: holderBin });
+      const tc = new TerminalCore('test', dirsH, { ptyHolderBin: holderBin });
       cleanupTcs.push(tc);
-      expect(await tc.shouldUseInternal()).toBe(false);
+      expect(await tc.choose('internal')).toEqual({ kind: 'herdr-core', running: true });
       const st = await tc.status();
-      expect(st.running).toBe(true);
-      expect(st.version).toBe('9.9.9');
-      expect(tc.internalActive).toBe(false);
-
-      // `Op.HC` ensure keeps the legacy core untouched!
-      const ensured = await callServeHC(tc, { op: Op.HC, action: 'ensure' });
+      expect([st.running, st.version, st.kind]).toEqual([true, '9.9.9', 'herdr-core']);
+      const ensured = await callServeHC(tc, { op: Op.HC, action: 'ensure', core: 'internal' });
       expect(ensured.ok).toBe(true);
-      expect(ensured.hc?.running).toBe(true);
-      expect(ensured.hc?.version).toBe('9.9.9');
-      expect(tc.internalActive).toBe(false);
+      expect([ensured.hc?.running, ensured.hc?.kind]).toEqual([true, 'herdr-core']);
+      expect(tc.internal.running).toBe(false);
     } finally {
-      legacy.close();
+      herdr.close();
     }
 
-    // Case B: no legacy core on hc.sock + pty-holder exists -> auto mode runs InternalTerminalCore via serveHC!
-    const dirsInt = nextDirs('in');
-    const tc = new TerminalCore('test', dirsInt, undefined, { mode: 'auto', ptyHolderBin: holderBin });
+    // Nothing runs: the choice decides; auto takes the node's own core when
+    // there is a pty-holder.
+    const dirsI = nextDirs('in');
+    const tc = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin });
     cleanupTcs.push(tc);
-    expect(await tc.shouldUseInternal()).toBe(true);
+    expect(await tc.choose('auto')).toEqual({ kind: 'internal', running: false });
+    expect(await tc.choose('herdr-core')).toEqual({ kind: 'herdr-core', running: false });
+    // herdr-core asked for but missing: not installed, nothing started.
+    const missing = await callServeHC(tc, { op: Op.HC, action: 'start', core: 'herdr-core' });
+    expect([missing.ok, missing.code]).toEqual([false, 'not_installed']);
 
     const ensured = await callServeHC(tc, { op: Op.HC, action: 'ensure' });
     expect(ensured.ok).toBe(true);
-    expect(ensured.hc?.running).toBe(true);
+    expect([ensured.hc?.running, ensured.hc?.kind, ensured.hc?.atomic_ensure]).toEqual([true, 'internal', true]);
     expect(ensured.hc?.version?.startsWith('internal-')).toBe(true);
-    expect(ensured.hc?.atomic_ensure).toBe(true);
-    expect(tc.internalActive).toBe(true);
+    // A hub of an earlier release checks herdr-core's digest only when it runs.
+    expect(ensured.hc?.digest).toBeUndefined();
 
-    // Spawn a shell, close() (node exit detach), restart via ensure -> shell survives!
+    // A shell; the node lets go (exit or hand-over): the shell lives on, and
+    // the pty-holders alone make the next start the node's own core again,
+    // whatever is asked for.
     let shellPid = 0;
     {
       const { conn } = await dialCore(tc.socket);
       try {
-        const t = await conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirsInt.home });
-        shellPid = t.pid!;
+        shellPid = (await conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirsI.home })).pid!;
       } finally {
         conn.close();
       }
     }
     await tc.close();
-    expect(tc.internalActive).toBe(false);
+    expect(tc.internal.running).toBe(false);
     expect(() => process.kill(shellPid, 0)).not.toThrow();
+    expect(await tc.choose('herdr-core')).toEqual({ kind: 'internal', running: false });
 
-    const restarted = await callServeHC(tc, { op: Op.HC, action: 'ensure' });
-    expect(restarted.ok).toBe(true);
-    expect(restarted.hc?.running).toBe(true);
-    expect(tc.internalActive).toBe(true);
+    // Another node of the instance adopts them (the lock is free again).
+    const next = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin });
+    cleanupTcs.push(next);
+    const adopted = await callServeHC(next, { op: Op.HC, action: 'ensure', core: 'herdr-core' });
+    expect([adopted.ok, adopted.hc?.kind, adopted.hc_action]).toEqual([true, 'internal', 'start']);
+    {
+      const { conn } = await dialCore(next.socket);
+      try {
+        const list = await conn.call<{ terminals: Terminal[] }>('terminal.list');
+        expect(list.terminals.some((t) => t.pid === shellPid && t.state === 'live')).toBe(true);
+      } finally {
+        conn.close();
+      }
+    }
+    // One server per instance: a second one waits for the lock in vain.
+    await expect(tc.internal.start()).rejects.toThrow(/still runs its terminal core/);
 
-    const stopped = await callServeHC(tc, { op: Op.HC, action: 'stop' });
+    const stopped = await callServeHC(next, { op: Op.HC, action: 'stop' });
     expect(stopped.ok).toBe(true);
     expect(stopped.hc?.running).toBe(false);
-    expect(tc.internalActive).toBe(false);
-  });
+    expect(next.internal.running).toBe(false);
+    await waitFor(
+      () => {
+        try {
+          process.kill(shellPid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      },
+      5000,
+      'the shell to end',
+    );
+  }, 40_000);
 
   test('unit: VtTracker OSC 7/7501 & EventBus missed-snapshot overflow recovery', () => {
     const vt = new VtTracker(40, 5);

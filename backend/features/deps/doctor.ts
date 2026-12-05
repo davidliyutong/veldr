@@ -65,6 +65,8 @@ export interface MachineDepDoctorItem {
   readonly label: string;
   readonly status: string;
   readonly platform?: string;
+  /** The terminal service that answers: the node's own or herdr-core. */
+  readonly core?: { kind: 'internal' | 'herdr-core'; version?: string };
   readonly sdk: CachedMachineSdkStatus;
   readonly clis: readonly CachedMachineCliStatus[];
 }
@@ -197,6 +199,7 @@ export function buildDependencyDoctor(input: BuildDoctorInput): DependencyDoctor
     label: ms.label,
     status: ms.status,
     ...(ms.platform ? { platform: ms.platform } : {}),
+    ...(ms.hc?.kind ? { core: { kind: ms.hc.kind, ...(ms.hc.version ? { version: ms.hc.version } : {}) } } : {}),
     sdk: input.machineSdkStatus ? input.machineSdkStatus(ms.id) : { state: 'unknown' },
     clis: input.machineCliStatus ? input.machineCliStatus(ms.id) : [],
   }));

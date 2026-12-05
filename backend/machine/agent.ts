@@ -28,8 +28,9 @@ import { servePlugin, type Running } from './dispatch.ts';
 import { cleanEnv } from './env.ts';
 import type { ActionContext, MachineEnv, MachineSession, MachineSide, OpHandler } from './feature.ts';
 import { FS_CALLS, serveArchive, serveFS, type FsCalls } from './fsops.ts';
-import { TerminalCore } from './hc.ts';
-import { serveHC, pipeUnix } from './hcop.ts';
+import { TerminalCore } from './core.ts';
+import { serveHC } from './coreop.ts';
+import { pipeUnix } from './pipe.ts';
 import { killHidden, runHidden } from './hidden.ts';
 import { housekeep } from './housekeeping.ts';
 import { linkCLI, serveOpen } from './open.ts';
@@ -148,6 +149,10 @@ export interface AgentOptions {
   peerCred?: (c: Socket) => { pid: number; uid: number };
   /** The herdr-core this build carries (tests give one). */
   carryHC?: () => { gz: Buffer; digest: string } | null;
+  /** Gives the pty-holder this build carries (tests give another). */
+  carryPtyHolder?: () => { gz: Buffer; digest: string } | null;
+  /** A pty-holder to run instead of the installed one (tests). */
+  ptyHolderBin?: string;
   /** The executable the commands of <data dir>/bin run (the vault's MCP
    * server, linkMCP; the product's command in terminals, linkCLI): this
    * build's, when it is a compiled executable; none for a run from the
@@ -185,7 +190,12 @@ export class Agent {
     this.logger = o.logger;
     this.quicBin = o.quicBin;
     this.quicBind = o.quicBind;
-    this.hc = new TerminalCore(o.instance, o.dirs, o.carryHC, { logger: o.logger });
+    this.hc = new TerminalCore(o.instance, o.dirs, {
+      carryHC: o.carryHC,
+      carryPtyHolder: o.carryPtyHolder,
+      ptyHolderBin: o.ptyHolderBin,
+      logger: o.logger,
+    });
     this.fs = { ...FS_CALLS, ...o.fs };
     const env = this.env();
     for (const side of o.features) {
@@ -276,7 +286,6 @@ export class Agent {
       environ: cleanEnv(),
       logger: this.logger,
       signal,
-      detached: { runDir: this.dirs.run, useDetached: this.hc.internalActive },
     });
     return {
       instance: this.instance,
@@ -288,6 +297,7 @@ export class Agent {
       expand: (p) => this.expand(p),
       environ: () => cleanEnv(),
       hcSocket: this.hc.socket,
+      coreKind: (signal) => this.hc.running(signal),
       runHidden: (name, argv, signal) => runHidden(name, argv, hidden(signal)),
       killHidden: (name, argv, kill, signal) => killHidden(name, argv, kill, hidden(signal)),
       sessions: () => this.liveSessions(),

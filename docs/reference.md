@@ -19,7 +19,7 @@ On Linux and macOS the hub's executable is the machine build of its own platform
 | `veldr version` | Print the version. |
 | `veldr node [--instance NAME] [--takeover]` | The machine's node: serves the hub's protocol on `<run>/node.sock` (the namespace's runtime directory on this host, see [files](#files-and-directories)) to any number of hubs; started by them, ends 15 s after its last client; `--takeover` takes the socket from the running node, which drains ([39](features/39-nodes.md)). Linux and macOS. |
 | `veldr node dial [--instance NAME] [--client ID]` | Pipes stdio to the node, starting one (or one that takes over from an older build's) when none answers; what a hub runs over ssh, `--client` naming the hub. |
-| `veldr node stop [--instance NAME] [--terminal-core]` | Asks the instance's nodes to stop; `--terminal-core` also stops the instance's terminal core on this host when one answers on its socket, ending its terminals. |
+| `veldr node stop [--instance NAME] [--terminal-core]` | Asks the instance's nodes to stop; `--terminal-core` also stops the instance's terminal core on this host, ending its terminals: herdr-core with its own `server stop`, the node's own core by ending every `pty-holder` (after the stopping node let go of them). |
 | `~/.veldr[-<instance>]/bin/veldr` | The command in the terminals the product starts, which find it first in `PATH` ([49](features/49-terminal-command.md)): a shell script running `veldr-$(uname -s)-$(uname -m)` beside it, a link to the node's executable of that platform; linked by each node of a compiled build when it starts. Add the directory to `PATH` yourself to have it in other shells. |
 | `~/.veldr[-<instance>]/bin/veldr-mcp` | The MCP server on a machine: a shell script running `veldr-mcp-$(uname -s)-$(uname -m)` beside it, a link to the installed machine build of that platform (the hub's executable, started by that name as `mcp`); takes no arguments and asks the agent of its data directory on this host. |
 | `veldr-gui gui-wm --socket S --pid P --xauth F --hc-socket H --name N` | The GUI helper's X11 window manager and window capture (`proto.zig` on stdin and stdout); started by the agent when a hub attaches. |
@@ -296,7 +296,8 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `deps.manifestUrl` | string | `""` | – | – | `backend` |
 | `deps.autoCheck` | `true`, `false` | `false` | – | – | `backend` |
 | `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
-| `machines.transport` | `auto`, `quic`, `yamux` | `"auto"` | – | per remote machine | `backend` |
+| `machines.transport` | `auto`, `quic`, `yamux` | `"yamux"` | – | per remote machine | `backend` |
+| `machines.terminalCore` | `auto`, `internal`, `herdr-core` | `"auto"` | – | per machine | `backend` |
 
 <!-- end of make tokens: settings -->
 
@@ -756,8 +757,10 @@ Always-on Hub feature (`backend/features/deps/`, `owner: "backend"`, operation c
 | `VELDR_AGENT_DIR` | Electron, development instances; `veldr node` | Machine builds searched first, as `--agent-dir`. |
 | `VELDR_SEED_DIR` | Electron, development instances | A directory of code-server releases and extensions, as `--seed-dir`. |
 | `--user-data-dir=<dir>` | Electron command line | Replaces the Electron profile and single-instance lock, for smoke tests beside another copy. |
-| `HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID` | set by herdr-core in its terminals; read by `veldr open` | The terminal core's socket, beside which the node's `open.sock` is, and the terminal the command runs in ([49](features/49-terminal-command.md)). |
-| `XDG_CONFIG_HOME` | agent | Configuration directory (default `~/.config`) where herdr-core's `config.toml` is read for `restore_screen` and `shell`. |
+| `HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID` | set by the terminal core (either kind) in its terminals; read by `veldr open`, `term-env` and the chat host | The terminal core's socket, beside which the node's `open.sock` is, and the terminal the command runs in ([49](features/49-terminal-command.md)). |
+| `VELDR_PTY_HOLDER_BIN` | `veldr node` | A `pty-holder` for the node's own terminal core instead of the one the build carries (runs from the sources, tests). |
+| `VELDR_QUIC_BIN`, `VELDR_RTC_BIN` | hub, `veldr node` | The QUIC or WebRTC helper instead of the one the build carries or stages beside the hub. |
+| `XDG_CONFIG_HOME` | agent | Configuration directory (default `~/.config`) where herdr-core's `config.toml` is read for `restore_screen` (while herdr-core is the machine's core) and `shell`. |
 | `XDG_CACHE_HOME` | hub on Linux | Cache directory (default `~/.cache`) of code-server downloads, local AI model weights (`veldr/models/`), and Hub-downloaded AI runtime binaries (`veldr/ai-runtime/`). |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIMI_CODE_HOME` | agent | AI CLIs' credential, log and session directories when not the defaults; on Linux read from a running agent's environment to find its session ([35](features/35-agent-native-view.md)). |
 | `KIMI_DISABLE_OAUTH_LOCK` | agent (AI usage) | `1`: Kimi Code renews without its lock, so the plugin does not renew it. |
@@ -777,6 +780,9 @@ Build scripts and tests:
 | `RELEASE_URL` | `scripts/build.sh` | The release's download URL, from which machines get their platform's archive (none for a build of no release, whose machines get theirs from `--agent-dir` or the hub's own executable). |
 | `HC_PLATFORMS` | `scripts/build.sh` | herdr-core platforms fetched (`backend/scripts/fetch-hc.ts`) whose digests the executables record (default all four). |
 | `SKIP_WEB`, `SKIP_EXT` | `scripts/build.sh` | `1` reuses `web/dist` or the built bridge extension. |
+| `SKIP_NATIVE` | `scripts/build.sh`, `scripts/e2e.sh`, `make it`, `make test-linux`, `scripts/gui-it.sh` | `1` takes `dist/native` as it is (still checked against its `SHA256SUMS`) instead of running `native/build.sh release`. |
+| `NATIVE_OUT`, `NATIVE_TOOLCHAINS`, `NATIVE_TOOLCHAIN_FROM_PATH` | `native/build.sh` | Output directory (default `dist/native`); where the pinned zig and Go are fetched (default `.toolchains`); `1` takes a zig or Go of the pinned version from `PATH` (builds whose digests nothing checks). |
+| `STAGE1_NATIVE` | `scripts/desktop.sh` | The native helpers with their `SHA256SUMS` (default `dist/native`; the rtc and quic helpers are staged beside the hub, required for installers). |
 | `VERSION` | `scripts/build.sh`, `scripts/desktop.sh` | Reported version (default `git describe`); desktop metadata takes a semver and drops a leading `v`. |
 | `SKIP_AI_RUNTIME` | `make deps`, `scripts/build.sh`, `scripts/desktop.sh`, `backend/scripts/fetch-deps.ts` | `1` skips fetching/staging the large Hub-only `veldr-ai-runtime` archive when `STAGE1_AI_RUNTIME` is unset and `--only` does not explicitly request `ai-runtime`. |
 | `AI_RUNTIME_ARCHIVES`, `AI_RUNTIME_STAGE` | `scripts/package.sh` | Directories scanned for optional Hub-only `ai-runtime` release archives (default `dist/deps/ai-runtime-archives`, checked first) and unpacked platform directories (default `dist/deps/ai-runtime`) copied into `dist/release/` and recorded in `SHA256SUMS` (never bundled into SSH machine archives). |

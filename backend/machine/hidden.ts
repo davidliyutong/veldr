@@ -11,7 +11,6 @@ import type { Logger } from '#shared/lib/log.ts';
 import { CHAT_HOST_NAME, HIDDEN_LABEL, chatHostFallbackName, hiddenValue } from '#shared/proto/agentproto/index.ts';
 import { Conn, HCError, type Terminal } from '#shared/proto/hc/index.ts';
 import { hiddenEnv } from './env.ts';
-import { killDetachedHelper, runDetachedHelper } from './termcore/detached.ts';
 
 /** The size of a helper's terminal, which nobody looks at. */
 const COLS = 80;
@@ -86,27 +85,14 @@ export interface HiddenOptions {
   environ: Record<string, string>;
   logger: Logger;
   signal?: AbortSignal;
-  /** Direct detached process runner options when `InternalTerminalCore` is active
-   * (bypasses the fake 80x24 hidden terminal disguise). */
-  detached?: { runDir: string; useDetached: boolean };
 }
 
 /** Runs argv as a terminal named name: without a parent, not notifying, in
  * the user's home, removed from the terminal core's records once its
  * program exits. A live terminal of our helper holding the name is success;
  * a user's terminal holding CHAT_HOST_NAME is left alone and a fallback
- * name taken instead. When `o.detached?.useDetached` is set, spawns the
- * helper directly as a detached process instead of a hidden terminal. */
+ * name taken instead. Either terminal core runs it alike. */
 export async function runHidden(name: string, argv: string[], o: HiddenOptions): Promise<void> {
-  if (o.detached?.useDetached) {
-    return runDetachedHelper(name, argv, {
-      runDir: o.detached.runDir,
-      home: o.home,
-      environ: o.environ,
-      logger: o.logger,
-      signal: o.signal,
-    });
-  }
   const conn = await dialHC(o.sock, o.signal);
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   const signal = o.signal ? AbortSignal.any([o.signal, timeout]) : timeout;
@@ -154,15 +140,6 @@ export async function runHidden(name: string, argv: string[], o: HiddenOptions):
  * not_helper when the one that has it is another, which is left alone. For
  * CHAT_HOST_NAME the fallback names are looked at too. */
 export async function killHidden(name: string, argv: string[], kill: boolean, o: HiddenOptions): Promise<boolean> {
-  if (o.detached?.useDetached) {
-    return killDetachedHelper(name, argv, kill, {
-      runDir: o.detached.runDir,
-      home: o.home,
-      environ: o.environ,
-      logger: o.logger,
-      signal: o.signal,
-    });
-  }
   const conn = await dialHC(o.sock, o.signal);
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   const signal = o.signal ? AbortSignal.any([o.signal, timeout]) : timeout;

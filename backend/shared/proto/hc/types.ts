@@ -30,6 +30,12 @@ export interface Hello {
 
 export const hasFeature = (h: Hello, feature: string): boolean => (h.features ?? []).includes(feature);
 
+/** The kind of core that said hello: the node's own says so among its
+ * features (and in its version, internal-<build>); any other is
+ * herdr-core. */
+export const coreKindOf = (h: Pick<Hello, 'version' | 'features'>): 'internal' | 'herdr-core' =>
+  (h.features ?? []).includes('internal') || (h.version ?? '').startsWith('internal-') ? 'internal' : 'herdr-core';
+
 /** Identifies a core: id stays until its state is wiped. */
 export interface CoreInfo {
   id: string;

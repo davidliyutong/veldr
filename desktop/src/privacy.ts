@@ -13,12 +13,15 @@ import type { Platform } from './platform';
 /** System Settings at Privacy & Security › Full Disk Access. */
 export const FULL_DISK_ACCESS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles';
 
-/** The terminal core's executable of an instance on this computer: the
- * agent's ~/.<slug>[-<instance>]/hosts/<host>/hc/herdr-core
- * (backend/shared/lib/brand.ts dataDir, shared/host/hostdirs.ts, machine/hc.ts), of
- * this host's directory: the most recently changed of the instance's
- * hosts' (a renamed Mac has another host directory); '' for none. macOS
- * gives the programs of its terminals what this file was granted. */
+/** The program the terminals' Full Disk Access is granted to, of an
+ * instance on this computer: the node's own terminal core's pty-holder,
+ * ~/.<slug>[-<instance>]/hosts/<host>/pty-holder, or herdr-core's
+ * executable, hosts/<host>/hc/herdr-core, kept for one release
+ * (backend/shared/lib/brand.ts dataDir, shared/host/hostdirs.ts,
+ * machine/core.ts). The node installs a core's program when it starts that
+ * core, so the most recently changed of the instance's hosts' (a renamed
+ * Mac has another host directory) is the running core's; '' for none.
+ * macOS gives the programs of its terminals what this file was granted. */
 export function terminalCoreExecutable(
   home: string,
   instance: string,
@@ -34,12 +37,13 @@ export function terminalCoreExecutable(
     return '';
   }
   for (const name of names) {
-    const p = join(hosts, name, 'hc', 'herdr-core');
-    try {
-      const st = fs.statSync(p);
-      if (st.isFile() && st.mtimeMs > at) [best, at] = [p, st.mtimeMs];
-    } catch {
-      // no executable of this host
+    for (const p of [join(hosts, name, 'pty-holder'), join(hosts, name, 'hc', 'herdr-core')]) {
+      try {
+        const st = fs.statSync(p);
+        if (st.isFile() && st.mtimeMs > at) [best, at] = [p, st.mtimeMs];
+      } catch {
+        // no such program of this host
+      }
     }
   }
   return best;

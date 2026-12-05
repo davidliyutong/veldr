@@ -165,6 +165,14 @@ describe('Full Disk Access in the settings', () => {
     expect(row()).toBeNull();
   });
 
+  it("names the built-in terminal service's pty-holder when terminals run in it", async () => {
+    bridge.shell = mac;
+    privacy = { ...privacy, hc: '/Users/u/.veldr-desktop/hosts/mac-1/pty-holder', kind: 'internal' } as typeof privacy;
+    await open({ page: 'terminal' });
+    expect(qa('.fda-access code').map((c) => c.textContent)).toEqual(['pty-holder', 'veldr']);
+    expect(button('Show pty-holder in Finder')).toBeDefined();
+  });
+
   it('asks the shell to open System Settings and to show herdr-core in Finder', async () => {
     bridge.shell = mac;
     await open({ page: 'terminal' });

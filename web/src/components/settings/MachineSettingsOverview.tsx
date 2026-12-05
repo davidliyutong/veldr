@@ -8,6 +8,7 @@ import { actions } from '../../actions';
 import { t } from '../../i18n';
 import { conn } from '../../lib/conn';
 import {
+  coreVersion,
   failureText,
   isMachineAttempting,
   isMachineStoppedOrFailed,
@@ -19,7 +20,8 @@ import {
 import { useStore } from '../../state/store';
 import { hostDetail, loadHosts, matchHosts, type SSHHost } from '../AddMachineDialog';
 import { DeployProgress } from '../DeployProgress';
-import { stopEscape } from './helpers';
+import { effectiveValue, stopEscape } from './helpers';
+import { Badge, StatusBadge } from '../../ui';
 import { MachinesLinks } from './MachinesArea';
 
 export interface MachineSettingsOverviewProps {
@@ -275,6 +277,7 @@ export function MachineSettingsOverview({ m, viewOnly, onReplaced }: MachineSett
         {m.failure && <div className="setting-desc">{failureText(m.failure)}</div>}
         {m.error && <div className="setting-desc">{m.error}</div>}
       </div>
+      {m.hc?.kind && <CoreRow m={m} />}
       {!m.code && (
         <>
           <h4 className="settings-group">{t('menu.troubleshooting')}</h4>
@@ -295,5 +298,35 @@ export function MachineSettingsOverview({ m, viewOnly, onReplaced }: MachineSett
         </>
       )}
     </section>
+  );
+}
+
+/** Which terminal service the machine runs, its version and state, and
+ * whether its setting asks for another (applied once it is stopped and
+ * started again). */
+/** The machines feature's setting of the core to start (machines/settings.ts). */
+const TERMINAL_CORE = 'machines.terminalCore';
+
+function CoreRow({ m }: { m: MachineState }) {
+  const hc = m.hc!;
+  const kind = hc.kind!;
+  const wanted = effectiveValue(TERMINAL_CORE, m.id);
+  const pending = (wanted === 'internal' || wanted === 'herdr-core') && wanted !== kind;
+  const status = hc.state === 'ready' ? 'running' : hc.state === 'error' ? 'error' : 'busy';
+  return (
+    <div className="setting" data-row="core">
+      <div className="setting-head">
+        <span className="setting-title">{t('settings.machine.core')}</span>
+      </div>
+      <div className="setting-control row-gap">
+        <Badge tone="neutral" data-kind={kind}>
+          {t(kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore')}
+        </Badge>
+        {hc.version && <span className="muted small">{coreVersion(hc.version)}</span>}
+        <StatusBadge status={status}>{t(`core.state.${hc.state}`)}</StatusBadge>
+      </div>
+      {pending && <div className="setting-desc">{t('core.pending')}</div>}
+      {kind === 'herdr-core' && <div className="setting-desc">{t('core.fallbackNote')}</div>}
+    </div>
   );
 }

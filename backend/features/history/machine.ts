@@ -17,9 +17,12 @@ export function historyMachine(o: HistoryMachineOptions = {}) {
     return {
       actions: {
         capture: (p, ctx) => local?.capture(ctx.signal, p, ctx.client) ?? worker.request('capture', ctx.signal, p, ctx.client),
-        list: (_, ctx) => {
+        list: async (_, ctx) => {
           const configHome = ctx.environ().XDG_CONFIG_HOME;
-          return local?.list(ctx.signal, configHome) ?? worker.request('list', ctx.signal, configHome);
+          const r = await (local?.list(ctx.signal, configHome) ?? worker.request('list', ctx.signal, configHome));
+          // restore_screen is herdr-core's: the node's own core shows no
+          // screen above a new shell (the page restores it).
+          return (await env.coreKind(ctx.signal).catch(() => null)) === 'internal' ? { ...r, restoreScreen: false } : r;
         },
         read: (p, ctx) => local?.read(ctx.signal, p) ?? worker.request('read', ctx.signal, p),
         clear: (p, ctx) => local?.clear(ctx.signal, p) ?? worker.request('clear', ctx.signal, p),
