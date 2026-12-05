@@ -16,7 +16,7 @@ One X display per instance and machine; the agent is its window manager and capt
 
 ### The machine side and the GUI helper
 
-The node (`backend/features/gui/machine.ts`, `machine/`) decides; a native helper does the X work. The helper is one static executable per Linux architecture without a C library (it runs on glibc as old as CentOS 7's and on musl), released from its own repository, pinned in `backend/scripts/deps.ts` and fetched by `backend/scripts/fetch-deps.ts`. The Linux machine build carries it and places it in `<data>/gui/<digest prefix>/` (0700), checking its SHA-256 before each start (`machine/helper.ts`, which also speaks its protocol, `src/proto.zig` there). Its commands: `gui-wm` (the window manager: damage, capture through MIT-SHM, JPEG, PNG and video encoding, input through XTEST), `gui-probe`, `gui-keep` (the keeper) and `gui-wl` (the GPU display's compositor).
+The node (`backend/features/gui/machine.ts`, `machine/`) decides; a native helper does the X work. The helper is one static executable per Linux architecture without a C library (it runs on glibc as old as CentOS 7's and on musl), built from `native/gui-helper` by `native/build.sh` ([native/README.md](../../native/README.md)). The Linux machine build carries it and places it in `<data>/gui/<digest prefix>/` (0700), checking its SHA-256 before each start (`machine/helper.ts`, which also speaks its protocol, `native/gui-helper/src/proto.zig`). Its commands: `gui-wm` (the window manager: damage, capture through MIT-SHM, JPEG, PNG and video encoding, input through XTEST), `gui-probe`, `gui-keep` (the keeper) and `gui-wl` (the GPU display's compositor).
 
 The node keeps the display (`machine/display.ts`), the GPUs (`gpu.ts`), gpupick (`pick.ts`) and the encoder (`video.ts`), and decides what is sent, when and to whom (`wm.ts`, `flow.ts`); pixels never cross its one thread. The helper checks every message against fixed bounds and connects only to the X server whose process the node recorded and whose peer credentials are the user's.
 
@@ -33,7 +33,7 @@ The node keeps the display (`machine/display.ts`), the GPUs (`gpu.ts`), gpupick 
 
 - **The display's GPU** is NVIDIA's driver's first (`/dev/nvidia0`), else the first render node the user may open. NVIDIA's driver shares buffers with the X server only in a layout (modifier) both name, else it copies every frame through the CPU; the compositor loads no driver, so it offers every layout NVIDIA's modifier can name and the driver takes those it has.
 - **Vulkan presents only from the driver's first GPU** on a display without NVIDIA's X driver, Xvfb included: a program told to render elsewhere (Isaac Sim with `CUDA_VISIBLE_DEVICES`) fails to create its swapchain. The display state names the GPU that works (`vulkan_gpu`).
-- **gpupick** (`gui.gpuPick`, off by default; a library released from its own repository like the helper), on machines with two or more NVIDIA GPUs, is preloaded into new panes' programs: a program started with `CUDA_VISIBLE_DEVICES` sees only those GPUs, as in a container, so the chosen GPU is the driver's first. Indices are rewritten to count among the GPUs left. The machine build writes it to `~/.veldr/gpupick/<digest prefix>/` (0600) when the hub asks (action `pick`), after checking the dynamic loader takes it.
+- **gpupick** (`gui.gpuPick`, off by default; a library built from `native/gpupick` like the helper), on machines with two or more NVIDIA GPUs, is preloaded into new panes' programs: a program started with `CUDA_VISIBLE_DEVICES` sees only those GPUs, as in a container, so the chosen GPU is the driver's first. Indices are rewritten to count among the GPUs left. The machine build writes it to `~/.veldr/gpupick/<digest prefix>/` (0600) when the hub asks (action `pick`), after checking the dynamic loader takes it.
 
 ### Terminals
 
@@ -54,7 +54,7 @@ The node keeps the display (`machine/display.ts`), the GPUs (`gpu.ts`), gpupick 
 
 `backend/features/gui/machine/helper.ts`, `keymap.ts`, `wm.ts`; `web/src/gui/clipboard.ts`, `ime.ts`, `session.ts`, `GuiWindowPage.tsx`.
 
-- **Helper wire protocol (`helper.ts` ↔ `src/proto.zig` in `veldr-gui-helper`)**:
+- **Helper wire protocol (`helper.ts` ↔ `native/gui-helper/src/proto.zig`)**:
   - `Out.Ready (1)` remains backward compatible with older helpers sending the original 5-byte payload `[u8 shm][u16 width][u16 height]` (`caps = 0`, `freeKeycodes = []`). Newer helpers append `[u32 caps][u8 nFree][u8... freeKeycodes]` where `caps` is a bitmask of `HelperCaps.Clipboard = 1 << 0` (X11 `CLIPBOARD` selection + `XFIXES` `SelectionNotify`) and `HelperCaps.UnicodeKeymap = 1 << 1` (dynamic transient keycode remapping via `XChangeKeyboardMapping`), and `freeKeycodes` lists up to 64 unused X11 keycodes (`8..255`).
   - **Node → Helper**:
     - `In.ClipboardSet (11)`: `[u32 seq][u32 len][utf8 text]` (≤ `MAX_CLIPBOARD_BYTES` = 48 KiB) — helper claims X11 `CLIPBOARD` ownership and serves `UTF8_STRING` / `STRING` / `TARGETS` requests; echoes back `seq` when notifying changes so the node suppresses own-write loops.
@@ -103,7 +103,7 @@ The node keeps the display (`machine/display.ts`), the GPUs (`gpu.ts`), gpupick 
 | Forwarding the Caps Lock key | A macOS input source switch reaches the page as Caps Lock events that toggle nothing locally, and Chrome on macOS reports one event per toggle; the display's Lock drifts. |
 | Typing resolved characters (`KeyboardEvent.key`) | Programs' key bindings need physical keys, and the US layout would apply Shift and Lock to them again. |
 | The X client or the keeper in JavaScript | Capture at frame rate on the node's one thread would hold back every terminal; a Bun keeper idles at tens of MB. |
-| Building the helper, gpupick and the encoder here | CI and contributors would need zig and ffmpeg's toolchain per architecture; pinned releases checked by SHA-256 give the same bytes. |
+| The helper and gpupick in repositories of their own, like the encoder | Their protocol and ABI change with the node's code; a change would then need a release and a new pin in another repository. They build in seconds with a zig `native/build.sh` fetches itself, and reproducibly. The encoder stays apart: it builds FFmpeg and its libraries per architecture in Docker. |
 
 ## Failure modes
 
@@ -132,4 +132,4 @@ See [SECURITY.md](../../SECURITY.md).
 - `state.test.ts`, `manager.test.ts`, `router.test.ts`, `routes.test.ts`: terminal environments, enabling open panes, routing, forged acknowledgements, viewers, controller-only clipboard/IME gating and `caps` replay, the close request; `backend/features/terminals/terminals.test.ts` and `integration.test.ts` (`shells`): the variables in `terminal.run`.
 - `backend/features/gui/integration.test.ts` (`make it` with Xvfb, or `scripts/gui-it.sh` in Docker): requires the pinned helper to advertise clipboard and Unicode input on Xvfb and tests the Lock modifier the window manager sets from key presses, direct and incremental clipboard transfers, Unicode KeySyms, remapping after an external keymap change, and clipboard-mode paste with `e2e/fakes/xclient.ts`. Set `GUI_TEST_HELPER` to exercise a locally built helper binary. Video uses a stand-in encoder.
 - `web/src/__tests__/gui*.test.ts`: keycodes, decoding, the window session (Caps Lock kept local, its state on each key press), the status bar, `imeKey()` composition isolation, keysym/paste toggle persistence, and `vt/clipboard.ts` gating/fallback (`guiClipboardIme.test.ts`).
-- `e2e/machines` (`payloads/gui`): the machine side on old kernels and C libraries (CentOS 7, Ubuntu 18.04, Alpine). The helper, gpupick and the encoder are tested in their own repositories; GPU displays, NVENC, VA-API and gpupick are checked by hand on NVIDIA and AMD machines.
+- `e2e/machines` (`payloads/gui`): the machine side on old kernels and C libraries (CentOS 7, Ubuntu 18.04, Alpine). `native/build.sh test` runs the helper's own tests (`zig build test`) and builds gpupick, the encoder is tested in its own repository; GPU displays, NVENC, VA-API and gpupick are checked by hand on NVIDIA and AMD machines.

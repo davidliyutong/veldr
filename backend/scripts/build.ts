@@ -3,7 +3,7 @@
 //
 //   bun scripts/build.ts --out FILE [--target bun-linux-x64-baseline]
 //     [--version V] [--web DIR] [--release-url URL] [--hc DIR] [--ext DIR]
-//     [--encoder DIR] [--gui DIR] [--gpupick DIR] [--payload-out DIR]
+//     [--encoder DIR] [--native DIR] [--payload-out DIR]
 //
 // The executable is both the hub (`serve`, `desktop`) and the machine build
 // of its own platform (`node`): it carries its platform's herdr-core
@@ -15,9 +15,9 @@
 // embedded in every hub executable so any hub can provision remote Linux
 // machines, and read directly by a Linux machine's carriedEncoder()). A
 // build for Linux also carries the GUI helper of its architecture
-// (gui-helper.gz, from --gui: dist/deps/gui-helper) and the GPU selection
-// library (gpupick.so, from --gpupick: dist/deps/gpupick), both fetched and
-// verified by fetch-deps.ts.
+// (gui-helper.gz) and the GPU selection library (gpupick.so), from
+// --native (dist/native, built by native/build.sh and checked against its
+// SHA256SUMS).
 //
 // Every executable is compiled without autoloading a .env or bunfig.toml
 // of the directory it runs in, and reproducibly for one output path (what
@@ -28,6 +28,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { keyOfTarget } from '../kernel/machines/transport/builds.ts';
+import { nativeFile, readNativeSums, verified } from './native.ts';
 
 const { values: o } = parseArgs({
   options: {
@@ -40,8 +41,7 @@ const { values: o } = parseArgs({
     hc: { type: 'string', default: '' },
     ext: { type: 'string', default: '' },
     encoder: { type: 'string', default: '' },
-    gui: { type: 'string', default: '' },
-    gpupick: { type: 'string', default: '' },
+    native: { type: 'string', default: '' },
   },
 });
 if (!o.out) throw new Error('--out is required');
@@ -81,20 +81,11 @@ entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
 // Without one (tests), its node installs none and runs the machine's.
 if (key && hcs[ownPlatform]) extra['herdr-core.gz'] = readFileSync(join(o.hc, `hc-${ownPlatform}.gz`));
 else if (key) console.warn(`${o.out}: no herdr-core for ${ownPlatform} (--hc)`);
-if (ownPlatform.startsWith('linux-') && (o.gui || o.gpupick)) {
+if (ownPlatform.startsWith('linux-') && o.native) {
   const arch = ownPlatform.slice('linux-'.length);
-  const recorded = (dir: string, list: string, name: string) => {
-    const listPath = join(dir, list);
-    if (!existsSync(listPath)) throw new Error(`${listPath} is missing; run 'bun backend/scripts/fetch-deps.ts'`);
-    const line = readFileSync(listPath, 'utf8')
-      .split('\n')
-      .find((l) => l.endsWith(`  ${name}`));
-    const b = readFileSync(join(dir, name));
-    if (!line || line.split(' ')[0] !== sha256(b)) throw new Error(`${join(dir, name)} is not the one ${list} records`);
-    return b;
-  };
-  if (o.gui) extra['gui-helper.gz'] = gzipSync(recorded(o.gui, 'gui-helper.sha256', `gui-helper-linux-${arch}`), { level: 9 });
-  if (o.gpupick) extra['gpupick.so'] = recorded(o.gpupick, 'gpupick.sha256', `gpupick-linux-${arch}.so`);
+  const sums = readNativeSums(o.native);
+  extra['gui-helper.gz'] = gzipSync(verified(o.native, nativeFile('gui-helper', `linux-${arch}`), sums), { level: 9 });
+  extra['gpupick.so'] = verified(o.native, nativeFile('gpupick', `linux-${arch}`), sums);
 }
 if (o.ext) for (const name of readdirSync(o.ext)) if (name.endsWith('.vsix')) entries[`ext/${name}`] = readFileSync(join(o.ext, name));
 if (o.encoder) {

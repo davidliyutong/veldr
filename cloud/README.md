@@ -134,7 +134,7 @@ ICE/TURN credential resolution order on `/v1/signal/tickets` and `/v1/turn/crede
 
 ## Connecting a Hub (`veldr desktop` or `veldr serve`)
 
-1. Ensure the Go/Pion WebRTC helper `veldr-rtc` is present beside the Hub executable (bundled automatically in Desktop builds; for headless development run `make build-rtc` or set `VELDR_RTC_BIN`).
+1. Ensure the Go/Pion WebRTC helper `veldr-rtc` is present beside the Hub executable (bundled automatically in Desktop builds; for headless development run `native/build.sh release rtc` or set `VELDR_RTC_BIN`).
 2. In Desktop **Settings › Remote Access** (or headless `veldr serve --cloud-url https://cloud.example.com` / `VELDR_CLOUD_URL`), set `remote.cloud.url` to `https://cloud.example.com`.
 3. Click **Sign in to Cloud** (RFC 8628 device-code flow) and approve the displayed code at `https://cloud.example.com/device`.
 4. Enable **Publish to Cloud** (`remote.cloud.publish = true`) and pair phones via **Pair a Device › Cloud QR**.
@@ -168,7 +168,7 @@ make dev-mobile
 make test-cloud
 
 # Run offline full-stack L4 test (Mobile + Local Cloud + Mock OIDC + real Hub + Go/Pion WebRTC + Noise IK)
-make build-rtc && bun test e2e/cloud-mobile.test.ts
+native/build.sh release rtc && bun test e2e/cloud-mobile.test.ts
 ```
 
 Package-level checks and utilities:

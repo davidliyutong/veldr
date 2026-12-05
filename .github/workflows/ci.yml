@@ -13,10 +13,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # The helpers of native/ (native/README.md), built once with the pinned
+  # toolchains and handed to every job that embeds, stages or tests them.
+  native:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchains
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/go.sum') }}
+      - run: native/build.sh test
+      - run: native/build.sh release
+      - run: native/scripts/go-notices.sh --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native
+          path: dist/native/*
+          if-no-files-found: error
+
+  # The same sources give the same bytes on macOS (the darwin helpers too).
+  native-repro:
+    runs-on: macos-26
+    needs: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchains
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/go.sum') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native-linux
+      - run: native/build.sh release
+      - run: diff dist/native-linux/SHA256SUMS dist/native/SHA256SUMS
+
+  check:
+    runs-on: ubuntu-24.04
+    needs: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -52,8 +93,13 @@ jobs:
 
   integration:
     runs-on: ubuntu-24.04
+    needs: native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: backend/package.json
@@ -66,18 +112,22 @@ jobs:
         with:
           bun-version: 1.4.5
       - run: pnpm -C backend install --frozen-lockfile
-      - name: Pinned terminal core and GUI helper
-        run: |
-          bun backend/scripts/fetch-hc.ts --exe "$RUNNER_TEMP/hc/herdr-core" "$(scripts/platform.sh --slash)"
-          bun backend/scripts/fetch-deps.ts --only gui-helper
+      - name: Pinned terminal core
+        run: bun backend/scripts/fetch-hc.ts --exe "$RUNNER_TEMP/hc/herdr-core" "$(scripts/platform.sh --slash)"
       - run: make it
         env:
           HC_TEST_BIN: ${{ runner.temp }}/hc/herdr-core
+          SKIP_NATIVE: 1
 
   e2e:
     runs-on: ubuntu-24.04
+    needs: native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: e2e/package.json
@@ -106,6 +156,7 @@ jobs:
           E2E_REQUIRE_DESKTOP: 1
           E2E_ELECTRON_NO_SANDBOX: 1
           SKIP_AI_RUNTIME: 1
+          SKIP_NATIVE: 1
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -115,9 +166,13 @@ jobs:
   # Stage 1 cross-compilation of all 6 POSIX archives + Windows hub executable.
   cross-compile:
     runs-on: ubuntu-24.04
-    needs: check
+    needs: [check, native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -143,6 +198,7 @@ jobs:
         env:
           WITH_WINDOWS: 1
           SKIP_AI_RUNTIME: 1
+          SKIP_NATIVE: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-packages
@@ -157,7 +213,7 @@ jobs:
   # Stage 2 desktop tests and directory packaging on Linux, macOS and Windows,
   # consuming Stage 1's cross-compiled archives directly.
   desktop:
-    needs: cross-compile
+    needs: [cross-compile, native]
     strategy:
       fail-fast: false
       matrix:
@@ -206,6 +262,10 @@ jobs:
         with:
           name: release-packages
           path: dist/archives
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: runner.os == 'Windows'
         with:

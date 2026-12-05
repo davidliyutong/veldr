@@ -1,9 +1,9 @@
-// The GUI helper (scripts/gui-helper): the native part of program windows
+// The GUI helper (native/gui-helper): the native part of program windows
 // on Linux machines, one static executable per architecture that the
 // machine build carries. This module puts it on the machine (extracted
 // into the instance's data directory, checked by its digest before each
 // start), runs its commands and speaks its window manager's protocol
-// (scripts/gui-helper/src/proto.zig): over its stdin and stdout, each
+// (native/gui-helper/src/proto.zig): over its stdin and stdout, each
 // message [u32 little-endian n][u8 type][n-1 bytes], numbers little-endian.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -21,7 +21,7 @@ export interface Carried {
   digest: string;
 }
 
-/** Messages to the helper (scripts/gui-helper/src/proto.zig). */
+/** Messages to the helper (native/gui-helper/src/proto.zig). */
 export const In = {
   Focus: 1,
   Close: 2,
@@ -41,7 +41,7 @@ export const In = {
   KeySymMap: 13,
 } as const;
 
-/** Messages of the helper (scripts/gui-helper/src/proto.zig). */
+/** Messages of the helper (native/gui-helper/src/proto.zig). */
 export const Out = {
   Ready: 1,
   Window: 2,
@@ -62,7 +62,7 @@ export const Out = {
 
 /** Capability bits advertised in Out.Ready's optional trailing u32 field, at
  * startup and after Unicode availability changes
- * (older veldr-gui-helper binaries send the 5-byte Ready without caps,
+ * (older GUI helper builds send the 5-byte Ready without caps,
  * decoded as caps = 0). */
 export const HelperCaps = {
   /** Helper implements X11 CLIPBOARD selection and XFIXES notifications. */
@@ -309,7 +309,7 @@ export function decode(type: number, p: Buffer): HelperMessage {
       const shm = u8() === 1;
       const width = u16();
       const height = u16();
-      // Backward compatible with older veldr-gui-helper binaries that send a 5-byte Ready.
+      // Backward compatible with older GUI helper builds that send a 5-byte Ready.
       const caps = o + 4 <= p.length ? u32() : 0;
       const freeKeycodes = readKeycodes();
       return { t: Out.Ready, shm, width, height, caps, freeKeycodes };

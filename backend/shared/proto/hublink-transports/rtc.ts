@@ -1,5 +1,5 @@
 // WebRTC L0 Transport adapter speaking the private binary stdio framing
-// protocol to the shared Go/Pion WebRTC helper (`transports/webrtc/`).
+// protocol to the shared Go/Pion WebRTC helper (`native/rtc/`).
 //
 // Strictly L0 only: Noise IK encryption & authentication stay end-to-end in
 // TypeScript above this Transport (PLAN.md §8.1).

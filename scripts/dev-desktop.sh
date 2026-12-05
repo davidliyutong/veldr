@@ -138,7 +138,11 @@ if [[ -z "${!rtc_bin_var:-}" ]]; then
   case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) rtc_ext=".exe" ;;
   esac
-  rtc_candidate="$PWD/dist/webrtc/${slug}-rtc${rtc_ext}"
+  rtc_os=$(uname -s | tr '[:upper:]' '[:lower:]')
+  case "$rtc_os" in mingw* | msys* | cygwin*) rtc_os=windows ;; esac
+  rtc_arch=$(uname -m)
+  case "$rtc_arch" in x86_64) rtc_arch=amd64 ;; aarch64) rtc_arch=arm64 ;; esac
+  rtc_candidate="$PWD/dist/native/rtc-${rtc_os}-${rtc_arch}${rtc_ext}"
   if [[ -x "$rtc_candidate" || ( -n "$rtc_ext" && -f "$rtc_candidate" ) ]]; then
     export "${rtc_bin_var}=$rtc_candidate"
   fi

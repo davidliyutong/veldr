@@ -164,16 +164,6 @@ describe('submodule release pins', () => {
       for (const lic of ENCODER_LICENSES) encFiles[lic] = `license ${lic}\n`;
       const encAmd = await makeTarGz(encFiles);
       const encArm = await makeTarGz({ ...encFiles, encoder: new Uint8Array([4, 5, 6]) });
-      const gpuAmd = await makeTarGz({ 'gpupick.so': new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 1]) });
-      const gpuArm = await makeTarGz({ 'gpupick.so': new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2]) });
-      const guiAmd = await makeTarGz({
-        'gui-helper': new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 3]),
-        'THIRD-PARTY-NOTICES': 'notices\n',
-      });
-      const guiArm = await makeTarGz({
-        'gui-helper': new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 4]),
-        'THIRD-PARTY-NOTICES': 'notices\n',
-      });
       const aiMac = await makeTarGz({
         'veldr-llama-worker': new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 1]),
         'veldr-speech-worker': new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 2]),
@@ -189,22 +179,6 @@ describe('submodule release pins', () => {
           artifacts: {
             'linux-amd64': { name: 'enc-amd64.tar.gz', sha256: sha256(encAmd) },
             'linux-arm64': { name: 'enc-arm64.tar.gz', sha256: sha256(encArm) },
-          },
-        },
-        gpupick: {
-          repo: 'veldr-gpupick',
-          version: '0.1.0',
-          artifacts: {
-            'linux-amd64': { name: 'gpu-amd64.tar.gz', sha256: sha256(gpuAmd) },
-            'linux-arm64': { name: 'gpu-arm64.tar.gz', sha256: sha256(gpuArm) },
-          },
-        },
-        'gui-helper': {
-          repo: 'veldr-gui-helper',
-          version: '0.1.0',
-          artifacts: {
-            'linux-amd64': { name: 'gui-amd64.tar.gz', sha256: sha256(guiAmd) },
-            'linux-arm64': { name: 'gui-arm64.tar.gz', sha256: sha256(guiArm) },
           },
         },
         'ai-runtime': {
@@ -223,16 +197,12 @@ describe('submodule release pins', () => {
       seed(submodules.vt, 'wasm', vtTgz);
       seed(submodules.encoder, 'linux-amd64', encAmd);
       seed(submodules.encoder, 'linux-arm64', encArm);
-      seed(submodules.gpupick, 'linux-amd64', gpuAmd);
-      seed(submodules.gpupick, 'linux-arm64', gpuArm);
-      seed(submodules['gui-helper'], 'linux-amd64', guiAmd);
-      seed(submodules['gui-helper'], 'linux-arm64', guiArm);
 
       // Core staging + checkDeps passes without downloading ai-runtime when not staged on disk.
       const noNetFetch = (async () => {
         throw new Error('unexpected network call');
       }) as unknown as typeof fetch;
-      await stageDeps(['vt', 'encoder', 'gpupick', 'gui-helper'], { repoRoot: root, submodules, quiet: true, fetchFn: noNetFetch });
+      await stageDeps(['vt', 'encoder'], { repoRoot: root, submodules, quiet: true, fetchFn: noNetFetch });
       await checkDeps({ repoRoot: root, submodules, fetchFn: noNetFetch });
 
       // Stage ai-runtime via streamed local mock fetch into dist/deps/ai-runtime/darwin-arm64.
@@ -284,17 +254,16 @@ describe('submodule release pins', () => {
       await expect(checkDeps({ repoRoot: root, submodules, fetchFn: noNetFetch })).rejects.toThrow(/ai-runtime-archives/);
       rmSync(stagedArchive);
 
-      // Corrupt gpupick binary -> fails checkDeps; re-staging restores it.
-      writeFileSync(join(root, 'dist', 'deps', 'gpupick', 'gpupick-linux-amd64.so'), 'corrupted');
-      await expect(checkDeps({ repoRoot: root, submodules, fetchFn: noNetFetch })).rejects.toThrow(
-        /gpupick-linux-amd64\.so does not match/,
-      );
-      await stageDeps(['gpupick'], { repoRoot: root, submodules, quiet: true, fetchFn: noNetFetch });
+      // Corrupt vt wasm -> fails checkDeps; re-staging restores it.
+      writeFileSync(join(root, 'web', 'src', 'vt', 'ghostty-vt.wasm'), 'corrupted');
+      await expect(checkDeps({ repoRoot: root, submodules, fetchFn: noNetFetch })).rejects.toThrow(/ghostty-vt\.wasm does not match/);
+      rmSync(join(root, 'dist', 'deps', '.staged-vt.json'), { force: true });
+      await stageDeps(['vt'], { repoRoot: root, submodules, quiet: true, fetchFn: noNetFetch });
       await checkDeps({ repoRoot: root, submodules, fetchFn: noNetFetch });
 
-      // Remove gui-helper binary -> fails checkDeps offline immediately.
-      rmSync(join(root, 'dist', 'deps', 'gui-helper', 'gui-helper-linux-arm64'));
-      await expect(checkDeps({ repoRoot: root, submodules, fetchFn: noNetFetch })).rejects.toThrow(/gui-helper-linux-arm64 is missing/);
+      // Remove vt wasm -> fails checkDeps offline immediately.
+      rmSync(join(root, 'web', 'src', 'vt', 'ghostty-vt.wasm'));
+      await expect(checkDeps({ repoRoot: root, submodules, fetchFn: noNetFetch })).rejects.toThrow(/ghostty-vt\.wasm is missing/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

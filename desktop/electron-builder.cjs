@@ -61,8 +61,13 @@ function homepage() {
 
 const isMac = process.env.DESKTOP_OS === 'mac' || (!process.env.DESKTOP_OS && process.platform === 'darwin');
 const hasAiRuntime = existsSync(join(__dirname, `${STAGE}/ai-runtime`));
-const hasMacRtcBin = isMac && existsSync(join(__dirname, `${STAGE}/bin/${slug}-rtc`));
-const macRtcBinFile = hasMacRtcBin ? [{ from: `${STAGE}/bin/${slug}-rtc`, to: `Helpers/${slug}-rtc` }] : [];
+// The transport helpers of native/ (scripts/desktop.sh stages them beside the
+// hub): on macOS in Contents/Helpers like the hub, elsewhere in resources/bin.
+const macTransportFiles = isMac
+  ? ['rtc', 'quic']
+      .filter((h) => existsSync(join(__dirname, `${STAGE}/bin/${slug}-${h}`)))
+      .map((h) => ({ from: `${STAGE}/bin/${slug}-${h}`, to: `Helpers/${slug}-${h}` }))
+  : [];
 const nonMacBinResource = isMac ? [] : [{ from: `${STAGE}/bin`, to: 'bin' }];
 const nonMacAiRuntimeResource = !isMac && hasAiRuntime ? [{ from: `${STAGE}/ai-runtime`, to: 'ai-runtime' }] : [];
 // macOS treats Contents/Helpers/ as a nested code-only directory: every file
@@ -143,7 +148,7 @@ module.exports = {
     entitlementsInherit: 'entitlements.mac.plist',
     extraFiles: [
       { from: `${STAGE}/bin/${slug}`, to: `Helpers/${slug}` },
-      ...macRtcBinFile,
+      ...macTransportFiles,
       ...macAiRuntimeFile,
       ...(withHelper
         ? [

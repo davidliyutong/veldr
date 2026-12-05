@@ -24,13 +24,15 @@
 #   STAGE1_HUB_EXE=<file>   explicit Stage 1 hub binary (required when os=win
 #                           and STAGE1_ARCHIVES is used)
 #   STAGE1_AI_RUNTIME=<dir> explicit Hub-only local AI runtime directory
-#   STAGE1_RTC_BIN=<file>   explicit Go/Pion WebRTC helper binary (<slug>-rtc[.exe])
+#   STAGE1_NATIVE=<dir>     the helpers built by native/build.sh with their
+#                           SHA256SUMS (default dist/native)
 #   SKIP_AI_RUNTIME=1       omit the Hub-only local AI runtime when unset
 #   SKIP_BUILD=1            package what `build` already staged
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-dist}
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi; }
 case "$mode" in build|app|dist|install|dev) ;; *) echo "usage: $0 build|app|dist|install|dev" >&2; exit 2 ;; esac
 case "$(uname -s)" in
   Darwin) host=mac ;;
@@ -132,39 +134,32 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     chmod 755 "$stage/bin/$slug"
   fi
 
-  # Optional Go/Pion WebRTC helper binary (<slug>-rtc[.exe]) staged beside the
-  # hub binary so packaged apps support Cloud WebRTC automatically when built.
+  # The WebRTC and QUIC transport helpers built from native/
+  # (native/build.sh), beside the hub as <slug>-rtc[.exe] and
+  # <slug>-quic[.exe], checked against SHA256SUMS of their directory
+  # (STAGE1_NATIVE, default dist/native). Installers need them; app and dev
+  # builds go on without (no Cloud WebRTC, no QUIC to machines).
   case "$os" in
-    mac) rtc_plat="darwin-$cpu"; rtc_ext="" ;;
-    win) rtc_plat="windows-$cpu"; rtc_ext=".exe" ;;
-    *) rtc_plat="linux-$cpu"; rtc_ext="" ;;
+    mac) native_plat="darwin-$cpu"; native_ext="" ;;
+    win) native_plat="windows-$cpu"; native_ext=".exe" ;;
+    *) native_plat="linux-$cpu"; native_ext="" ;;
   esac
-  rtc_name="$slug-rtc$rtc_ext"
-  host_cpu=$(node -p process.arch)
-  host_cpu=${host_cpu/x64/amd64}
-  if [[ -n "${STAGE1_RTC_BIN:-}" ]]; then
-    if [[ ! -f "$STAGE1_RTC_BIN" ]]; then
-      echo "STAGE1_RTC_BIN file not found: $STAGE1_RTC_BIN" >&2
+  native_dir=${STAGE1_NATIVE:-dist/native}
+  for helper in rtc quic; do
+    src="$native_dir/$helper-$native_plat$native_ext"
+    dst="$stage/bin/$slug-$helper$native_ext"
+    want=$(awk -v f="$helper-$native_plat$native_ext" '$2 == f {print $1}' "$native_dir/SHA256SUMS" 2>/dev/null || true)
+    if [[ -f "$src" && -n "$want" && "$(sha256_of "$src")" == "$want" ]]; then
+      echo "==> staging $helper helper from $src"
+      cp "$src" "$dst"
+      [[ "$os" == win ]] || chmod 755 "$dst"
+    elif [[ "$mode" == dist || -n "${STAGE1_NATIVE:-}" ]]; then
+      echo "$src is missing or not the one $native_dir/SHA256SUMS records; run native/build.sh release" >&2
       exit 2
+    else
+      echo "warning: no $helper helper in $native_dir (run native/build.sh release $helper); the app goes without it" >&2
     fi
-    echo "==> staging WebRTC helper from $STAGE1_RTC_BIN"
-    cp "$STAGE1_RTC_BIN" "$stage/bin/$rtc_name"
-  elif [[ -f "dist/webrtc/$slug-rtc-$rtc_plat$rtc_ext" ]]; then
-    echo "==> staging WebRTC helper from dist/webrtc/$slug-rtc-$rtc_plat$rtc_ext"
-    cp "dist/webrtc/$slug-rtc-$rtc_plat$rtc_ext" "$stage/bin/$rtc_name"
-  elif [[ -f "dist/webrtc/release/$slug-rtc-$rtc_plat.tar.gz" ]]; then
-    echo "==> staging WebRTC helper from dist/webrtc/release/$slug-rtc-$rtc_plat.tar.gz"
-    tar -xzf "dist/webrtc/release/$slug-rtc-$rtc_plat.tar.gz" -O "$rtc_name" > "$stage/bin/$rtc_name"
-  elif [[ -f "$archives_dir/$slug-rtc-$rtc_plat.tar.gz" ]]; then
-    echo "==> staging WebRTC helper from $archives_dir/$slug-rtc-$rtc_plat.tar.gz"
-    tar -xzf "$archives_dir/$slug-rtc-$rtc_plat.tar.gz" -O "$rtc_name" > "$stage/bin/$rtc_name"
-  elif [[ "$os" == "$host" && "$cpu" == "$host_cpu" && -f "dist/webrtc/$rtc_name" ]]; then
-    echo "==> staging WebRTC helper from dist/webrtc/$rtc_name"
-    cp "dist/webrtc/$rtc_name" "$stage/bin/$rtc_name"
-  fi
-  if [[ "$os" != win && -f "$stage/bin/$rtc_name" ]]; then
-    chmod 755 "$stage/bin/$rtc_name"
-  fi
+  done
 
   # Hub-only local AI runtime (llama.cpp + sherpa-onnx workers).
   # Precedence (unless SKIP_AI_RUNTIME=1 and STAGE1_AI_RUNTIME is unset):

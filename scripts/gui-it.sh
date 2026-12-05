@@ -30,7 +30,7 @@ if [[ -n "${GUI_TEST_HELPER:-}" ]]; then
   [[ -x "$helper" ]] || { echo "GUI_TEST_HELPER is not executable: $helper" >&2; exit 1; }
   helper_args=(-v "$helper:/x-helper:ro" -e GUI_TEST_HELPER=/x-helper)
 else
-  bun backend/scripts/fetch-deps.ts --only gui-helper
+  [[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release gui-helper
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

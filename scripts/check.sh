@@ -13,9 +13,11 @@
 #   7. the files generated from spec/tokens.json and the settings
 #      registry are current, and every var(--...) in web/src/**/*.css resolves
 #      to a defined CSS custom property or allowlisted runtime property
-#   8. the pinned native submodule releases (vt, encoder, gpupick,
-#      gui-helper in backend/scripts/deps.ts) and the staged vt Wasm,
-#      gpupick libraries and GUI helpers match their recorded SHA-256 digests
+#   8. the pinned native submodule releases (vt, encoder in
+#      backend/scripts/deps.ts) and the staged vt Wasm match their recorded
+#      SHA-256 digests; the helpers of native/ have well-formed toolchain
+#      pins and license notices for every Go module, and built ones match
+#      dist/native/SHA256SUMS (backend/scripts/native.ts)
 #   9. every shared test vector (spec/vectors) is run by the web UI's
 #      tests
 #  10. Bun's APIs (Bun.*, bun:*) are used only by what runs under Bun alone:
@@ -64,6 +66,14 @@ hits=$(grep -rnE --include='*.ts' --include='*.tsx' "[\"'\`][^\"'\`]*\b${slug}\b
   | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
 if [[ -n "$hits" ]]; then
   echo "hardcoded '${slug}' (use the package's brand.ts):"
+  echo "$hits"
+  fail=1
+fi
+# The helpers of native/ carry no product name: the hub's build and the
+# desktop packaging name them.
+hits=$(grep -rniE --include='*.go' --include='*.zig' --include='*.c' --include='*.h' --include='*.sh' "\b${slug}\b" native 2>/dev/null || true)
+if [[ -n "$hits" ]]; then
+  echo "the product name in native/ (helpers carry none):"
   echo "$hits"
   fail=1
 fi
@@ -196,6 +206,9 @@ echo "==> Codex's app-server types"
 echo "==> pinned native submodules"
 bun backend/scripts/fetch-deps.ts --check || fail=1
 
+echo "==> native helpers"
+bun backend/scripts/native.ts --check || fail=1
+
 echo "==> CLI installer shell syntax"
 sh -n scripts/install.sh || fail=1
 
@@ -325,6 +338,21 @@ if [[ -d "$hl_dir" ]]; then
     done <<< "$specs"
   done
 fi
+
+echo "==> hublink L0 transports' imports"
+# The concrete transports beside hublink (WSS, WebRTC, the candidate
+# fallback) may use Node built-ins, the ws package, each other and hublink's
+# transport interface, never the layers above it or app code.
+for f in backend/shared/proto/hublink-transports/*.ts; do
+  case "$f" in *.test.ts) continue ;; esac
+  while IFS= read -r spec; do
+    [[ -z "$spec" ]] && continue
+    case "$spec" in
+      node:* | ./* | ws | ../hublink/transport | ../hublink/transport.ts) ;;
+      *) echo "$f: forbidden import '$spec' in a hublink L0 transport"; fail=1 ;;
+    esac
+  done < <(grep -vE '^\s*(//|/?\*)' "$f" | grep -oE "(from|import)\s+['\"][^'\"]+['\"]" | sed -E "s/.*['\"]([^'\"]+)['\"]/\1/")
+done
 
 echo "==> web plugin import boundaries"
 bun backend/scripts/plugin-boundaries.ts --check || fail=1

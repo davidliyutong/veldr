@@ -1,0 +1,161 @@
+// The helpers built from native/ (native/README.md): which files each
+// platform gets, and their digests in <dir>/SHA256SUMS, which
+// native/build.sh writes beside them. build.ts embeds only files that
+// match it.
+//
+//   bun backend/scripts/native.ts --check   the matrix, the toolchain pins
+//                                           and, when built, dist/native
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+export const REPO = join(import.meta.dir, '..', '..');
+export const NATIVE_DIR = join(REPO, 'dist', 'native');
+
+export type Helper = 'pty-holder' | 'quic' | 'rtc' | 'gui-helper' | 'gpupick';
+
+const DARWIN_LINUX = ['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64'] as const;
+const LINUX = ['linux-amd64', 'linux-arm64'] as const;
+
+/** Each helper's platforms, as native/build.sh --print-matrix lists them. */
+export const NATIVE_PLATFORMS: Readonly<Record<Helper, readonly string[]>> = {
+  'pty-holder': [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
+  quic: [...DARWIN_LINUX, 'windows-amd64'],
+  rtc: [...DARWIN_LINUX, 'windows-amd64'],
+  'gui-helper': LINUX,
+  gpupick: LINUX,
+};
+
+/** The file of a helper for a platform. */
+export function nativeFile(helper: Helper, platform: string): string {
+  switch (helper) {
+    case 'pty-holder':
+    case 'gui-helper':
+      return `${helper}-${platform}`;
+    case 'quic':
+    case 'rtc':
+      return platform.startsWith('windows-') ? `${helper}-${platform}.exe` : `${helper}-${platform}`;
+    case 'gpupick':
+      return `gpupick-${platform}.so`;
+  }
+}
+
+export interface MatrixEntry {
+  helper: Helper;
+  platform: string;
+  file: string;
+}
+
+export const NATIVE_MATRIX: readonly MatrixEntry[] = (Object.keys(NATIVE_PLATFORMS) as Helper[]).flatMap((helper) =>
+  NATIVE_PLATFORMS[helper].map((platform) => ({ helper, platform, file: nativeFile(helper, platform) })),
+);
+
+const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+const LINE = /^([0-9a-f]{64}) {2}([A-Za-z0-9._-]+)$/;
+
+/** <dir>/SHA256SUMS as file name → digest; throws on a malformed line. */
+export function readNativeSums(dir: string): Map<string, string> {
+  const path = join(dir, 'SHA256SUMS');
+  if (!existsSync(path)) throw new Error(`${path} is missing; run 'native/build.sh release'`);
+  const sums = new Map<string, string>();
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (line === '') continue;
+    const m = LINE.exec(line);
+    if (!m) throw new Error(`${path}: malformed line "${line}"`);
+    sums.set(m[2]!, m[1]!);
+  }
+  return sums;
+}
+
+/** A helper's bytes, refused unless SHA256SUMS of its directory names them. */
+export function verified(dir: string, file: string, sums: Map<string, string> = readNativeSums(dir)): Buffer {
+  const want = sums.get(file);
+  if (!want) throw new Error(`${join(dir, 'SHA256SUMS')} does not list ${file}; run 'native/build.sh release'`);
+  const path = join(dir, file);
+  if (!existsSync(path)) throw new Error(`${path} is missing; run 'native/build.sh release'`);
+  const b = readFileSync(path);
+  if (sha256(b) !== want) throw new Error(`${path} is not the one ${join(dir, 'SHA256SUMS')} records; run 'native/build.sh release'`);
+  return b;
+}
+
+/** The key=value lines of native/scripts/toolchains.env. */
+export function toolchainPins(root = REPO): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of readFileSync(join(root, 'native', 'scripts', 'toolchains.env'), 'utf8').split('\n')) {
+    const m = /^([A-Z0-9_]+)=(.*)$/.exec(line.trim());
+    if (m) out[m[1]!] = m[2]!;
+  }
+  return out;
+}
+
+/** The modules native/go.mod requires (direct and indirect). */
+export function goRequirements(root = REPO): string[] {
+  const mod = readFileSync(join(root, 'native', 'go.mod'), 'utf8');
+  const out: string[] = [];
+  let inBlock = false;
+  for (const raw of mod.split('\n')) {
+    const line = raw.replace(/\/\/.*$/, '').trim();
+    if (line === 'require (') inBlock = true;
+    else if (inBlock && line === ')') inBlock = false;
+    else if (inBlock && line) out.push(line.split(/\s+/).slice(0, 2).join(' '));
+    else if (line.startsWith('require ') && !line.endsWith('(')) out.push(line.slice(8).trim().split(/\s+/).slice(0, 2).join(' '));
+  }
+  return out.sort();
+}
+
+/** What --check finds wrong; empty when nothing. */
+export function checkNative(root = REPO): string[] {
+  const problems: string[] = [];
+  const pins = toolchainPins(root);
+  const hex64 = /^[0-9a-f]{64}$/;
+  for (const [k, v] of Object.entries(pins)) {
+    if (k.includes('_SHA256_') && !hex64.test(v)) problems.push(`toolchains.env: ${k} is not a SHA-256`);
+    if (k.includes('_URL_') && !/^https:\/\/[^\s"'\\]+$/.test(v)) problems.push(`toolchains.env: ${k} is not an https URL`);
+  }
+  const goLine = /^go (\S+)$/m.exec(readFileSync(join(root, 'native', 'go.mod'), 'utf8'))?.[1];
+  if (goLine !== pins.GO_VERSION) problems.push(`native/go.mod says go ${goLine}, toolchains.env GO_VERSION=${pins.GO_VERSION}`);
+  const modulesFile = join(root, 'licenses', 'native-go', 'MODULES');
+  if (!existsSync(modulesFile)) problems.push(`${modulesFile} is missing; run native/scripts/go-notices.sh`);
+  else {
+    const listed = new Set(
+      readFileSync(modulesFile, 'utf8')
+        .split('\n')
+        .filter((l) => l !== ''),
+    );
+    for (const req of goRequirements(root)) {
+      if (!listed.has(req)) problems.push(`licenses/native-go/MODULES lacks ${req}; run native/scripts/go-notices.sh`);
+    }
+  }
+  const dir = join(root, 'dist', 'native');
+  if (existsSync(join(dir, 'SHA256SUMS'))) {
+    let sums: Map<string, string>;
+    try {
+      sums = readNativeSums(dir);
+    } catch (e) {
+      problems.push((e as Error).message);
+      return problems;
+    }
+    const known = new Set(NATIVE_MATRIX.map((e) => e.file));
+    for (const file of sums.keys()) {
+      if (!known.has(file)) problems.push(`dist/native/SHA256SUMS lists ${file}, which no helper builds`);
+      else if (existsSync(join(dir, file))) {
+        try {
+          verified(dir, file, sums);
+        } catch (e) {
+          problems.push((e as Error).message);
+        }
+      }
+    }
+  }
+  return problems;
+}
+
+if (import.meta.main) {
+  if (!process.argv.includes('--check')) {
+    console.error('usage: bun backend/scripts/native.ts --check');
+    process.exit(2);
+  }
+  const problems = checkNative();
+  for (const p of problems) console.error(p);
+  process.exit(problems.length ? 1 : 0);
+}

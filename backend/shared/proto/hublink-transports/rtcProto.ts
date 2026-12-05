@@ -1,5 +1,5 @@
 // Private length-prefixed binary stdio framing protocol shared with the
-// Go/Pion WebRTC L0 transport helper (`transports/webrtc/internal/proto/framing.go`).
+// Go/Pion WebRTC L0 transport helper (`native/rtc/internal/proto/framing.go`).
 //
 // Wire layout:
 //   [0..3]  length : uint32be  (byte length of header + body; 6 <= length <= 6 + RTC_MAX_FRAME_PAYLOAD)

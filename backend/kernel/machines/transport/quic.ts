@@ -9,6 +9,7 @@ import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { nativeDevFile } from '#shared/lib/nativefile.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { QuicMux } from '#shared/proto/quicmux.ts';
 import type { Spec } from '../spec.ts';
@@ -33,7 +34,7 @@ function isRegularFile(path: string): boolean {
  * 1. Explicit `opts.quicBin`
  * 2. `${ENV_PREFIX}QUIC_BIN` environment variable
  * 3. Sibling of the hub executable
- * 4. `dist/quic/<slug>-quic[.exe]` relative to cwd (or parent of cwd)
+ * 4. `dist/native/quic-<os>-<arch>[.exe]` (native/build.sh) relative to cwd (or its parent)
  */
 export function resolveHubQuicBinary(
   opts: {
@@ -42,6 +43,7 @@ export function resolveHubQuicBinary(
     readonly execPath?: string;
     readonly cwd?: string;
     readonly platform?: NodeJS.Platform;
+    readonly arch?: string;
     readonly exists?: (path: string) => boolean;
   } = {},
 ): string | undefined {
@@ -61,8 +63,10 @@ export function resolveHubQuicBinary(
     if (exists(sibling)) return sibling;
   }
 
+  const dev = nativeDevFile('quic', platform, opts.arch ?? process.arch);
+  if (!dev) return undefined;
   const cwd = opts.cwd ?? process.cwd();
-  for (const candidate of [join(cwd, 'dist', 'quic', binName), join(cwd, '..', 'dist', 'quic', binName)]) {
+  for (const candidate of [join(cwd, 'dist', 'native', dev), join(cwd, '..', 'dist', 'native', dev)]) {
     if (exists(candidate)) return candidate;
   }
   return undefined;

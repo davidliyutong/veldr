@@ -4,11 +4,12 @@ Thanks for helping! Issues and pull requests are welcome in English or Chinese (
 
 ## Setup
 
-Requirements: Bun 1.4.5 (the hub, its machine side and the build's tools in `backend/scripts`), Node.js 22.12+ and pnpm (and, on Windows, Git for Windows for its bash). The build downloads the pinned herdr-core, the terminal core the agents install on machines, into `dist/machines-hc/` and embeds it.
+Requirements: Bun 1.4.5 (the hub, its machine side and the build's tools in `backend/scripts`), Node.js 22.12+ and pnpm (and, on Windows, Git for Windows for its bash). The build downloads the pinned herdr-core, the terminal core the agents install on machines, into `dist/machines-hc/` and embeds it. The helpers of `native/` (pty-holder, the QUIC and WebRTC transports, the GUI helper and gpupick) are built by `native/build.sh` with the official zig and Go it downloads and checks itself into `.toolchains/`; only a C compiler (`cc`) is needed besides, for the tests that build pty-holder for this host.
 
 ```bash
 make deps            # pnpm install for web/, the extension, desktop/ (with Electron's binary), e2e/ and backend/
-make build           # web UI, extension, each platform's executable (hub and machine side, Bun); release archives
+make build           # web UI, extension, native helpers, each platform's executable (hub and machine side, Bun); release archives
+make native          # only the native helpers into dist/native; make native-test runs their tests
 make test            # hub, web and desktop unit tests
 make test-extended   # every suite's extended tests: real time, programs, compiles (CI runs them too)
 make test-linux      # Linux-specific backend unit/extended/GUI tests inside Docker (from macOS or any Docker host)

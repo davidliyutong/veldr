@@ -40,7 +40,7 @@ interface FakeHelper {
   onCommand(fn: (cmd: QuicCommand) => void): void;
 }
 
-/** In-process fake stdio pair mimicking the transports/quic Go helper. */
+/** In-process fake stdio pair mimicking the native/quic Go helper. */
 function makeFakeHelper(): FakeHelper {
   const stdin = new PassThrough();
   const stdout = new PassThrough();

@@ -30,6 +30,7 @@ import {
   type ToHub,
 } from '../../backend/hosts/desktop/bridge';
 import { muxParent } from '../../backend/hosts/desktop/mux';
+import { nativeDevFile } from '../../backend/shared/lib/nativefile';
 import { withoutForeignRuntimeVars } from '../../backend/shared/lib/bunenv';
 import { APP_SLUG } from '../../web/src/brand';
 import type { MessageKey } from '../../web/src/i18n/en';
@@ -125,10 +126,12 @@ export interface ResolveRtcBinOptions {
   env?: NodeJS.ProcessEnv;
   /** Path to the hub executable; checks for a sibling `<slug>-rtc[.exe]` beside it. */
   hubBin?: string;
-  /** Repository root directory; checks `dist/webrtc/<slug>-rtc[.exe]` in development. */
+  /** Repository root directory; checks `dist/native/rtc-<os>-<arch>[.exe]` (native/build.sh) in development. */
   repoRoot?: string;
-  /** Whether the desktop app is packaged (skips dev `dist/webrtc` fallback when true). */
+  /** Whether the desktop app is packaged (skips the dev `dist/native` fallback when true). */
   isPackaged?: boolean;
+  /** Target architecture (defaults to process.arch). */
+  arch?: string;
   /** Target platform (defaults to process.platform). */
   platform?: Platform;
   /** File-existence predicate (injectable for tests). */
@@ -138,7 +141,7 @@ export interface ResolveRtcBinOptions {
 /** Resolves the optional Go/Pion WebRTC helper binary (`<slug>-rtc[.exe]`) in priority order:
  * 1. `${ENV_PREFIX}RTC_BIN` environment variable (when non-empty and exists)
  * 2. Bundled sibling `<slug>-rtc[.exe]` next to the hub executable
- * 3. `dist/webrtc/<slug>-rtc[.exe]` in `repoRoot` (development only)
+ * 3. `dist/native/rtc-<os>-<arch>[.exe]` in `repoRoot` (development only)
  * Returns undefined when absent so Hub startup degrades gracefully without WebRTC. */
 export function resolveRtcBin(opts: ResolveRtcBinOptions = {}): string | undefined {
   const platform = opts.platform ?? (process.platform as Platform);
@@ -156,8 +159,9 @@ export function resolveRtcBin(opts: ResolveRtcBinOptions = {}): string | undefin
     if (exists(sibling)) return sibling;
   }
 
-  if (!opts.isPackaged && opts.repoRoot) {
-    const devCandidate = pathMod.join(opts.repoRoot, 'dist', 'webrtc', binName);
+  const dev = nativeDevFile('rtc', platform, opts.arch ?? process.arch);
+  if (!opts.isPackaged && opts.repoRoot && dev) {
+    const devCandidate = pathMod.join(opts.repoRoot, 'dist', 'native', dev);
     if (exists(devCandidate)) return devCandidate;
   }
 

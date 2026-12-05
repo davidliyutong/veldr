@@ -34,7 +34,7 @@ import { lookPath } from './machine/gpu.ts';
 
 const arch = process.arch === 'x64' ? 'amd64' : process.arch;
 const helperBin =
-  process.env.GUI_TEST_HELPER ?? posix.join(import.meta.dir, '..', '..', '..', 'dist', 'deps', 'gui-helper', `gui-helper-linux-${arch}`);
+  process.env.GUI_TEST_HELPER ?? posix.join(import.meta.dir, '..', '..', '..', 'dist', 'native', `gui-helper-linux-${arch}`);
 
 /** The X program: GUI_TEST_XCLIENT, else e2e/fakes/xclient.ts compiled now. */
 function xclient(): string {

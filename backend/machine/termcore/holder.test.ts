@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { attachPtyHolder, discoverHolders, spawnPtyHolder, type PtyExit, type PtyHolderClient } from './holder.ts';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const BUILD_SH = posix.join(REPO_ROOT, 'native/pty-holder/build.sh');
+const BUILD_SH = posix.join(REPO_ROOT, 'native/build.sh');
 
 const decoder = new TextDecoder();
 
@@ -58,7 +58,7 @@ describe.skipIf(process.platform === 'win32')('pty-holder', () => {
     // Keep socket paths short (macOS sun_path limit is 104 bytes).
     tmpDir = mkdtempSync('/tmp/ph-');
     binPath = posix.join(tmpDir, 'pty-holder');
-    execFileSync(BUILD_SH, ['host', binPath], { stdio: 'pipe' });
+    execFileSync(BUILD_SH, ['host', 'pty-holder', binPath], { stdio: 'pipe' });
   });
 
   afterEach(async () => {

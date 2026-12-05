@@ -424,7 +424,7 @@ describe('cloud credentials store (hub-cloud.json)', () => {
 });
 
 describe('resolveRtcBinary', () => {
-  test('follows priority: explicit rtcBin -> ENV_PREFIX+RTC_BIN -> executable sibling -> dist/webrtc', () => {
+  test('follows priority: explicit rtcBin -> ENV_PREFIX+RTC_BIN -> executable sibling -> dist/native', () => {
     const binName = `${SLUG}-rtc`;
     expect(resolveRtcBinary({ rtcBin: '/custom/rtc', env: { [brandEnv('RTC_BIN')]: '/env/rtc' }, platform: 'linux' })).toBe('/custom/rtc');
     expect(resolveRtcBinary({ env: { [brandEnv('RTC_BIN')]: '/env/rtc' }, platform: 'linux' })).toBe('/env/rtc');
@@ -443,9 +443,10 @@ describe('resolveRtcBinary', () => {
         execPath: '/usr/bin/bun',
         cwd: '/repo',
         platform: 'linux',
-        exists: (p) => p === `/repo/dist/webrtc/${binName}`,
+        arch: 'arm64',
+        exists: (p) => p === '/repo/dist/native/rtc-linux-arm64',
       }),
-    ).toBe(`/repo/dist/webrtc/${binName}`);
+    ).toBe('/repo/dist/native/rtc-linux-arm64');
     expect(resolveRtcBinary({ env: {}, execPath: '/usr/bin/bun', cwd: '/repo', platform: 'linux', exists: () => false })).toBeUndefined();
   });
 });

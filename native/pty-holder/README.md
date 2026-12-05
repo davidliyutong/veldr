@@ -65,13 +65,4 @@ All frames over the unix domain socket use a 5-byte big-endian header:
 2. **Steady state**: single-threaded `poll()` loop sleeps with infinite timeout when idle (zero periodic wakeups), multiplexing PTY master I/O, client control frames, incoming connections, and the `SIGCHLD`/`SIGTERM`/`SIGINT` self-pipe.
 3. **Exit & grace window**: on child exit, remaining kernel PTY output is drained into the ring buffer and emitted before `EXITED`. If a client was connected during child exit and closes after `EXITED` has been flushed (or any client sends `STOP`), the holder unlinks its socket and exits `0` immediately. Otherwise, the socket remains open for `--exit-grace-ms` so a reconnecting node can inspect `HELLO`/`EXITED` and replay tail output before cleanup.
 
-## Building
-
-```sh
-# Build for the current host (outputs dist/pty-holder/pty-holder by default)
-./native/pty-holder/build.sh host [outpath]
-
-# Cross-compile all 6 POSIX targets with zig cc (outputs dist/pty-holder/pty-holder-<target>).
-# On macOS, xcrun resolves the SDK automatically; on Linux, set MACOS_SDK=/path/to/MacOSX.sdk.
-./native/pty-holder/build.sh release [outdir]
-```
+Built and tested by [`native/build.sh`](../README.md).

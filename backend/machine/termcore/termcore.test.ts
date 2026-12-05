@@ -23,7 +23,7 @@ import { InternalTerminalCore } from './server.ts';
 import { VtTracker } from './vt.ts';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
-const BUILD_SH = posix.join(REPO_ROOT, 'native/pty-holder/build.sh');
+const BUILD_SH = posix.join(REPO_ROOT, 'native/build.sh');
 
 function makeDirs(root: string, name: string): Dirs {
   const home = posix.join(root, name);
@@ -105,7 +105,7 @@ describe.skipIf(process.platform === 'win32')('InternalTerminalCore', () => {
     // Keep unix socket paths short (macOS sun_path max is 104 bytes).
     tmpRoot = mkdtempSync('/tmp/tc-');
     holderBin = posix.join(tmpRoot, 'pty-holder');
-    execFileSync(BUILD_SH, ['host', holderBin], { stdio: 'pipe' });
+    execFileSync(BUILD_SH, ['host', 'pty-holder', holderBin], { stdio: 'pipe' });
   });
 
   afterEach(async () => {

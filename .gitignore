@@ -36,3 +36,4 @@ wrangler.local.toml
 wrangler.local.jsonc
 .dev.vars
 .dev.vars.*
+/.toolchains/

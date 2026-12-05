@@ -37,12 +37,12 @@ import { HubOpsLink } from '../mobile/src/ops/hubLink.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../mobile/src/storage/idb.ts';
 import { hubHost, hublinkRequest } from '../mobile/src/transport/bridge.ts';
 import { openMobileHublinkSession } from '../mobile/src/transport/hublink.ts';
+import { nativeDevFile } from '../backend/shared/lib/nativefile.ts';
 import { MobileNoiseError } from '../mobile/src/transport/noiseIk.ts';
 import type { Transport as MobileTransport } from '../mobile/src/transport/transport.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
-const RTC_BIN_EXT = process.platform === 'win32' ? '.exe' : '';
-const DEFAULT_RTC_BIN = join(REPO_ROOT, 'dist', 'webrtc', `${SLUG}-rtc${RTC_BIN_EXT}`);
+const DEFAULT_RTC_BIN = join(REPO_ROOT, 'dist', 'native', nativeDevFile('rtc'));
 const CLOUD_WEB_DIST = join(REPO_ROOT, 'cloud', 'web', 'dist');
 
 const HUB_HOST = `${SLUG}.localhost`;

@@ -5,6 +5,7 @@
 # handling of the e2e Docker-out-of-Docker loopback boundary.
 #
 #   make ci-local                     # runs `check`
+#   make ci-local JOB=native          # runs `native` (builds and tests native/)
 #   make ci-local JOB=integration     # runs `integration` (with Xvfb)
 #   make ci-local JOB=cross-compile   # runs `cross-compile`
 #   make ci-local JOB=desktop         # runs Linux `desktop` job
@@ -77,7 +78,7 @@ run_act() {
 }
 
 case "$JOB" in
-  check | cross-compile)
+  native | check | cross-compile)
     run_act "$JOB" "$BASE_IMAGE" "--init" "$@"
     ;;
   integration)
@@ -101,13 +102,14 @@ case "$JOB" in
     run_act e2e "$EXT_IMAGE" "--init --network host" "$@"
     ;;
   all)
+    "$0" native
     "$0" check
     "$0" integration
     "$0" desktop-linux
     "$0" cross-compile
     ;;
   *)
-    echo "usage: $0 [check|integration|desktop|e2e|cross-compile|all] [act args...]" >&2
+    echo "usage: $0 [native|check|integration|desktop|e2e|cross-compile|all] [act args...]" >&2
     exit 2
     ;;
 esac

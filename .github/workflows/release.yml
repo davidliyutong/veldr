@@ -14,9 +14,10 @@ env:
 
 jobs:
   # Stage 1: Full-featured headless Bun executables for all 6 POSIX platforms
-  # (with pinned encoders, herdr-core, gui-helper, gpupick, web UI and VS Code
-  # bridge embedded), packaged with licenses and SHA256SUMS, plus the Windows
-  # hub executable for Stage 2's Windows desktop installer.
+  # (with pinned encoders, herdr-core, the helpers built from native/, web UI
+  # and VS Code bridge embedded), packaged with licenses and SHA256SUMS, plus
+  # the Windows hub executable and the native helpers (the transport helpers
+  # Stage 2 stages beside the hub) for Stage 2's installers.
   archives:
     runs-on: ubuntu-24.04
     steps:
@@ -67,6 +68,11 @@ jobs:
           name: hub-windows
           path: dist/*-windows-amd64.exe
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native
+          path: dist/native/*
+          if-no-files-found: error
 
   # Stage 2: The Electron desktop installers on each system, bundling all 6
   # Stage 1 machine archives (plus SHA256SUMS) and this target's Stage 1 Bun
@@ -105,6 +111,10 @@ jobs:
         with:
           name: archives
           path: dist/archives
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ matrix.platform == 'win' }}
         with:

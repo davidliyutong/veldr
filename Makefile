@@ -10,7 +10,7 @@ CLOUD_WRANGLER_CONFIG = $(if $(wildcard cloud/wrangler.local.toml),wrangler.loca
 MOBILE_WRANGLER_CONFIG = $(if $(wildcard mobile/wrangler.local.toml),wrangler.local.toml,wrangler.toml)
 SITE_WRANGLER_CONFIG = $(if $(wildcard site/wrangler.local.jsonc),wrangler.local.jsonc,wrangler.jsonc)
 
-.PHONY: deps build build-rtc test test-cloud test-extended test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
+.PHONY: deps build native native-test test test-cloud test-extended test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
 
 # Electron's binary runs the desktop app in development; checks and the
 # launcher tests need only its types (ELECTRON_SKIP_BINARY_DOWNLOAD=1, as CI
@@ -31,9 +31,13 @@ deps:
 build:
 	scripts/build.sh
 
-# Builds the host Go/Pion WebRTC L0 transport helper into dist/webrtc/<slug>-rtc.
-build-rtc:
-	./transports/webrtc/build.sh host
+# The helpers of native/ for every platform into dist/native (with
+# SHA256SUMS), and their formatting, vet and tests (native/README.md).
+native:
+	native/build.sh release
+
+native-test:
+	native/build.sh test
 
 test:
 	pnpm -C backend test

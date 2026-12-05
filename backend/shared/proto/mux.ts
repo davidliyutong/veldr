@@ -9,7 +9,7 @@ export type TransportKind = 'yamux' | 'quic';
 export interface MuxStream extends Duplex {}
 
 /** A stream multiplexer carrying hub↔agent streams (Yamux over SSH/unix, or
- * QUIC over the transports/quic stdio helper). */
+ * QUIC over the native/quic stdio helper). */
 export interface StreamMux {
   readonly kind: TransportKind;
   readonly closed: boolean;

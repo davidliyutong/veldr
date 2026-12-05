@@ -11,6 +11,7 @@ import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
 import { DATA_DIR_NAME, env as brandEnv, SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { Op, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
 import { Agent } from '#machine/agent.ts';
@@ -22,8 +23,6 @@ import { Registry } from '../registry.ts';
 import type { State } from '../spec.ts';
 import { formatHostPort, resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from './quic.ts';
 import { AgentError, Session } from './session.ts';
-
-const hasGo = spawnSync('go', ['version'], { stdio: 'ignore' }).status === 0;
 
 function countHelperProcesses(binPath: string): number {
   const res = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
@@ -179,22 +178,20 @@ describe('Agent Op.TransportUpgrade validation without helper', () => {
   });
 });
 
-describe.skipIf(!hasGo)('end-to-end Hub <-> Node SSH+QUIC UDP loopback', () => {
+// Builds the helper with native/build.sh (fetching the pinned Go when
+// missing): extended.
+extendedDescribe('end-to-end Hub <-> Node SSH+QUIC UDP loopback', () => {
   let tmpBinDir = '';
   let quicBin = '';
 
   beforeAll(() => {
     tmpBinDir = realpathSync(mkdtempSync(join(tmpdir(), 'quic-helper-build-')));
-    const res = spawnSync(join(REPO_ROOT, 'transports/quic/build.sh'), ['host'], {
-      cwd: REPO_ROOT,
-      env: { ...process.env, OUT_DIR: tmpBinDir },
-      encoding: 'utf8',
-    });
-    if (res.status !== 0) {
-      throw new Error(`transports/quic/build.sh failed (status=${res.status}):\n${res.stdout}\n${res.stderr}`);
-    }
     const ext = process.platform === 'win32' ? '.exe' : '';
     quicBin = join(tmpBinDir, `${SLUG}-quic${ext}`);
+    const res = spawnSync(join(REPO_ROOT, 'native', 'build.sh'), ['host', 'quic', quicBin], { cwd: REPO_ROOT, encoding: 'utf8' });
+    if (res.status !== 0) {
+      throw new Error(`native/build.sh host quic failed (status=${res.status}):\n${res.stdout}\n${res.stderr}`);
+    }
     expect(existsSync(quicBin)).toBe(true);
   }, 60_000);
 

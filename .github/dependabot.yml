@@ -25,3 +25,8 @@ updates:
     schedule: { interval: weekly }
     groups:
       desktop: { patterns: ['*'] }
+  - package-ecosystem: gomod
+    directory: /native
+    schedule: { interval: weekly }
+    groups:
+      native: { patterns: ['*'] }

@@ -1,5 +1,5 @@
 // QUIC StreamMux stdio helper client speaking the length-prefixed binary
-// framing protocol of `transports/quic`.
+// framing protocol of `native/quic`.
 //
 // Wire layout on stdin (TS host -> Go helper) and stdout (Go helper -> TS host):
 //   [0..3]  length   : uint32be  (5 + len(body), max body 1 MiB)
@@ -235,7 +235,7 @@ export interface QuicHelperProcess {
 }
 
 export interface QuicMuxOptions {
-  /** Path to the transports/quic helper executable (spawned on start()). */
+  /** Path to the native/quic helper executable (spawned on start()). */
   readonly binaryPath?: string;
   /** Additional CLI arguments when spawning binaryPath. */
   readonly args?: readonly string[];

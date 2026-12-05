@@ -91,8 +91,12 @@ fake() {
 }
 
 if [[ -z "${SKIP_BUILD:-}" ]]; then
-  echo "==> native submodules (vt, encoder, gpupick, gui-helper)"
+  echo "==> native submodules (vt, encoder)"
   bun backend/scripts/fetch-deps.ts
+  if [[ -z "${SKIP_NATIVE:-}" ]]; then
+    echo "==> native helpers (native/build.sh)"
+    native/build.sh release
+  fi
   if [[ -z "${SKIP_WEB:-}" ]]; then
     echo "==> web"
     (cd web && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
@@ -120,7 +124,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   fi
   echo "==> machine builds"
   (cd backend && pnpm install --frozen-lockfile >/dev/null)
-  common=(--web web/dist --hc "$OUT/hc" --encoder dist/deps/encoder --gui dist/deps/gui-helper --gpupick dist/deps/gpupick)
+  common=(--web web/dist --hc "$OUT/hc" --encoder dist/deps/encoder --native dist/native)
   # The bridge extension when a build staged it (scripts/build.sh).
   [[ -d dist/payload/ext ]] && common+=(--ext dist/payload/ext)
   # This host's, and Docker's Linux, glibc's and musl's; again as the newer

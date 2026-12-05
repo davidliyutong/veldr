@@ -4,6 +4,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
+import { nativeDevFile } from '#shared/lib/nativefile.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { RtcHelperManager, type RtcSessionOptions, type RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import type { RtcIceCandidate, RtcIceServer } from '#shared/proto/hublink-transports/rtcProto.ts';
@@ -26,7 +27,7 @@ import {
  * 1. Injected `rtcBin` option
  * 2. `${ENV_PREFIX}RTC_BIN` environment variable
  * 3. Sibling of the hub executable
- * 4. `dist/webrtc/<slug>-rtc[.exe]` relative to cwd (or parent of cwd)
+ * 4. `dist/native/rtc-<os>-<arch>[.exe]` (native/build.sh) relative to cwd (or its parent)
  */
 export function resolveRtcBinary(opts: {
   readonly rtcBin?: string;
@@ -34,6 +35,7 @@ export function resolveRtcBinary(opts: {
   readonly execPath?: string;
   readonly cwd?: string;
   readonly platform?: NodeJS.Platform;
+  readonly arch?: string;
   readonly exists?: (path: string) => boolean;
 }): string | undefined {
   const explicit = opts.rtcBin?.trim();
@@ -52,8 +54,10 @@ export function resolveRtcBinary(opts: {
     if (exists(sibling)) return sibling;
   }
 
+  const dev = nativeDevFile('rtc', platform, opts.arch ?? process.arch);
+  if (!dev) return undefined;
   const cwd = opts.cwd ?? process.cwd();
-  for (const candidate of [join(cwd, 'dist', 'webrtc', binName), join(cwd, '..', 'dist', 'webrtc', binName)]) {
+  for (const candidate of [join(cwd, 'dist', 'native', dev), join(cwd, '..', 'dist', 'native', dev)]) {
     if (exists(candidate)) return candidate;
   }
   return undefined;

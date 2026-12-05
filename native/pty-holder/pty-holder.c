@@ -33,7 +33,11 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
-#  include <util.h>
+/* Declared here rather than from <util.h>, which zig cc's macOS headers
+ * lack: the build then reads no SDK, and its bytes do not depend on the
+ * host (libSystem exports openpty). */
+struct winsize;
+int openpty(int *amaster, int *aslave, char *name, struct termios *termp, struct winsize *winp);
 #elif defined(__linux__)
 #  include <pty.h>
 #elif defined(__FreeBSD__)

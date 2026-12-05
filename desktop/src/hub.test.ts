@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { MessageChannel, type MessagePort } from 'node:worker_threads';
+import { nativeDevFile } from '../../backend/shared/lib/nativefile';
 import {
   nodePort,
   serveChannel,
@@ -522,12 +523,12 @@ test('HubHost.restart cancels a pending crash-backoff retry without forking a du
   await host.stop();
 });
 
-test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority across platforms and degrades gracefully', () => {
+test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority across platforms and degrades gracefully', () => {
   const rtcEnvKey = `${ENV_PREFIX}RTC_BIN`;
   const envPath = `/custom/${APP_SLUG}-rtc`;
   const macHubBin = `/Applications/App.app/Contents/Helpers/${APP_SLUG}`;
   const macSibling = `/Applications/App.app/Contents/Helpers/${APP_SLUG}-rtc`;
-  const devPath = `/repo/dist/webrtc/${APP_SLUG}-rtc`;
+  const devPath = '/repo/dist/native/rtc-darwin-arm64';
 
   // 1. Explicit env var wins when present and existing.
   assert.equal(
@@ -537,6 +538,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority acros
       repoRoot: '/repo',
       isPackaged: false,
       platform: 'darwin',
+      arch: 'arm64',
       exists: (p) => p === envPath || p === macSibling || p === devPath,
     }),
     envPath,
@@ -550,6 +552,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority acros
       repoRoot: '/repo',
       isPackaged: false,
       platform: 'darwin',
+      arch: 'arm64',
       exists: (p) => p === macSibling || p === devPath,
     }),
     macSibling,
@@ -569,7 +572,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority acros
   // 3. Windows uses .exe extension and win32 path semantics.
   const winHubBin = `C:\\Program Files\\App\\resources\\bin\\${APP_SLUG}.exe`;
   const winSibling = `C:\\Program Files\\App\\resources\\bin\\${APP_SLUG}-rtc.exe`;
-  const winDev = `C:\\repo\\dist\\webrtc\\${APP_SLUG}-rtc.exe`;
+  const winDev = 'C:\\repo\\dist\\native\\rtc-windows-amd64.exe';
   assert.equal(
     resolveRtcBin({
       env: {},
@@ -577,6 +580,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority acros
       repoRoot: 'C:\\repo',
       isPackaged: true,
       platform: 'win32',
+      arch: 'x64',
       exists: (p) => p === winSibling,
     }),
     winSibling,
@@ -588,6 +592,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority acros
       repoRoot: 'C:\\repo',
       isPackaged: false,
       platform: 'win32',
+      arch: 'x64',
       exists: (p) => p === winDev,
     }),
     winDev,
@@ -601,6 +606,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority acros
       repoRoot: '/repo',
       isPackaged: false,
       platform: 'darwin',
+      arch: 'arm64',
       exists: (p) => p === devPath,
     }),
     devPath,
@@ -612,6 +618,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority acros
       repoRoot: '/repo',
       isPackaged: true,
       platform: 'darwin',
+      arch: 'arm64',
       exists: (p) => p === devPath,
     }),
     undefined,
@@ -625,6 +632,7 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority acros
       repoRoot: '/repo',
       isPackaged: false,
       platform: 'darwin',
+      arch: 'arm64',
       exists: () => false,
     }),
     undefined,
@@ -634,9 +642,8 @@ test('resolveRtcBin follows ENV -> hub sibling -> dev dist/webrtc priority acros
 test('resolveRtcBin checks real regular files on disk and HubHost forwards optional rtcBin in HubStart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hub-rtc-bin-'));
   try {
-    const ext = process.platform === 'win32' ? '.exe' : '';
-    const binName = `${APP_SLUG}-rtc${ext}`;
-    const webrtcDir = join(dir, 'dist', 'webrtc');
+    const binName = nativeDevFile('rtc');
+    const webrtcDir = join(dir, 'dist', 'native');
     mkdirSync(webrtcDir, { recursive: true });
     // A directory at the candidate path must not be mistaken for a binary.
     const fakeDirAsEnv = join(dir, 'not-a-file');

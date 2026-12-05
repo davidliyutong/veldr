@@ -57,7 +57,7 @@ export function vulkanGPU(st: GUIStatus | null | undefined): GUIGPU | undefined 
 }
 
 /** What the library gpupick reads in a pane's environment
- * (scripts/gpupick/gpupick.c); undefined when the pane gets none: the
+ * (native/gpupick/gpupick.c); undefined when the pane gets none: the
  * setting is off, the machine has no second NVIDIA GPU or the library is
  * not there. */
 export function pickEnv(pick: boolean, st: GUIStatus | null | undefined): Record<string, string> | undefined {

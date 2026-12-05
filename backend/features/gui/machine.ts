@@ -6,7 +6,7 @@
 // X client that manages and captures the windows, the GPU display's
 // Wayland compositor and the display keeper are the GUI helper, a native
 // executable the machine build carries (machine/helper.ts,
-// scripts/gui-helper).
+// native/gui-helper).
 //
 // Actions (the header's action; every reply carries the display's status):
 //

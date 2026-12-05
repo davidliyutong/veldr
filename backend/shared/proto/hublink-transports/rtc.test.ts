@@ -563,15 +563,11 @@ describe('RtcHelperManager & RtcTransport', () => {
   extended(
     'end-to-end loopback with real compiled Go/Pion rtc-transport helper (4 lanes + ICE restart)',
     async () => {
-      const goDir = resolve(import.meta.dir, '../../../../transports/webrtc');
       const tmp = mkdtempSync(join(tmpdir(), 'rtc-helper-it-'));
       const binPath = join(tmp, process.platform === 'win32' ? 'rtc-transport.exe' : 'rtc-transport');
 
       try {
-        execFileSync('go', ['build', '-o', binPath, './cmd/rtc-transport'], {
-          cwd: goDir,
-          stdio: 'pipe',
-        });
+        execFileSync(resolve(import.meta.dir, '../../../../native/build.sh'), ['host', 'rtc', binPath], { stdio: 'pipe' });
 
         const offerMgr = new RtcHelperManager({
           enabled: true,
