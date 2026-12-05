@@ -12,7 +12,7 @@ import { ID_RE, MODEL_ID_RE, type PurposeDecl } from './types.ts';
 /** The settings section of the registry and of every purpose; a feature
  * with purposes declares it too (declared alike, it is one section). */
 export const SECTION = 'aiproviders';
-export const PURPOSES_SECTION = { id: SECTION, order: 75 } as const;
+export const PURPOSES_SECTION = { id: SECTION, order: 75, domain: 'ai' } as const;
 
 /** The model a chat starts with when it is the one chosen last. */
 export const LAST = '@last';
@@ -49,6 +49,7 @@ export function purposeSetting(d: PurposeDecl): Setting {
     section: SECTION,
     group: `${d.plugin}Purposes`,
     order: d.order,
+    ...(d.entity ? { entity: d.entity } : {}),
     check: (v) => checkPurpose(d, v),
   });
 }

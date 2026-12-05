@@ -32,6 +32,7 @@ import {
   type SessionFile,
 } from '#machine/agents/sessions.ts';
 import type { sessionUsage } from '../protocol.ts';
+import { SESSION_PROVIDERS } from '../providers.ts';
 import {
   DB_LIMITS,
   DBError,
@@ -150,8 +151,8 @@ const fileLogKind = (provider: string): string | undefined => {
   }
 };
 
-/** The provider of an agent kind whose sessions can be priced. */
-export const SESSION_PROVIDERS: ReadonlySet<string> = new Set(['claude', 'codex', 'grok', 'kimi', 'antigravity', 'opencode']);
+/** The provider of an agent kind whose sessions can be priced (../providers.ts). */
+export { SESSION_PROVIDERS };
 
 /** What a read of a transcript found, kept for the next. */
 interface Read {

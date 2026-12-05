@@ -26,6 +26,8 @@ describe('ai-subscriptions', () => {
     expect(DEFAULT_SUBSCRIPTION_GATE.kimi).toEqual({ verified: true, isolation: 'ephemeral_home' });
     expect(DEFAULT_SUBSCRIPTION_GATE.grok).toEqual({ verified: true, isolation: 'ephemeral_home' });
     expect(DEFAULT_SUBSCRIPTION_GATE.agy).toEqual({ verified: false, isolation: 'opt_in' });
+    // The kinds' one-shots, and nothing else (shared/agents/kinds.ts).
+    expect(Object.keys(DEFAULT_SUBSCRIPTION_GATE).sort()).toEqual(['agy', 'claude', 'codex', 'grok', 'kimi']);
 
     expect(parseCliVersion('2.1.42 (Claude Code)')).toBe('2.1.42');
     expect(compareVersions('2.1.0', '2.1.0')).toBe(0);
@@ -33,6 +35,33 @@ describe('ai-subscriptions', () => {
     expect(compareVersions('2.1.42', '2.1.0')).toBe(1);
     expect(versionDetail('2.0.99', '2.1.0')).toBe('detected=2.0.99 required>=2.1.0');
     expect(versionDetail(undefined, '2.1.0')).toBe('detected=unknown required>=2.1.0');
+  });
+
+  // A gate that does not name a kind leaves it unverified: never allowed,
+  // whatever its kind declares.
+  test('a kind the gate does not name is not verified', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-subs-gate-'));
+    const runner = createBunSubscriptionRunner({
+      nodeInstance: 'test',
+      baseDir: join(dir, 'base'),
+      scratchRoot: join(dir, 'scratch'),
+      logger: discard,
+      environ: async () => ({ PATH: '/usr/bin:/bin' }),
+      gate: { claude: { verified: true, isolation: 'strict' } },
+      allowOptIn: true,
+    })!;
+    try {
+      expect(runner.verified('claude')).toBe(true);
+      expect(runner.verified('grok')).toBe(false);
+      expect(runner.gateReason?.('grok')).toBe('isolation_unverified');
+      expect(runner.isolation?.('grok')).toBe('ephemeral_home');
+      // opt_in still needs the user's opt-in, which this runner has.
+      expect(runner.verified('agy')).toBe(true);
+      expect(runner.verified('opencode')).toBe(false);
+    } finally {
+      void runner.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('detectVersion sets quiet probe env, prefers stdout over stderr, falls back to stderr, and caches valid versions', async () => {

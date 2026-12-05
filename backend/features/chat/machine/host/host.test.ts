@@ -1413,7 +1413,9 @@ describe('the chat host', () => {
     const h = await host((t) => {
       const origSpec = t.o.spec;
       t.o.spec = (kind) =>
-        kind === 'grok' ? { adapter: AdapterKind.ACP, argv: ['/bin/sh', '--grok'], newSessionMeta: { yoloMode: false } } : origSpec(kind);
+        kind === 'grok'
+          ? { adapter: AdapterKind.ACP, modes: ['default'], argv: ['/bin/sh', '--grok'], newSessionMeta: { yoloMode: false } }
+          : origSpec(kind);
       (t.fake as Adapter).prepareConfig = acpAdapter().prepareConfig;
       t.o.adapters = { ...t.o.adapters, [AdapterKind.ACP]: t.fake };
       t.fake.config = [
@@ -1696,7 +1698,8 @@ describe('the chat host', () => {
     let embeddedAvailable = false;
     const hEmb = await host((t) => {
       const origSpec = t.o.spec;
-      t.o.spec = (kind) => (kind === 'pi' ? { adapter: AdapterKind.ACP, argv: [], runtime: 'embedded' } : origSpec(kind));
+      t.o.spec = (kind) =>
+        kind === 'pi' ? { adapter: AdapterKind.ACP, modes: ['default'], argv: [], runtime: 'embedded' } : origSpec(kind);
       const embAdapter: Adapter = {
         meta: { runtime: 'embedded', handoffInjection: 'attributed_context', partialForkBy: 'none' },
         available: async () => embeddedAvailable,

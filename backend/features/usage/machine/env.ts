@@ -6,11 +6,13 @@
 // may be RFC 3339 or Unix seconds or milliseconds).
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { PROVIDERS } from '../providers.ts';
 
-/** The providers, in the order the UIs list them. OpenCode has spend
- * only: it is a client of many providers without a quota of its own. */
-export const PROVIDERS = ['claude', 'codex', 'grok', 'antigravity', 'kimi', 'deepseek', 'opencode'] as const;
-export type Provider = (typeof PROVIDERS)[number];
+/** The providers, in the order the UIs list them (../providers.ts, from
+ * the kinds of coding agents). OpenCode has spend only: it is a client of
+ * many providers without a quota of its own. */
+export { PROVIDERS };
+export type Provider = string;
 
 /** The providers' endpoints: the only hosts the limits are asked of,
  * besides Antigravity's language server on 127.0.0.1. kimiToken renews
@@ -212,6 +214,10 @@ export interface Account {
   asOf?: number;
   retryAfter?: number;
   home?: string;
+  /** A provider that cannot be read the usual way (status missing) could
+   * be with its CLI there (agy and Antigravity's sign-in are on the
+   * machine): the UIs offer to. */
+  cli?: boolean;
 }
 
 /** Window kinds. */
@@ -261,6 +267,7 @@ export function wire(a: Account): Account {
   if (a.asOf) out.asOf = a.asOf;
   if (a.retryAfter) out.retryAfter = a.retryAfter;
   if (a.home) out.home = a.home;
+  if (a.cli) out.cli = true;
   return out;
 }
 

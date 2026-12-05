@@ -92,11 +92,11 @@ export const FAKE_KIND = 'fake';
 export function fakeSpecs(id: string): ChatSpec | undefined {
   switch (id) {
     case FAKE_KIND:
-      return { adapter: 'fake' as ChatSpec['adapter'], argv: ['/bin/sh', '--fake'], env: { FAKE_SPEC_VAR: 'spec' } };
+      return { adapter: 'fake' as ChatSpec['adapter'], modes: ['default'], argv: ['/bin/sh', '--fake'], env: { FAKE_SPEC_VAR: 'spec' } };
     case 'missing':
-      return { adapter: 'fake' as ChatSpec['adapter'], argv: ['no-such-agent-program-x'] };
+      return { adapter: 'fake' as ChatSpec['adapter'], modes: ['default'], argv: ['no-such-agent-program-x'] };
     case 'noadapter':
-      return { adapter: 'none' as ChatSpec['adapter'], argv: ['/bin/sh'] };
+      return { adapter: 'none' as ChatSpec['adapter'], modes: ['default'], argv: ['/bin/sh'] };
   }
   return undefined;
 }

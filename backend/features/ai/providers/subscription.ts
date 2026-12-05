@@ -1,27 +1,28 @@
 // Node-clean contract for Hub-host one-shot subscription runners (implemented
 // in backend/hosts/bun/ for macOS/Linux; undefined on Windows).
+import { ONE_SHOT_ISOLATIONS, oneShots } from '#shared/agents/kinds.ts';
 import type { AgentIsolation, ModelInfo } from '#features/providers/types.ts';
 import type { GenerateRequest, GenerateResult } from './types.ts';
 
-export const SUBSCRIPTION_KINDS = ['claude', 'codex', 'agy', 'kimi', 'grok'] as const;
-export type SubscriptionKind = (typeof SUBSCRIPTION_KINDS)[number];
+/** The agents the AI assistant runs one-shot: the kinds whose chat spec has
+ * a oneShot (shared/agents/kinds.ts), in the order the UIs offer them. */
+export const SUBSCRIPTION_KINDS: readonly string[] = Object.freeze(oneShots().map(([id]) => id));
+export type SubscriptionKind = string;
 
 export type SubscriptionProviderId = `sub_${SubscriptionKind}`;
 
-/** Three-tier isolation model for Hub-host subscription CLIs:
+/** Three-tier isolation model for Hub-host subscription CLIs (each kind's
+ * oneShot.isolation):
  *  - `strict`: native CLI/SDK flags disable tools, MCP, hooks, and persistence (`claude`, `codex`).
  *  - `ephemeral_home`: 0700 Ephemeral-Home Credential Sandbox + empty MCP/hooks configs + ACP refusal (`kimi`, `grok`).
  *  - `opt_in`: shared-home / macOS Keychain auth (`agy`), disabled until `ai.allowOptInSubscriptions` is enabled and never spawned during `probe()`. */
-export const SUBSCRIPTION_ISOLATION_TIERS = ['strict', 'ephemeral_home', 'opt_in'] as const;
+export const SUBSCRIPTION_ISOLATION_TIERS = ONE_SHOT_ISOLATIONS;
 export type SubscriptionIsolation = AgentIsolation;
 
-export const DEFAULT_SUBSCRIPTION_ISOLATION: Readonly<Record<SubscriptionKind, SubscriptionIsolation>> = {
-  claude: 'strict',
-  codex: 'strict',
-  kimi: 'ephemeral_home',
-  grok: 'ephemeral_home',
-  agy: 'opt_in',
-};
+/** Each subscription kind's isolation tier, as its kind declares it. */
+export const DEFAULT_SUBSCRIPTION_ISOLATION: Readonly<Record<SubscriptionKind, SubscriptionIsolation>> = Object.freeze(
+  Object.fromEntries(oneShots().map(([id, o]) => [id, o.isolation])),
+);
 
 export type SubscriptionReason =
   'unsupported_os' | 'isolation_unverified' | 'opt_in_required' | 'version_unsupported' | 'cli_missing' | 'sdk_missing' | 'auth_required';
@@ -62,6 +63,6 @@ export interface SubscriptionRunner {
 
 export function subscriptionKindOf(provider: string): SubscriptionKind | undefined {
   if (!provider.startsWith('sub_')) return undefined;
-  const k = provider.slice(4) as SubscriptionKind;
-  return (SUBSCRIPTION_KINDS as readonly string[]).includes(k) ? k : undefined;
+  const k = provider.slice(4);
+  return SUBSCRIPTION_KINDS.includes(k) ? k : undefined;
 }

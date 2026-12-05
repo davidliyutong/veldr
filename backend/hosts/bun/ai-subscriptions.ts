@@ -11,7 +11,7 @@ import { DATA_DIR_NAME, SLUG, dataDir } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { runDir, userHomeDir } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
-import { chatSpec } from '#shared/agents/kinds.ts';
+import { Adapter, chatSpec, oneShots } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 import {
   DEFAULT_SUBSCRIPTION_ISOLATION,
@@ -43,25 +43,24 @@ export type SubscriptionGateOverride = Readonly<
   Record<SubscriptionKind, { verified: boolean; isolation?: SubscriptionIsolation; minVersion?: string }>
 >;
 
-/** Three-tier isolation acceptance gate per subscription kind:
+/** Three-tier isolation acceptance gate per subscription kind, as each
+ * kind's chat spec declares its oneShot (shared/agents/kinds.ts):
  *  - `strict` (`claude`, `codex`): native CLI/SDK flags prove all 6 invariants
- *    (tools, MCP, hooks, project config, zero disk persistence, no Vault/project env).
+ *    (tools, MCP, hooks, project config, zero disk persistence, no Vault/project env),
+ *    from the kind's minVersion on.
  *  - `ephemeral_home` (`kimi`, `grok`): Ephemeral-Home Credential Sandbox (0700
  *    temp home, verified regular-file 0600 credential copy, empty MCP/hooks
  *    configs) plus ACP capability/permission/RPC refusal.
  *  - `opt_in` (`agy`): uses macOS Keychain / shared home; NEVER spawned during
  *    probe() or startup, enabled only when `ai.allowOptInSubscriptions` is true. */
-export const DEFAULT_SUBSCRIPTION_GATE: Readonly<Record<SubscriptionKind, SubscriptionGateEntry>> = {
-  // All isolation flags used by runClaudeOneshot (persistSession: false,
-  // tools: [], settingSources: [], strictMcpConfig: true, disableAllHooks,
-  // permissionMode: 'dontAsk') are supported since Claude Code 2.1.0;
-  // verbatimPrompts is gracefully ignored on pre-2.1.248 CLIs.
-  claude: { verified: true, isolation: 'strict', minVersion: '2.1.0' },
-  codex: { verified: true, isolation: 'strict', minVersion: '0.172.0' },
-  kimi: { verified: true, isolation: 'ephemeral_home' },
-  grok: { verified: true, isolation: 'ephemeral_home' },
-  agy: { verified: false, isolation: 'opt_in' },
-};
+export const DEFAULT_SUBSCRIPTION_GATE: Readonly<Record<SubscriptionKind, SubscriptionGateEntry>> = Object.freeze(
+  Object.fromEntries(
+    oneShots().map(([kind, o]): [string, SubscriptionGateEntry] => [
+      kind,
+      { verified: o.isolation !== 'opt_in', isolation: o.isolation, ...(o.minVersion ? { minVersion: o.minVersion } : {}) },
+    ]),
+  ),
+);
 
 const VERSION_CACHE_MS = 5 * 60_000;
 const VERSION_PROBE_TIMEOUT_MS = 8_000;
@@ -185,8 +184,9 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
   ):
     | { allowed: true; isolation: SubscriptionIsolation; minVersion?: string }
     | { allowed: false; isolation: SubscriptionIsolation; reason: 'opt_in_required' | 'isolation_unverified' } {
-    const raw = gate[kind];
-    const isolation: SubscriptionIsolation = raw.isolation ?? DEFAULT_SUBSCRIPTION_ISOLATION[kind];
+    // A kind the gate does not name is not verified.
+    const raw = gate[kind] ?? { verified: false };
+    const isolation: SubscriptionIsolation = raw.isolation ?? DEFAULT_SUBSCRIPTION_ISOLATION[kind] ?? 'opt_in';
     if (raw.verified) {
       return { allowed: true, isolation, ...(raw.minVersion ? { minVersion: raw.minVersion } : {}) };
     }
@@ -372,12 +372,11 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
   }
 
   return {
-    verified: (kind: string) => (SUBSCRIPTION_KINDS as readonly string[]).includes(kind) && gateState(kind as SubscriptionKind).allowed,
-    isolation: (kind: string) =>
-      (SUBSCRIPTION_KINDS as readonly string[]).includes(kind) ? gateState(kind as SubscriptionKind).isolation : undefined,
+    verified: (kind: string) => SUBSCRIPTION_KINDS.includes(kind) && gateState(kind).allowed,
+    isolation: (kind: string) => (SUBSCRIPTION_KINDS.includes(kind) ? gateState(kind).isolation : undefined),
     gateReason: (kind: string) => {
-      if (!(SUBSCRIPTION_KINDS as readonly string[]).includes(kind)) return 'isolation_unverified';
-      const st = gateState(kind as SubscriptionKind);
+      if (!SUBSCRIPTION_KINDS.includes(kind)) return 'isolation_unverified';
+      const st = gateState(kind);
       return st.allowed ? undefined : st.reason;
     },
     setAllowOptIn(fn: () => boolean) {
@@ -440,7 +439,7 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
               };
             }
           }
-          if (kind === 'claude' && !sdkCanProvision) {
+          if (spec?.adapter === Adapter.Claude && !sdkCanProvision) {
             return {
               kind,
               supportedPlatform: true,
@@ -464,18 +463,18 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
     },
 
     async listModels(kind: string, signal: AbortSignal): Promise<ModelInfo[]> {
-      if (!(SUBSCRIPTION_KINDS as readonly string[]).includes(kind)) {
+      if (!SUBSCRIPTION_KINDS.includes(kind)) {
         throw new Fail('provider_unavailable', 503, `unknown subscription kind: ${kind}`);
       }
       const k = kind as SubscriptionKind;
       return tracked(
         (async (): Promise<ModelInfo[]> => {
           const { userEnv, argv, spec } = await prepare(k, signal);
-          if (k === 'claude') {
+          if (spec.adapter === Adapter.Claude) {
             await ensureClaudeSdk(userEnv, signal);
             return listClaudeModels({ argv, spec, userEnv, procs, sdk, scratchRoot, signal });
           }
-          if (k === 'codex') {
+          if (spec.adapter === Adapter.Codex) {
             return listCodexModels({ argv, spec, userEnv, procs, client, scratchRoot, logger: o.logger, signal });
           }
           return listAcpModels({
@@ -499,7 +498,7 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
         (async (): Promise<GenerateResult> => {
           const { userEnv, argv, spec } = await prepare(req.kind, req.signal);
 
-          if (req.kind === 'claude') {
+          if (spec.adapter === Adapter.Claude) {
             await ensureClaudeSdk(userEnv, req.signal);
             return runClaudeOneshot({
               argv,
@@ -516,7 +515,7 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
             });
           }
 
-          if (req.kind === 'codex') {
+          if (spec.adapter === Adapter.Codex) {
             return runCodexOneshot({
               argv,
               spec,

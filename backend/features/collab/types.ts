@@ -1,10 +1,13 @@
 // Shared domain types, workspace identity helpers, and external bridge
 // contracts for Agent Collaboration (P8, docs/features/47-agent-collab.md).
+import { chatIds } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 
-/** First-wave coding agent kinds supported by collaboration MCP and chat-host. */
-export const FIRST_WAVE_AGENT_KINDS = ['claude', 'codex', 'agy', 'kimi', 'grok'] as const;
-export type FirstWaveAgentKind = (typeof FIRST_WAVE_AGENT_KINDS)[number];
+/** The coding agent kinds collaboration starts and manages: those the chat
+ * host runs (a chat spec in shared/agents/kinds.ts), in the order the UIs
+ * offer them. */
+export const FIRST_WAVE_AGENT_KINDS: readonly [string, ...string[]] = chatIds() as [string, ...string[]];
+export type FirstWaveAgentKind = string;
 
 const FIRST_WAVE_SET: ReadonlySet<string> = new Set(FIRST_WAVE_AGENT_KINDS);
 

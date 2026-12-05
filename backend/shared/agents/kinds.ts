@@ -1,22 +1,37 @@
 // The registry of the coding agents the terminals recognize: for each kind,
-// its name, the AI usage plugin's provider of its subscription, the command
-// lines that start it, start it with a session chosen by the caller,
-// continue a directory's latest conversation and resume a session by its
-// id, the parser of its session transcripts, and how the chat host runs it
-// headless (its chat spec). It is data only and runs on every system the
+// its name, the AI usage plugin's provider of its subscription and whether
+// that provider reads its rate limits, the command lines that start it,
+// start it with a session chosen by the caller, continue a directory's
+// latest conversation and resume a session by its id, the parser of its
+// session transcripts, and how the chat host runs it headless (its chat
+// spec: the adapter, the permission modes it offers, and how the hub's AI
+// assistant runs it one-shot). It is data only and runs on every system the
 // hub runs on.
+//
+// It is the one list of the agents: every feature's own list derives from
+// it (docs/features/35-agent-native-view.md) — the chats, the AI provider
+// registry's agent entries and their purposes and the agent collaboration's
+// managed agents are the kinds with a chat spec; the AI assistant's one-shot
+// subscriptions the chat specs with a oneShot; the AI usage plugin's
+// providers, its status bar's choices and the sessions it prices the kinds'
+// usageProvider, usageLimits and transcript.
 //
 // The ids are the detector's (features/agents/machine/detect/manifests), which the
 // settings' list of agents names too; the registry's JSON
 // (spec/generated/registry.json, key "agents") is what the web UI reads
 // (web/src/conversation/kinds.ts). A kind's JSON carries only its chat's
-// adapter: the command, its environment and the session metadata are a
-// ChatSpec of their own (chatSpec), which stays on the machine's side and
-// is never part of a Kind.
+// adapter, permission modes and one-shot isolation tier (which the UI says
+// of an opt-in agent): the command, its environment, the session metadata
+// and the one-shot's minimum version are a ChatSpec of their own
+// (chatSpec), which stays on the machine's and the hub's side and is never
+// part of a Kind.
 //
 // Adding a kind is a row here, a manifest and, for a native view of its
 // conversations, a transcript parser; for chats, a chat spec whose adapter
-// is one of ADAPTERS (the chat host's adapters).
+// is one of ADAPTERS (the chat host's adapters); for the AI assistant, a
+// oneShot its runner can keep to (an ephemeral home needs the ACP adapter's
+// sandbox profile of the id); for AI usage, a reader of its provider.
+import { Mode } from '#shared/proto/chatproto/chatproto.ts';
 
 /** Stands for a session id in a command line's tokens. */
 export const PLACEHOLDER = '{id}';
@@ -44,6 +59,11 @@ export interface Kind {
   /** The AI usage plugin's provider of the agent's subscription; absent
    * when it has none. The detector's "agy" is the provider "antigravity". */
   usageProvider?: string;
+  /** The AI usage plugin reads the rate limits of the subscription of
+   * usageProvider (its windows, which the status bar shows); absent when it
+   * reads only the agent's spend (OpenCode, a client of many providers
+   * without a quota of its own). */
+  usageLimits?: boolean;
   /** The argv that starts the agent; absent for an agent the UIs do not
    * offer to start. */
   start?: string[];
@@ -60,17 +80,48 @@ export interface Kind {
    * which sessions are found and read in; absent for an agent whose
    * transcripts are not read. */
   transcript?: string;
-  /** Present for an agent the chat host runs headless: its adapter only
-   * (chatSpec has the rest, on the machine's side). */
-  chat?: { adapter: AdapterName };
+  /** Present for an agent the chat host runs headless: its adapter, its
+   * permission modes and, for an agent the hub's AI assistant runs one-shot,
+   * the isolation tier of those runs (its chat spec's oneShot.isolation)
+   * only; chatSpec has the rest, on the machine's and the hub's side. */
+  chat?: { adapter: AdapterName; modes: Mode[]; isolation?: OneShotIsolation };
 }
 
-/** How the chat host runs an agent headless. Only adapter leaves the
- * machine's side (a Kind's chat): the command, its environment and the
- * session metadata are in no kind's JSON. */
+/** How isolated the hub's AI assistant runs an agent for one-shot text
+ * (hosts/bun/ai-subscriptions.ts): strict, the program's own flags turn off
+ * its tools, MCP, hooks, project configuration and persistence; an
+ * ephemeral home, it runs in a temporary 0700 home with a verified copy of
+ * its credentials and empty MCP and hooks configurations (the ACP adapter's
+ * sandbox profile of its id); opt_in, it shares the user's home and sign-in,
+ * run only once ai.allowOptInSubscriptions is on and never to probe. */
+export type OneShotIsolation = 'strict' | 'ephemeral_home' | 'opt_in';
+
+/** The isolation tiers, the strictest first. */
+export const ONE_SHOT_ISOLATIONS: readonly OneShotIsolation[] = Object.freeze(['strict', 'ephemeral_home', 'opt_in'] as const);
+
+/** How the hub's AI assistant runs an agent one-shot. */
+export interface OneShot {
+  /** Its isolation tier; opt_in is not verified until the user opts in. */
+  isolation: OneShotIsolation;
+  /** The oldest version of the agent's program that has every flag the
+   * tier relies on; absent for any. */
+  minVersion?: string;
+}
+
+/** How the chat host runs an agent headless. Only adapter, modes and the
+ * one-shot's isolation leave the machine's side (a Kind's chat): the
+ * command, its environment, the session metadata and the one-shot's minimum
+ * version are in no kind's JSON. */
 export interface ChatSpec {
   /** The protocol the agent speaks (ADAPTERS). */
   adapter: AdapterName;
+  /** The permission modes (chatproto MODES) a chat with the agent can start
+   * in, as its adapter maps them to the agent's own: the choices of the
+   * setting chat.permissionMode.<id>. */
+  modes: Mode[];
+  /** How the hub's AI assistant runs the agent for one-shot text; absent
+   * for an agent it does not run. */
+  oneShot?: OneShot;
   /** How the adapter runs: 'process' spawns argv[0] resolved via PATH (default);
    * 'embedded' runs in-process inside the chat host with no external binary. */
   runtime?: 'process' | 'embedded';
@@ -98,14 +149,21 @@ interface Row {
 function row(k: Kind, chat?: ChatSpec): Row {
   const kind: Kind = { id: k.id, title: k.title };
   if (k.usageProvider !== undefined) kind.usageProvider = k.usageProvider;
+  if (k.usageLimits) kind.usageLimits = true;
   if (k.start !== undefined) kind.start = k.start;
   if (k.newSession !== undefined) kind.newSession = k.newSession;
   if (k.continueLatest !== undefined) kind.continueLatest = k.continueLatest;
   if (k.resumeById !== undefined) kind.resumeById = k.resumeById;
   if (k.transcript !== undefined) kind.transcript = k.transcript;
-  if (chat) kind.chat = { adapter: chat.adapter };
+  if (chat) {
+    kind.chat = { adapter: chat.adapter, modes: [...chat.modes] };
+    if (chat.oneShot) kind.chat.isolation = chat.oneShot.isolation;
+  }
   return chat ? { kind, chat } : { kind };
 }
+
+/** Every permission mode. */
+const ALL_MODES: Mode[] = [Mode.Default, Mode.AcceptEdits, Mode.Plan, Mode.Full];
 
 // The agents in the order the UIs offer them: those the command palette
 // starts first, the others by id.
@@ -115,43 +173,59 @@ function row(k: Kind, chat?: ChatSpec): Row {
 // --no-leader stdio`, its sessions told not to approve everything, which
 // the user's always-approve setting would make them) through ACP. OpenCode
 // has no chat: `opencode acp` listens on a TCP port without authentication.
+// Kimi Code has no mode that edits without asking, Grok none that plans.
+//
+// The AI assistant's one-shots: Claude Code's flags (persistSession: false,
+// tools: [], settingSources: [], strictMcpConfig, disableAllHooks,
+// permissionMode: 'dontAsk') are there since 2.1.0 (verbatimPrompts is
+// ignored before 2.1.248), Codex's since 0.172.0; Kimi Code and Grok keep
+// their sign-in in files, copied into an ephemeral home; Antigravity's is
+// in the macOS keychain and its home, which it shares.
 const rows: readonly Row[] = [
   row(
     {
       id: 'claude',
       title: 'Claude Code',
       usageProvider: 'claude',
+      usageLimits: true,
       start: argv('claude'),
       newSession: argv('--session-id ' + PLACEHOLDER),
       continueLatest: argv('claude --continue'),
       resumeById: argv('claude --resume ' + PLACEHOLDER),
       transcript: 'claude',
     },
-    { adapter: Adapter.Claude, argv: argv('claude') },
+    { adapter: Adapter.Claude, modes: ALL_MODES, argv: argv('claude'), oneShot: { isolation: 'strict', minVersion: '2.1.0' } },
   ),
   row(
     {
       id: 'codex',
       title: 'Codex',
       usageProvider: 'codex',
+      usageLimits: true,
       start: argv('codex'),
       continueLatest: argv('codex resume --last'),
       resumeById: argv('codex resume ' + PLACEHOLDER),
       transcript: 'codex',
     },
-    { adapter: Adapter.Codex, argv: argv('codex app-server --listen stdio://') },
+    {
+      adapter: Adapter.Codex,
+      modes: ALL_MODES,
+      argv: argv('codex app-server --listen stdio://'),
+      oneShot: { isolation: 'strict', minVersion: '0.172.0' },
+    },
   ),
   row(
     {
       id: 'agy',
       title: 'Antigravity',
       usageProvider: 'antigravity',
+      usageLimits: true,
       start: argv('agy'),
       continueLatest: argv('agy --continue'),
       resumeById: argv('agy --resume ' + PLACEHOLDER),
       transcript: 'agy',
     },
-    { adapter: Adapter.ACP, argv: argv('agy acp --stdio') },
+    { adapter: Adapter.ACP, modes: ALL_MODES, argv: argv('agy acp --stdio'), oneShot: { isolation: 'opt_in' } },
   ),
   row({ id: 'gemini', title: 'Gemini CLI', start: argv('gemini') }),
   row({
@@ -168,24 +242,37 @@ const rows: readonly Row[] = [
       id: 'kimi',
       title: 'Kimi Code',
       usageProvider: 'kimi',
+      usageLimits: true,
       start: argv('kimi'),
       continueLatest: argv('kimi --continue'),
       resumeById: argv('kimi --session ' + PLACEHOLDER),
       transcript: 'kimi',
     },
-    { adapter: Adapter.ACP, argv: argv('kimi acp') },
+    {
+      adapter: Adapter.ACP,
+      modes: [Mode.Default, Mode.Plan, Mode.Full],
+      argv: argv('kimi acp'),
+      oneShot: { isolation: 'ephemeral_home' },
+    },
   ),
   row(
     {
       id: 'grok',
       title: 'Grok',
       usageProvider: 'grok',
+      usageLimits: true,
       start: argv('grok'),
       continueLatest: argv('grok --continue'),
       resumeById: argv('grok --resume ' + PLACEHOLDER),
       transcript: 'grok',
     },
-    { adapter: Adapter.ACP, argv: argv('grok agent --no-leader stdio'), newSessionMeta: { yoloMode: false } },
+    {
+      adapter: Adapter.ACP,
+      modes: [Mode.Default, Mode.AcceptEdits, Mode.Full],
+      argv: argv('grok agent --no-leader stdio'),
+      newSessionMeta: { yoloMode: false },
+      oneShot: { isolation: 'ephemeral_home' },
+    },
   ),
   row({ id: 'cursor', title: 'Cursor', start: argv('cursor') }),
   row({ id: 'copilot', title: 'GitHub Copilot', start: argv('copilot') }),
@@ -224,8 +311,22 @@ export function chatKinds(): Kind[] {
   return rows.filter((r) => r.chat).map((r) => copy(r.kind));
 }
 
-/** How the chat host runs the agent of a detector's id; undefined for one
- * it does not run. A copy; it stays on the machine's side. */
+/** The ids of the kinds the chat host runs, in the order the UIs offer
+ * them: the agents of the chats, of the AI provider registry and of the
+ * agent collaboration. */
+export function chatIds(): string[] {
+  return rows.filter((r) => r.chat).map((r) => r.kind.id);
+}
+
+/** The kinds the hub's AI assistant runs one-shot, by id, in the order the
+ * UIs offer them, with how; copies. */
+export function oneShots(): [string, OneShot][] {
+  return rows.flatMap((r) => (r.chat?.oneShot ? [[r.kind.id, copy(r.chat.oneShot)] as [string, OneShot]] : []));
+}
+
+/** How the chat host runs the agent of a detector's id, and the hub's AI
+ * assistant one-shot; undefined for one it does not run. A copy; it stays
+ * on the machine's and the hub's side. */
 export function chatSpec(id: string): ChatSpec | undefined {
   const r = rows.find((r) => r.kind.id === id);
   return r?.chat && copy(r.chat);

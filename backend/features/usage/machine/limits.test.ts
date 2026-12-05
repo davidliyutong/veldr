@@ -474,7 +474,8 @@ describe('requests', () => {
     const home = tempHome();
     expect(await read(testEnv(home), ['opencode'])).toEqual([]);
     const all = await limits(testEnv(home), {});
-    expect(all.map((a) => a.provider)).toEqual(['claude', 'codex', 'grok', 'antigravity', 'kimi', 'deepseek']);
+    // The kinds' order (shared/agents/kinds.ts), then the providers that are no agent's.
+    expect(all.map((a) => a.provider)).toEqual(['claude', 'codex', 'antigravity', 'kimi', 'grok', 'deepseek']);
     expect(all.every((a) => a.status === 'missing')).toBe(true);
   });
 });
