@@ -30,6 +30,7 @@ import {
 } from './api';
 import { cachedBadge, ReviewSource } from './DiffReview';
 import { chunkReviewFiles, extractReviewHunks, hunkKey } from './hunks';
+import { useEscapeLayer } from './escape';
 import { useAi } from './state';
 import { StatusBadge } from '../../ui/Badge';
 import { ErrorState } from '../../ui/States';
@@ -75,6 +76,8 @@ interface BatchState {
   items: ReviewItemResult[];
   meta: Record<string, BatchItemMeta>;
   error?: string;
+  /** The user cancelled it before it ended. */
+  cancelled?: boolean;
   /** The batch's files (their cached explanations are counted and cleared). */
   paths: string[];
   /** The hub's cached explanations of those files (undefined: not known yet). */
@@ -197,19 +200,13 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
-  useEffect(() => {
-    if (!batch.open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        abortRef.current?.abort();
-        setBatch((p) => ({ ...p, open: false, running: false }));
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [batch.open]);
+  // Escape closes it as the AI assistant's other floats close (escape.ts):
+  // the one opened last, not while a menu, a picker or an input method
+  // takes the key.
+  useEscapeLayer(batch.open, () => {
+    abortRef.current?.abort();
+    setBatch((p) => ({ ...p, open: false, running: false }));
+  });
 
   const reviewableFiles = props.files.filter((f) => !f.submodule && !f.path.endsWith('/'));
   const ready = reviewTask?.ready ?? false;
@@ -222,7 +219,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
     if (batch.running) {
       abortRef.current?.abort();
       abortRef.current = undefined;
-      setBatch((p) => ({ ...p, running: false }));
+      setBatch((p) => ({ ...p, running: false, cancelled: true }));
       return;
     }
     if (setup) return openTaskSettings('review');
@@ -412,7 +409,9 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
             <div className="muted small">{t('ai.review.batchProgress', { done: batch.doneFiles, total: batch.totalFiles })}</div>
           )}
           {batch.error && <ErrorState onRetry={batch.running ? undefined : () => void runBatch()}>{batch.error}</ErrorState>}
-          {!batch.running && !batch.error && batch.items.length === 0 && <div className="muted small">{t('ai.review.batchEmpty')}</div>}
+          {!batch.running && !batch.error && batch.items.length === 0 && (
+            <div className="muted small">{t(batch.cancelled ? 'ai.cancelled' : 'ai.review.batchEmpty')}</div>
+          )}
           {batch.items.map((it, idx) => {
             const m = batch.meta[itemMetaKey(it.path, it.hunkId, it.contentHash)];
             const reasonMsg =

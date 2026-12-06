@@ -353,38 +353,40 @@
   opacity: 1;
 }
 
-.ai-hunk-glyph {
-  display: inline-flex;
+/* A hunk's header row (DiffReview.tsx HunkHeaders): a view zone of its own
+   above the hunk, so its chip covers no code. Monaco sets the zone's node's
+   display and size; .ai-hunk-row inside lays the chip out within that
+   height. The zone is as wide as the longest line; the chip stays at its
+   start. */
+.ai-hunk-head {
+  /* Above the editor's text layer, which spans the zones' rows too: the
+     chip takes the pointer (as .ai-viewzone-host). */
+  pointer-events: auto;
+  z-index: 5;
+}
+
+.ai-hunk-row {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.ai-hunk-glyph::before {
-  content: '✦';
-  font-size: var(--fs-sm);
-  color: var(--accent);
-}
-
-.ai-hunk-glyph.has-summary::before {
-  color: var(--done);
-}
-
-.ai-hunk-glyph.is-unavail::before {
-  color: var(--fg-mute);
+  height: 100%;
+  box-sizing: border-box;
+  padding: 2px 8px 2px 4px;
 }
 
 .ai-hunk-chip {
+  flex: none;
+  height: 100%;
+  min-height: 0;
+  box-sizing: border-box;
   font-size: var(--fs-sm);
-  line-height: 1.2;
-  padding: 2px 7px;
+  line-height: 1;
+  padding: 0 8px;
   border-radius: 999px;
   border: 1px solid var(--line-2);
   background: var(--bg-1);
   color: var(--fg);
   cursor: pointer;
   white-space: nowrap;
-  box-shadow: 0 2px 6px var(--shadow);
 }
 
 .ai-hunk-chip:hover:not(:disabled) {

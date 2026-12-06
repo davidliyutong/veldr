@@ -1,10 +1,13 @@
 // Hub AI Assistant (docs/features/43-ai-assistant.md): default-off plugin
 // gating, Settings › Plugins enablement and AI Settings UI, offline API
 // validation and same-origin AudioWorklet CSP, a viewer's refusals (a
-// paired viewer user over hublink) without review cache writes, and Git panel
-// CommitButton integration.
+// paired viewer user over hublink) without review cache writes, Git panel
+// CommitButton integration, and a diff's hunk review in the real editor
+// (each hunk's chip in a row of its own, covering no code, clickable).
 
 import { readdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { expect, test } from '../harness/fixtures';
@@ -259,4 +262,114 @@ test("Git Source Control mounts the CommitButton when AI Assistant is enabled, o
   // Turning plugins.ai.enabled back off detaches AI UI hooks cleanly.
   await instance.api('PUT', '/api/settings', { key: 'plugins.ai.enabled', value: false });
   await expect(commitBtn).toHaveCount(0);
+});
+
+test("a diff's hunk review: each hunk's chip in a row of its own above it, covering no code, and a click explains it", async ({
+  app,
+  instance,
+  term,
+}, testInfo) => {
+  // An OpenAI-compatible endpoint on loopback that explains every hunk the prompt names.
+  const asked: string[] = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c: Buffer) => (body += c.toString()));
+    req.on('end', () => {
+      const ids = [...new Set(body.match(/p\d+_h-[0-9a-f]{16}(?:~\d+)?/g) ?? [])];
+      asked.push(...ids);
+      const content = JSON.stringify({ items: ids.map((hunkId) => ({ hunkId, summary: 'Renames the section.' })) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ model: 'fake-model', choices: [{ message: { role: 'assistant', content } }], usage: {} }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    gitConfig(instance);
+    const workRepo = join(instance.work, 'review-demo');
+    const long = 'A line long enough to run under where a floating chip would sit, '.repeat(3);
+    const lines = Array.from({ length: 12 }, (_, i) => `${i + 1}. **Item ${i + 1}**: ${long}`);
+    repo(instance, workRepo, { 'NOTES.md': lines.join('\n') + '\n' });
+    // A hunk at the very top and one in the middle.
+    const edited = lines.map((l, i) => (i === 0 ? `1. **Renamed**: ${long}` : i === 5 ? `6. **Audit**: ${long}` : l));
+    writeFileSync(join(workRepo, 'NOTES.md'), edited.join('\n') + '\n');
+
+    await instance.api('PUT', '/api/settings', { key: 'plugins.ai.enabled', value: true });
+    const port = (server.address() as AddressInfo).port;
+    const provider = await instance.api<{ id: string }>('POST', '/api/p/providers', {
+      type: 'openai-compatible',
+      name: 'Fake',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'sk-e2e-fake-0123456789',
+    });
+    await instance.api('PUT', '/api/settings', { key: 'purpose.ai.review', value: `${provider.id}/fake-model` });
+
+    await newTerminalTab(app);
+    await cdInTerminal(app, term, await terminalOfPane(term, 1), workRepo);
+    const panel = await showPanel(app, 'Source Control');
+    await panel.getByRole('tree', { name: 'Changes' }).locator('[role="treeitem"][title="NOTES.md"]').click();
+    const diff = app.locator('.git-diff').filter({ has: app.locator('.git-diff-host:not([hidden])') });
+    // The editor's own diff is computed (the chips come from the models' texts first).
+    await expect(diff.getByText('2 changes', { exact: true })).toBeVisible();
+    // Room for the two sides: Monaco shows a narrow diff inline.
+    await app.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: 'Source Control', exact: true }).click();
+    await expect(panel).toBeHidden();
+    const chips = diff.locator('.ai-hunk-head .ai-hunk-chip');
+    await expect(chips).toHaveCount(2);
+    await expect(chips.first()).toHaveText('Explain hunk');
+
+    // No chip shares a row with a line of code (or a deletion's lines), and
+    // nothing covers it where it is clicked.
+    const covered = async () =>
+      diff.evaluate((root) => {
+        const out: string[] = [];
+        const rows = [...root.querySelectorAll('.editor.modified .view-line, .editor.modified .view-lines.line-delete')].map((l) =>
+          l.getBoundingClientRect(),
+        );
+        for (const chip of root.querySelectorAll<HTMLElement>('.ai-hunk-head .ai-hunk-chip')) {
+          const r = chip.getBoundingClientRect();
+          if (r.height === 0) continue;
+          for (const l of rows)
+            if (l.height > 0 && r.top < l.bottom - 0.5 && r.bottom > l.top + 0.5)
+              out.push(`${chip.textContent} over a line (${r.top}-${r.bottom} over ${l.top}-${l.bottom})`);
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          if (!hit || !chip.contains(hit)) out.push(`${chip.textContent} under ${hit?.className}`);
+        }
+        return out;
+      });
+    const sideBySide = () => diff.locator('.editor.original').first().isVisible();
+    expect(await sideBySide()).toBe(true);
+    await expect.poll(covered).toEqual([]);
+    await app.screenshot({ path: testInfo.outputPath('hunk-rows-side-by-side.png') });
+
+    // A real click explains the hunk: its card opens below it.
+    await chips.nth(1).click();
+    const card = diff.locator('.ai-viewzone-card');
+    await expect(card).toContainText('Renames the section.');
+    await expect(chips.nth(1)).toHaveText('Hide review');
+    expect(asked).toHaveLength(1);
+    await expect.poll(covered).toEqual([]);
+    await app.screenshot({ path: testInfo.outputPath('hunk-rows-card.png') });
+    // The card's own buttons take their clicks too: Close, then the chip shows it again.
+    // (Monaco hides its view zones from accessibility: no roles to find them by.)
+    await card.locator('button[aria-label="Close"]').click();
+    await expect(card).toHaveCount(0);
+    await expect(chips.nth(1)).toHaveText('Show review');
+    await chips.nth(1).click();
+    await expect(card).toContainText('Renames the section.');
+    expect(asked).toHaveLength(1);
+
+    // The inline view: the chips stay clear of the code and of the deleted
+    // lines, which Monaco shows in zones of its own.
+    await diff.getByRole('button', { name: 'Inline View' }).click();
+    await expect(diff.getByRole('button', { name: 'Side by Side View' })).toBeVisible();
+    await expect(diff.locator('.editor.modified .view-lines.line-delete')).toHaveCount(2);
+    await expect(chips).toHaveCount(2);
+    await expect.poll(covered).toEqual([]);
+    await app.screenshot({ path: testInfo.outputPath('hunk-rows-inline.png') });
+    await chips.nth(1).click();
+    await expect(card).toHaveCount(0);
+    await expect(chips.nth(1)).toHaveText('Show review');
+  } finally {
+    server.close();
+  }
 });

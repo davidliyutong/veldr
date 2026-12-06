@@ -1,8 +1,12 @@
 // Git DiffPane hunk-by-hunk AI review integration:
 // - Hydrates cached hunk explanations on open/update (cacheOnly: true, 0 LLM calls).
-// - Renders per-hunk gutter glyphs, clickable Explain/Show/Hide chips, and
-//   inline expandable Markdown review cards in Monaco view zones (works in
-//   side-by-side and inline diff modes and across hideUnchangedRegions toggles).
+// - Renders a header row above each hunk with its Explain/Show/Hide chip,
+//   and inline expandable Markdown review cards below it, both in Monaco
+//   view zones: they take rows of their own (the diff editor gives the
+//   other side as much room), so nothing covers code, in side-by-side and
+//   inline diff modes and across hideUnchangedRegions toggles. The chips are
+//   updated in place as reviews run. (The diff editor's modified side has no
+//   glyph margin: the rows are the hunks' only controls.)
 // - Hunks come from the editor's two models through the same algorithm as
 //   batch review (hunks.ts) and are matched strictly by (hunkId, contentHash)
 //   against the active snapshot, dropping stale annotations on diff update/edit.
@@ -262,6 +266,18 @@ export function canScrollWithin(target: Element | null, root: Element, dx: numbe
   return false;
 }
 
+/** Zones at one line go in ordinal order: a hunk's header above the diff
+ * editor's own (the inline diff's deleted lines, the side-by-side spacer of
+ * a deletion, ordinal 10000), its card below them. */
+export const HEADER_ORDINAL = 0;
+export const CARD_ORDINAL = 20_000;
+
+/** The line a hunk's header follows: the one above its first added line,
+ * or the line its deletion follows (0: the top of the file). */
+export function headerAfterLine(h: Pick<ReviewHunk, 'newStart' | 'newLines'>): number {
+  return Math.max(0, h.newLines > 0 ? h.newStart - 1 : h.newStart);
+}
+
 /** What ReviewZones needs of the modified editor. */
 export interface ZoneEditor {
   changeViewZones(cb: (acc: MonacoNs.editor.IViewZoneChangeAccessor) => void): void;
@@ -334,6 +350,8 @@ export class ReviewZones {
         if (this.cardMax) domNode.style.setProperty('--ai-zone-card-max', this.cardMax);
         const spec: MonacoNs.editor.IViewZone = {
           afterLineNumber: e.afterLine,
+          // Below the diff editor's own zones at the line (a deletion's lines).
+          ordinal: CARD_ORDINAL,
           heightInPx: this.heights.get(e.key) ?? clampZone(e.estimate),
           domNode,
           // The editor leaves the card's clicks and text selection to the page.
@@ -445,6 +463,129 @@ export class ReviewZones {
     });
   }
 }
+
+export interface HeaderEntry {
+  key: string;
+  /** The modified editor's line the header follows (headerAfterLine). */
+  afterLine: number;
+}
+
+/** What a hunk's chip shows. */
+export interface ChipState {
+  text: string;
+  className: string;
+  disabled: boolean;
+}
+
+/** The hunks' header rows in one editor, keyed by hunk key: a view zone of
+ * one row above each hunk holding its chip, so the chip has a row of its
+ * own and never covers code (a content widget floats over the text). sync
+ * adds, moves and removes only what changed, and update changes the chips
+ * in place, so reviews that run neither re-create nor flicker them. */
+export class HunkHeaders {
+  private readonly zones = new Map<string, { id: string; spec: MonacoNs.editor.IViewZone; chip: HTMLButtonElement }>();
+  private height = 0;
+  private disposed = false;
+
+  constructor(
+    private readonly editor: ZoneEditor,
+    private readonly onChip: (key: string) => void,
+  ) {}
+
+  /** Gives exactly `entries` a header of heightInPx. */
+  sync(entries: readonly HeaderEntry[], heightInPx: number): void {
+    if (this.disposed) return;
+    const want = new Map(entries.map((e) => [e.key, e]));
+    const removed = [...this.zones.keys()].filter((k) => !want.has(k));
+    const added = entries.filter((e) => !this.zones.has(e.key));
+    const resized = heightInPx !== this.height;
+    this.height = heightInPx;
+    const moved = entries.filter((e) => {
+      const z = this.zones.get(e.key);
+      return z && (z.spec.afterLineNumber !== e.afterLine || resized);
+    });
+    if (removed.length === 0 && added.length === 0 && moved.length === 0) return;
+    this.editor.changeViewZones((acc) => {
+      for (const k of removed) {
+        acc.removeZone(this.zones.get(k)!.id);
+        this.zones.delete(k);
+      }
+      for (const e of moved) {
+        const z = this.zones.get(e.key)!;
+        z.spec.afterLineNumber = e.afterLine;
+        z.spec.heightInPx = heightInPx;
+        acc.layoutZone(z.id);
+      }
+      for (const e of added) {
+        // Monaco sets the zone's node's display (and size): the row inside lays the chip out.
+        const domNode = document.createElement('div');
+        domNode.className = 'ai-hunk-head';
+        domNode.dataset.hunkKey = e.key;
+        const row = document.createElement('div');
+        row.className = 'ai-hunk-row';
+        domNode.appendChild(row);
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'ai-hunk-chip';
+        chip.onclick = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.onChip(e.key);
+        };
+        row.appendChild(chip);
+        const spec: MonacoNs.editor.IViewZone = {
+          afterLineNumber: e.afterLine,
+          ordinal: HEADER_ORDINAL,
+          heightInPx,
+          domNode,
+          // The editor leaves the row's clicks to the page (true would have it
+          // take the mouse down: focus, place the cursor and capture the
+          // pointer, so that the chip never got its click).
+          suppressMouseDown: false,
+        };
+        this.zones.set(e.key, { id: acc.addZone(spec), spec, chip });
+      }
+    });
+  }
+
+  /** Shows state on the chip of key. */
+  update(key: string, state: ChipState): void {
+    const chip = this.zones.get(key)?.chip;
+    if (!chip) return;
+    if (chip.textContent !== state.text) chip.textContent = state.text;
+    if (chip.className !== state.className) chip.className = state.className;
+    chip.disabled = state.disabled;
+  }
+
+  /** The chip of key (tests, focus). */
+  chip(key: string): HTMLButtonElement | undefined {
+    return this.zones.get(key)?.chip;
+  }
+
+  /** Lays every header out again (the diff's inline/fold options changed). */
+  relayout(): void {
+    if (this.disposed || this.zones.size === 0) return;
+    this.editor.changeViewZones((acc) => {
+      for (const z of this.zones.values()) acc.layoutZone(z.id);
+    });
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const all = [...this.zones.values()];
+    this.zones.clear();
+    if (all.length > 0) {
+      this.editor.changeViewZones((acc) => {
+        for (const z of all) acc.removeZone(z.id);
+      });
+    }
+  }
+}
+
+/** The height of a hunk's header row: a line of the editor's, a little more
+ * for the chip's border. */
+export const headerHeight = (lineHeight: number | undefined) => Math.max(22, Math.round((lineHeight || 18) + 4));
 
 /** Overlay + Monaco inline hunk controls/zones mounted beside DiffPane's editor. */
 export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
@@ -643,11 +784,12 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
       rev2: ctx.rev2,
     });
     if (!jump) return;
-    const mod = ctx.editor.getModifiedEditor();
-    mod?.revealLineInCenter?.(jump.startLine);
     const targetHunk =
       (jump.hunkId && jump.contentHash ? hunks.find((h) => h.hunkId === jump.hunkId && h.contentHash === jump.contentHash) : undefined) ??
       hunks.find((h) => h.startLine === jump.startLine);
+    // The hunk's line as this diff has it (unsaved edits move it from where
+    // the batch read it).
+    ctx.editor.getModifiedEditor()?.revealLineInCenter?.(targetHunk?.startLine ?? jump.startLine);
     if (targetHunk) {
       const hk = hunkKey(targetHunk.hunkId, targetHunk.contentHash);
       setExpanded((prev) => new Set([...prev, hk]));
@@ -764,107 +906,66 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     },
     [rkey, reviewTask?.ready, runForHunks, setExpanded],
   );
+  const triggerRef = useRef(triggerHunkAction);
+  triggerRef.current = triggerHunkAction;
 
-  // Attach per-hunk gutter glyphs (createDecorationsCollection) and content widget chips.
-  // Re-runs when inline/fold diff options toggle so placements stay accurate.
+  const modEditor = ctx.editor?.getModifiedEditor?.();
+  const supportsViewZones = typeof modEditor?.changeViewZones === 'function';
+
+  // The hunks' header rows (their chips), one manager per modified editor
+  // and file.
+  const [headers, setHeaders] = useState<HunkHeaders>();
   useEffect(() => {
-    const mod = ctx.editor?.getModifiedEditor();
-    const monaco = ctx.monaco;
-    if (!mod || !monaco || !ctx.ready || hunks.length === 0) return;
+    if (!modEditor || !supportsViewZones || !ctx.ready) return;
+    const hh = new HunkHeaders(modEditor, (hk) => {
+      const h = hunksRef.current.find((x) => hunkKey(x.hunkId, x.contentHash) === hk);
+      if (h) triggerRef.current(h);
+    });
+    setHeaders(hh);
+    return () => {
+      hh.dispose();
+      setHeaders(undefined);
+    };
+  }, [modEditor, supportsViewZones, ctx.ready, key]);
 
-    const glyphs =
-      typeof mod.createDecorationsCollection === 'function'
-        ? mod.createDecorationsCollection(
-            hunks.map((h) => {
-              const hk = hunkKey(h.hunkId, h.contentHash);
-              const item = state.items[hk];
-              const cls = h.tooLarge ? 'ai-hunk-glyph is-unavail' : item?.summary ? 'ai-hunk-glyph has-summary' : 'ai-hunk-glyph';
-              return {
-                range: new monaco.Range(h.startLine, 1, h.startLine, 1),
-                options: {
-                  isWholeLine: false,
-                  glyphMarginClassName: cls,
-                  glyphMarginHoverMessage: {
-                    value: h.tooLarge
-                      ? t('ai.review.unavailableLarge')
-                      : item?.summary
-                        ? t(expanded.has(hk) ? 'ai.review.hideHunk' : 'ai.review.showHunk')
-                        : t('ai.review.explainHunk'),
-                  },
-                },
-              };
-            }),
-          )
-        : undefined;
-
-    const mouseSub =
-      typeof mod.onMouseDown === 'function'
-        ? mod.onMouseDown((e) => {
-            if (e.target.type !== monaco.editor.MouseTargetType?.GUTTER_GLYPH_MARGIN) return;
-            const line = e.target.position?.lineNumber;
-            if (!line) return;
-            const found = hunks.find((h) => h.startLine === line);
-            if (found) triggerHunkAction(found);
-          })
-        : undefined;
-
-    const widgets: MonacoNs.editor.IContentWidget[] = [];
-    if (typeof mod.addContentWidget === 'function') {
-      for (const h of hunks) {
-        const hk = hunkKey(h.hunkId, h.contentHash);
-        const item = state.items[hk];
-        const loading = state.loadingKeys.has(hk);
-        const isOpen = expanded.has(hk);
-        const node = document.createElement('button');
-        node.type = 'button';
-        node.className = `ai-hunk-chip${item?.summary ? ' has-summary' : ''}${loading ? ' is-loading' : ''}${h.tooLarge ? ' is-unavail' : ''}`;
-        node.textContent = h.tooLarge
+  // A hunk has a header while the review can run or it has something to
+  // show: where the purpose is not set up, a row of disabled chips over
+  // every hunk would only take room (Review File offers to set it up).
+  const reviewReady = reviewTask?.ready ?? false;
+  const lineHeight =
+    ctx.monaco && typeof modEditor?.getOption === 'function' ? modEditor.getOption(ctx.monaco.editor.EditorOption.lineHeight) : undefined;
+  useEffect(() => {
+    if (!headers) return;
+    const shown = hunks.filter((h) => {
+      const hk = hunkKey(h.hunkId, h.contentHash);
+      return reviewReady || Boolean(state.items[hk]?.summary) || state.loadingKeys.has(hk);
+    });
+    headers.sync(
+      shown.map((h) => ({ key: hunkKey(h.hunkId, h.contentHash), afterLine: headerAfterLine(h) })),
+      headerHeight(lineHeight),
+    );
+    for (const h of shown) {
+      const hk = hunkKey(h.hunkId, h.contentHash);
+      const item = state.items[hk];
+      const loading = state.loadingKeys.has(hk);
+      headers.update(hk, {
+        text: h.tooLarge
           ? t('ai.review.unavailable')
           : loading
             ? t('ai.running')
             : item?.summary
-              ? isOpen
-                ? t('ai.review.hideHunk')
-                : t('ai.review.showHunk')
-              : t('ai.review.explainHunk');
-        node.disabled = h.tooLarge || (!item?.summary && !loading && !(reviewTask?.ready ?? false));
-        node.onclick = (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          triggerHunkAction(h);
-        };
-
-        const widget: MonacoNs.editor.IContentWidget = {
-          getId: () => `ai.hunk.${h.hunkId}`,
-          getDomNode: () => node,
-          getPosition: () => ({
-            position: { lineNumber: h.startLine, column: 1 },
-            preference: [monaco.editor.ContentWidgetPositionPreference.ABOVE, monaco.editor.ContentWidgetPositionPreference.EXACT],
-          }),
-        };
-        mod.addContentWidget(widget);
-        widgets.push(widget);
-      }
+              ? t(expanded.has(hk) ? 'ai.review.hideHunk' : 'ai.review.showHunk')
+              : t('ai.review.explainHunk'),
+        className: `ai-hunk-chip${item?.summary ? ' has-summary' : ''}${loading ? ' is-loading' : ''}${h.tooLarge ? ' is-unavail' : ''}`,
+        disabled: h.tooLarge || (!item?.summary && !loading && !reviewReady),
+      });
     }
+  }, [headers, hunks, state.items, state.loadingKeys, expanded, reviewReady, lineHeight]);
 
-    return () => {
-      glyphs?.clear();
-      mouseSub?.dispose();
-      for (const w of widgets) mod.removeContentWidget(w);
-    };
-  }, [
-    ctx.editor,
-    ctx.monaco,
-    ctx.ready,
-    ctx.inline,
-    ctx.fold,
-    hunks,
-    state.items,
-    state.loadingKeys,
-    expanded,
-    reviewTask?.ready,
-    triggerHunkAction,
-  ]);
+  // The diff's inline/fold options move lines: the headers are laid out again.
+  useEffect(() => {
+    headers?.relayout();
+  }, [headers, ctx.inline, ctx.fold]);
 
   const openItems = useMemo(
     () =>
@@ -879,9 +980,6 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
         }),
     [hunks, expanded, state.items],
   );
-
-  const modEditor = ctx.editor?.getModifiedEditor?.();
-  const supportsViewZones = typeof modEditor?.changeViewZones === 'function';
 
   // The cards' view zones, one manager per modified editor and file.
   const [zones, setZones] = useState<ReviewZones>();

@@ -13,10 +13,13 @@ import { definePlugins } from '../plugins/registry';
 import { aiPlugin } from '../plugins/ai';
 import { BatchReviewButton, loadBatchBlobPair } from '../plugins/ai/BatchReview';
 import {
+  CARD_ORDINAL,
   cachedBadge,
   classifyReviewTexts,
   DiffHunkOverlay,
   DiffToolbarReview,
+  HEADER_ORDINAL,
+  headerAfterLine,
   relativeAge,
   reviewSource,
   ReviewZones,
@@ -128,17 +131,31 @@ function fakeZoneEditor() {
   return { editor, zones, log };
 }
 
-/** A diff editor over two texts, with Monaco's zones, widgets and decorations. */
+/** A diff editor over two texts, with Monaco's zones and decorations: the
+ * cards' zones in `zones`, the hunks' header rows apart in `heads`. */
 function fakeDiffEditor(texts: { left: string; right: string }, lineChanges: unknown[] = []) {
   const { editor: zoneEditor, zones, log } = fakeZoneEditor();
-  const widgets = new Map<string, { getDomNode(): HTMLElement }>();
+  const heads = new Map<
+    string,
+    { afterLineNumber: number; ordinal?: number; heightInPx?: number; suppressMouseDown?: boolean; domNode: HTMLElement }
+  >();
+  let nextHead = 1;
   const mod = {
-    ...zoneEditor,
+    changeViewZones: (cb: Parameters<ZoneEditor['changeViewZones']>[0]) =>
+      zoneEditor.changeViewZones((acc) =>
+        cb({
+          ...acc,
+          addZone: (z) => {
+            if (!z.domNode.classList.contains('ai-hunk-head')) return acc.addZone(z);
+            const id = `h${nextHead++}`;
+            heads.set(id, z as never);
+            return id;
+          },
+          removeZone: (id) => (heads.has(id) ? void heads.delete(id) : acc.removeZone(id)),
+          layoutZone: (id) => (heads.has(id) ? undefined : acc.layoutZone(id)),
+        }),
+      ),
     getModel: () => ({ getValue: () => texts.right }),
-    createDecorationsCollection: () => ({ clear() {} }),
-    onMouseDown: () => ({ dispose() {} }),
-    addContentWidget: (w: { getId(): string; getDomNode(): HTMLElement }) => widgets.set(w.getId(), w),
-    removeContentWidget: (w: { getId(): string }) => widgets.delete(w.getId()),
     revealLineInCenter: vi.fn(),
   };
   const diff = {
@@ -156,9 +173,12 @@ function fakeDiffEditor(texts: { left: string; right: string }, lineChanges: unk
         public d: number,
       ) {}
     },
-    editor: { MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 }, ContentWidgetPositionPreference: { ABOVE: 1, EXACT: 0 } },
+    editor: { EditorOption: { lineHeight: 75 } },
   };
-  return { diff, monaco, zones, log, widgets };
+  /** The hunks' chips, top to bottom. */
+  const chips = () =>
+    [...heads.values()].sort((a, b) => a.afterLineNumber - b.afterLineNumber).map((z) => z.domNode.querySelector('button')!);
+  return { diff, monaco, zones, log, heads, chips };
 }
 
 const ctxOf = (f: ReturnType<typeof fakeDiffEditor>, texts: { left: string; right: string }, diffVersion = 1) => ({
@@ -702,7 +722,7 @@ describe('reviews in the background', () => {
 
     const f = await mount('p1');
     await waitUntil(() => expect(reviewButton().textContent).toBe('Cancel'));
-    await waitUntil(() => expect([...f.widgets.values()][0]!.getDomNode().textContent).toBe('Generating…'));
+    await waitUntil(() => expect(f.chips()[0]!.textContent).toBe('Generating…'));
     // One review of the file at a time: the pane does not start another.
     expect(pending).toHaveLength(1);
 
@@ -796,5 +816,152 @@ describe('reviews in the background', () => {
     await flush();
     expect(host.querySelector('.ai-diff-unavail')).toBeTruthy();
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+// A hunk's chip sits in a header row of its own above the hunk (a view zone),
+// not over the code: a content widget there covered the line's text.
+describe('hunk header rows', () => {
+  // One hunk at the top of the file (line 1 replaced) and one replacing line 10.
+  const texts = { left: text(base), right: text(withX(base).map((l) => (l === 'line 1' ? 'line one' : l))) };
+
+  it('gives each hunk a row above it, keeps its chip in place as its review runs, and puts the card below the diff’s own zones', async () => {
+    let answer: ((summary: string) => void) | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      if (!init?.body) return filesResponse([]);
+      const body = JSON.parse(String(init.body));
+      if (body.cacheOnly) return reviewResponse([]);
+      return new Promise<Response>((resolve) => {
+        const h = body.files[0].hunks[0] as ReviewHunk;
+        answer = (summary) =>
+          resolve(reviewResponse([{ path: 'src/a.ts', hunkId: h.hunkId, contentHash: h.contentHash, status: 'ok', summary }]));
+      });
+    });
+    const f = fakeDiffEditor(texts);
+    await act(async () => root.render(createElement(DiffHunkOverlay, { ctx: ctxOf(f, texts) })));
+    await waitUntil(() => expect(f.chips()).toHaveLength(2));
+    const heads = [...f.heads.values()].sort((a, b) => a.afterLineNumber - b.afterLineNumber);
+    // Above line 1 (after line 0) and above line 10; above the diff editor's own zones there.
+    expect(heads.map((z) => [z.afterLineNumber, z.ordinal])).toEqual([
+      [0, HEADER_ORDINAL],
+      [9, HEADER_ORDINAL],
+    ]);
+    expect(heads.every((z) => (z.heightInPx ?? 0) >= 22)).toBe(true);
+    // The editor leaves the rows' clicks to the chips (it would take the
+    // mouse down of a zone that suppresses it: the cursor, the pointer).
+    expect(heads.map((z) => z.suppressMouseDown)).toEqual([false, false]);
+
+    const chip = f.chips()[1]!;
+    expect(chip.textContent).toBe('Explain hunk');
+    expect(chip.disabled).toBe(false);
+    await act(async () => chip.click());
+    await waitUntil(() => expect(chip.textContent).toBe('Generating…'));
+    await act(async () => answer!('Spells ten out.'));
+    await waitUntil(() => expect(chip.textContent).toBe('Hide review'));
+    // The same row and chip all along: nothing re-created under the pointer.
+    expect(f.chips()[1]).toBe(chip);
+    expect(f.heads.size).toBe(2);
+    // The card follows the hunk's last line, below a deletion's lines there.
+    const [card] = [...f.zones.values()] as Array<{ afterLineNumber: number; ordinal?: number; domNode: HTMLElement }>;
+    expect([card!.afterLineNumber, card!.ordinal]).toEqual([10, CARD_ORDINAL]);
+    expect(card!.domNode.textContent).toContain('Spells ten out.');
+    await act(async () => chip.click());
+    await waitUntil(() => expect(f.zones.size).toBe(0));
+    expect(chip.textContent).toBe('Show review');
+  });
+
+  it('places a deletion’s row and card where its lines were: above the first line for one at the top', async () => {
+    const [top] = await extractReviewHunks({ path: 'a.ts', leftText: 'gone\na\nb\n', rightText: 'a\nb\n' });
+    expect([top!.newStart, top!.newLines, headerAfterLine(top!), top!.anchorLine]).toEqual([0, 0, 0, 0]);
+    const [mid] = await extractReviewHunks({ path: 'a.ts', leftText: 'a\ngone\nb\n', rightText: 'a\nb\n' });
+    expect([headerAfterLine(mid!), mid!.anchorLine]).toEqual([1, 1]);
+    const [added] = await extractReviewHunks({ path: 'a.ts', leftText: 'a\nb\n', rightText: 'a\nnew\nnewer\nb\n' });
+    expect([headerAfterLine(added!), added!.anchorLine]).toEqual([1, 3]);
+  });
+
+  it('shows no rows where the review is not set up', async () => {
+    useAi.setState({
+      status: {
+        ...status,
+        tasks: { ...status.tasks, review: { ready: false, provider: 'openai', model: '', reason: 'not_configured', cloud: true } },
+      } as never,
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(filesResponse([]));
+    const f = fakeDiffEditor(texts);
+    await act(async () =>
+      root.render(
+        createElement(
+          Fragment,
+          null,
+          createElement(DiffToolbarReview, { ctx: ctxOf(f, texts) }),
+          createElement(DiffHunkOverlay, { ctx: ctxOf(f, texts) }),
+        ),
+      ),
+    );
+    // Review File offers to set it up once the hunks are known.
+    const reviewFile = () => host.querySelector('.ai-diff-review-btn') as HTMLButtonElement;
+    await waitUntil(() => expect(reviewFile().disabled).toBe(false));
+    expect(f.heads.size).toBe(0);
+  });
+
+  it('reveals a hunk a batch review jumps to at its line in this diff', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(filesResponse([]));
+    const f = fakeDiffEditor(texts);
+    const hunks = await extractReviewHunks({ path: 'src/a.ts', leftText: texts.left, rightText: texts.right });
+    const { serviceRegistry, GitAiHooksService } = await import('../plugins/platform');
+    // The batch read the hunk at line 3 (unsaved edits since): this diff has it at line 10.
+    serviceRegistry.get(GitAiHooksService)!.requestDiffJump({
+      machine: 'local',
+      repo: '/repo',
+      path: 'src/a.ts',
+      mode: 'worktree',
+      startLine: 3,
+      hunkId: hunks[1]!.hunkId,
+      contentHash: hunks[1]!.contentHash,
+    });
+    await act(async () => root.render(createElement(DiffHunkOverlay, { ctx: ctxOf(f, texts) })));
+    await waitUntil(() => expect(f.diff.getModifiedEditor().revealLineInCenter).toHaveBeenCalledWith(10));
+  });
+});
+
+describe('the batch review drawer', () => {
+  it('closes on Escape as the other floats do, not while a menu takes the key; a cancelled batch says so', async () => {
+    vi.spyOn(gitApi, 'blob').mockImplementation(async (_m, _r, _p, source) => ({
+      exists: true,
+      text: source === 'head' ? 'a\nold\n' : 'a\nnew\n',
+      size: 1,
+    }));
+    // The cache probe waits: the batch runs until cancelled.
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      if (!init?.body) return filesResponse([]);
+      return new Promise<Response>((_resolve, reject) =>
+        (init.signal as AbortSignal).addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError'))),
+      );
+    });
+    await act(async () =>
+      root.render(createElement(BatchReviewButton, { machine: 'local', repo: '/repo', mode: 'staged', files: [{ path: 'src/a.ts' }] })),
+    );
+    const button = () => host.querySelector('button') as HTMLButtonElement;
+    const dialog = () => document.body.querySelector('[role="dialog"]') as HTMLElement | null;
+    await act(async () => button().click());
+    await waitUntil(() => expect(dialog()).not.toBeNull());
+
+    // A menu the keyboard is in takes its Escape: the drawer stays.
+    const menu = document.createElement('div');
+    menu.className = 'context-menu';
+    const item = document.createElement('button');
+    menu.appendChild(item);
+    document.body.appendChild(menu);
+    await act(async () => item.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(dialog()).not.toBeNull();
+    menu.remove();
+
+    // Cancel: nothing was reviewed, and the drawer says it was cancelled, not that nothing was found.
+    await act(async () => button().click());
+    await waitUntil(() => expect(dialog()!.textContent).toContain('Request cancelled.'));
+    expect(dialog()!.textContent).not.toContain('No reviewable diff hunks');
+
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(dialog()).toBeNull();
   });
 });

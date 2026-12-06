@@ -441,10 +441,15 @@ const cacheFilesResponse = () =>
 
 describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file switch reset)', () => {
   it('renders inline review card via changeViewZones, keeps concurrent hunk clicks clean, and drops stale items on edit', async () => {
-    const zones = new Map<string, { afterLineNumber: number; domNode: HTMLElement }>();
+    const allZones = new Map<string, { afterLineNumber: number; domNode: HTMLElement }>();
     let nextZone = 1;
-    const widgets = new Map<string, { getDomNode(): HTMLElement }>();
-    const glyphCalls: unknown[] = [];
+    // The cards' zones, and the hunks' header rows with their chips.
+    const cards = () => [...allZones.values()].filter((z) => !z.domNode.classList.contains('ai-hunk-head'));
+    const chips = () =>
+      [...allZones.values()]
+        .filter((z) => z.domNode.classList.contains('ai-hunk-head'))
+        .sort((a, b) => a.afterLineNumber - b.afterLineNumber)
+        .map((z) => z.domNode.querySelector('button')!);
 
     let lineChanges = [
       { originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 },
@@ -455,13 +460,6 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
 
     const modEditor = {
       getModel: () => ({ getValue: () => rightVal }),
-      createDecorationsCollection: (decs: unknown[]) => {
-        glyphCalls.push(decs);
-        return { clear() {} };
-      },
-      onMouseDown: () => ({ dispose() {} }),
-      addContentWidget: (w: { getId(): string; getDomNode(): HTMLElement }) => widgets.set(w.getId(), w),
-      removeContentWidget: (w: { getId(): string }) => widgets.delete(w.getId()),
       changeViewZones: (
         cb: (acc: {
           addZone(z: { afterLineNumber: number; domNode: HTMLElement }): string;
@@ -472,11 +470,11 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
         cb({
           addZone: (z) => {
             const id = `z${nextZone++}`;
-            zones.set(id, z);
+            allZones.set(id, z);
             return id;
           },
           removeZone: (id) => {
-            zones.delete(id);
+            allZones.delete(id);
           },
           layoutZone: () => {},
         });
@@ -497,10 +495,7 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
           public endColumn: number,
         ) {}
       },
-      editor: {
-        MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 },
-        ContentWidgetPositionPreference: { ABOVE: 1, EXACT: 0 },
-      },
+      editor: {},
     };
 
     const resolvers: Array<(res: Response) => void> = [];
@@ -540,10 +535,9 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
       root.render(createElement(DiffHunkOverlay, { ctx: baseCtx }));
     });
     await waitUntil(() => {
-      expect(glyphCalls.length).toBeGreaterThan(0);
-      expect(widgets.size).toBe(2);
+      expect(chips()).toHaveLength(2);
     });
-    const widgetBtns = [...widgets.values()].map((w) => w.getDomNode() as HTMLButtonElement);
+    const widgetBtns = chips();
 
     // Click BOTH hunk Explain buttons concurrently: neither cancels the other, neither sticks on loading.
     await act(async () => {
@@ -583,9 +577,9 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
     });
     // Both inline review cards mounted into Monaco changeViewZones!
     await waitUntil(() => {
-      expect(zones.size).toBe(2);
+      expect(cards()).toHaveLength(2);
     });
-    const zoneTexts = [...zones.values()].map((z) => z.domNode.textContent);
+    const zoneTexts = cards().map((z) => z.domNode.textContent);
     expect(zoneTexts.some((txt) => txt?.includes('Updated A'))).toBe(true);
     expect(zoneTexts.some((txt) => txt?.includes('Updated B'))).toBe(true);
 
@@ -595,31 +589,39 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
       root.render(createElement(DiffHunkOverlay, { ctx: { ...baseCtx, rightText: rightVal, diffVersion: 2 } }));
     });
     await waitUntil(() => {
-      expect(zones.size).toBe(1);
+      expect(cards()).toHaveLength(1);
     });
-    expect([...zones.values()][0]!.domNode.textContent).toContain('Updated B');
+    expect(cards()[0]!.domNode.textContent).toContain('Updated B');
 
     // Reused DiffPane switches to a different file -> all prior zones reset immediately.
     await act(async () => {
       root.render(createElement(DiffHunkOverlay, { ctx: { ...baseCtx, path: 'other.ts', ready: false, diffVersion: 3 } }));
     });
     await waitUntil(() => {
-      expect(zones.size).toBe(0);
+      expect(allZones.size).toBe(0);
     });
   });
 
   it('sends updated rev/rev2 when a reused DiffPane switches revisions for the same path', async () => {
-    const widgets = new Map<string, { getDomNode(): HTMLElement }>();
+    const heads = new Map<string, { domNode: HTMLElement }>();
+    let nextZone = 1;
     const lineChanges = [{ originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 }];
     const leftVal = 'a\nold\nc';
     const rightVal = 'a\nnew\nc';
     const modEditor = {
       getModel: () => ({ getValue: () => rightVal }),
-      createDecorationsCollection: () => ({ clear: vi.fn(), set: vi.fn() }),
-      addContentWidget: (w: { getId(): string; getDomNode(): HTMLElement }) => widgets.set(w.getId(), w),
-      removeContentWidget: (w: { getId(): string }) => widgets.delete(w.getId()),
-      onMouseDown: () => ({ dispose: vi.fn() }),
-      changeViewZones: vi.fn(),
+      changeViewZones: (
+        cb: (acc: { addZone(z: { domNode: HTMLElement }): string; removeZone(id: string): void; layoutZone(id: string): void }) => void,
+      ) =>
+        cb({
+          addZone: (z) => {
+            const id = `z${nextZone++}`;
+            if (z.domNode.classList.contains('ai-hunk-head')) heads.set(id, z);
+            return id;
+          },
+          removeZone: (id) => void heads.delete(id),
+          layoutZone: () => {},
+        }),
     };
     const fakeDiffEditor = {
       getLineChanges: () => lineChanges,
@@ -635,10 +637,7 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
           public d: number,
         ) {}
       },
-      editor: {
-        ContentWidgetPositionPreference: { EXACT: 0 },
-        MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 },
-      },
+      editor: {},
     };
     const liveBodies: Array<{ files: Array<{ path: string; rev?: string; rev2?: string }> }> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -675,7 +674,7 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
       root.render(createElement(DiffHunkOverlay, { ctx: baseCtx }));
     });
     await waitUntil(() => {
-      expect(widgets.size).toBe(1);
+      expect(heads.size).toBe(1);
     });
 
     // Switch revisions in-place for the same path.
@@ -683,10 +682,10 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
       root.render(createElement(DiffHunkOverlay, { ctx: { ...baseCtx, rev: 'ccc3333', rev2: 'ddd4444', diffVersion: 2 } }));
     });
     await waitUntil(() => {
-      expect(widgets.size).toBe(1);
+      expect(heads.size).toBe(1);
     });
 
-    const btn = [...widgets.values()][0]!.getDomNode() as HTMLButtonElement;
+    const btn = [...heads.values()][0]!.domNode.querySelector('button')!;
     await act(async () => {
       btn.click();
     });
@@ -1195,15 +1194,13 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     let nextZone = 1;
     const modEditor = {
       getModel: () => ({ getValue: () => rightVal }),
-      createDecorationsCollection: () => ({ clear: vi.fn(), set: vi.fn() }),
-      addContentWidget: vi.fn(),
-      removeContentWidget: vi.fn(),
-      onMouseDown: () => ({ dispose: vi.fn() }),
       changeViewZones: (cb: (acc: { addZone(z: unknown): string; removeZone(id: string): void; layoutZone(id: string): void }) => void) =>
         cb({
           addZone: (z) => {
             const id = `z${nextZone++}`;
-            zones.set(id, z as { afterLineNumber: number; domNode: HTMLElement });
+            // The cards' zones only (each hunk has a header row too).
+            const zone = z as { afterLineNumber: number; domNode: HTMLElement };
+            if (!zone.domNode.classList.contains('ai-hunk-head')) zones.set(id, zone);
             return id;
           },
           removeZone: (id) => void zones.delete(id),
@@ -1224,10 +1221,7 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
           public d: number,
         ) {}
       },
-      editor: {
-        ContentWidgetPositionPreference: { ABOVE: 1, EXACT: 0 },
-        MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 },
-      },
+      editor: {},
     };
 
     const allHunks = await extractReviewHunks({ path: 'huge.ts', leftText: leftVal, rightText: rightVal });
