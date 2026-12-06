@@ -42,6 +42,9 @@ async function makeHub() {
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   let spawned = 0;
   const chats: ChatBridge = {
+    async stopAgent() {},
+    async deleteAgent() {},
+    agentState: () => undefined,
     async startAgent() {
       spawned++;
       return { sessionId: `spawned_${spawned}` };

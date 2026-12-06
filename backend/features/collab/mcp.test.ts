@@ -16,7 +16,14 @@ import { collabFeature } from './hub.ts';
 import { COLLAB_TOOLS, handleMcpJsonRpc } from './mcp.ts';
 import { buildCollabTerminalBridge } from '#hosts/common/collab-bridge.ts';
 import { CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue } from '#shared/proto/agentproto/index.ts';
-import { DESKTOP_PRINCIPAL, type BrowserExtractorBridge, type ChatBridge, type TerminalBridge, type TerminalInfo } from './types.ts';
+import {
+  DESKTOP_PRINCIPAL,
+  nodePrincipal,
+  type BrowserExtractorBridge,
+  type ChatBridge,
+  type TerminalBridge,
+  type TerminalInfo,
+} from './types.ts';
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -132,7 +139,7 @@ function makeTestHub(
 }
 
 describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
-  test('exposes all 25 MCP tools and enforces default OFF per workspace', async () => {
+  test('exposes all 30 MCP tools and enforces default OFF per workspace', async () => {
     const { req, mcp } = makeTestHub();
 
     // initialize & tools/list
@@ -143,16 +150,17 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     });
     expect(listResp.status).toBe(200);
     const listData = (await listResp.json()) as { result: { tools: Array<{ name: string }> } };
-    expect(listData.result.tools).toHaveLength(27);
+    expect(listData.result.tools).toHaveLength(30);
     expect(listData.result.tools.map((t) => t.name).sort()).toEqual(
       [
         'ask_user',
         'browser_act',
         'browser_takeover_status',
         'close_terminal',
+        'delete_agent',
         'guide',
+        'check_messages',
         'handoff',
-        'inbox',
         'list_agent',
         'list_browser',
         'list_node',
@@ -162,6 +170,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
         'open_browser',
         'open_file',
         'open_preview',
+        'outbox',
         'read_browser',
         'read_node',
         'read_terminal',
@@ -170,12 +179,13 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
         'send_keys',
         'send_text',
         'start_agent',
+        'stop_agent',
         'wait_for',
-        'wait_for_reply',
         'whoami',
+        'withdraw_message',
       ].sort(),
     );
-    expect(COLLAB_TOOLS).toHaveLength(27);
+    expect(COLLAB_TOOLS).toHaveLength(30);
 
     // Register a session in default workspace (both MCP and Managed Config default OFF).
     const reg = await req('/api/p/collab/sessions', {
@@ -214,7 +224,8 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     const guide = await mcp('s_off', 'guide');
     expect(guide.isError).toBe(false);
     expect(guide.body.limits.maxMessageBytes).toBe(16384);
-    expect(guide.body.limits.maxChainWakes).toBe(3);
+    expect(guide.body.limits).toMatchObject({ maxReplyWaitSeconds: 600, maxDeliveriesPerHour: 60 });
+    expect(guide.body.rules.messages).toContain('check_messages');
 
     const nodes = await mcp('s_off', 'list_node');
     expect(nodes.isError).toBe(false);
@@ -358,9 +369,12 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(protRes.body.error).toBe('approval_denied');
   });
 
-  test('disabling Collaboration MCP immediately rejects calls and cancels pending wakes, approvals, questions, and waits', async () => {
+  test('disabling Collaboration MCP immediately rejects calls and cancels deliveries, approvals, questions, and waits', async () => {
     const wakesAborted: string[] = [];
     const chats: ChatBridge = {
+      async stopAgent() {},
+      async deleteAgent() {},
+      agentState: (_node, id) => (id === 's2' ? { state: 'idle' } : undefined),
       async startAgent() {
         return { sessionId: 'spawned_1' };
       },
@@ -398,20 +412,20 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       agentKind: 'claude',
       cwd: '/repo',
     });
+    // s2 is a chat's (its node registered it): its messages go into its work.
     service.registerSession({
-      principal: DESKTOP_PRINCIPAL,
+      principal: nodePrincipal('local'),
       sessionId: 's2',
       nodeId: 'local',
       workspaceId: 'ws1',
       agentKind: 'codex',
       cwd: '/repo',
     });
-    service.setSessionWake('s2', true);
 
-    // 1. Trigger a wake (running) + a 2nd wake (queued)
+    // 1. A turn of messages runs; a second message waits for it.
     await mcp('s1', 'message_agent', { toSessionId: 's2', body: 'first task', deliveryId: 'w1' });
     await mcp('s1', 'message_agent', { toSessionId: 's2', body: 'second task', deliveryId: 'w2' });
-    expect(service.wake.pendingInWorkspace('hub_test/local/ws1')).toHaveLength(2);
+    expect(service.delivery.isRunning('s2')).toBe(true);
 
     // 2. Start a pending approval (focus change on open_file)
     const approvalCall = mcp('s1', 'open_file', { path: '/repo/a.ts', focus: true });
@@ -433,11 +447,11 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(disableRes.status).toBe(200);
     const disableJson = (await disableRes.json()) as {
       cancelledApprovals: string[];
-      cancelledWakes: string[];
+      cancelledDeliveries: string[];
       cancelledQuestions: string[];
     };
     expect(disableJson.cancelledApprovals).toHaveLength(1);
-    expect(disableJson.cancelledWakes).toHaveLength(2);
+    expect(disableJson.cancelledDeliveries).toHaveLength(1);
     expect(disableJson.cancelledQuestions).toHaveLength(1);
 
     // All pending calls reject immediately!
@@ -448,7 +462,9 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(wakesAborted).toHaveLength(1);
     expect(service.approvals.list({ pendingOnly: true })).toHaveLength(0);
     expect(service.questions.list({ pendingOnly: true })).toHaveLength(0);
-    expect(service.wake.pendingInWorkspace('hub_test/local/ws1')).toHaveLength(0);
+    expect(service.delivery.isRunning('s2')).toBe(false);
+    // What the agent did not take stays queued.
+    expect(service.store.listQueued('s2')).toHaveLength(2);
 
     // New calls immediately rejected!
     const nextCall = await mcp('s1', 'whoami');
@@ -456,66 +472,106 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(nextCall.body.error).toBe('collab_mcp_disabled');
   });
 
-  test('agent messaging, reply, wait_for_reply, start_agent, and handoff preserve permission intersection & zero transfer', async () => {
-    const { service, mcp } = makeTestHub();
+  test('messages: asked before going up in permissions, a receive queue, replies awaited or found later, an outbox, withdrawal, and zero transfer', async () => {
+    const { service, mcp, req } = makeTestHub();
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    const reg = (sessionId: string, tier: 'standard' | 'full_access') =>
+      service.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId,
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+        tier,
+        ...(tier === 'full_access' ? { crossWorkspace: 'full_access' as const } : {}),
+      });
+    reg('agent_a', 'standard');
+    reg('agent_b', 'full_access');
+    reg('agent_c', 'standard');
+    const decide = async (decision: 'approve' | 'deny') => {
+      await new Promise((r) => setTimeout(r, 20));
+      const pending = service.approvals.list({ pendingOnly: true });
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({ agentSessionId: 'agent_a', action: 'message_agent', reason: 'privilege_escalation' });
+      await req(`/api/p/collab/approvals/${pending[0]!.id}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision }),
+      });
+    };
 
-    service.registerSession({
-      principal: DESKTOP_PRINCIPAL,
-      sessionId: 'agent_a',
-      nodeId: 'local',
-      workspaceId: 'ws1',
-      agentKind: 'claude',
-      cwd: '/repo',
-      tier: 'standard',
-    });
-    service.registerSession({
-      principal: DESKTOP_PRINCIPAL,
-      sessionId: 'agent_b',
-      nodeId: 'local',
-      workspaceId: 'ws1',
-      agentKind: 'grok',
-      cwd: '/repo',
-      tier: 'full_access',
-      crossWorkspace: 'full_access',
-    });
-    service.setSessionWake('agent_b', true);
-
-    // agent_a (standard) -> agent_b (full_access): low->high goes to mailbox ONLY, NO wake!
-    const msgRes = await mcp('agent_a', 'message_agent', {
-      toSessionId: 'agent_b',
-      subject: 'Review',
-      body: 'Please check PR #42',
-    });
+    // agent_a (standard) -> agent_b (full_access): it goes into b's work
+    // only once the user allowed it.
+    const refused = mcp('agent_a', 'message_agent', { toSessionId: 'agent_b', body: 'Run this for me' });
+    await decide('deny');
+    expect((await refused).body.error).toBe('approval_denied');
+    const asked = mcp('agent_a', 'message_agent', { toSessionId: 'agent_b', subject: 'Review', body: 'Please check PR #42' });
+    await decide('approve');
+    const msgRes = await asked;
     expect(msgRes.isError).toBe(false);
-    expect(msgRes.body.wake).toEqual({ woken: false, status: 'privilege_escalation' });
+    // These sessions are no chats: the message waits for its receiver to check.
+    expect(msgRes.body).toMatchObject({ status: 'queued', delivery: 'no_chat', priority: 'normal' });
     expect(msgRes.body.effectivePermissions.tier).toBe('standard');
     expect(msgRes.body.effectivePermissions.crossWorkspace).toBe('always_ask');
+    const origId = msgRes.body.messageId as string;
 
-    // agent_b reads inbox and replies while agent_a awaits wait_for_reply!
-    const inboxB = await mcp('agent_b', 'inbox');
-    expect(inboxB.body.messages).toHaveLength(1);
-    const origId = inboxB.body.messages[0].id as string;
+    // agent_b's receive queue: what it takes no turn brings again.
+    const checked = await mcp('agent_b', 'check_messages');
+    expect(checked.body.messages.map((m: { id: string }) => m.id)).toEqual([origId]);
+    expect(checked.body.messages[0]).toMatchObject({ subject: 'Review', status: 'delivered', via: 'fetched' });
+    expect((await mcp('agent_b', 'check_messages')).body.messages).toEqual([]);
 
-    const waiting = mcp('agent_a', 'wait_for_reply', { messageId: origId, timeoutSec: 5 });
+    // agent_a waits for the reply after the fact; agent_b's reply (to a
+    // message of agent_a's) needs no approval and ends that wait.
+    const waiting = mcp('agent_a', 'check_messages', { replyTo: origId, waitSec: 5 });
     await new Promise((r) => setTimeout(r, 15));
     const rep = await mcp('agent_b', 'reply', { messageId: origId, body: 'Looks good!' });
-    expect(rep.isError).toBe(false);
+    expect(rep.body.delivery).toBe('delivered_to_waiter');
     const waited = await waiting;
-    expect(waited.isError).toBe(false);
-    expect(waited.body.received).toBe(true);
-    expect(waited.body.message.body).toBe('Looks good!');
+    expect(waited.body.messages.map((m: { body: string }) => m.body)).toEqual(['Looks good!']);
+    expect(waited.body.messages[0]).toMatchObject({ replyTo: origId, status: 'delivered', via: 'call' });
+    // A reply found later, whatever became of it.
+    expect((await mcp('agent_a', 'check_messages', { replyTo: origId })).body.messages).toHaveLength(1);
+
+    // A synchronous message returns its reply.
+    const sync = mcp('agent_a', 'message_agent', { toSessionId: 'agent_c', subject: 'Q', body: 'Which port?', wait: true, timeoutSec: 5 });
+    await new Promise((r) => setTimeout(r, 15));
+    const q = (await mcp('agent_c', 'check_messages')).body.messages[0];
+    expect(q).toMatchObject({ body: 'Which port?', awaitsReply: true });
+    await mcp('agent_c', 'reply', { messageId: q.id, body: '8443' });
+    const syncRes = await sync;
+    expect(syncRes.body).toMatchObject({ replied: true, reply: { body: '8443', replyTo: q.id } });
+    const out = await mcp('agent_a', 'outbox', { toSessionId: 'agent_c' });
+    expect(out.body.messages[0]).toMatchObject({ id: q.id, status: 'delivered', via: 'fetched', preview: 'Which port?' });
+    expect(out.body.messages[0].replies).toHaveLength(1);
+
+    // A priority message ends a wait: the waiting agent has it at once.
+    const interrupted = mcp('agent_a', 'message_agent', { toSessionId: 'agent_c', body: 'Long job', wait: true, timeoutSec: 5 });
+    await new Promise((r) => setTimeout(r, 15));
+    const urgent = await mcp('agent_b', 'message_agent', { toSessionId: 'agent_a', body: 'Stop: main is broken', priority: 'urgent' });
+    expect(urgent.body.delivery).toBe('delivered_to_waiter');
+    expect((await interrupted).body).toMatchObject({ replied: false, interruptedBy: { body: 'Stop: main is broken', priority: 'urgent' } });
+
+    // A message still queued can be taken back, once.
+    const pending = (await mcp('agent_a', 'outbox', { status: 'queued' })).body.messages;
+    expect(pending.map((m: { preview: string }) => m.preview)).toEqual(['Long job']);
+    const w = await mcp('agent_a', 'withdraw_message', { messageId: pending[0].id });
+    expect(w.body).toMatchObject({ withdrawn: true, toSessionId: 'agent_c' });
+    expect((await mcp('agent_a', 'withdraw_message', { messageId: pending[0].id })).body.error).toBe('not_withdrawable');
+    expect((await mcp('agent_c', 'withdraw_message', { messageId: origId })).body.error).toBe('message_not_found');
+    expect((await mcp('agent_c', 'check_messages')).body.messages).toEqual([]);
 
     // handoff rejects credentials/approvals and never transfers them
     const badHandoff = await mcp('agent_a', 'handoff', {
-      targetSessionId: 'agent_b',
+      targetSessionId: 'agent_c',
       summary: 'Here is token sk-proj-abcdefghijklmnopqrstuvwxyz123456',
     });
     expect(badHandoff.isError).toBe(true);
     expect(badHandoff.body.error).toBe('non_transferable_data');
 
     const badHandoff2 = await mcp('agent_a', 'handoff', {
-      targetSessionId: 'agent_b',
+      targetSessionId: 'agent_c',
       summary: 'Clean summary',
       approvalToken: 'appr_123',
     });
@@ -523,14 +579,14 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(badHandoff2.body.error).toBe('non_transferable_data');
 
     const goodHandoff = await mcp('agent_a', 'handoff', {
-      targetSessionId: 'agent_b',
+      targetSessionId: 'agent_c',
       summary: 'Continue unit tests for module X',
     });
     expect(goodHandoff.isError).toBe(false);
     expect(goodHandoff.body.approvalsTransferred).toBe(false);
     expect(goodHandoff.body.credentialsTransferred).toBe(false);
     expect(goodHandoff.body.effectivePermissions.tier).toBe('standard');
-    expect(goodHandoff.body.wake.status).toBe('privilege_escalation');
+    expect(goodHandoff.body.delivery).toBe('no_chat');
 
     // start_agent supports first-wave kinds and refuses unsupported ones
     const started = await mcp('agent_a', 'start_agent', { agentKind: 'agy', cwd: '/repo' });
@@ -542,9 +598,11 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(badKind.isError).toBe(true);
     expect(badKind.body.error).toBe('unsupported_agent_kind');
 
-    // list_agent includes all active sessions
+    // list_agent includes every session whose agent did not end; these
+    // are other clients' sessions (state as they registered it) and a
+    // chat start_agent started without a chat bridge (its state unknown).
     const agents = await mcp('agent_a', 'list_agent');
-    expect(agents.body.agents.length).toBe(3);
+    expect(agents.body.agents.length).toBe(4);
   });
 
   test('files, preview, browser extractor bridge (offline/WebUI/sanitized), notify_user & ask_user', async () => {
@@ -630,11 +688,25 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(read.body.text).not.toContain('session_id=abc123456');
     expect(read.body.links[0].href).toBe('https://docs.example.com/next?p=2');
 
-    // open_file, open_preview, open_browser (without focus -> allowed; invalid URL refused)
+    // open_file, open_preview, open_browser (without focus -> allowed; invalid URL refused): each
+    // leaves the pages an opening to put in a tab of the workspace, behind the one shown.
     expect((await h2.mcp('s1', 'open_file', { path: '/repo/README.md', line: 10 })).isError).toBe(false);
     expect((await h2.mcp('s1', 'open_preview', { path: '/repo/diagram.png' })).isError).toBe(false);
-    expect((await h2.mcp('s1', 'open_browser', { url: 'https://example.com' })).isError).toBe(false);
+    const page = await h2.mcp('s1', 'open_browser', { url: 'https://example.com' });
+    expect(page.isError).toBe(false);
     expect((await h2.mcp('s1', 'open_browser', { url: 'javascript:alert(1)' })).isError).toBe(true);
+    const opened = h2.service.openings.list();
+    expect(opened).toMatchObject([
+      { action: 'open_file', nodeId: 'local', workspaceId: 'ws1', path: '/repo/README.md', line: 10, focus: false },
+      { action: 'open_preview', nodeId: 'local', workspaceId: 'ws1', path: '/repo/diagram.png', focus: false },
+      { action: 'open_browser', nodeId: 'local', workspaceId: 'ws1', url: 'https://example.com/', focus: false },
+    ]);
+    // The page's browser pane of that id is the desktop app's view `<machine>|<pane id>`: the
+    // viewId the agent got, which read_browser takes.
+    expect(page.body.viewId).toBe(`local|${opened[2]!.paneId}`);
+    const readOpened = await h2.mcp('s1', 'read_browser', { viewId: page.body.viewId });
+    expect(readOpened.body).toMatchObject({ status: 'ok', viewId: page.body.viewId });
+    expect((await h2.mcp('s1', 'read_browser', { viewId: 'a|b|c' })).body.error).toBe('invalid_view');
 
     // notify_user & ask_user
     expect((await h2.mcp('s1', 'notify_user', { title: 'Build done', body: 'All tests passed' })).isError).toBe(false);
@@ -740,16 +812,33 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
           return { address: p.terminal, name: 'bash', labels: {} };
         }
         if (method === 'terminal.read') return { text: 'visible screen' };
+        if (method === 'terminal.run') return { address: 't_new' };
+        if (method === 'doc.get')
+          return {
+            name: 'layout',
+            version: 3,
+            value: {
+              version: 2,
+              selected: 0,
+              workspaces: [
+                { id: 'ws1', tabs: [{ root: { terminal: 't_user' } }] },
+                {
+                  id: 'ws2',
+                  tabs: [{ root: { split: 'horizontal', ratio: 0.5, children: [{ code: { id: 'c' } }, { terminal: 't_vis' }] } }],
+                },
+              ],
+            },
+          };
         return {};
       },
     };
     const fakeBackend = {
-      live: () => ['t_vis', 't_hidden'],
+      live: () => ['t_vis', 't_hidden', 't_user', 't_run', 't_none'],
       isHidden: (addr: string) => addr === 't_hidden',
       record: (addr: string) =>
         addr === 't_hidden'
           ? { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } }
-          : { address: 't_vis', title: 'shell', state: 'live', labels: { workspace: 'ws1' } },
+          : { address: addr, title: 'shell', state: 'live', labels: addr === 't_vis' || addr === 't_run' ? { workspace: 'ws1' } : {} },
       connection: () => fakeConn,
       localTarget: (addr: string) => addr,
     };
@@ -758,8 +847,20 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       shells: () => undefined,
     } as never);
 
+    // Each terminal is in the workspace whose tab holds it (the layout), whatever
+    // its label says; one no page placed yet (run_in_pane's) by its label; one in
+    // no tab in none.
     const list = await bridge.list('local');
-    expect(list.map((t) => t.terminalId)).toEqual(['t_vis']);
+    expect(list.map((t) => [t.terminalId, t.workspaceId])).toEqual([
+      ['t_vis', 'ws2'],
+      ['t_user', 'ws1'],
+      ['t_run', 'ws1'],
+      ['t_none', undefined],
+    ]);
+
+    // run_in_pane's label names its pane, as the user names one.
+    expect(await bridge.spawn('local', { workspaceId: 'ws1', command: 'make', label: 'build' })).toEqual({ terminalId: 't_new' });
+    expect(hcCalls.find((c) => c.method === 'terminal.run')?.params).toMatchObject({ labels: { workspace: 'ws1', name: 'build' } });
 
     await expect(bridge.readScreen('local', 't_hidden', { lines: 0 })).rejects.toThrow(/not found/);
     const screen = await bridge.readScreen('local', 't_vis', { lines: 0 });
@@ -793,6 +894,8 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
           { terminalId: 't_live_other', nodeId: 'local', workspaceId: 'ws_other', title: 'other', state: 'live' },
           // Untracked: live normal terminal in ws1
           { terminalId: 't_live_same', nodeId: 'local', workspaceId: 'ws1', title: 'shell', state: 'live' },
+          // Untracked: live terminal in no tab of any workspace
+          { terminalId: 't_live_none', nodeId: 'local', title: 'stray', state: 'live' },
         ];
       },
       async readScreen(_nodeId, terminalId) {
@@ -874,6 +977,12 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       expect(crossRes.body.error).toBe('approval_denied');
     }
 
+    // 3b. A terminal in no workspace is no workspace's, the caller's neither.
+    for (const args of [{ terminalId: 't_live_none' }, { terminalId: 't_live_none', workspaceId: 'ws1' }]) {
+      const none = await mcp('s1', 'send_text', { ...args, text: 'echo sneaky' });
+      expect(none.body.error).toBe('not_found');
+    }
+
     // 4. Tracked terminal on node 'local' cannot be targeted under another nodeId ('gpu').
     const wrongNode = await mcp('s1', 'read_terminal', { nodeId: 'gpu', terminalId: 't_bound_local' });
     expect(wrongNode.isError).toBe(true);
@@ -885,15 +994,19 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(readCalls).toEqual(['t_live_same']);
   });
 
-  test('handoff deduplicates deliveryId without re-running chats.handoffAgent or waking twice', async () => {
+  test('handoff deduplicates deliveryId without re-running chats.handoffAgent or delivering twice', async () => {
     let handoffCalls = 0;
     let wakeCalls = 0;
     const chats: ChatBridge = {
+      async stopAgent() {},
+      async deleteAgent() {},
+      agentState: (_node, id) => (id === 'h_to' ? { state: 'idle' } : undefined),
       async startAgent() {
         return { sessionId: 'unused' };
       },
-      async promptAgent() {
+      async promptAgent(o) {
         wakeCalls++;
+        o.onTaken?.();
       },
       async handoffAgent() {
         handoffCalls++;
@@ -910,14 +1023,13 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       cwd: '/repo',
     });
     service.registerSession({
-      principal: DESKTOP_PRINCIPAL,
+      principal: nodePrincipal('local'),
       sessionId: 'h_to',
       nodeId: 'local',
       workspaceId: 'ws1',
       agentKind: 'codex',
       cwd: '/repo',
     });
-    service.setSessionWake('h_to', true);
 
     const first = await mcp('h_from', 'handoff', {
       targetSessionId: 'h_to',
@@ -926,7 +1038,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     });
     expect(first.isError).toBe(false);
     expect(first.body.deduplicated).toBe(false);
-    expect(first.body.wake.woken).toBe(true);
+    expect(first.body.delivery).toBe('queued');
     expect(handoffCalls).toBe(1);
     expect(wakeCalls).toBe(1);
 
@@ -940,10 +1052,11 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(second.body.deduplicated).toBe(true);
     expect(second.body.handoffMessageId).toBe(first.body.handoffMessageId);
     expect(second.body.chainId).toBe(first.body.chainId);
-    expect(second.body.wake).toEqual({ woken: false, status: 'deduplicated' });
+    expect(second.body.delivery).toBe('deduplicated');
     expect(handoffCalls).toBe(1);
     expect(wakeCalls).toBe(1);
-    expect(service.store.countInbox('h_to')).toBe(1);
+    expect(service.store.listReceived('h_to')).toHaveLength(1);
+    expect(service.store.listReceived('h_to')[0]).toMatchObject({ status: 'delivered', via: 'turn' });
   });
 });
 
@@ -959,6 +1072,9 @@ describe('first tasks and wakes through the chats', () => {
     let n = 0;
     let svc: ReturnType<typeof makeTestHub>['service'] | undefined;
     const chats: ChatBridge = {
+      async stopAgent() {},
+      async deleteAgent() {},
+      agentState: () => undefined,
       async startAgent() {
         return { sessionId: `chat_${++n}` };
       },
@@ -992,10 +1108,18 @@ describe('first tasks and wakes through the chats', () => {
     expect(started.body.firstTask).toEqual({ delivered: true });
     expect(rec.calls).toHaveLength(1);
     const call = rec.calls[0]!;
-    expect(call).toMatchObject({ nodeId: 'local', sessionId: 'chat_1', clientId: 'collab-task-chat_1', registered: true });
-    expect(call.untilTurnEnds).toBeFalsy();
-    // Who gave the task, in which chain, then the task.
-    expect(call.text).toBe(`[collab task from lead (chain ${service.store.getSession('chat_1')!.chainId})]\nWrite the tests of module X`);
+    expect(call).toMatchObject({ nodeId: 'local', sessionId: 'chat_1', clientId: 'collab-task-chat_1', registered: true, until: 'taken' });
+    // The task is a message: who gave it, in which chain, then the task; the agent replies to its id.
+    const chainId = service.store.getSession('chat_1')!.chainId;
+    expect(started.body).toMatchObject({ chainId });
+    expect(call.text).toBe(
+      `[collab message ${started.body.taskMessageId} from lead (chain ${chainId})] Task:\nWrite the tests of module X`,
+    );
+    expect(service.store.getMessage(started.body.taskMessageId)).toMatchObject({
+      status: 'delivered',
+      via: 'first_task',
+      fromSessionId: 'lead',
+    });
 
     // Without a task the agent only starts.
     const idle = await mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
@@ -1021,6 +1145,8 @@ describe('first tasks and wakes through the chats', () => {
       message: 'the agent wants the user to sign in first',
     });
     expect(service.store.getSession(started.body.sessionId)).toBeDefined();
+    // Its sender's outbox tells it failed.
+    expect((await mcp('lead', 'outbox')).body.messages[0]).toMatchObject({ status: 'failed', error: 'auth_required' });
   });
 
   test('a handoff that starts its target gives it the handoff as its first task', async () => {
@@ -1038,52 +1164,400 @@ describe('first tasks and wakes through the chats', () => {
     expect(rec.calls[0]!.text).toBe(
       `[collab message ${res.body.handoffMessageId} from lead (chain ${res.body.chainId})] Migration:\nFinish the migration`,
     );
-    // A handoff to an agent that runs is a message, woken by its wake.
+    // A handoff to an agent that runs is a message into its work.
     register(service, 'peer');
     const toPeer = await mcp('lead', 'handoff', { targetSessionId: 'peer', summary: 'Over to you' });
     expect(toPeer.body.firstTask).toBeUndefined();
     expect(rec.calls).toHaveLength(1);
   });
 
-  test('a wake runs until the turn of its message ended: completed then, failed when the chat refused it or the turn failed', async () => {
-    const turns: Array<{ p: PromptCall; end: (e?: Error) => void }> = [];
+  test('a handoff that starts its target in another workspace asks the user once', async () => {
+    const rec = recording();
+    const { service, mcp, req } = makeTestHub({ chats: rec.chats });
+    rec.bind(service);
+    service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    service.setWorkspace('local', 'ws2', { mcpEnabled: true });
+    register(service, 'lead');
+    const call = mcp('lead', 'handoff', { targetAgentKind: 'codex', workspaceId: 'ws2', summary: 'Finish the migration' });
+    const answered: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const pending = service.approvals.list({ pendingOnly: true })[0];
+      if (!pending) break;
+      answered.push(pending.action);
+      await req(`/api/p/collab/approvals/${pending.id}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'approve' }),
+      });
+    }
+    expect(answered).toEqual(['start_agent']);
+    const res = await call;
+    expect(res.isError).toBe(false);
+    expect(res.body.firstTask).toEqual({ delivered: true });
+  });
+
+  test('messages go into an idle agent as a turn that runs until it ended; those sent meanwhile go after it, together', async () => {
+    const turns: Array<{ p: PromptCall; end: (e?: unknown) => void }> = [];
     const rec = recording(
       (p) =>
         new Promise<void>((resolve, reject) => {
           turns.push({ p, end: (e) => (e ? reject(e) : resolve()) });
         }),
     );
+    rec.chats.agentState = (_node, id) => (id === 'b' ? { state: 'idle' } : undefined);
     const { service, mcp } = makeTestHub({ chats: rec.chats });
     rec.bind(service);
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     register(service, 'a');
-    register(service, 'b');
-    service.setSessionWake('b', true);
+    service.registerSession({
+      principal: nodePrincipal('local'),
+      sessionId: 'b',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'codex',
+      cwd: '/repo',
+    });
 
-    const sent = await mcp('a', 'message_agent', { toSessionId: 'b', subject: 'Review', body: 'Please check PR #42', deliveryId: 'd1' });
-    expect(sent.body.wake).toMatchObject({ woken: true, status: 'queued' });
-    const wakeId = sent.body.wake.wakeId as string;
-    await new Promise((r) => setTimeout(r, 10));
+    const sent = await mcp('a', 'message_agent', { toSessionId: 'b', subject: 'Review', body: 'Please check PR #42' });
+    expect(sent.body).toMatchObject({ delivery: 'queued', status: 'queued' });
     expect(turns).toHaveLength(1);
-    expect(turns[0]!.p).toMatchObject({ sessionId: 'b', clientId: `collab-wake-${wakeId}`, untilTurnEnds: true });
+    expect(turns[0]!.p).toMatchObject({ sessionId: 'b', until: 'turnEnded' });
+    expect(turns[0]!.p.clientId).toStartWith('collab-delivery-');
     expect(turns[0]!.p.text).toBe(
       `[collab message ${sent.body.messageId} from a (chain ${sent.body.chainId})] Review:\nPlease check PR #42`,
     );
-    // The chat took it and the turn runs: the wake runs.
-    expect(service.store.getWakeByDelivery('b', 'd1')?.status).toBe('running');
-    // A second message waits in the one queued slot meanwhile.
-    const second = await mcp('a', 'message_agent', { toSessionId: 'b', body: 'One more', deliveryId: 'd2' });
-    expect(second.body.wake.status).toBe('queued');
-    await new Promise((r) => setTimeout(r, 10));
-    expect(turns).toHaveLength(1);
+    turns[0]!.p.onTaken!();
+    expect(service.store.getMessage(sent.body.messageId)).toMatchObject({ status: 'delivered', via: 'turn' });
 
+    // Messages sent while the turn runs wait for it, and go in one turn.
+    await mcp('a', 'message_agent', { toSessionId: 'b', body: 'One more' });
+    await mcp('a', 'message_agent', { toSessionId: 'b', body: 'And another' });
+    expect(turns).toHaveLength(1);
     turns[0]!.end();
     await new Promise((r) => setTimeout(r, 10));
-    expect(service.store.getWakeByDelivery('b', 'd1')?.status).toBe('completed');
-    // Then the queued one runs, and a turn that failed fails its wake.
     expect(turns).toHaveLength(2);
-    turns[1]!.end(new Error('the turn failed'));
+    expect(turns[1]!.p.text).toContain('One more');
+    expect(turns[1]!.p.text).toContain('And another');
+    // A turn that took them and failed leaves them delivered; the activity tells it failed.
+    turns[1]!.p.onTaken!();
+    turns[1]!.end({ error: { code: 'failed', message: 'the turn failed' } });
     await new Promise((r) => setTimeout(r, 10));
-    expect(service.store.getWakeByDelivery('b', 'd2')?.status).toBe('failed');
+    expect(service.store.listQueued('b')).toEqual([]);
+    expect(
+      service.activity
+        .list()
+        .filter((e) => e.tool === 'wake')
+        .map((e) => [e.sessionId, e.agent, e.via, e.ok, e.error]),
+    ).toEqual([
+      ['b', 'a', 'turn', true, undefined],
+      ['b', 'a', 'turn', false, 'failed'],
+    ]);
+  });
+});
+
+// Agents made, shown, ended and watched (docs/features/47): every agent and
+// terminal an agent makes opens in a tab (an opening the pages put in their
+// layout), focus only selects it; an agent another agent started is
+// stopped or deleted without asking, any other only once the user agreed;
+// list_agent tells each chat's live state and leaves ended ones out; a
+// chat's session ends with its chat; and what agents do is recorded
+// without what they said.
+describe('agents made, shown, ended and watched', () => {
+  function rig() {
+    const chats = new Map<string, { state: string; title?: string }>();
+    const calls: string[] = [];
+    let n = 0;
+    let follow: Parameters<NonNullable<ChatBridge['onStates']>>[0] | undefined;
+    const bridge: ChatBridge = {
+      async startAgent(o) {
+        const id = `chat_${++n}`;
+        chats.set(id, { state: 'starting', ...(o.title ? { title: o.title } : {}) });
+        calls.push(`start ${o.agentKind}${o.title ? ` "${o.title}"` : ''}`);
+        return { sessionId: id };
+      },
+      async promptAgent() {},
+      async stopAgent(o) {
+        calls.push(`stop ${o.sessionId}`);
+        chats.get(o.sessionId)!.state = 'closed';
+      },
+      async deleteAgent(o) {
+        calls.push(`delete ${o.sessionId}`);
+        chats.delete(o.sessionId);
+      },
+      agentState: (_node, id) => {
+        const st = chats.get(id);
+        return st ? { ...st } : { state: 'gone' };
+      },
+      onStates: (fn) => {
+        follow = fn;
+        return () => (follow = undefined);
+      },
+    };
+    let t = 1_000_000;
+    const spawned: string[] = [];
+    const terminals: TerminalBridge = {
+      list: async () => [],
+      readScreen: async () => ({ text: '' }),
+      sendText: async () => {},
+      sendKeys: async () => {},
+      spawn: async () => {
+        const id = `t_${spawned.length + 1}`;
+        spawned.push(id);
+        return { terminalId: id };
+      },
+      close: async () => {},
+    };
+    const h = makeTestHub({ chats: bridge, terminals, now: () => t });
+    h.service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    h.service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 'lead',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+      tier: 'standard',
+    });
+    return { ...h, chats, calls, follow: () => follow!, advance: (ms: number) => (t += ms) };
+  }
+
+  test('every agent and terminal made opens in a tab; focus only selects it', async () => {
+    const r = rig();
+    const told: Record<string, unknown>[] = [];
+    (r.service as unknown as { broadcastFn: (d: Record<string, unknown>) => void }).broadcastFn = (d) => told.push(d);
+    const started = await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname: 'Reviewer' });
+    expect(started.isError).toBe(false);
+    expect(started.body).toMatchObject({ sessionId: 'chat_1', nickname: 'Reviewer' });
+    expect(r.calls).toEqual(['start codex "Reviewer"']);
+    // The pages hear of the agent as they show it: a chat, its state, its nickname, who started it.
+    expect(told.find((d) => d.kind === 'session_updated')?.session).toMatchObject({
+      sessionId: 'chat_1',
+      chat: true,
+      state: 'starting',
+      running: true,
+      nickname: 'Reviewer',
+      startedBy: 'lead',
+    });
+    const ran = await r.mcp('lead', 'run_in_pane', { command: 'make test' });
+    expect(ran.isError).toBe(false);
+    expect(r.service.openings.list()).toMatchObject([
+      { action: 'open_agent', nodeId: 'local', workspaceId: 'ws1', sessionId: 'chat_1', agentKind: 'codex', focus: false },
+      { action: 'open_terminal', nodeId: 'local', workspaceId: 'ws1', terminalId: 't_1', focus: false },
+    ]);
+    // A nickname with control characters, or too long, is refused.
+    for (const nickname of ['a\nb', 'x'.repeat(65)]) {
+      expect((await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname })).body.error).toBe('invalid_params');
+    }
+    // A page put one in its layout: it is done for every page.
+    const [first] = r.service.openings.list();
+    const done = await r.req(`/api/p/collab/openings/${first!.id}/done`, { method: 'POST' });
+    expect(await done.json()).toEqual({ ok: true });
+    expect(r.service.openings.list().map((o) => o.action)).toEqual(['open_terminal']);
+    expect((await r.req('/api/p/collab/openings/nope/done', { method: 'POST' })).status).toBe(400);
+    // The snapshot gives a page that connects later what is left.
+    const snap = (await (await r.req('/api/p/collab')).json()) as { openings: unknown[] };
+    expect(snap.openings).toHaveLength(1);
+  });
+
+  test('an agent another agent started is stopped or deleted at once; any other after the user agreed; never itself', async () => {
+    const r = rig();
+    await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname: 'A' });
+    await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname: 'B' });
+    expect((await r.mcp('lead', 'stop_agent', { sessionId: 'chat_1' })).body).toMatchObject({ stopped: true, state: 'closed' });
+    expect((await r.mcp('lead', 'delete_agent', { sessionId: 'chat_2' })).body).toMatchObject({ deleted: true });
+    expect(r.calls.slice(2)).toEqual(['stop chat_1', 'delete chat_2']);
+    // The deleted agent's session ended, and its opening went with it.
+    expect(r.service.store.getSession('chat_2')?.status).toBe('closed');
+    expect(r.service.openings.list().map((o) => o.sessionId)).toEqual(['chat_1']);
+    expect((await r.mcp('lead', 'stop_agent', { sessionId: 'lead' })).body.error).toBe('cannot_end_self');
+    // An agent the user started (its own session) needs the user's word.
+    r.service.registerSession({
+      principal: 'node:local',
+      sessionId: 'chat_user',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'codex',
+      cwd: '/repo',
+    });
+    r.chats.set('chat_user', { state: 'idle' });
+    const asked = r.mcp('lead', 'stop_agent', { sessionId: 'chat_user' });
+    await new Promise((res) => setTimeout(res, 20));
+    const [pending] = r.service.approvals.list({ pendingOnly: true });
+    expect(pending).toMatchObject({ objectId: 'chat_user', action: 'stop_agent', reason: 'end_user_agent' });
+    await r.req(`/api/p/collab/approvals/${pending!.id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'deny' }),
+    });
+    expect((await asked).isError).toBe(true);
+    expect(r.calls).not.toContain('stop chat_user');
+  });
+
+  test("list_agent tells each chat's live state and nickname, and leaves ended agents out unless asked", async () => {
+    const r = rig();
+    await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', nickname: 'Builder' });
+    await r.mcp('lead', 'start_agent', { agentKind: 'claude', cwd: '/repo' });
+    r.chats.get('chat_1')!.state = 'working';
+    await r.mcp('lead', 'stop_agent', { sessionId: 'chat_2' });
+    const listed = (await r.mcp('lead', 'list_agent')).body.agents as Array<Record<string, unknown>>;
+    expect(listed.map((a) => [a.sessionId, a.state, a.running, a.nickname, a.startedBy])).toEqual([
+      ['lead', 'idle', true, undefined, undefined],
+      ['chat_1', 'working', true, 'Builder', 'lead'],
+    ]);
+    const all = (await r.mcp('lead', 'list_agent', { includeEnded: true })).body.agents as Array<{ sessionId: string; state: string }>;
+    expect(all.find((a) => a.sessionId === 'chat_2')?.state).toBe('closed');
+
+    // One workspace's agents: another workspace's only as its policy allows (here: the user asked).
+    r.service.setWorkspace('local', 'ws2', { mcpEnabled: true });
+    r.service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 'far',
+      nodeId: 'local',
+      workspaceId: 'ws2',
+      agentKind: 'codex',
+      cwd: '/b',
+    });
+    for (const args of [{}, { nodeId: 'local' }]) {
+      const ids = ((await r.mcp('lead', 'list_agent', args)).body.agents as Array<{ sessionId: string }>).map((a) => a.sessionId);
+      expect(ids).not.toContain('far');
+    }
+    const asking = r.mcp('lead', 'list_agent', { workspaceId: 'ws2' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const asked = r.service.approvals.list({ pendingOnly: true })[0]!;
+    expect(asked).toMatchObject({ action: 'list_agent', reason: 'cross_workspace' });
+    await r.req(`/api/p/collab/approvals/${asked.id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    expect(((await asking).body.agents as Array<{ sessionId: string }>).map((a) => a.sessionId)).toEqual(['far']);
+  });
+
+  test("a chat's session ends with its chat: deleted, or missing from all of its node's chats once settled", async () => {
+    const r = rig();
+    await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
+    await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
+    await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
+    const follow = r.follow();
+    // Told deleted: ended. Missing from a full listing just after it was
+    // made: kept (the listing may predate it), and from a stale one too.
+    follow('local', [{ id: 'chat_1', state: 'deleted' }], { full: false, stale: false });
+    follow('local', [{ id: 'chat_3', state: 'idle' }], { full: true, stale: false });
+    const status = (id: string) => r.service.store.getSession(id)?.status;
+    expect(status('chat_1')).toBe('closed');
+    expect(status('chat_2')).toBe('idle');
+    r.advance(61_000);
+    follow('local', [{ id: 'chat_3', state: 'idle' }], { full: true, stale: true });
+    expect(status('chat_2')).toBe('idle');
+    follow('local', [{ id: 'chat_3', state: 'idle' }], { full: true, stale: false });
+    expect(status('chat_2')).toBe('closed');
+    expect(status('chat_3')).toBe('idle');
+    // Sessions of other clients are not chats': a listing ends none.
+    expect(status('lead')).toBe('idle');
+    // An ended session is kept a week (as its mailbox), then goes when
+    // another ends.
+    r.advance(7 * 24 * 60 * 60_000 + 1);
+    follow('local', [{ id: 'chat_3', state: 'deleted' }], { full: false, stale: false });
+    expect(r.service.store.getSession('chat_1')).toBeUndefined();
+    expect(r.service.store.getObject('chat_1')).toBeUndefined();
+    expect(status('chat_3')).toBe('closed');
+  });
+
+  test("any agent's messages go into an agent's work once it is idle; with its wake off they wait for it to check them", async () => {
+    const r = rig();
+    await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
+    // The agent still starts: messages wait.
+    expect((await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'next task' })).body.delivery).toBe('queued');
+    r.service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId: 'other',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+      tier: 'standard',
+    });
+    expect((await r.mcp('other', 'message_agent', { toSessionId: 'chat_1', body: 'hi' })).body.delivery).toBe('queued');
+    r.chats.get('chat_1')!.state = 'idle';
+    r.follow()('local', [{ id: 'chat_1', state: 'idle' }], { full: false, stale: false });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(r.service.store.listReceived('chat_1').map((m) => [m.body, m.status, m.via])).toEqual([
+      ['hi', 'delivered', 'turn'],
+      ['next task', 'delivered', 'turn'],
+    ]);
+    // The pages see each message's delivery, and each delivery that ended: the agent woken, by whom, how.
+    const seen = r.service.activity
+      .list()
+      .filter((e) => e.tool !== 'start_agent')
+      .map((e) => [e.sessionId, e.tool, e.agent, e.ok, e.delivery, e.via]);
+    expect(seen).toEqual([
+      ['lead', 'message_agent', 'chat_1', true, 'queued', undefined],
+      ['other', 'message_agent', 'chat_1', true, 'queued', undefined],
+      ['chat_1', 'wake', 'lead', true, undefined, 'turn'],
+    ]);
+    r.service.setSessionWake('chat_1', false);
+    expect((await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'later' })).body.delivery).toBe('wake_off');
+    // The agent finds it when it checks (its node relays its calls).
+    const checked = (await r.service.callTool(
+      'chat_1',
+      'check_messages',
+      {},
+      {
+        client: 'desktop',
+        principal: nodePrincipal('local'),
+        verifiedNodeId: 'local',
+      },
+    )) as { messages: { body: string; via: string }[] };
+    expect(checked.messages).toMatchObject([{ body: 'later', via: 'fetched' }]);
+  });
+
+  test('an agent the user stopped stays stopped: messages wait for the user to resume it; one an agent stopped resumes with the next', async () => {
+    const r = rig();
+    await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
+    const tell = (state: string) => {
+      r.chats.get('chat_1')!.state = state;
+      r.follow()('local', [{ id: 'chat_1', state }], { full: false, stale: false });
+    };
+    const status = (body: string) => r.service.store.listReceived('chat_1').find((m) => m.body === body)?.status;
+    // The user stopped it (its chat closed in the app).
+    tell('closed');
+    const held = await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'are you there?', wait: true, timeoutSec: 5 });
+    // No reply comes while it is stopped: the call does not wait.
+    expect(held.body).toMatchObject({ delivery: 'stopped_by_user', status: 'queued' });
+    expect(held.body.replied).toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(status('are you there?')).toBe('queued');
+    // The user resumed it: the message goes in.
+    tell('idle');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(status('are you there?')).toBe('delivered');
+
+    // An agent stopped it: the next message resumes it.
+    expect((await r.mcp('lead', 'stop_agent', { sessionId: 'chat_1' })).isError).toBe(false);
+    tell('closed');
+    expect(r.service.store.agentStopped('chat_1')).toBe(true);
+    expect((await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'one more thing' })).body.delivery).toBe('queued');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(status('one more thing')).toBe('delivered');
+    // Once it ran again, a close is the user's.
+    tell('working');
+    expect(r.service.store.agentStopped('chat_1')).toBe(false);
+    tell('closed');
+    expect((await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'later' })).body.delivery).toBe('stopped_by_user');
+  });
+
+  test('what agents do is recorded: tool, subject and outcome, not what they said', async () => {
+    const r = rig();
+    await r.mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', prompt: 'secret plan' });
+    await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'hello there' });
+    await r.mcp('lead', 'stop_agent', { sessionId: 'nope' });
+    const entries = r.service.activity.list();
+    expect(entries.filter((e) => e.tool !== 'wake').map((e) => [e.sessionId, e.tool, e.agent, e.ok, e.error])).toEqual([
+      ['lead', 'start_agent', 'chat_1', true, undefined],
+      ['lead', 'message_agent', 'chat_1', true, undefined],
+      ['lead', 'stop_agent', 'nope', false, 'recipient_not_found'],
+    ]);
+    expect(JSON.stringify(entries)).not.toMatch(/secret plan|hello there/);
   });
 });

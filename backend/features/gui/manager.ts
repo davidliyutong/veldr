@@ -36,9 +36,10 @@ export interface ManagerOptions {
   publish: (st: State) => void;
   /** The machines' side; their agents by default. */
   agent?: DisplayAgent;
-  /** The video encoder this build carries for a platform (Payloads.encoder);
-   * without it windows are sent as pictures. */
-  encoder?: (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
+  /** The video encoder this build carries for a platform (Payloads.encoder;
+   * musl's for a node on musl, Info.libc); without it windows are sent as
+   * pictures. */
+  encoder?: (os: string, arch: string, libc?: string) => Promise<{ gz: Uint8Array; digest: string }>;
   timing?: Partial<Timing>;
   limits?: Partial<Limits>;
   /** The clock, in milliseconds. */
@@ -520,7 +521,7 @@ export class Manager {
     let enc: { gz: Uint8Array; digest: string };
     try {
       if (!this.o.encoder) throw new Error(`no video encoder for ${info.os}-${info.arch} in this build`);
-      enc = await this.o.encoder(info.os, info.arch);
+      enc = await this.o.encoder(info.os, info.arch, info.libc);
     } catch (e) {
       try {
         const st = await this.agent.video(m, '', { signal: this.bounded(timeoutMs), timeoutMs });

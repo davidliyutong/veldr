@@ -368,7 +368,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('POST', '/api/m/:id/p/databases/sqlite/rows/delete', 'backend'),
   r('DELETE', '/api/m/:id/p/databases/sqlite/session', 'backend'),
 
-  // Agent collaboration MCP, workspace toggles, approvals, mailbox, wake & managed config.
+  // Agent collaboration MCP, workspace toggles, approvals, messages, wake & managed config.
   r('GET', '/api/p/collab', 'backend'),
   r('POST', '/api/p/collab/mcp', 'backend'),
   r('GET', '/api/p/collab/workspaces', 'backend'),
@@ -376,13 +376,14 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/p/collab/sessions', 'backend'),
   r('POST', '/api/p/collab/sessions', 'backend'),
   r('DELETE', '/api/p/collab/sessions/:sessionId', 'backend'),
+  r('POST', '/api/p/collab/openings/:id/done', 'backend'),
   r('PUT', '/api/p/collab/sessions/:sessionId/wake', 'backend'),
   r('PUT', '/api/p/collab/sessions/:sessionId/permissions', 'backend'),
   r('GET', '/api/p/collab/approvals', 'backend'),
   r('POST', '/api/p/collab/approvals/:id', 'backend'),
   r('GET', '/api/p/collab/questions', 'backend'),
   r('POST', '/api/p/collab/questions/:id', 'backend'),
-  r('GET', '/api/p/collab/mailbox/:sessionId', 'backend'),
+  r('GET', '/api/p/collab/messages/:sessionId', 'backend'),
   r('GET', '/api/p/collab/config', 'backend'),
   r('POST', '/api/p/collab/config/publish', 'backend'),
   r('POST', '/api/p/collab/config/activate', 'backend'),

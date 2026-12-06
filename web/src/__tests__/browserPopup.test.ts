@@ -95,6 +95,18 @@ describe('a popup of a page in a pane', () => {
     expect(forwardGranted('a', 2375)).toBe(true);
   });
 
+  it('opens an agent’s page (openPage) behind, as the pane the hub named, its machine’s port forwarded only once the user says so', async () => {
+    const key = await browserPlugin.openPage!('a', 'http://localhost:3000/app', { id: 'bview_1', workspace: 'w1', select: false });
+    await settle();
+    expect(key).toBe('view:bview_1');
+    expect(views('a').at(-1)).toMatchObject({ id: 'bview_1', url: 'http://localhost:3000/app', m: 'a', port: 3000 });
+    expect(forwardGranted('a', 3000)).toBe(false);
+    // Behind: the tab shown stays.
+    expect(tabs('a').length).toBe(2);
+    expect(hub.model.layout('a')!.workspaces[0].selected).toBe(0);
+    expect(calls).toEqual([]);
+  });
+
   it('opens an address on the local port of a forward that exists as that forward’s machine and port', async () => {
     useForwards.setState({
       forwards: [

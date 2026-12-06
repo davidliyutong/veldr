@@ -8,12 +8,14 @@
 // physical keyboard (session.ts): each key press carries it.
 
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { t } from '../i18n';
+import { t, type MessageKey } from '../i18n';
 import type { GuiSession } from './session';
 
 interface Key {
   code: string;
+  /** Its legend; name instead, in the user's language. */
   label: string;
+  name?: MessageKey;
   /** The label with Shift (and Caps Lock, for letters). */
   shifted?: string;
   /** Width in key units. */
@@ -33,7 +35,7 @@ const gap = (w: number): Key => ({ code: '', label: '', w, gap: true });
 /** The main block's rows, then the navigation block's. */
 const MAIN: Key[][] = [
   [
-    { code: 'Escape', label: 'Esc' },
+    { code: 'Escape', label: '', name: 'gui.key.esc' },
     gap(1),
     ...['F1', 'F2', 'F3', 'F4'].map((code) => ({ code, label: code })),
     gap(0.5),
@@ -49,47 +51,49 @@ const MAIN: Key[][] = [
     ),
     { code: 'Backspace', label: '⌫', w: 2 },
   ],
-  [{ code: 'Tab', label: 'Tab', w: 1.5 }, ...letters('QWERTYUIOP'), ...chars('BracketLeft BracketRight Backslash', '[]\\', '{}|')].map(
-    (k) => (k.code === 'Backslash' ? { ...k, w: 1.5 } : k),
-  ),
   [
-    { code: CAPS, label: 'Caps', w: 1.75 },
+    { code: 'Tab', label: '', name: 'gui.key.tab', w: 1.5 },
+    ...letters('QWERTYUIOP'),
+    ...chars('BracketLeft BracketRight Backslash', '[]\\', '{}|'),
+  ].map((k) => (k.code === 'Backslash' ? { ...k, w: 1.5 } : k)),
+  [
+    { code: CAPS, label: '', name: 'gui.keycap.caps', w: 1.75 },
     ...letters('ASDFGHJKL'),
     ...chars('Semicolon Quote', ";'", ':"'),
-    { code: 'Enter', label: 'Enter', w: 2.25 },
+    { code: 'Enter', label: '', name: 'gui.key.enter', w: 2.25 },
   ],
   [
-    { code: 'ShiftLeft', label: 'Shift', w: 2.25 },
+    { code: 'ShiftLeft', label: '', name: 'gui.key.shift', w: 2.25 },
     ...letters('ZXCVBNM'),
     ...chars('Comma Period Slash', ',./', '<>?'),
-    { code: 'ShiftRight', label: 'Shift', w: 2.75 },
+    { code: 'ShiftRight', label: '', name: 'gui.key.shift', w: 2.75 },
   ],
   [
-    { code: 'ControlLeft', label: 'Ctrl', w: 1.25 },
-    { code: 'MetaLeft', label: 'Super', w: 1.25 },
-    { code: 'AltLeft', label: 'Alt', w: 1.25 },
+    { code: 'ControlLeft', label: '', name: 'gui.key.ctrl', w: 1.25 },
+    { code: 'MetaLeft', label: '', name: 'gui.key.super', w: 1.25 },
+    { code: 'AltLeft', label: '', name: 'gui.key.alt', w: 1.25 },
     { code: 'Space', label: '', w: 6.25 },
-    { code: 'AltRight', label: 'Alt', w: 1.25 },
-    { code: 'MetaRight', label: 'Super', w: 1.25 },
-    { code: 'ContextMenu', label: 'Menu', w: 1.25 },
-    { code: 'ControlRight', label: 'Ctrl', w: 1.25 },
+    { code: 'AltRight', label: '', name: 'gui.key.alt', w: 1.25 },
+    { code: 'MetaRight', label: '', name: 'gui.key.super', w: 1.25 },
+    { code: 'ContextMenu', label: '', name: 'gui.key.menu', w: 1.25 },
+    { code: 'ControlRight', label: '', name: 'gui.key.ctrl', w: 1.25 },
   ],
 ];
 const NAV: Key[][] = [
   [
-    { code: 'PrintScreen', label: 'PrtSc' },
-    { code: 'ScrollLock', label: 'ScrLk' },
-    { code: 'Pause', label: 'Pause' },
+    { code: 'PrintScreen', label: '', name: 'gui.keycap.printScreen' },
+    { code: 'ScrollLock', label: '', name: 'gui.keycap.scrollLock' },
+    { code: 'Pause', label: '', name: 'gui.key.pause' },
   ],
   [
-    { code: 'Insert', label: 'Ins' },
-    { code: 'Home', label: 'Home' },
-    { code: 'PageUp', label: 'PgUp' },
+    { code: 'Insert', label: '', name: 'gui.keycap.insert' },
+    { code: 'Home', label: '', name: 'gui.key.home' },
+    { code: 'PageUp', label: '', name: 'gui.keycap.pageUp' },
   ],
   [
-    { code: 'Delete', label: 'Del' },
-    { code: 'End', label: 'End' },
-    { code: 'PageDown', label: 'PgDn' },
+    { code: 'Delete', label: '', name: 'gui.keycap.delete' },
+    { code: 'End', label: '', name: 'gui.key.end' },
+    { code: 'PageDown', label: '', name: 'gui.keycap.pageDown' },
   ],
   [gap(3)],
   [gap(1), { code: 'ArrowUp', label: '↑' }, gap(1)],
@@ -105,17 +109,21 @@ export function GuiKeyboard({ session, enabled, onHeight }: { session?: GuiSessi
   // before a render), and as state to draw.
   const [latched, setLatchedState] = useState<string[]>([]);
   const [caps, setCaps] = useState(false);
-  const [down, setDownState] = useState<string | undefined>();
+  // The keys pressed, each by the pointer (finger) that holds it.
+  const [down, setDownState] = useState<ReadonlyMap<number, string>>(new Map());
   const latchedRef = useRef<string[]>([]);
-  const downRef = useRef<string | undefined>(undefined);
+  const downRef = useRef<Map<number, string>>(new Map());
   const ref = useRef<HTMLDivElement>(null);
   const setLatched = (v: string[]) => {
     latchedRef.current = v;
     setLatchedState(v);
   };
-  const setDown = (v: string | undefined) => {
-    downRef.current = v;
-    setDownState(v);
+  const setDown = (pointer: number, code: string | undefined) => {
+    const next = new Map(downRef.current);
+    if (code === undefined) next.delete(pointer);
+    else next.set(pointer, code);
+    downRef.current = next;
+    setDownState(next);
   };
 
   // Its height, which the window grows by while it is shown.
@@ -137,9 +145,9 @@ export function GuiKeyboard({ session, enabled, onHeight }: { session?: GuiSessi
   useEffect(() => {
     const up = () => {
       latchedRef.current = [];
-      downRef.current = undefined;
+      downRef.current = new Map();
       setLatchedState([]);
-      setDownState(undefined);
+      setDownState(new Map());
     };
     window.addEventListener('blur', up);
     return () => window.removeEventListener('blur', up);
@@ -149,9 +157,10 @@ export function GuiKeyboard({ session, enabled, onHeight }: { session?: GuiSessi
     latchedRef.current = [];
     setLatchedState([]);
   }, [enabled]);
-  // Hidden with modifiers latched: they go up.
+  // Hidden with keys held or modifiers latched: they go up.
   useEffect(
     () => () => {
+      for (const code of downRef.current.values()) session?.pressKey(code, false);
       for (const code of latchedRef.current) session?.pressKey(code, false);
     },
     [session],
@@ -159,8 +168,8 @@ export function GuiKeyboard({ session, enabled, onHeight }: { session?: GuiSessi
 
   const shift = latched.includes('ShiftLeft') || latched.includes('ShiftRight');
 
-  const press = (k: Key) => {
-    if (!session || !enabled) return;
+  const press = (k: Key, pointer: number) => {
+    if (!session || !enabled || downRef.current.has(pointer)) return;
     if (k.code === CAPS) return setCaps(!caps);
     const held = latchedRef.current;
     if (MODIFIERS.has(k.code)) {
@@ -168,22 +177,26 @@ export function GuiKeyboard({ session, enabled, onHeight }: { session?: GuiSessi
       if (session.pressKey(k.code, on)) setLatched(on ? [...held, k.code] : held.filter((c) => c !== k.code));
       return;
     }
-    if (session.pressKey(k.code, true, caps)) setDown(k.code);
+    if (session.pressKey(k.code, true, caps)) setDown(pointer, k.code);
   };
-  const release = (k: Key) => {
-    if (downRef.current !== k.code) return;
-    setDown(undefined);
-    session?.pressKey(k.code, false);
-    for (const code of [...latchedRef.current].reverse()) session?.pressKey(code, false);
+  // A pointer lets its key go; the latched modifiers go up with the last
+  // key held.
+  const release = (pointer: number) => {
+    const code = downRef.current.get(pointer);
+    if (code === undefined) return;
+    setDown(pointer, undefined);
+    session?.pressKey(code, false);
+    if (downRef.current.size > 0) return;
+    for (const m of [...latchedRef.current].reverse()) session?.pressKey(m, false);
     setLatched([]);
   };
 
   const keyEl = (k: Key, i: number) => {
     const width = { '--w': k.w ?? 1 } as CSSProperties;
     if (k.gap) return <span key={`g${i}`} className="gui-kbd-gap" style={width} />;
-    const on = latched.includes(k.code) || (k.code === CAPS && caps) || down === k.code;
+    const on = latched.includes(k.code) || (k.code === CAPS && caps) || [...down.values()].includes(k.code);
     const upper = k.shifted !== undefined && (k.code.startsWith('Key') ? shift !== caps : shift);
-    const label = upper ? k.shifted! : k.label;
+    const label = k.name ? t(k.name) : upper ? k.shifted! : k.label;
     return (
       <button
         key={k.code}
@@ -192,16 +205,16 @@ export function GuiKeyboard({ session, enabled, onHeight }: { session?: GuiSessi
         className="gui-kbd-key"
         data-code={k.code}
         aria-pressed={MODIFIERS.has(k.code) || k.code === CAPS ? on : undefined}
-        aria-label={k.code === 'Space' ? t('gui.keyboard.space') : label || k.code}
+        aria-label={k.code === 'Space' ? t('gui.key.space') : label || k.code}
         disabled={!enabled}
         style={width}
         onPointerDown={(e) => {
           e.preventDefault();
           e.currentTarget.setPointerCapture?.(e.pointerId);
-          press(k);
+          press(k, e.pointerId);
         }}
-        onPointerUp={() => release(k)}
-        onPointerCancel={() => release(k)}
+        onPointerUp={(e) => release(e.pointerId)}
+        onPointerCancel={(e) => release(e.pointerId)}
         onContextMenu={(e) => e.preventDefault()}
       >
         {label}

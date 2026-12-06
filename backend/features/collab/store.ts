@@ -1,30 +1,32 @@
 // SQLite state for Agent Collaboration: hub identity, per-workspace toggles,
-// agent sessions, object ownership bindings, bounded 7-day mailbox, wake audit
-// records, and managed config release history.
+// agent sessions, object ownership bindings, the agents' messages (bounded,
+// kept 7 days), and managed config release history.
 // Uses #shared/store/openShared (hub-<host>.db) or an in-memory SQLite DB when
 // no settings path exists.
 import { randomBytes } from 'node:crypto';
 import { DB, openShared } from '#shared/store/index.ts';
 import { Fail } from '#kernel/fail.ts';
 import {
+  MESSAGE_RETENTION_MS,
   type AgentPermissions,
+  type CollabMessage,
   type CollabSession,
   type CrossWorkspaceMode,
-  type MailboxMessage,
+  type MessageStatus,
+  type MessageVia,
   type ManagedConfigRelease,
   type NodeConfigActivation,
   type ObjectKind,
   type PermissionTier,
   type TrackedObject,
-  type WakeRecord,
-  type WakeStatus,
   type WorkspaceRef,
   type WorkspaceState,
   validCollabId,
   workspaceKey,
 } from './types.ts';
 import * as configsStore from './store/configs.ts';
-import * as mailboxStore from './store/mailbox.ts';
+import * as messagesStore from './store/messages.ts';
+import type { MessageFilter } from './store/messages.ts';
 import {
   MIGRATIONS,
   openMemoryDB,
@@ -215,6 +217,16 @@ export class CollabStore {
     return sessionsStore.setSessionWake(this.ctx, sessionId, enabled);
   }
 
+  /** Whether an agent stopped sessionId's chat (stop_agent): a message
+   * resumes it, unlike one the user stopped. */
+  agentStopped(sessionId: string): boolean {
+    return sessionsStore.agentStopped(this.ctx, sessionId);
+  }
+
+  setAgentStopped(sessionId: string, on: boolean): void {
+    sessionsStore.setAgentStopped(this.ctx, sessionId, on);
+  }
+
   setSessionPermissions(
     sessionId: string,
     patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode; permissions?: AgentPermissions },
@@ -248,63 +260,54 @@ export class CollabStore {
     sessionsStore.removeObject(this.ctx, objectId);
   }
 
-  // --- Mailbox (16 KiB/msg, 500 msgs/mailbox, 7-day retention) ---
+  // --- Messages (16 KiB each, 500 to an agent, kept 7 days) ---
+
+  /** Removes sessions closed longer than a message is kept. */
+  pruneClosedSessions(): number {
+    return sessionsStore.pruneClosedSessions(this.ctx, this.ctx.now() - MESSAGE_RETENTION_MS);
+  }
 
   pruneExpiredMessages(): number {
-    return mailboxStore.pruneExpiredMessages(this.ctx);
+    return messagesStore.pruneExpiredMessages(this.ctx);
   }
 
   sendMessage(input: SendMessageInput): SendMessageResult {
-    return mailboxStore.sendMessage(this.ctx, input);
+    return messagesStore.sendMessage(this.ctx, input);
   }
 
-  getMessage(messageId: string): MailboxMessage | undefined {
-    return mailboxStore.getMessage(this.ctx, messageId);
+  getMessage(messageId: string): CollabMessage | undefined {
+    return messagesStore.getMessage(this.ctx, messageId);
   }
 
-  listInbox(sessionId: string, opts: { unreadOnly?: boolean; limit?: number; markRead?: boolean } = {}): MailboxMessage[] {
-    return mailboxStore.listInbox(this.ctx, sessionId, opts);
+  /** Moves a queued message on (delivered, withdrawn or failed): true when
+   * it was queued. */
+  settleMessage(messageId: string, status: Exclude<MessageStatus, 'queued'>, o: { via?: MessageVia; error?: string } = {}): boolean {
+    return messagesStore.settleMessage(this.ctx, messageId, status, o);
   }
 
-  countInbox(sessionId: string): number {
-    return mailboxStore.countInbox(this.ctx, sessionId);
+  /** The messages queued for sessionId, urgent first, the oldest first. */
+  listQueued(sessionId: string): CollabMessage[] {
+    return messagesStore.listQueued(this.ctx, sessionId);
   }
 
-  findReply(originalMessageId: string, toSessionId: string): MailboxMessage | undefined {
-    return mailboxStore.findReply(this.ctx, originalMessageId, toSessionId);
+  sessionsWithQueued(): string[] {
+    return messagesStore.sessionsWithQueued(this.ctx);
   }
 
-  // --- Wakes ---
-
-  getWakeByDelivery(targetSessionId: string, deliveryId: string): WakeRecord | undefined {
-    return mailboxStore.getWakeByDelivery(this.ctx, targetSessionId, deliveryId);
+  listReceived(sessionId: string, filter: MessageFilter = {}): CollabMessage[] {
+    return messagesStore.listReceived(this.ctx, sessionId, filter);
   }
 
-  countChainWakes(chainId: string): number {
-    return mailboxStore.countChainWakes(this.ctx, chainId);
+  listSent(sessionId: string, filter: MessageFilter = {}): CollabMessage[] {
+    return messagesStore.listSent(this.ctx, sessionId, filter);
   }
 
-  countQueuedWakesForSession(targetSessionId: string): number {
-    return mailboxStore.countQueuedWakesForSession(this.ctx, targetSessionId);
+  repliesTo(messageIds: readonly string[]): Map<string, string[]> {
+    return messagesStore.repliesTo(this.ctx, messageIds);
   }
 
-  insertWake(input: {
-    deliveryId: string;
-    chainId: string;
-    targetSessionId: string;
-    sourceSessionId: string;
-    messageId: string;
-    status?: WakeStatus;
-  }): WakeRecord {
-    return mailboxStore.insertWake(this.ctx, input);
-  }
-
-  updateWakeStatus(wakeId: string, status: WakeStatus): void {
-    mailboxStore.updateWakeStatus(this.ctx, wakeId, status);
-  }
-
-  listWakes(filter?: { targetSessionId?: string; chainId?: string; status?: WakeStatus }): WakeRecord[] {
-    return mailboxStore.listWakes(this.ctx, filter);
+  oldestMessageAt(): number | undefined {
+    return messagesStore.oldestMessageAt(this.ctx);
   }
 
   // --- Managed Config Releases & Node Activations ---

@@ -100,10 +100,6 @@ describe('a viewed program window', () => {
     }
   });
 
-  // macOS may turn a Caps Lock press into an input source switch that leaves
-  // the lock as it was, and Chrome there reports the key as a keydown when
-  // the lock comes on and a keyup when it goes off: the key is not sent, each
-  // key press carries the lock's state.
   it('sends the toolbar’s combinations and keys in order, only while it controls the windows', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -142,10 +138,24 @@ describe('a viewed program window', () => {
       s.dispose();
       fetchMock.mockClear();
       s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
+      const collapsed = vi.fn();
+      s.dispose();
+      s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {}, collapsed }, true);
+      vi.useFakeTimers();
       s.collapse();
       expect(close).toHaveBeenCalledOnce();
+      // The app's other windows hear of it before the window goes (a
+      // message posted as a page goes away may never come).
+      expect(collapsed.mock.calls).toEqual([[true]]);
       window.dispatchEvent(new Event('pagehide'));
       expect(fetchMock).not.toHaveBeenCalled();
+      // A window that stayed open says so, and closing it later closes the
+      // program window.
+      vi.advanceTimersByTime(1000);
+      expect(collapsed.mock.calls).toEqual([[true], [false]]);
+      window.dispatchEvent(new Event('pagehide'));
+      expect(fetchMock).toHaveBeenCalledOnce();
+      vi.useRealTimers();
       s.dispose();
     } finally {
       close.mockRestore();
@@ -153,6 +163,10 @@ describe('a viewed program window', () => {
     }
   });
 
+  // macOS may turn a Caps Lock press into an input source switch that leaves
+  // the lock as it was, and Chrome there reports the key as a keydown when
+  // the lock comes on and a keyup when it goes off: the key is not sent, each
+  // key press carries the lock's state.
   it('keeps Caps Lock local and sends its state with each key press', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);

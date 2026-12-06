@@ -26,9 +26,10 @@ The agent collaboration MCP server (stdio) of a chat's agent.
 `;
 
 /** How long an agent waits for one collaboration call: the hub bounds each
- * (an approval at most 600 s, a wait 120 s), and an agent's own default
- * (Codex's 60 s) would end those first. */
-export const TOOL_TIMEOUT_SEC = 900;
+ * (an approval at most 600 s, then a wait for an agent's reply at most
+ * 600 s), and an agent's own default (Codex's 60 s) would end those
+ * first. */
+export const TOOL_TIMEOUT_SEC = 1500;
 
 /** The collaboration MCP server the chat host gives a collaborating chat's
  * agent for the agent session of the chat (chatproto Request.collab): this

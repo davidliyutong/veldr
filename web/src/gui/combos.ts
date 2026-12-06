@@ -8,6 +8,7 @@
 // ("ctrl+shift+p") is parsed by parseCombo and kept among the recent ones.
 
 import { storage } from '../brand';
+import { t, type MessageKey } from '../i18n';
 import { xKeycode } from './keycodes';
 
 export interface Combo {
@@ -100,9 +101,48 @@ export function keyLabel(code: string): string {
   return LABEL.get(code) ?? code;
 }
 
-/** A combination as it is shown and kept: "Ctrl+Shift+P". */
+/** A combination as it is kept and parsed: "Ctrl+Shift+P". */
 export function formatCombo(c: Combo): string {
   return [...c.mods, ...(c.key ? [c.key] : [])].map(keyLabel).join('+');
+}
+
+/** The names of keys in the user's language. */
+const NAMES: Record<string, MessageKey> = {
+  Escape: 'gui.key.esc',
+  Tab: 'gui.key.tab',
+  Enter: 'gui.key.enter',
+  Space: 'gui.key.space',
+  Backspace: 'gui.key.backspace',
+  Delete: 'gui.key.delete',
+  Insert: 'gui.key.insert',
+  Home: 'gui.key.home',
+  End: 'gui.key.end',
+  PageUp: 'gui.key.pageUp',
+  PageDown: 'gui.key.pageDown',
+  PrintScreen: 'gui.key.printScreen',
+  ScrollLock: 'gui.key.scrollLock',
+  Pause: 'gui.key.pause',
+  ContextMenu: 'gui.key.menu',
+  CapsLock: 'gui.key.capsLock',
+  ShiftLeft: 'gui.key.shift',
+  ShiftRight: 'gui.key.shift',
+  ControlLeft: 'gui.key.ctrl',
+  ControlRight: 'gui.key.ctrl',
+  AltLeft: 'gui.key.alt',
+  AltRight: 'gui.key.alt',
+  MetaLeft: 'gui.key.super',
+  MetaRight: 'gui.key.super',
+};
+
+/** A key's name as the user reads it. */
+export function keyName(code: string): string {
+  const k = NAMES[code];
+  return k ? t(k) : keyLabel(code);
+}
+
+/** A combination as the user reads it: "Ctrl+Shift+P", "Ctrl+空格". */
+export function comboLabel(c: Combo): string {
+  return [...c.mods, ...(c.key ? [c.key] : [])].map(keyName).join('+');
 }
 
 /** The combination text names ("ctrl+shift+p", "Alt + F4", "super"), its

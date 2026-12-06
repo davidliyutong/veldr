@@ -120,6 +120,37 @@
   flex: none;
   margin-left: auto;
 }
+/* An agent under the agent that started it: indented by its depth, with
+   a line on its left. */
+.collab-agent {
+  --collab-depth: 0;
+  padding-left: calc(10px + var(--collab-depth) * 16px);
+}
+.collab-agent[data-depth]:not([data-depth='0']) {
+  background: linear-gradient(var(--line-2), var(--line-2)) no-repeat calc(var(--collab-depth) * 16px - 4px) 0 / 1px 100%;
+}
+/* An agent's actions: Show, Stop, Delete (Remove), Permissions. */
+.collab-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.collab-row-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.collab-row-actions .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+/* A tool call: its time, the agent, whether it was done. */
+.collab-activity-time {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
 /* A folder's Reveal in Finder and Reveal in Explorer, at the row's end. */
 .collab-folder-actions {
   display: inline-flex;

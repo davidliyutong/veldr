@@ -50,6 +50,9 @@ export interface SessionEvents {
   role?(control: boolean): void;
   /** Optional helper capabilities advertised by the machine (clipboard, unicode). */
   caps?(caps: GuiCaps): void;
+  /** This browser window is collapsed (collapse; true, just before it
+   * closes), or stays after all (false): the program window stays. */
+  collapsed?(on: boolean): void;
 }
 
 const FRAME_HEADER = 21;
@@ -140,7 +143,7 @@ export class GuiSession {
     // briefly, so a reload keeps it). A keepalive request survives the page
     // going away and, unlike a body-less beacon, carries the page's Origin.
     this.listen(window, 'pagehide', () => {
-      if (input && !this.collapsed)
+      if (!this.collapsed && input)
         void fetch(`/m/${encodeURIComponent(m)}/gui/${id}/close`, { method: 'POST', keepalive: true }).catch(() => {});
     });
     if (input) this.bindInput();
@@ -298,9 +301,13 @@ export class GuiSession {
    * it again (its pane's header, the status bar). */
   collapse() {
     this.collapsed = true;
+    this.on.collapsed?.(true);
     window.close();
-    // A window the page may not close stays as it was.
-    window.setTimeout(() => (this.collapsed = false), 1000);
+    // A window the page may not close stays as it was, and says so.
+    window.setTimeout(() => {
+      this.collapsed = false;
+      this.on.collapsed?.(false);
+    }, 1000);
   }
 
   private message(e: MessageEvent) {

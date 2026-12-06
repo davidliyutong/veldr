@@ -1,24 +1,31 @@
-// Live approval dialogs, ask_user prompts, and notify_user toasts for Agent Collaboration.
+// Live approval dialogs, ask_user prompts, notify_user toasts, and the
+// browser views the user took over from agents (to give back) for Agent
+// Collaboration.
 // Mounted as a status item portal overlay on every page, drawn as the
 // vault's approval prompts are: a card with a bar of the accent (of the
 // level, for a notification).
 import { useEffect, useState, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Bell, MessageCircleQuestion, ShieldAlert, X } from 'lucide-react';
+import { Bell, Hand, MessageCircleQuestion, ShieldAlert, X } from 'lucide-react';
 import { duration } from '../../components/TransferPanel';
 import { hasMessage, t } from '../../i18n';
 import { useSecondTick } from '../../lib/scheduler';
 import { useStore } from '../../state/store';
+import { terms } from '../../state/terms';
+import * as L from '../../term/layout';
 import {
   answerApproval,
   answerQuestion,
   collabErrorText,
   dismissNotification,
+  giveBackView,
+  keepView,
   loadCollab,
   useCollab,
   type CollabApproval,
   type CollabNotification,
   type CollabQuestion,
+  type CollabTakeover,
 } from './api';
 import { BROWSER_ACT, Decision } from './constants';
 import './collab.css';
@@ -56,7 +63,7 @@ const Prompt = ({ className, ...p }: ComponentProps<'div'>) => (
 
 /** A prompt's head: its icon and title, then what ends it (the time it has
  * left, a dismiss button). */
-function PromptHead({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
+function PromptHead({ icon, title, children }: { icon: ReactNode; title: string; children?: ReactNode }) {
   return (
     <div className="collab-prompt-head">
       {icon}
@@ -123,6 +130,7 @@ export function CollabOverlays() {
   const approvals = useCollab((s) => s.approvals);
   const questions = useCollab((s) => s.questions);
   const notifications = useCollab((s) => s.notifications);
+  const takeovers = useCollab((s) => s.takeovers);
   const connected = useStore((s) => s.connected);
 
   useEffect(() => {
@@ -132,7 +140,9 @@ export function CollabOverlays() {
   const approvalList = Object.values(approvals).sort((a, b) => a.createdAt - b.createdAt);
   const questionList = Object.values(questions).sort((a, b) => a.createdAt - b.createdAt);
 
-  if (approvalList.length === 0 && questionList.length === 0 && notifications.length === 0) return null;
+  const takeoverList = Object.values(takeovers).sort((a, b) => a.at - b.at);
+
+  if (approvalList.length === 0 && questionList.length === 0 && notifications.length === 0 && takeoverList.length === 0) return null;
 
   return createPortal(
     <div className="collab-overlays" data-float="" role="region" aria-label={t('collab.approval.region')}>
@@ -144,6 +154,9 @@ export function CollabOverlays() {
       ))}
       {notifications.map((n) => (
         <NotificationCard key={n.id} notification={n} />
+      ))}
+      {takeoverList.map((v) => (
+        <TakeoverCard key={v.viewId} takeover={v} />
       ))}
     </div>,
     document.body,
@@ -260,6 +273,48 @@ function NotificationCard({ notification }: { notification: CollabNotification }
         </button>
       </PromptHead>
       {notification.body && <PromptText>{notification.body}</PromptText>}
+    </Prompt>
+  );
+}
+
+/** What names a browser view: its page's address as its pane (`view:<pane
+ * id>` of machine m's layout, a view `<m>|<pane id>`) shows it, else its id. */
+function pageOf(viewId: string): string {
+  const [m, pane] = viewId.split('|', 2);
+  const layout = m && pane ? terms.layout(m) : undefined;
+  const leaf = layout ? L.findLeaf(layout, L.viewKey(pane!)) : null;
+  const view = leaf && 'view' in leaf ? (leaf.view as Record<string, unknown>) : undefined;
+  return typeof view?.url === 'string' && view.url ? view.url : viewId;
+}
+
+/** A browser view the user took over: agents drive it no more until the
+ * user gives it back (or keeps it, and the card goes). */
+function TakeoverCard({ takeover }: { takeover: CollabTakeover }) {
+  const { busy, err, send } = useAnswer();
+  return (
+    <Prompt role="status" aria-label={t('collab.takeover.title')} data-takeover={takeover.viewId}>
+      <PromptHead icon={<Hand />} title={t('collab.takeover.title')} />
+      <PromptText>{t('collab.takeover.text')}</PromptText>
+      <PromptMeta>
+        <code>{pageOf(takeover.viewId)}</code>
+      </PromptMeta>
+      <PromptAnswers>
+        <PromptActions>
+          <button type="button" className="ghost" data-action="keep" disabled={busy} onClick={() => keepView(takeover.viewId)}>
+            {t('collab.takeover.keep')}
+          </button>
+          <button
+            type="button"
+            className="primary"
+            data-action="give-back"
+            disabled={busy}
+            onClick={() => void send(() => giveBackView(takeover.viewId))}
+          >
+            {t('collab.takeover.giveBack')}
+          </button>
+        </PromptActions>
+      </PromptAnswers>
+      <PromptError text={err} />
     </Prompt>
   );
 }

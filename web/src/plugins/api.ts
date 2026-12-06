@@ -301,8 +301,14 @@ export interface ViewStatusDef {
   seen?(m: string, view: PluginView, opts?: ViewSeenOptions): void;
   /** Conversations/agents on machine m that do not currently have an open pane. */
   unopened?(m: string): UnopenedAgent[];
-  /** Opens/focuses a chat target when a notification without an open pane is clicked. */
-  openTarget?(target: Extract<NotificationTarget, { kind: 'chat' }>): void | Promise<void>;
+  /** Opens/focuses a chat target when a notification without an open pane
+   * is clicked; with o.workspace in that workspace of the layout, and with
+   * o.select false in a tab behind, changing nothing shown (an agent
+   * another agent started, docs/features/47). */
+  openTarget?(
+    target: Extract<NotificationTarget, { kind: 'chat' }>,
+    o?: { workspace?: string; select?: boolean },
+  ): void | Promise<string | undefined | void>;
 }
 
 /** A followed file's state (PluginDef.followFile): there or not, its size
@@ -388,4 +394,9 @@ export interface PluginDef {
    * tree) and resolves true; false when it is no folder or its state is
    * not known, for the app to open it as a file. */
   openFolder?(m: string, path: string): Promise<boolean>;
+  /** The browser plugin: opens url (machine m's loopback address through a
+   * forward the pane asks the user for) in a browser pane of id o.id, in a
+   * tab of workspace o.workspace, behind the tab shown unless o.select (an
+   * agent's open_browser, docs/features/47). Resolves the pane's key. */
+  openPage?(m: string, url: string, o: { id: string; workspace?: string; select: boolean }): Promise<string | undefined>;
 }

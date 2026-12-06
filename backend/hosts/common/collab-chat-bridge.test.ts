@@ -1,8 +1,9 @@
 // The collab feature's bridge to the chats (buildCollabChatBridge,
 // docs/features/47-agent-collab.md) against a machine's chat host: the chat
-// start_agent makes collaborates, and a prompt (a first task, a wake) goes
-// to the chat as text content, resolving at its ack or, for a wake, at the
-// end of the turn that took it.
+// start_agent makes collaborates, and a prompt (a first task, a delivery
+// of messages) goes to the chat as text content by its delivery, resolving
+// at its ack, once the agent took it, or at the end of the turn that took
+// it.
 import { afterEach, describe, expect, test } from 'bun:test';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { waitFor } from '#kernel/testing.ts';
@@ -47,7 +48,7 @@ describe("the collab feature's chat bridge", () => {
         sessionId: ID,
         clientId: 'collab-wake-1',
         text: 'wake',
-        untilTurnEnds: true,
+        until: 'turnEnded',
         signal: AbortSignal.timeout(5000),
       })
       .then(() => (done = true));
@@ -58,5 +59,32 @@ describe("the collab feature's chat bridge", () => {
     await r.host.emit(ID, { t: chat.EventType.Turn, state: chat.TurnState.End, stopReason: 'end_turn' });
     await woke;
     expect(done).toBe(true);
+  });
+
+  test('a steered message goes with its delivery and resolves once the agent took it', async () => {
+    const { r, bridge } = await setup();
+    let taken = 0;
+    let done = false;
+    const steer = bridge
+      .promptAgent({
+        nodeId: 'gpu',
+        sessionId: ID,
+        clientId: 'collab-delivery-1',
+        text: 'priority',
+        delivery: 'steer',
+        until: 'taken',
+        onTaken: () => taken++,
+        signal: AbortSignal.timeout(5000),
+      })
+      .then(() => (done = true));
+    await waitFor('the steered prompt', () => r.host.commands.length === 1 && r.host.attachedTo(ID) > 0);
+    expect(r.host.commands.at(-1)).toMatchObject({ op: chat.CommandOp.Prompt, clientId: 'collab-delivery-1', delivery: 'steer' });
+    await r.host.emit(ID, { t: chat.EventType.Queued, clientId: 'collab-delivery-1', state: chat.QueuedState.Waiting, steered: true });
+    await Bun.sleep(30);
+    expect(done).toBe(false);
+    await r.host.emit(ID, { t: chat.EventType.Queued, clientId: 'collab-delivery-1', state: chat.QueuedState.Taken });
+    await steer;
+    expect(done).toBe(true);
+    expect(taken).toBe(1);
   });
 });

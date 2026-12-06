@@ -56,6 +56,23 @@ for (const [what, dir, get] of [
   });
 }
 
+// A node on musl gets musl's encoder, never glibc's.
+test("the video encoder of musl's machines", async () => {
+  const glibc = gzipSync(Buffer.from('glibc'));
+  const musl = gzipSync(Buffer.from('musl'));
+  const p = payloads({
+    files: mapFiles(
+      new Map([
+        ['encoder/encoder-linux-arm64.gz', glibc],
+        ['encoder/encoder-linux-arm64-musl.gz', musl],
+      ]),
+    ),
+  });
+  expect((await p.encoder('linux', 'arm64', 'musl')).gz.equals(musl)).toBe(true);
+  expect((await p.encoder('linux', 'arm64')).gz.equals(glibc)).toBe(true);
+  await expect(p.encoder('linux', 'amd64', 'musl')).rejects.toThrow();
+});
+
 test('the bridge extension, when the build has it', async () => {
   const vsix = Buffer.from('PK vsix');
   expect(await payloads({ files: mapFiles(new Map([[`ext/${BRIDGE_EXT}.vsix`, vsix]])) }).bridgeVSIX()).toEqual(vsix);

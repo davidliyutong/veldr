@@ -10,6 +10,7 @@ import {
   AI_RUNTIME_PLATFORMS,
   ALL_SUBMODULES,
   ENCODER_LICENSES,
+  ENCODER_PLATFORMS,
   MAX_AI_RUNTIME_ARCHIVE,
   MAX_DEP_ARCHIVE,
   depUrlOf,
@@ -162,8 +163,12 @@ describe('submodule release pins', () => {
       });
       const encFiles: Record<string, string | Uint8Array> = { encoder: new Uint8Array([1, 2, 3]) };
       for (const lic of ENCODER_LICENSES) encFiles[lic] = `license ${lic}\n`;
-      const encAmd = await makeTarGz(encFiles);
-      const encArm = await makeTarGz({ ...encFiles, encoder: new Uint8Array([4, 5, 6]) });
+      // One archive per platform, glibc's and musl's.
+      const encs = Object.fromEntries(
+        await Promise.all(
+          ENCODER_PLATFORMS.map(async (p, i) => [p, await makeTarGz({ ...encFiles, encoder: new Uint8Array([i, i, i]) })] as const),
+        ),
+      );
       const aiMac = await makeTarGz({
         'veldr-llama-worker': new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 1]),
         'veldr-speech-worker': new Uint8Array([0xcf, 0xfa, 0xed, 0xfe, 2]),
@@ -176,10 +181,7 @@ describe('submodule release pins', () => {
         encoder: {
           repo: 'veldr-encoder',
           version: '0.1.0',
-          artifacts: {
-            'linux-amd64': { name: 'enc-amd64.tar.gz', sha256: sha256(encAmd) },
-            'linux-arm64': { name: 'enc-arm64.tar.gz', sha256: sha256(encArm) },
-          },
+          artifacts: Object.fromEntries(ENCODER_PLATFORMS.map((p) => [p, { name: `enc-${p}.tar.gz`, sha256: sha256(encs[p]!) }])),
         },
         'ai-runtime': {
           repo: 'veldr-ai-runtime',
@@ -195,8 +197,7 @@ describe('submodule release pins', () => {
         writeFileSync(join(cacheDir, `${rel.repo}-v${rel.version}-${a.name}`), bytes);
       };
       seed(submodules.vt, 'wasm', vtTgz);
-      seed(submodules.encoder, 'linux-amd64', encAmd);
-      seed(submodules.encoder, 'linux-arm64', encArm);
+      for (const p of ENCODER_PLATFORMS) seed(submodules.encoder, p, encs[p]!);
 
       // Core staging + checkDeps passes without downloading ai-runtime when not staged on disk.
       const noNetFetch = (async () => {

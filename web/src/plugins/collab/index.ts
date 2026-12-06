@@ -4,6 +4,7 @@ import type { PluginDef } from '../api';
 import { collabMessage } from './api';
 import { CollabOverlays } from './Approvals';
 import { CollabPanel } from './CollabPanel';
+import './openings';
 import { COLLAB_PANEL_COMMAND, COLLAB_PLUGIN } from './constants';
 
 export const collabPlugin: PluginDef = {

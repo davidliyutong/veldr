@@ -202,9 +202,15 @@ export function routes(
   collabChats?: CollabChats,
 ): void {
   const api = ctx.machineApi;
-  /** Whether the chat a route makes in workspace collaborates. */
+  /** Whether the chat a route makes in workspace collaborates: the
+   * workspace's collaboration is on and the caller may collaborate there
+   * (operate on the machine for the collab plugin, which a mobile device
+   * may not), as registering an agent session itself asks. */
   const collaborates = (c: Ctx, workspace: string): boolean =>
-    workspace !== '' && collabChats !== undefined && collabChats.enabled(c.var.machine.id, workspace);
+    workspace !== '' &&
+    collabChats !== undefined &&
+    collabChats.enabled(c.var.machine.id, workspace) &&
+    atLeast(ctx.caller(c).machineLevel(c.var.machine.id, 'collab', 'collab'), 'operate');
   /** Registers the collaborating chat a route made, audited; the chat is
    * made either way, and its agent's calls are refused while its session is
    * not registered. */

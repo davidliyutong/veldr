@@ -652,17 +652,21 @@ export function focusPane(layout: Layout, key: string): Layout {
 }
 
 /** Opens a pane in a new tab of a workspace (the selected one by default) and
- * selects it; a pane already open is focused where it is. */
-export function openPane(layout: Layout, leaf: Leaf, workspace?: string): Layout {
+ * selects it; a pane already open is focused where it is. With select
+ * false the tab opens behind the selected one, and nothing else changes. */
+export function openPane(layout: Layout, leaf: Leaf, workspace?: string, select = true): Layout {
   const key = paneKey(leaf);
   if (!key) return layout;
-  if (locate(layout, key)) return focusPane(layout, key);
+  if (locate(layout, key)) return select ? focusPane(layout, key) : layout;
   const index = workspace === undefined ? layout.selected : workspaceIndex(layout, workspace);
   const ws = layout.workspaces[index];
   if (!ws) return layout;
   const tabs = [...ws.tabs, { root: { ...leaf }, focused: key }];
-  return withWorkspace(layout, index, { ...ws, tabs, selected: tabs.length - 1 }, true);
+  return withWorkspace(layout, index, { ...ws, tabs, selected: select ? tabs.length - 1 : ws.selected }, select);
 }
+
+/** Whether layout has a workspace of id. */
+export const hasWorkspace = (layout: Layout, id: string) => workspaceIndex(layout, id) >= 0;
 
 /** Opens a terminal in a new tab of a workspace (the selected one by default) and selects it; an open one is focused where it is. */
 export function openTerminal(layout: Layout, address: string, workspace?: string): Layout {

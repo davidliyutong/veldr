@@ -25,7 +25,7 @@ Managed coding agents using Agent Collaboration ([47](47-agent-collab.md)) often
 
 ### Isolated `read_browser` document extractor (`desktop/src/browserExtractor.ts`)
 
-- Operates exclusively on views tracked by `BrowserHost` (`getTrackedView(viewId)`), refusing untracked views (`not_found`) and unsafe or Hub-origin URLs (`safeWebUrl`, `invalid_url`).
+- Operates exclusively on views tracked by `BrowserHost` (`getTrackedView(viewId)`), refusing untracked views (`not_found`) and unsafe or Hub-origin URLs (`safeWebUrl`, `invalid_url`). A view's id is the one `BrowserHost` tracks: a browser pane's is `<machine>|<pane id>` (the page's frame key), a popup's its own; `list_browser` lists them, and `open_browser` answers the id of the pane it has the pages open.
 - Runs the constant, non-interpolated `READ_BROWSER_EXTRACTOR_SCRIPT` in isolated world `9471` via `webContents.executeJavaScriptInIsolatedWorld` (`userGesture: false`), falling back to an isolated CDP world (`Page.createIsolatedWorld` + `Runtime.evaluate(contextId)` with immediate detach) only if the adapter lacks `executeJavaScriptInIsolatedWorld` — never main world `0`.
 - Strictly excludes:
   - all form values and states (`input`, `textarea`, `select`, `option` subtrees; `.value`, `.defaultValue`, `.checked`, password inputs, and hidden inputs);
@@ -43,7 +43,7 @@ Managed coding agents using Agent Collaboration ([47](47-agent-collab.md)) often
   - `click`, `type`, `press_key`, `scroll`: resolve optional `ref`/`selector` in an isolated world and dispatch bounded CDP `Input.*` events with narrow synthetic-input matching so the controller's own dispatched events do not self-trigger takeover while any unexpected key (such as `Escape`) or user click does.
   - `wait_for_selector`: polls an isolated-world selector check with abortable sleeps so takeover cancels immediately.
   - `screenshot`: calls `Page.captureScreenshot` with a hard 2 MiB decoded byte cap (`screenshot_too_large`).
-- **Immediate user takeover**: `BrowserHost` forwards `before-input-event`, `input-event`, `devtools-opened`, and teardown events to `BrowserCdpController`. Any real user keyboard or pointer input on an active or agent-controlled view — or an explicit `takeOver(viewId)` call — synchronously detaches `webContents.debugger`, aborts any in-flight operation with `user_takeover`, locks the view against subsequent agent calls without re-attaching the debugger, and emits a `browser.takeover` event until `reauthorize(viewId)` is explicitly invoked.
+- **Immediate user takeover**: `BrowserHost` forwards `before-input-event`, `input-event`, `devtools-opened`, and teardown events to `BrowserCdpController`. Any real user keyboard or pointer input on an active or agent-controlled view — or an explicit `takeOver(viewId)` call — synchronously detaches `webContents.debugger`, aborts any in-flight operation with `user_takeover`, locks the view against subsequent agent calls without re-attaching the debugger, and emits a `browser.takeover` event until `reauthorize(viewId)` is explicitly invoked. The hub keeps the views taken over (the pages' snapshot `takeovers`, events `browser_takeover` and `browser_view_closed`), and every page of the hub shows each in a card over the page with its address: **Give back to agents** (`POST /api/p/collab/browser/{viewId}/reauthorize`) or **Keep control** (the card goes, the view stays the user's).
 
 ### End-to-end call chain & authorization (`desktop/src/hubBridge.ts`, `backend/hosts/common/collab-bridge.ts`, `backend/features/collab/`)
 

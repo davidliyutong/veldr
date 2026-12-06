@@ -517,6 +517,10 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     expect(blocked.body).toMatchObject({ status: 'user_takeover', code: 'user_takeover' });
     expect(online.service.approvals.list({ pendingOnly: true })).toHaveLength(0);
 
+    // The pages' snapshot tells it, so that the user can give it back.
+    const snap = (await (await online.req('/api/p/collab')).json()) as { takeovers: unknown[] };
+    expect(snap.takeovers).toMatchObject([{ viewId: 'bv_live', reason: 'user_input' }]);
+
     // browser_takeover_status reports takenOver: true
     const st1 = await online.mcp('s1', 'browser_takeover_status', { viewId: 'bv_live' });
     expect(st1.isError).toBe(false);
@@ -535,6 +539,10 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     const statusHttp = await online.req('/api/p/collab/browser/bv_live/status');
     expect(statusHttp.status).toBe(200);
     expect(((await statusHttp.json()) as { takenOver: boolean }).takenOver).toBe(true);
+
+    // A browser pane's view, `<machine>|<pane id>`, in a route.
+    const paneView = await online.req(`/api/p/collab/browser/${encodeURIComponent('local|bview_1')}/takeover`, { method: 'POST' });
+    expect((await paneView.json()) as { viewId: string; takenOver: boolean }).toMatchObject({ viewId: 'local|bview_1', takenOver: true });
 
     // Viewer-only user is refused mutating takeover/reauthorize routes (403 forbidden).
     const viewOnly = makeCdpTestHub({ access: new Access([{ subject: '*', tag: '*', level: 'view' }]) });

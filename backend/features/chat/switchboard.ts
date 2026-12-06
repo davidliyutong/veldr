@@ -64,9 +64,15 @@ export interface HubPrompt {
   text: string;
   /** The prompt's Command.clientId: a chat takes a prompt of an id once. */
   clientId: string;
-  /** Waits for the end of the turn that took the prompt, not only for the
-   * chat's ack of it. */
-  untilTurnEnds?: boolean;
+  /** How it reaches a chat whose turn runs (Command.delivery): after the
+   * turn (queue, the default), into it at its next step (steer), or the
+   * turn cancelled for it (interrupt). */
+  delivery?: chat.Delivery;
+  /** What it resolves at: the chat's ack (the default), the agent taking
+   * the prompt, or the end of the turn that took it. */
+  until?: 'acked' | 'taken' | 'turnEnded';
+  /** Called once when the agent took the prompt (its turn has it). */
+  onTaken?: () => void;
   signal: AbortSignal;
 }
 
@@ -289,13 +295,14 @@ export class ChatSwitchboard {
   }
 
   /** Attaches to chat id after every stored event and sends it p's text as a
-   * prompt. Resolves once the chat acked it, or with p.untilTurnEnds once
-   * the turn that took it ended: the prompt was taken (its EventType.User,
-   * or its EventType.Queued taken, by p.clientId), and the next turn's end
-   * of the main agent came; the ack may come before or after. Rejects with
-   * the chat's refusal, a turn that failed or was cancelled, the prompt
-   * withdrawn before the agent took it, and a connection that broke or
-   * p.signal ended. */
+   * prompt (by p.delivery). Resolves once the chat acked it and, with
+   * p.until, the prompt was taken (its EventType.User, or its
+   * EventType.Queued taken, by p.clientId) or the turn that took it ended
+   * (the next turn's end of the main agent after it was taken); the ack may
+   * come before or after. Rejects with the chat's refusal, a turn that
+   * failed or was cancelled (waiting for its end), the prompt withdrawn
+   * before the agent took it, and a connection that broke or p.signal
+   * ended. */
   async prompt(m: string, id: string, p: HubPrompt): Promise<void> {
     const c = await this.connect(m, { start: true, agent: true, signal: p.signal });
     // A wait for a turn's end ends with the signal, as a write does.
@@ -312,7 +319,13 @@ export class ChatSwitchboard {
       }
       try {
         await c.write(
-          chat.line({ op: chat.CommandOp.Prompt, id: PROMPT_ID, content: [{ type: 'text', text: p.text }], clientId: p.clientId }),
+          chat.line({
+            op: chat.CommandOp.Prompt,
+            id: PROMPT_ID,
+            content: [{ type: 'text', text: p.text }],
+            clientId: p.clientId,
+            ...(p.delivery ? { delivery: p.delivery } : {}),
+          }),
         );
       } catch (e) {
         throw c.broken(e);
@@ -331,12 +344,17 @@ export class ChatSwitchboard {
             break;
           }
           case chat.EventType.User:
-            if (head.clientId === p.clientId) taken = true;
+            if (head.clientId === p.clientId && !taken) {
+              taken = true;
+              p.onTaken?.();
+            }
             break;
           case chat.EventType.Queued:
             if (head.clientId !== p.clientId) break;
-            if (head.state === chat.QueuedState.Taken) taken = true;
-            else if (head.state === chat.QueuedState.Cancelled)
+            if (head.state === chat.QueuedState.Taken && !taken) {
+              taken = true;
+              p.onTaken?.();
+            } else if (head.state === chat.QueuedState.Cancelled)
               throw new chat.ChatProtoError({ code: chat.Code.Ended, message: 'the prompt was withdrawn before the agent took it' });
             break;
           case chat.EventType.Turn:
@@ -350,7 +368,8 @@ export class ChatSwitchboard {
             }
             break;
         }
-        if (acked && (!p.untilTurnEnds || ended)) return;
+        const until = p.until ?? 'acked';
+        if (acked && (until === 'acked' || (until === 'taken' && taken) || ended)) return;
       }
     } finally {
       p.signal.removeEventListener('abort', stop);

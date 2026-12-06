@@ -27,9 +27,10 @@ export interface Payloads {
   /** The SHA-256 of the herdr-core the build carries for a platform, as
    * the build recorded it (null when it did not). */
   embeddedHC(os: string, arch: string): Promise<string | null>;
-  /** The video encoder for a platform, gzip-compressed, and the SHA-256 of
-   * the executable, which the machine's install checks. */
-  encoder(os: string, arch: string): Promise<{ gz: Buffer; digest: string }>;
+  /** The video encoder for a platform (musl's for libc 'musl'),
+   * gzip-compressed, and the SHA-256 of the executable, which the
+   * machine's install checks. */
+  encoder(os: string, arch: string, libc?: string): Promise<{ gz: Buffer; digest: string }>;
   /** The bridge extension (VSIX); null when this build has none. */
   bridgeVSIX(): Promise<Buffer | null>;
 }
@@ -85,7 +86,7 @@ interface ReleaseInfo {
 
 /** Payloads laid out as the build writes them: machine/release.json and
  * machine/hc.json (each machine gets its platform's build from the
- * release, release.ts), encoder/encoder-<os>-<arch>.gz and
+ * release, release.ts), encoder/encoder-<os>-<arch>[-musl].gz and
  * ext/<bridge>.vsix; agentDir (--agent-dir) holds machine builds searched first:
  * the release's archives or executables with their SHA256SUMS (offline
  * sites, development). own is the running executable
@@ -159,7 +160,10 @@ export function payloads(o: {
       hcs ??= json<Record<string, string>>(HC_PATH);
       return (await hcs)?.[`${os}-${arch}`] ?? null;
     },
-    encoder: (os, arch) => gzEntry(`encoder/encoder-${os}-${arch}.gz`, `video encoder for ${os}-${arch}`),
+    encoder: (os, arch, libc) => {
+      const plat = `${os}-${arch}${libc === 'musl' ? '-musl' : ''}`;
+      return gzEntry(`encoder/encoder-${plat}.gz`, `video encoder for ${plat}`);
+    },
     async bridgeVSIX() {
       const b = await o.files.get(`ext/${BRIDGE_EXT}.vsix`);
       return b ? Buffer.from(b) : null;

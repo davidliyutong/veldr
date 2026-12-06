@@ -127,6 +127,9 @@ test('the toolbar sends keys, and Collapse leaves the program window open', asyn
   await instance.api('POST', '/api/machines', { target: ALIAS, label: '' });
   const m = await remote(instance);
   await display(instance, m, (s) => s.phase === 'ready', 'the display to be ready');
+  // The machine runs on musl (Alpine): it gets musl's video encoder, which
+  // starts there and encodes (VP8 on the CPU).
+  await expect.poll(() => instance.logs(), { timeout: 30_000 }).toMatch(/: video encoders \[[^\]\s]/);
   const term = new TermClient(instance, m);
   let page: Page | undefined;
   try {

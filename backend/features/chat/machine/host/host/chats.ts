@@ -4,6 +4,7 @@ import type { ChatSpec } from '#shared/agents/kinds.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { Adapter, Session } from '../../adapter.ts';
 import { SESSION_ID, now, perr, type Chat } from '../chat.ts';
+import { AGENT_TITLE_RUNES, clip } from '../events.ts';
 import { emptyCapabilities, timeOf, type Journal, type Row } from '../journal.ts';
 import type { Request } from '../requests.ts';
 import { refusal, startOptions, validateEnv } from './runtime.ts';
@@ -104,13 +105,15 @@ async function newChatTurn(
   if (room) return { error: room };
   if (h.stopping) return refusal(chat.Code.Ended, 'the host stops');
   const t = timeOf(now());
+  // A title given (a nickname) is kept as a rename is.
+  const title = typeof req.title === 'string' ? clip(req.title, AGENT_TITLE_RUNES).trim() : '';
   // A session taken up is the chat's from the start; one made for it is
   // fresh until it had a turn.
   const r: Row = {
     chat: {
       id: chat.newChatID(),
       kind: req.kind!,
-      title: '',
+      title,
       cwd: req.cwd!,
       sessionId: resume,
       state: chat.State.Starting,
@@ -126,7 +129,7 @@ async function newChatTurn(
     historyAfter: '',
     bytes: 0,
     fresh: resume === '',
-    renamed: false,
+    renamed: title !== '',
     untrustedTold: false,
     ...(req.collab ? { collab: true } : {}),
   };

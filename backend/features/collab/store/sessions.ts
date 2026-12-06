@@ -31,6 +31,7 @@ export interface RegisterSessionInput {
   crossWorkspace?: CrossWorkspaceMode;
   permissions?: AgentPermissions;
   effectivePermissions?: AgentPermissions;
+  /** Its messages are delivered into its work (on unless false). */
   wakeEnabled?: boolean;
   chainId?: string;
   chainDepth?: number;
@@ -83,7 +84,7 @@ export function registerSession(ctx: StoreContext, input: RegisterSessionInput):
     input.cwd,
     JSON.stringify(basePerms),
     JSON.stringify(effPerms),
-    input.wakeEnabled ? 1 : 0,
+    input.wakeEnabled === false ? 0 : 1,
     input.chainId ?? null,
     input.chainDepth ?? 0,
     now,
@@ -143,6 +144,17 @@ export function setSessionWake(ctx: StoreContext, sessionId: string, enabled: bo
   return getSession(ctx, sessionId)!;
 }
 
+/** Whether an agent stopped sessionId's chat (stop_agent), so that a
+ * message may resume it: a chat the user stopped stays stopped. */
+export function agentStopped(ctx: StoreContext, sessionId: string): boolean {
+  const row = ctx.open().get<{ s: number }>('SELECT agent_stopped AS s FROM collab_sessions WHERE session_id = ?', sessionId);
+  return row?.s === 1;
+}
+
+export function setAgentStopped(ctx: StoreContext, sessionId: string, on: boolean): void {
+  ctx.open().run('UPDATE collab_sessions SET agent_stopped = ? WHERE session_id = ?', on ? 1 : 0, sessionId);
+}
+
 export function setSessionPermissions(
   ctx: StoreContext,
   sessionId: string,
@@ -183,6 +195,19 @@ export function deleteSession(ctx: StoreContext, sessionId: string): boolean {
     ctx.hubId(),
   );
   return Number(res.changes) > 0;
+}
+
+/** Removes sessions closed before cutoff, with their agent objects: a
+ * closed session is kept as long as a message (MESSAGE_RETENTION_MS), then
+ * goes. */
+export function pruneClosedSessions(ctx: StoreContext, cutoff: number): number {
+  const db = ctx.open();
+  return db.update(() => {
+    const old = "SELECT session_id FROM collab_sessions WHERE status = 'closed' AND updated_at < ? AND hub_id = ?";
+    db.run(`DELETE FROM collab_objects WHERE object_kind = 'agent' AND object_id IN (${old})`, cutoff, ctx.hubId());
+    const res = db.run("DELETE FROM collab_sessions WHERE status = 'closed' AND updated_at < ? AND hub_id = ?", cutoff, ctx.hubId());
+    return Number(res.changes);
+  });
 }
 
 export function bindObject(ctx: StoreContext, input: BindObjectInput): TrackedObject {

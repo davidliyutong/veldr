@@ -77,10 +77,15 @@ export interface ChatFeature extends FeatureDef {
   switchboard(): ChatSwitchboard | undefined;
   /** Read-only cached Agent SDK provisioning status for a machine (for Dependency Doctor). */
   sdkStatus(machineId: string): CachedSdkStatus;
+  /** Calls fn with the states of machine m's chats each time the hub tells
+   * them to the pages (those that changed, or all), until the returned
+   * function is called (feature 47's agents). */
+  onStates(fn: (m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void): () => void;
 }
 
 export function chatFeature(o: ChatOptions = {}): ChatFeature {
   let board: ChatSwitchboard | undefined;
+  const stateListeners = new Set<(m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void>();
   const def = defineFeature({
     id: 'chat',
     settings,
@@ -92,7 +97,10 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         audit: ctx.audit,
         logger: ctx.logger,
         enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('remote'),
-        broadcast: (data, m) => ctx.broadcast(data, m),
+        broadcast: (data, m) => {
+          ctx.broadcast(data, m);
+          for (const fn of stateListeners) fn(m, data.states, { full: data.full, stale: data.stale === true });
+        },
         publishAgent: (ev) => ctx.machines.publishAgent(ev),
         open:
           o.open ??
@@ -155,6 +163,10 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
   });
   return Object.assign(def, {
     switchboard: () => board,
+    onStates: (fn: (m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void) => {
+      stateListeners.add(fn);
+      return () => void stateListeners.delete(fn);
+    },
     sdkStatus: (machineId: string): CachedSdkStatus => board?.o.sdk.cachedStatus(machineId) ?? { state: 'unknown' },
   });
 }

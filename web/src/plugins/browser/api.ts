@@ -441,7 +441,11 @@ export function linkPlace(m: string, url: string, mode: LinkMode): 'pane' | 'for
 }
 
 /** Opens a browser pane in a new tab of machine m: empty, or at an address. */
-export async function openBrowserTab(m: string, input = '', opts: { ask?: boolean; profile?: string } = {}): Promise<string | undefined> {
+export async function openBrowserTab(
+  m: string,
+  input = '',
+  opts: { ask?: boolean; profile?: string; id?: string; workspace?: string; select?: boolean } = {},
+): Promise<string | undefined> {
   const fields = input ? pageView(m, input) : { url: '' };
   if (!fields) return undefined;
   if (fields.m && fields.port && !opts.ask) grantForward(fields.m, fields.port);
@@ -451,7 +455,7 @@ export async function openBrowserTab(m: string, input = '', opts: { ask?: boolea
     ...fields,
     ...(opts.profile ? { profile: opts.profile } : {}),
   };
-  return actions.openView(m, view, { tab: true });
+  return actions.openView(m, view, { tab: true, id: opts.id, workspace: opts.workspace, select: opts.select });
 }
 
 /** Opens a native `window.open` popup (pre-created by `desktop/src/browserHost.ts`

@@ -5,19 +5,21 @@ import { posix } from 'node:path';
 import { Fail } from '#kernel/fail.ts';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import {
+  DEFAULT_REPLY_WAIT_SECONDS,
   DEFAULT_WAIT_SECONDS,
   FIRST_WAVE_AGENT_KINDS,
-  MAX_CHAIN_WAKES,
+  MAX_DELIVERIES_PER_HOUR,
   MAX_MESSAGE_BYTES,
-  MAX_MESSAGES_PER_MAILBOX,
+  MAX_MESSAGES_PER_AGENT,
   MAX_NOTIFY_BYTES,
-  MAX_QUEUED_TURNS_PER_AGENT,
   MAX_QUESTION_BYTES,
+  MAX_REPLY_WAIT_SECONDS,
   MAX_RETAINED_CONFIG_VERSIONS,
   MAX_WAIT_SECONDS,
   type CollabSession,
   validCollabId,
 } from '../types.ts';
+import { agentView, ENDED_STATES } from './agents.ts';
 import { validCleanPosixPath, type ServiceContext } from './types.ts';
 
 export function toolWhoami(ctx: ServiceContext, session: CollabSession) {
@@ -51,18 +53,24 @@ export function toolGuide(session: CollabSession) {
         'Reading and typing in same-workspace terminals is allowed by default; closing user terminals, operating protected terminals, and changing UI focus require user confirmation.',
       crossWorkspace: 'Cross-workspace operations require per-action approval unless Full Access is explicitly enabled by the user.',
       chainPermissions:
-        'Effective permissions along a chain are the intersection of sender and receiver permissions; low-permission to high-permission messages go to mailbox only without waking; approvals and credentials never transfer.',
+        'Effective permissions along a chain are the intersection of sender and receiver permissions; a message to an agent with more permissions than yours goes in only once the user allowed it, unless it replies to that agent or that agent started you; approvals and credentials never transfer.',
+      messages:
+        "Messages go into the receiver's work by priority, no inbox to read: normal once it is idle (all that wait in one turn), priority into the turn it runs at its next step, urgent at once (its turn is cancelled: use it rarely). Choose whether to wait: message_agent with wait: true returns the reply (or the priority or urgent message that came first); without it, go on: the reply comes into your work as any message, check_messages({replyTo}) finds it (waitSec waits for it), outbox tells what became of what you sent and withdraw_message takes back one still queued. Reply to a message with reply and its id.",
       approvalBinding: 'Every approval binds strictly to (agentSession, objectId, action) and is single-use.',
       screenReads: 'Background terminal screen reads always use lines: 0 to avoid scrolling alternate-screen programs.',
+      tabs: "Every agent start_agent or handoff starts, every terminal run_in_pane runs and every file, preview and page open_file, open_preview and open_browser open opens in a tab of its workspace for the user to see, behind the tab shown; focus: true also selects it. Give each agent you start a nickname: it is its tab's title.",
+      ending:
+        "stop_agent ends an agent's process and keeps its chat (a message resumes it; one the user stopped stays stopped until the user resumes it, and messages to it wait: stopped_by_user); delete_agent forgets its chat. Without confirmation only an agent another agent started in your workspace; never yourself. list_agent tells each agent's live state and leaves ended ones out unless includeEnded.",
     },
     limits: {
       maxMessageBytes: MAX_MESSAGE_BYTES,
-      maxMessagesPerMailbox: MAX_MESSAGES_PER_MAILBOX,
-      mailboxRetentionDays: 7,
+      maxMessagesPerAgent: MAX_MESSAGES_PER_AGENT,
+      messageRetentionDays: 7,
       defaultWaitSeconds: DEFAULT_WAIT_SECONDS,
       maxWaitSeconds: MAX_WAIT_SECONDS,
-      maxChainWakes: MAX_CHAIN_WAKES,
-      maxQueuedTurnsPerAgent: MAX_QUEUED_TURNS_PER_AGENT,
+      defaultReplyWaitSeconds: DEFAULT_REPLY_WAIT_SECONDS,
+      maxReplyWaitSeconds: MAX_REPLY_WAIT_SECONDS,
+      maxDeliveriesPerHour: MAX_DELIVERIES_PER_HOUR,
       retainedConfigVersions: MAX_RETAINED_CONFIG_VERSIONS,
     },
   };
@@ -98,35 +106,41 @@ export async function toolListAgent(
   approvalId: string | undefined,
   signal: AbortSignal,
 ) {
-  const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : undefined;
-  const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : undefined;
-  if (nodeId || workspaceId) {
-    await ctx.enforcePolicy({
-      session,
-      targetNodeId: nodeId ?? session.nodeId,
-      targetWorkspaceId: workspaceId ?? session.workspaceId,
-      objectId: `agents:${nodeId ?? session.nodeId}/${workspaceId ?? session.workspaceId}`,
-      objectKind: 'agent',
-      action: 'list_agent',
-      capability: 'read',
-      approvalId,
-      signal,
-    });
-  } else if (!session.effectivePermissions.read) {
-    throw new Fail('permission_denied', 403, 'read permission required');
-  }
-  const sessions = ctx.store.listSessions({ nodeId, workspaceId }).map((s) => ({
-    sessionId: s.sessionId,
-    agentKind: s.agentKind,
-    nodeId: s.nodeId,
-    workspaceId: s.workspaceId,
-    workspaceKey: s.workspaceKey,
-    cwd: s.cwd,
-    status: s.status,
-    wakeEnabled: s.wakeEnabled,
-    tier: s.effectivePermissions.tier,
-    crossWorkspace: s.effectivePermissions.crossWorkspace,
-  }));
+  // One workspace's agents (the caller's by default), as list_terminal's
+  // terminals: another workspace's are its own to show, by the policy.
+  const nodeId = typeof args.nodeId === 'string' && args.nodeId ? args.nodeId : session.nodeId;
+  const workspaceId = typeof args.workspaceId === 'string' && args.workspaceId ? args.workspaceId : session.workspaceId;
+  await ctx.enforcePolicy({
+    session,
+    targetNodeId: nodeId,
+    targetWorkspaceId: workspaceId,
+    objectId: `agents:${nodeId}/${workspaceId}`,
+    objectKind: 'agent',
+    action: 'list_agent',
+    capability: 'read',
+    approvalId,
+    signal,
+  });
+  const includeEnded = args.includeEnded === true;
+  const sessions = ctx.store
+    .listSessions({ nodeId, workspaceId })
+    .map((s) => agentView(ctx, s))
+    .filter((a) => includeEnded || !ENDED_STATES.has(a.state))
+    .map((a) => ({
+      sessionId: a.sessionId,
+      ...(a.nickname ? { nickname: a.nickname } : {}),
+      agentKind: a.agentKind,
+      nodeId: a.nodeId,
+      workspaceId: a.workspaceId,
+      workspaceKey: a.workspaceKey,
+      cwd: a.cwd,
+      state: a.state,
+      running: a.running,
+      ...(a.startedBy ? { startedBy: a.startedBy } : {}),
+      wakeEnabled: a.wakeEnabled,
+      tier: a.effectivePermissions.tier,
+      crossWorkspace: a.effectivePermissions.crossWorkspace,
+    }));
   return { hubId: ctx.hubId(), agents: sessions };
 }
 
@@ -169,7 +183,7 @@ export async function toolOpenFile(
     createdBySession: session.sessionId,
     metadata: { path: normalizedPath, ...(line ? { line } : {}) },
   });
-  ctx.emit({ kind: 'ui_action', action: 'open_file', nodeId, workspaceId, path: normalizedPath, line, focus }, nodeId);
+  ctx.openings.add({ action: 'open_file', nodeId, workspaceId, path: normalizedPath, ...(line ? { line } : {}), focus });
   return { ok: true, objectId, nodeId, workspaceId, path: normalizedPath, ...(line ? { line } : {}), focus };
 }
 
@@ -211,7 +225,7 @@ export async function toolOpenPreview(
     createdBySession: session.sessionId,
     metadata: { path: normalizedPath, kind: 'preview' },
   });
-  ctx.emit({ kind: 'ui_action', action: 'open_preview', nodeId, workspaceId, path: normalizedPath, focus }, nodeId);
+  ctx.openings.add({ action: 'open_preview', nodeId, workspaceId, path: normalizedPath, focus });
   return { ok: true, objectId, nodeId, workspaceId, path: normalizedPath, focus };
 }
 

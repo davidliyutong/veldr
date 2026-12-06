@@ -12,8 +12,7 @@ import { ChevronsDownUp, Command, Keyboard, Pin, PinOff } from 'lucide-react';
 import { storage } from '../brand';
 import { t } from '../i18n';
 import { pick } from '../components/Picker';
-import { announceCollapsed } from './collapsed';
-import { comboCodes, formatCombo, parseCombo, PRESETS, recentCombos, rememberCombo, type ComboGroup } from './combos';
+import { comboCodes, comboLabel, parseCombo, PRESETS, recentCombos, rememberCombo, type ComboGroup } from './combos';
 import type { GuiSession } from './session';
 
 const PINNED_KEY = 'gui.toolbarPinned';
@@ -24,6 +23,12 @@ const HIDE_MS = 700;
 /** Shown this long when the window first shows, so that it is found. */
 const INTRO_MS = 2500;
 
+/** A kept combination's text as the user reads it. */
+const label = (combo: string) => {
+  const c = parseCombo(combo);
+  return c ? comboLabel(c) : combo;
+};
+
 const GROUP: Record<ComboGroup, 'gui.keys.system' | 'gui.keys.function' | 'gui.keys.editing'> = {
   system: 'gui.keys.system',
   function: 'gui.keys.function',
@@ -32,10 +37,6 @@ const GROUP: Record<ComboGroup, 'gui.keys.system' | 'gui.keys.function' | 'gui.k
 
 export interface GuiToolbarProps {
   session?: GuiSession;
-  m: string;
-  id: number;
-  /** The program window's title. */
-  title: string;
   /** Input reaches the program: this connection controls the windows. */
   input: boolean;
   keyboard: boolean;
@@ -44,13 +45,14 @@ export interface GuiToolbarProps {
   ime?: ReactNode;
 }
 
-export function GuiToolbar({ session, m, id, title, input, keyboard, onKeyboard, ime }: GuiToolbarProps) {
+export function GuiToolbar({ session, input, keyboard, onKeyboard, ime }: GuiToolbarProps) {
   const [pinned, setPinned] = useState(() => storage.get(PINNED_KEY) === '1');
   const [hover, setHover] = useState(false);
   const [menu, setMenu] = useState(false);
   const [focus, setFocus] = useState(false);
   const [intro, setIntro] = useState(true);
   const hideTimer = useRef<number>(undefined);
+  const el = useRef<HTMLDivElement>(null);
   const shown = pinned || hover || menu || focus || intro;
 
   useEffect(() => {
@@ -58,12 +60,21 @@ export function GuiToolbar({ session, m, id, title, input, keyboard, onKeyboard,
     return () => window.clearTimeout(timer);
   }, []);
 
-  // The pointer at the top edge shows it.
+  // The pointer at the top edge shows it; anywhere else but on it, it goes
+  // after HIDE_MS (the pointer may have reached the edge beside it).
   useEffect(() => {
     const move = (e: PointerEvent) => {
-      if (e.clientY > EDGE_PX) return;
-      window.clearTimeout(hideTimer.current);
-      setHover(true);
+      if (e.clientY <= EDGE_PX) {
+        window.clearTimeout(hideTimer.current);
+        hideTimer.current = undefined;
+        setHover(true);
+        return;
+      }
+      if ((e.target instanceof Node && el.current?.contains(e.target)) || hideTimer.current !== undefined) return;
+      hideTimer.current = window.setTimeout(() => {
+        hideTimer.current = undefined;
+        setHover(false);
+      }, HIDE_MS);
     };
     window.addEventListener('pointermove', move);
     return () => window.removeEventListener('pointermove', move);
@@ -72,10 +83,14 @@ export function GuiToolbar({ session, m, id, title, input, keyboard, onKeyboard,
 
   const leave = () => {
     window.clearTimeout(hideTimer.current);
-    hideTimer.current = window.setTimeout(() => setHover(false), HIDE_MS);
+    hideTimer.current = window.setTimeout(() => {
+      hideTimer.current = undefined;
+      setHover(false);
+    }, HIDE_MS);
   };
   const enter = () => {
     window.clearTimeout(hideTimer.current);
+    hideTimer.current = undefined;
     setHover(true);
   };
 
@@ -84,8 +99,8 @@ export function GuiToolbar({ session, m, id, title, input, keyboard, onKeyboard,
     const recent = recentCombos();
     const choice = await pick(anchor, {
       items: [
-        ...recent.map((combo) => ({ value: combo, label: combo, group: t('gui.keys.recent') })),
-        ...PRESETS.map(({ group, combo }) => ({ value: combo, label: combo, group: t(GROUP[group]) })),
+        ...recent.map((combo) => ({ value: combo, label: label(combo), keywords: combo, group: t('gui.keys.recent') })),
+        ...PRESETS.map(({ group, combo }) => ({ value: combo, label: label(combo), keywords: combo, group: t(GROUP[group]) })),
       ],
       keepOrder: true,
       label: t('gui.keys'),
@@ -93,7 +108,7 @@ export function GuiToolbar({ session, m, id, title, input, keyboard, onKeyboard,
       emptyText: t('gui.keys.none'),
       create: (q) => {
         const c = parseCombo(q);
-        return c ? t('gui.keys.send', { combo: formatCombo(c) }) : undefined;
+        return c ? t('gui.keys.send', { combo: comboLabel(c) }) : undefined;
       },
     });
     setMenu(false);
@@ -104,10 +119,9 @@ export function GuiToolbar({ session, m, id, title, input, keyboard, onKeyboard,
     if (session?.sendCombo(comboCodes(combo)) && typed) rememberCombo(combo);
   };
 
-  const collapse = () => {
-    announceCollapsed({ m, id, title });
-    session?.collapse();
-  };
+  // The app's other windows hear of it once this window goes (the session's
+  // collapsed event, GuiWindowPage.tsx).
+  const collapse = () => session?.collapse();
 
   const togglePin = () => {
     storage.set(PINNED_KEY, pinned ? '0' : '1');
@@ -116,6 +130,7 @@ export function GuiToolbar({ session, m, id, title, input, keyboard, onKeyboard,
 
   return (
     <div
+      ref={el}
       className="gui-toolbar"
       data-shown={shown ? '' : undefined}
       onPointerEnter={enter}
@@ -161,7 +176,14 @@ export function GuiToolbar({ session, m, id, title, input, keyboard, onKeyboard,
         >
           {pinned ? <PinOff /> : <Pin />}
         </button>
-        <button type="button" className="icon" title={t('gui.collapse.desc')} aria-label={t('gui.collapse')} onClick={collapse}>
+        <button
+          type="button"
+          className="icon"
+          disabled={!session}
+          title={t('gui.collapse.desc')}
+          aria-label={t('gui.collapse')}
+          onClick={collapse}
+        >
           <ChevronsDownUp />
         </button>
       </div>

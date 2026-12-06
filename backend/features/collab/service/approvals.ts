@@ -43,7 +43,9 @@ export async function enforcePolicy(ctx: ServiceContext, input: EnforcePolicyInp
     targetObject: input.targetObject,
     changesFocus: input.changesFocus,
     closingTerminal: input.closingTerminal,
+    endingAgent: input.endingAgent,
     browserAutomation: input.browserAutomation,
+    escalation: input.escalation,
   });
 
   if (decision.decision === 'allow') {

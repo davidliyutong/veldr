@@ -10,13 +10,14 @@ import {
   type BrowserExtractorBridge,
   type ChatBridge,
   type CollabSession,
-  type MailboxMessage,
   type ObjectKind,
   type TerminalBridge,
   type TrackedObject,
   type WorkspaceState,
 } from '../types.ts';
-import type { WakeController } from '../wake.ts';
+import type { DeliveryQueue } from '../delivery.ts';
+import type { MessageWaiters } from './messages.ts';
+import type { Openings } from './openings.ts';
 
 export interface NodeSummary {
   id: string;
@@ -85,7 +86,9 @@ export interface EnforcePolicyInput {
   targetObject?: TrackedObject;
   changesFocus?: boolean;
   closingTerminal?: boolean;
+  endingAgent?: boolean;
   browserAutomation?: boolean;
+  escalation?: boolean;
   approvalId?: string;
   detail?: Record<string, unknown>;
   signal?: AbortSignal;
@@ -96,7 +99,7 @@ export interface ServiceContext {
   readonly store: CollabStore;
   readonly approvals: ApprovalManager;
   readonly questions: QuestionManager;
-  readonly wake: WakeController;
+  readonly delivery: DeliveryQueue;
   readonly terminals?: TerminalBridge;
   readonly chats?: ChatBridge;
   readonly browser: BrowserExtractorBridge;
@@ -112,7 +115,14 @@ export interface ServiceContext {
   readonly isWorkspaceMcpEnabled: (nodeId: string, workspaceId: string) => boolean;
   readonly emit: (data: Record<string, unknown>, machine?: string) => void;
   readonly enforcePolicy: (input: EnforcePolicyInput) => Promise<void>;
-  readonly notifyMessageWaiters: (msg: MailboxMessage) => void;
+  /** The agents' calls that wait for messages (a reply, check_messages). */
+  readonly waiters: MessageWaiters;
+  /** What agents made that the pages put in tabs. */
+  readonly openings: Openings;
+  /** The sessions stop_agent is stopping now. */
+  readonly stopping: Set<string>;
+  /** Ends an agent session: its deliveries and approvals cancelled, the pages told. */
+  readonly endSession: (sessionId: string) => boolean;
 }
 
 const KEY_SEQUENCES: Readonly<Record<string, string>> = {
@@ -167,12 +177,12 @@ export function validCleanPosixPath(p: string): boolean {
   return segs.every((s) => s !== '' && s !== '.' && s !== '..');
 }
 
-export function clampWaitMs(timeoutSec: number | undefined, defaultSec: number): number {
+export function clampWaitMs(timeoutSec: number | undefined, defaultSec: number, maxSec = MAX_WAIT_SECONDS): number {
   const sec = timeoutSec === undefined ? defaultSec : timeoutSec;
   if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) {
     throw new Fail('invalid_timeout', 400, 'timeoutSec must be a positive number');
   }
-  const bounded = Math.min(MAX_WAIT_SECONDS, sec);
+  const bounded = Math.min(maxSec, sec);
   return Math.round(bounded * 1000);
 }
 

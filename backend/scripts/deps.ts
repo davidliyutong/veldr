@@ -39,18 +39,30 @@ export interface SubmoduleRelease {
 
 export const ENCODER: SubmoduleRelease = {
   repo: `${UPSTREAM}-encoder`,
-  version: '0.1.0',
+  version: '0.3.0',
   artifacts: {
     'linux-amd64': {
       name: `${UPSTREAM}-encoder-linux-amd64.tar.gz`,
-      sha256: '0947b5b8e990001bc8e85c9b4c915a8875b58eab4fe5713901de7b0a0f237f6f',
+      sha256: '51061261c26c308226de445ccf82caf26c94f0b643933ea739240c53939ec58e',
     },
     'linux-arm64': {
       name: `${UPSTREAM}-encoder-linux-arm64.tar.gz`,
-      sha256: 'c8b9afd6960e5a396696b8ef7c1ce46cde44915318938c409cd9eecd138bb274',
+      sha256: '7156b4f839820cef1e4abe7da6a0cc2ee7cb1cb75df35be2c9bd4d7ecc9be72c',
+    },
+    'linux-amd64-musl': {
+      name: `${UPSTREAM}-encoder-linux-amd64-musl.tar.gz`,
+      sha256: 'e6cffab21562810bfdb84c325904b703a9f23093348140d0525a53c8a45b6432',
+    },
+    'linux-arm64-musl': {
+      name: `${UPSTREAM}-encoder-linux-arm64-musl.tar.gz`,
+      sha256: '71752e5868c43e5833854c93ec3a40277f9d719b8da9d55bdff446da2000eeca',
     },
   },
 };
+
+/** The machines the encoder is built for: glibc's and musl's (whose
+ * archives the machine builds of musl carry and push). */
+export const ENCODER_PLATFORMS = ['linux-amd64', 'linux-arm64', 'linux-amd64-musl', 'linux-arm64-musl'] as const;
 
 export const ENCODER_LICENSES = [
   'FFMPEG-LGPL-2.1.txt',

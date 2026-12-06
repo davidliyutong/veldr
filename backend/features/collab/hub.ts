@@ -1,10 +1,11 @@
 // Agent Collaboration feature on the hub (P8, docs/features/47-agent-collab.md):
-//   - MCP JSON-RPC 2.0 endpoint (/api/p/collab/mcp) exposing all 25 tools (§9.3),
+//   - MCP JSON-RPC 2.0 endpoint (/api/p/collab/mcp) exposing the tools (§9.3),
 //     and the same for nodes relaying their agents' calls (agent op collab.mcp);
 //     each agent session is bound to the authenticated caller that registered it
 //   - Per-workspace toggles for Collaboration MCP and Managed Config (default OFF)
 //   - Workspace scoping, permission intersection, strict (session, object, action) approvals (§9.2)
-//   - SQLite mailbox (16 KiB/msg, 500/mailbox, 7-day retention) & wake controller (§9.4)
+//   - The agents' messages in SQLite (16 KiB each, 500 to an agent, kept 7 days),
+//     delivered into their receivers' work by priority (delivery.ts)
 //   - Git-backed managed config publishing & atomic node activation (§9.4)
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -31,8 +32,7 @@ import {
   DESKTOP_PRINCIPAL,
   devicePrincipal,
   FIRST_WAVE_AGENT_KINDS,
-  MAILBOX_RETENTION_MS,
-  MAX_MESSAGES_PER_MAILBOX,
+  MESSAGE_RETENTION_MS,
   nodePrincipal,
   type BrowserCaller,
   type BrowserCdpBridge,
@@ -272,6 +272,10 @@ function lazyChatBridge(src?: ChatBridge | (() => ChatBridge | undefined)): Chat
     startAgent: (o) => get().startAgent(o),
     promptAgent: (o) => get().promptAgent(o),
     handoffAgent: (o) => (get().handoffAgent ? get().handoffAgent!(o) : Promise.resolve()),
+    stopAgent: (o) => get().stopAgent(o),
+    deleteAgent: (o) => get().deleteAgent(o),
+    agentState: (nodeId, sessionId) => src()?.agentState(nodeId, sessionId),
+    onStates: (fn) => src()?.onStates?.(fn) ?? (() => {}),
   };
 }
 
@@ -291,7 +295,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       const configRepo = configDir ? new ManagedConfigRepo(configDir, opts.now) : undefined;
 
       // On-demand retention pruning: arm one single-shot timer ONLY while at
-      // least one unexpired mailbox message exists, scheduled for its expiry.
+      // least one unexpired message exists, scheduled for its expiry.
       let pruneTimer: ReturnType<typeof setTimeout> | undefined;
       let retentionActive = false;
       let earliestExpiry: number | undefined;
@@ -308,26 +312,20 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       const findEarliestExpiry = (): number | undefined => {
         if (!sawMessages && (!dbPath || !existsSync(dbPath))) return undefined;
         store.pruneExpiredMessages();
-        let oldest = Infinity;
-        for (const s of store.listSessions({ includeClosed: true })) {
-          const msgs = store.listInbox(s.sessionId, { limit: MAX_MESSAGES_PER_MAILBOX, markRead: false });
-          // listInbox orders newest-first; the tail holds the oldest message.
-          const tail = msgs[msgs.length - 1];
-          if (tail && tail.createdAt < oldest) oldest = tail.createdAt;
-        }
-        if (!Number.isFinite(oldest)) {
+        const oldest = store.oldestMessageAt();
+        if (oldest === undefined) {
           sawMessages = false;
           return undefined;
         }
         sawMessages = true;
-        return oldest + MAILBOX_RETENTION_MS;
+        return oldest + MESSAGE_RETENTION_MS;
       };
 
       const schedulePrune = () => {
         clearPruneTimer();
         if (!retentionActive || earliestExpiry === undefined) return;
         const dueAt = earliestExpiry;
-        // store.pruneExpiredMessages deletes created_at < now - MAILBOX_RETENTION_MS (strict <).
+        // store.pruneExpiredMessages deletes created_at < now - MESSAGE_RETENTION_MS (strict <).
         const delay = Math.min(MAX_TIMEOUT_MS, Math.max(1, dueAt - now() + 1));
         pruneTimer = setTimeout(() => {
           pruneTimer = undefined;
@@ -349,7 +347,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       const noteMessage = (createdAt: number) => {
         sawMessages = true;
-        const expiresAt = createdAt + MAILBOX_RETENTION_MS;
+        const expiresAt = createdAt + MESSAGE_RETENTION_MS;
         if (earliestExpiry === undefined || expiresAt < earliestExpiry) {
           earliestExpiry = expiresAt;
           schedulePrune();
@@ -415,7 +413,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         pollIntervalMs: opts.pollIntervalMs,
         now: opts.now,
         broadcast: (data, machine) => {
-          if (data.kind === 'mailbox_message') {
+          if (data.kind === 'message') {
             const msg = data.message as { createdAt?: unknown } | undefined;
             noteMessage(typeof msg?.createdAt === 'number' ? msg.createdAt : now());
           }
@@ -424,7 +422,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
       });
       svc = service;
 
-      // React to settings changes: disabling plugin or default MCP cancels pending wakes/approvals immediately.
+      // React to settings changes: disabling plugin or default MCP cancels deliveries/approvals immediately.
       const unsubSettings = ctx.settings.onChange((changes) => {
         for (const ch of changes) {
           if (ch.key === 'plugins.collab.enabled' && !ctx.enabledFor('desktop') && !ctx.enabledFor('remote')) {
@@ -492,11 +490,19 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         return c.json(result);
       });
 
-      // 4. Sessions registry, wake opt-in & permissions
+      // 4. Sessions registry, automatic delivery (wake) & permissions
       api.get('/sessions', (c) => {
         const nodeId = c.req.query('node') || undefined;
         const workspaceId = c.req.query('workspace') || undefined;
-        return c.json({ hubId: service.hubId(), sessions: store.listSessions({ nodeId, workspaceId }) });
+        return c.json({ hubId: service.hubId(), sessions: service.agentViews({ nodeId, workspaceId }) });
+      });
+
+      // What agents made that a page put in a tab of its workspace: the
+      // others drop it (CollabOpening).
+      api.post('/openings/:id/done', ctx.writable, (c) => {
+        const id = c.req.param('id');
+        if (!/^open_[0-9a-f]{16}$/.test(id)) throw new Fail('invalid_opening', 400, 'invalid opening id');
+        return c.json({ ok: service.openings.done(id) });
       });
 
       const registerSessionBody = z.object({
@@ -598,15 +604,14 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         return c.json({ question: resolved });
       });
 
-      // 7. Mailbox viewer
-      api.get('/mailbox/:sessionId', (c) => {
+      // 7. An agent's messages: its receive queue and what it received
+      // (received), and its outbox (sent), the latest first.
+      api.get('/messages/:sessionId', (c) => {
         const sessionId = c.req.param('sessionId');
         if (!validCollabId(sessionId)) throw new Fail('invalid_session_id', 400, 'invalid sessionId');
-        const unreadOnly = c.req.query('unreadOnly') === '1';
         const limitRaw = Number(c.req.query('limit') ?? '100');
         const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 100;
-        const messages = store.listInbox(sessionId, { unreadOnly, limit, markRead: false });
-        return c.json({ sessionId, total: store.countInbox(sessionId), messages });
+        return c.json({ sessionId, received: store.listReceived(sessionId, { limit }), sent: store.listSent(sessionId, { limit }) });
       });
 
       // 8. Managed Config (Git-backed)
@@ -722,6 +727,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         clearPruneTimer();
         unsubSettings();
         service.disableAll();
+        service.dispose();
         store.close();
       });
 
@@ -729,6 +735,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         for (const s of store.listSessions({ nodeId })) {
           service.endSession(s.sessionId);
         }
+        service.openings.forgetNode(nodeId);
         store.forgetNode(nodeId);
       });
     },

@@ -130,10 +130,10 @@ export const chatViewStatus: ViewStatusDef = {
     }
     return out;
   },
-  openTarget(target) {
+  openTarget(target, o) {
     if (target.kind !== 'chat') return;
     const kind = target.agent || chatState(target.machine, target.chat)?.kind || '';
-    return openChat(target.machine, target.chat, kind).then(() => {});
+    return openChat(target.machine, target.chat, kind, undefined, o);
   },
 };
 

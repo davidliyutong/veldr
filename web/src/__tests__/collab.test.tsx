@@ -23,6 +23,20 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
+/** A message as the hub tells it: queued for sess_1 by sess_0. */
+const MESSAGE = {
+  chainId: 'chain_1',
+  fromSessionId: 'sess_0',
+  toSessionId: 'sess_1',
+  subject: '',
+  body: '',
+  bodyBytes: 0,
+  priority: 'normal',
+  awaitsReply: false,
+  status: 'queued',
+  createdAt: 1,
+};
+
 const EMPTY_SNAPSHOT = {
   hubId: 'hub_1',
   workspaces: [],
@@ -82,7 +96,7 @@ describe('collab web plugin', () => {
       approvals: {},
       questions: {},
       notifications: [],
-      mailboxBySession: {},
+      messagesBySession: {},
       configFiles: [],
       configReleases: [],
       nodeActivations: [],
@@ -225,7 +239,7 @@ describe('collab web plugin', () => {
     expect(document.body.querySelector('[data-question="q_1"]')).toBeNull();
   });
 
-  it('supports workspace toggles, wake opt-in, mailbox viewer, and executable MCP publisher confirmation', async () => {
+  it('supports workspace toggles, turning auto-wake off, the messages viewer, and executable MCP publisher confirmation', async () => {
     const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
     vi.stubGlobal(
       'fetch',
@@ -259,7 +273,7 @@ describe('collab web plugin', () => {
                 agentKind: 'claude',
                 cwd: '/repo',
                 status: 'idle',
-                wakeEnabled: false,
+                wakeEnabled: true,
                 permissions: { tier: 'standard', crossWorkspace: 'always_ask' },
                 effectivePermissions: { tier: 'standard', crossWorkspace: 'always_ask' },
                 createdAt: 1,
@@ -300,23 +314,16 @@ describe('collab web plugin', () => {
           return jsonResponse({
             session: {
               ...useCollab.getState().sessions[0]!,
-              wakeEnabled: true,
+              wakeEnabled: false,
             },
           });
         }
-        if (url === '/api/p/collab/mailbox/sess_1') {
+        if (url === '/api/p/collab/messages/sess_1') {
           return jsonResponse({
-            messages: [
-              {
-                id: 'msg_1',
-                chainId: 'chain_1',
-                fromSessionId: 'sess_0',
-                toSessionId: 'sess_1',
-                subject: 'Sync',
-                body: 'Please verify API',
-                bodyBytes: 17,
-                createdAt: 1,
-              },
+            sessionId: 'sess_1',
+            received: [{ ...MESSAGE, id: 'msg_1', subject: 'Sync', body: 'Please verify API', priority: 'priority', awaitsReply: true }],
+            sent: [
+              { ...MESSAGE, id: 'msg_2', fromSessionId: 'sess_1', toSessionId: 'sess_0', body: 'Done', status: 'delivered', via: 'steer' },
             ],
           });
         }
@@ -370,24 +377,50 @@ describe('collab web plugin', () => {
       'true',
     );
 
-    // 2. Switch to Agents & Wake tab and opt into auto-wake.
+    // 2. Switch to Agents & Wake tab and turn its auto-wake off (among the
+    // agent's permissions, shown on demand): on by default.
     await act(async () => {
       (host.querySelector('[role="tab"][data-value="agents"]') as HTMLButtonElement).click();
     });
+    expect(host.querySelector('[data-session="sess_1"] [data-toggle="wake"]')).toBeNull();
+    await act(async () => {
+      (host.querySelector('[data-session="sess_1"] [data-action="settings"]') as HTMLButtonElement).click();
+    });
     const wakeToggle = host.querySelector('[data-session="sess_1"] [data-toggle="wake"] [role="switch"]') as HTMLButtonElement;
-    expect(wakeToggle.getAttribute('aria-checked')).toBe('false');
+    expect(wakeToggle.getAttribute('aria-checked')).toBe('true');
+    expect(host.querySelector('[data-session="sess_1"]')?.textContent).not.toContain(t('collab.agents.wakeOff'));
     await act(async () => {
       wakeToggle.click();
     });
-    expect(calls.some((c) => c.url === '/api/p/collab/sessions/sess_1/wake' && (c.body as { enabled: boolean }).enabled === true)).toBe(
+    expect(calls.some((c) => c.url === '/api/p/collab/sessions/sess_1/wake' && (c.body as { enabled: boolean }).enabled === false)).toBe(
       true,
     );
+    expect(host.querySelector('[data-session="sess_1"]')?.textContent).toContain(t('collab.agents.wakeOff'));
 
-    // 3. Switch to Mailbox tab and verify message displays.
+    // 3. The Messages tab: what the agent received (still queued, how
+    // urgent), kept current by the hub's events, and what it sent.
     await act(async () => {
-      (host.querySelector('[role="tab"][data-value="mailbox"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="tab"][data-value="messages"]') as HTMLButtonElement).click();
     });
-    expect(host.querySelector('[data-message="msg_1"]')?.textContent).toContain('Please verify API');
+    const received = () => host.querySelector('[data-message="msg_1"]')!;
+    expect(received().textContent).toContain('Please verify API');
+    expect(received().getAttribute('data-status')).toBe('queued');
+    expect(received().textContent).toContain(t('collab.messages.priority.priority'));
+    expect(received().textContent).toContain(t('collab.messages.awaitsReply'));
+    await act(async () => {
+      collabMessage('', {
+        kind: 'message',
+        message: { ...MESSAGE, id: 'msg_1', subject: 'Sync', body: 'Please verify API', status: 'delivered', via: 'call', deliveredAt: 3 },
+      });
+    });
+    expect(received().getAttribute('data-status')).toBe('delivered');
+    expect(received().textContent).toContain(t('collab.messages.via.call'));
+    await act(async () => {
+      (host.querySelector('[role="radio"][data-value="sent"]') as HTMLButtonElement).click();
+    });
+    const sent = host.querySelector('[data-message="msg_2"]')!;
+    expect(sent.textContent).toContain(t('collab.messages.to', { name: 'sess_0' }));
+    expect(sent.textContent).toContain(t('collab.messages.via.steer'));
 
     // 4. Switch to Managed Config tab -> Publish -> Executable MCP confirmation box -> Confirm!
     await act(async () => {
@@ -712,7 +745,7 @@ describe('collab web plugin', () => {
             files: [],
           });
         }
-        if (url === '/api/p/collab/mailbox/sess_1') return jsonResponse({ messages: [] });
+        if (url === '/api/p/collab/messages/sess_1') return jsonResponse({ sessionId: 'sess_1', received: [], sent: [] });
         return jsonResponse({ ok: true });
       }),
     );
@@ -720,11 +753,9 @@ describe('collab web plugin', () => {
       root.render(inPanel(CollabPanel));
     });
     await act(async () => {
-      (host.querySelector('[role="tab"][data-value="mailbox"]') as HTMLButtonElement).click();
+      (host.querySelector('[role="tab"][data-value="messages"]') as HTMLButtonElement).click();
     });
-    expect(host.querySelector('[data-field="session"] .picker-button')?.textContent).toBe(
-      t('collab.mailbox.session', { session: 'sess_1', agent: 'Claude Code' }),
-    );
+    expect(host.querySelector('[data-field="session"] .picker-button')?.textContent).toBe('Claude Code sess_1');
 
     await act(async () => {
       (host.querySelector('[role="tab"][data-value="config"]') as HTMLButtonElement).click();

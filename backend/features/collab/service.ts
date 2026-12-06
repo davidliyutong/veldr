@@ -1,5 +1,5 @@
 // Agent Collaboration orchestrator: workspace toggles & cancellation,
-// session/object registry, all 25 MCP tools (§9.3), mailbox/wake integration,
+// session/object registry, the MCP tools (§9.3), the agents' messages and their delivery,
 // browser extractor bridge, and Git-backed managed config distribution (§9.4).
 import { Fail } from '#kernel/fail.ts';
 import { defaultBrowserCdpBridge, defaultBrowserExtractorBridge } from './browser.ts';
@@ -15,6 +15,7 @@ import {
   type BrowserExtractorBridge,
   type BrowserTakeoverStatus,
   type ChatBridge,
+  type CollabOpening,
   type CollabSession,
   type CrossWorkspaceMode,
   type ManagedConfigRelease,
@@ -25,7 +26,7 @@ import {
   type WorkspaceState,
   validCollabId,
 } from './types.ts';
-import { WakeController, wakePrompt } from './wake.ts';
+import { DeliveryQueue, type DeliveryEvent } from './delivery.ts';
 import { enforcePolicy, requireActiveSession } from './service/approvals.ts';
 import {
   BrowserAutomationRuntime,
@@ -36,14 +37,23 @@ import {
   toolReadBrowser,
 } from './service/browser.ts';
 import {
-  MessageWaiterRegistry,
-  toolHandoff,
-  toolInbox,
+  MessageWaiters,
+  tellMessage,
+  toolCheckMessages,
   toolMessageAgent,
+  toolOutbox,
   toolReply,
-  toolStartAgent,
-  toolWaitForReply,
-} from './service/mailbox.ts';
+  toolWithdrawMessage,
+} from './service/messages.ts';
+import { toolDeleteAgent, toolHandoff, toolStartAgent, toolStopAgent } from './service/team.ts';
+import { Openings } from './service/openings.ts';
+import { Activity, deliveryOf, subjectOf, WAKE_ACTIVITY, type ActivityEntry } from './service/activity.ts';
+import { agentView, isChatSession, type AgentView } from './service/agents.ts';
+
+/** A chat's session is ended for its chat missing from all of its node's
+ * chats only once registered this long: a listing read before the chat
+ * was made may come after its session. */
+const CHAT_SETTLE_MS = 60_000;
 import {
   toolCloseTerminal,
   toolListTerminal,
@@ -72,7 +82,7 @@ export class CollabService {
   readonly store: CollabStore;
   readonly approvals: ApprovalManager;
   readonly questions: QuestionManager;
-  readonly wake: WakeController;
+  readonly delivery: DeliveryQueue;
   readonly configRepo?: ManagedConfigRepo;
   private readonly terminals?: TerminalBridge;
   private readonly chats?: ChatBridge;
@@ -93,7 +103,14 @@ export class CollabService {
 
   /** Active in-flight MCP waits/calls per workspaceKey so disabling MCP cancels them immediately. */
   private readonly activeCalls = new Map<string, Set<AbortController>>();
-  private readonly messageWaiters = new MessageWaiterRegistry();
+  private readonly waiters = new MessageWaiters();
+  /** What agents made that the pages put in tabs. */
+  readonly openings: Openings;
+  /** What agents did through the tools, for the pages. */
+  readonly activity: Activity;
+  /** The agent states last told the pages, by session (agent_state). */
+  private readonly toldStates = new Map<string, string>();
+  private readonly stopStates: () => void;
   private readonly browserRuntime: BrowserAutomationRuntime;
   private readonly ctx: ServiceContext;
 
@@ -129,31 +146,35 @@ export class CollabService {
       onResolved: (rec) => this.emit({ kind: 'question_resolved', question: rec }, rec.nodeId),
       onCancelledWorkspace: (wsKey, ids) => this.emit({ kind: 'questions_cancelled', workspaceKey: wsKey, ids }),
     });
-    this.wake = new WakeController({
+    this.delivery = new DeliveryQueue({
       store: this.store,
+      chats: this.chats,
       isWorkspaceMcpEnabled: (nodeId, workspaceId) => this.isWorkspaceMcpEnabled(nodeId, workspaceId),
-      // A wake runs until the turn the message started ended: completed
-      // then, failed when the chat refused it or the turn failed.
-      dispatch: this.chats
-        ? async (task) => {
-            await this.chats!.promptAgent({
-              nodeId: task.target.nodeId,
-              sessionId: task.target.sessionId,
-              clientId: `collab-wake-${task.wake.id}`,
-              text: wakePrompt(task.message),
-              untilTurnEnds: true,
-              signal: task.controller.signal,
-            });
-          }
-        : undefined,
-      onWakeEvent: (ev) => this.emit({ ...ev, kind: 'wake_update', wakeEvent: ev.kind }),
+      chatState: (sess) => (isChatSession(this.ctx, sess) ? agentView(this.ctx, sess).state : undefined),
+      nameOf: (id) => {
+        const sess = this.store.getSession(id);
+        return sess ? agentView(this.ctx, sess).nickname : undefined;
+      },
+      mayResume: (sess) => this.store.agentStopped(sess.sessionId),
+      now: this.now,
+      onMessage: (m) => tellMessage(this.ctx, m),
+      onEvent: (ev) => this.noteDelivery(ev),
     });
 
+    this.openings = new Openings(
+      () => this.now(),
+      (data, machine) => this.emit(data, machine),
+    );
+    this.activity = new Activity(
+      () => this.now(),
+      (data, machine) => this.emit(data, machine),
+    );
+    this.stopStates = this.chats?.onStates?.((nodeId, states, o) => this.chatStates(nodeId, states, o)) ?? (() => {});
     this.ctx = {
       store: this.store,
       approvals: this.approvals,
       questions: this.questions,
-      wake: this.wake,
+      delivery: this.delivery,
       terminals: this.terminals,
       chats: this.chats,
       browser: this.browser,
@@ -169,7 +190,10 @@ export class CollabService {
       isWorkspaceMcpEnabled: (nodeId, workspaceId) => this.isWorkspaceMcpEnabled(nodeId, workspaceId),
       emit: (data, machine) => this.emit(data, machine),
       enforcePolicy: (input) => enforcePolicy(this.ctx, input),
-      notifyMessageWaiters: (msg) => this.messageWaiters.notify(msg),
+      waiters: this.waiters,
+      openings: this.openings,
+      stopping: new Set(),
+      endSession: (sessionId) => this.endSession(sessionId),
     };
     this.browserRuntime = new BrowserAutomationRuntime(this.ctx);
   }
@@ -187,6 +211,37 @@ export class CollabService {
   /** Queries current takeover status of `viewId` from desktop and backend cache. */
   getBrowserTakeoverStatus(viewId: string, caller: BrowserCaller, signal?: AbortSignal): Promise<BrowserTakeoverStatus> {
     return this.browserRuntime.getTakeoverStatus(viewId, caller, signal);
+  }
+
+  /** A delivery of messages the hub ended, or held for the hourly bound,
+   * is activity of the agent it went to (tool WAKE_ACTIVITY), by the first
+   * message's sender; the pages are told each that starts or ends
+   * (delivery). */
+  private noteDelivery(ev: DeliveryEvent): void {
+    const r = ev.receiver;
+    this.emit(
+      {
+        kind: 'delivery',
+        event: ev.kind,
+        sessionId: r.sessionId,
+        ...(ev.via ? { via: ev.via } : {}),
+        messageIds: ev.messages.map((m) => m.id),
+        ...(ev.error ? { error: ev.error } : {}),
+      },
+      r.nodeId,
+    );
+    if (ev.kind === 'started') return;
+    const from = ev.messages[0]?.fromSessionId;
+    this.activity.add({
+      sessionId: r.sessionId,
+      nodeId: r.nodeId,
+      workspaceId: r.workspaceId,
+      tool: WAKE_ACTIVITY,
+      ...(from ? { agent: from } : {}),
+      ...(ev.via ? { via: ev.via } : {}),
+      ok: ev.kind === 'completed',
+      ...(ev.kind === 'completed' ? {} : { error: ev.kind === 'failed' ? (ev.error ?? 'failed') : ev.kind }),
+    });
   }
 
   private emit(data: Record<string, unknown>, machine = ''): void {
@@ -219,7 +274,8 @@ export class CollabService {
   }
 
   /** Updates workspace toggles; disabling Collaboration MCP immediately rejects
-   * in-flight MCP calls and cancels all pending wakes, approvals, and questions. */
+   * in-flight MCP calls and cancels all deliveries, approvals, and questions;
+   * enabling it delivers what waits. */
   setWorkspace(
     nodeId: string,
     workspaceId: string,
@@ -227,39 +283,39 @@ export class CollabService {
   ): {
     workspace: WorkspaceState;
     cancelledApprovals: string[];
-    cancelledWakes: string[];
+    cancelledDeliveries: string[];
     cancelledQuestions: string[];
   } {
     const { before, after } = this.store.setWorkspace(nodeId, workspaceId, patch, this.workspaceDefaults());
     let cancelledApprovals: string[] = [];
-    let cancelledWakes: string[] = [];
+    let cancelledDeliveries: string[] = [];
     let cancelledQuestions: string[] = [];
 
     if ((before.mcpEnabled && !after.mcpEnabled) || patch.mcpEnabled === false) {
-      ({ cancelledApprovals, cancelledWakes, cancelledQuestions } = this.cancelWorkspaceRuntime(after.workspaceKey));
-    }
+      ({ cancelledApprovals, cancelledDeliveries, cancelledQuestions } = this.cancelWorkspaceRuntime(after.workspaceKey));
+    } else if (!before.mcpEnabled && after.mcpEnabled) this.delivery.pumpAll();
 
     this.emit(
       {
         kind: 'workspace',
         workspace: after,
         cancelledApprovals,
-        cancelledWakes,
+        cancelledDeliveries,
         cancelledQuestions,
       },
       nodeId,
     );
-    return { workspace: after, cancelledApprovals, cancelledWakes, cancelledQuestions };
+    return { workspace: after, cancelledApprovals, cancelledDeliveries, cancelledQuestions };
   }
 
-  /** Immediately cancels all pending wakes, approvals, and questions, and aborts
+  /** Immediately cancels all deliveries, approvals, and questions, and aborts
    * all active MCP calls/waits for a single workspace. */
   cancelWorkspaceRuntime(wsKey: string): {
     cancelledApprovals: string[];
-    cancelledWakes: string[];
+    cancelledDeliveries: string[];
     cancelledQuestions: string[];
   } {
-    const cancelledWakes = this.wake.cancelWorkspace(wsKey);
+    const cancelledDeliveries = this.delivery.cancelWorkspace(wsKey);
     const cancelledApprovals = this.approvals.cancelWorkspace(wsKey);
     const cancelledQuestions = this.questions.cancelWorkspace(wsKey);
     const active = this.activeCalls.get(wsKey);
@@ -267,13 +323,66 @@ export class CollabService {
       for (const ac of [...active]) ac.abort(new Fail('collab_mcp_disabled', 403, 'collaboration MCP was disabled'));
       this.activeCalls.delete(wsKey);
     }
-    return { cancelledApprovals, cancelledWakes, cancelledQuestions };
+    return { cancelledApprovals, cancelledDeliveries, cancelledQuestions };
   }
 
   /** Cancels every active workspace runtime (on plugin disable or hub shutdown). */
+  /** Stops following the chats' states (the hub stops). */
+  dispose(): void {
+    this.stopStates();
+  }
+
+  /** The agents of the chats of node nodeId whose states the hub read: a
+   * change of an agent's state or nickname is told to the pages
+   * (agent_state); the session of a chat that is no more (deleted, or not
+   * among all of the node's chats a minute after it was registered) ends,
+   * so no session outlives its chat. Stale states (the node offline) end
+   * nothing. */
+  private chatStates(
+    nodeId: string,
+    states: readonly { id: string; state: string; title?: string; archived?: boolean }[],
+    o: { full: boolean; stale: boolean },
+  ): void {
+    const seen = new Set<string>();
+    for (const st of states) {
+      seen.add(st.id);
+      const s = this.store.getSession(st.id);
+      if (!s || s.nodeId !== nodeId || !isChatSession(this.ctx, s)) continue;
+      if (s.status === 'closed') continue;
+      if (st.state === 'deleted') {
+        if (!o.stale) this.endSession(st.id);
+        continue;
+      }
+      // A chat an agent stopped that runs again was resumed: once it is
+      // closed again, it is the user who closed it.
+      if (st.state !== 'closed' && !o.stale && !this.ctx.stopping.has(st.id) && this.store.agentStopped(st.id))
+        this.store.setAgentStopped(st.id, false);
+      const v = agentView(this.ctx, s);
+      const told = `${v.state}\0${v.nickname ?? ''}`;
+      if (this.toldStates.get(st.id) === told) continue;
+      this.toldStates.set(st.id, told);
+      this.emit(
+        { kind: 'agent_state', sessionId: st.id, state: v.state, running: v.running, ...(v.nickname ? { nickname: v.nickname } : {}) },
+        nodeId,
+      );
+    }
+    // What waits for an agent may go in once its state changed.
+    this.delivery.statesChanged(states.map((st) => st.id));
+    if (!o.full || o.stale) return;
+    const settled = this.now() - CHAT_SETTLE_MS;
+    for (const s of this.store.listSessions({ nodeId })) {
+      if (!seen.has(s.sessionId) && s.createdAt < settled && isChatSession(this.ctx, s)) this.endSession(s.sessionId);
+    }
+  }
+
+  /** Agent sessions as the pages show them (agentView). */
+  agentViews(filter: { nodeId?: string; workspaceId?: string } = {}): AgentView[] {
+    return this.store.listSessions(filter).map((s) => agentView(this.ctx, s));
+  }
+
   disableAll(): void {
     this.browserRuntime.disableAll();
-    this.wake.cancelAll();
+    this.delivery.cancelAll();
     this.approvals.cancelAll();
     this.questions.cancelAll();
     for (const [wsKey, set] of [...this.activeCalls.entries()]) {
@@ -329,14 +438,17 @@ export class CollabService {
       createdBySession: session.sessionId,
       metadata: { agentKind: session.agentKind, cwd: session.cwd },
     });
-    this.emit({ kind: 'session_updated', session }, session.nodeId);
+    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId);
     return session;
   }
 
   endSession(sessionId: string): boolean {
     const ok = this.store.deleteSession(sessionId);
     if (ok) {
-      this.wake.cancelSession(sessionId);
+      this.store.pruneClosedSessions();
+      this.toldStates.delete(sessionId);
+      this.openings.forgetSession(sessionId);
+      this.delivery.cancelSession(sessionId);
       this.approvals.cancelSession(sessionId);
       this.emit({ kind: 'session_ended', sessionId });
     }
@@ -345,14 +457,16 @@ export class CollabService {
 
   setSessionWake(sessionId: string, enabled: boolean): CollabSession {
     const session = this.store.setSessionWake(sessionId, enabled);
-    if (!enabled) this.wake.cancelSession(sessionId);
-    this.emit({ kind: 'session_updated', session }, session.nodeId);
+    // Off, what waits stays queued until the agent checks it; on, it goes.
+    if (!enabled) this.delivery.cancelSession(sessionId);
+    else this.delivery.pump(sessionId);
+    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId);
     return session;
   }
 
   setSessionPermissions(sessionId: string, patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode }): CollabSession {
     const session = this.store.setSessionPermissions(sessionId, patch);
-    this.emit({ kind: 'session_updated', session }, session.nodeId);
+    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId);
     return session;
   }
 
@@ -395,21 +509,27 @@ export class CollabService {
     hubId: string;
     supportedAgents: readonly string[];
     workspaces: WorkspaceState[];
-    sessions: CollabSession[];
+    sessions: AgentView[];
     approvals: ApprovalRecord[];
     questions: UserQuestionRecord[];
     configReleases: ManagedConfigRelease[];
     nodeActivations: NodeConfigActivation[];
+    openings: CollabOpening[];
+    activity: ActivityEntry[];
+    takeovers: { viewId: string; reason?: string; at: number }[];
   } {
     return {
       hubId: this.hubId(),
       supportedAgents: FIRST_WAVE_AGENT_KINDS,
       workspaces: this.store.listWorkspaces(),
-      sessions: this.store.listSessions(),
+      sessions: this.agentViews(),
       approvals: this.approvals.list({ pendingOnly: true }),
       questions: this.questions.list({ pendingOnly: true }),
       configReleases: this.store.listConfigReleases(),
       nodeActivations: this.store.listNodeActivations(),
+      openings: this.openings.list(),
+      activity: this.activity.list(),
+      takeovers: this.browserRuntime.takeovers(),
     };
   }
 
@@ -436,10 +556,37 @@ export class CollabService {
     });
   }
 
-  // --- All 25 MCP Tools (§9.3) ---
+  // --- The MCP tools (§9.3) ---
 
   async callTool(sessionId: string, toolName: string, args: Record<string, unknown>, ctx: ToolCallContext): Promise<unknown> {
     const session = requireActiveSession(this.ctx, sessionId, ctx.principal, ctx.verifiedNodeId);
+    const note = (result: unknown, error?: unknown) =>
+      this.activity.add({
+        sessionId,
+        nodeId: session.nodeId,
+        workspaceId: session.workspaceId,
+        tool: toolName.slice(0, 64),
+        ...subjectOf(toolName, args, result),
+        ...deliveryOf(result),
+        ok: error === undefined,
+        ...(error !== undefined ? { error: error instanceof Fail ? error.code : 'failed' } : {}),
+      });
+    try {
+      const result = await this.callToolAs(session, toolName, args, ctx);
+      note(result);
+      return result;
+    } catch (e) {
+      note(undefined, e);
+      throw e;
+    }
+  }
+
+  private async callToolAs(
+    session: CollabSession,
+    toolName: string,
+    args: Record<string, unknown>,
+    ctx: ToolCallContext,
+  ): Promise<unknown> {
     return this.trackCall(session.workspaceKey, ctx.signal, async (callSignal) => {
       // Re-verify MCP enabled inside tracked call.
       if (!this.isWorkspaceMcpEnabled(session.nodeId, session.workspaceId)) {
@@ -486,16 +633,22 @@ export class CollabService {
         // 3. Agent collaboration
         case 'message_agent':
           return toolMessageAgent(this.ctx, session, args, approvalId, callSignal);
-        case 'inbox':
-          return toolInbox(this.ctx, session, args);
         case 'reply':
           return toolReply(this.ctx, session, args, approvalId, callSignal);
-        case 'wait_for_reply':
-          return toolWaitForReply(this.ctx, this.messageWaiters, session, args, callSignal);
+        case 'check_messages':
+          return toolCheckMessages(this.ctx, session, args, callSignal);
+        case 'outbox':
+          return toolOutbox(this.ctx, session, args);
+        case 'withdraw_message':
+          return toolWithdrawMessage(this.ctx, session, args);
         case 'start_agent':
           return toolStartAgent(this.ctx, session, args, approvalId, callSignal);
         case 'handoff':
           return toolHandoff(this.ctx, session, args, approvalId, callSignal);
+        case 'stop_agent':
+          return toolStopAgent(this.ctx, session, args, approvalId, callSignal);
+        case 'delete_agent':
+          return toolDeleteAgent(this.ctx, session, args, approvalId, callSignal);
 
         // 4. Files, preview & web
         case 'open_file':

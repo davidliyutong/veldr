@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { GUIEnc, parseFrameHeader, type GUIStatus } from '#shared/proto/agentproto/index.ts';
-import { agentDialer, localSpec, memoryAudit, running, sleep, sshSpec, testMachines, waitFor } from '#kernel/testing.ts';
+import { GUIEnc, parseFrameHeader, type GUIStatus, type Info } from '#shared/proto/agentproto/index.ts';
+import { agentDialer, localSpec, memoryAudit, running, sleep, sshSpec, TEST_INFO, testMachines, waitFor } from '#kernel/testing.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
 import { Display } from './display.ts';
 import { EnableError, type Shells } from './enable.ts';
@@ -18,14 +18,16 @@ afterEach(async () => {
 interface SetupOptions {
   flags?: Record<string, string>;
   status?: Partial<GUIStatus>;
-  encoder?: (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
+  encoder?: (os: string, arch: string, libc?: string) => Promise<{ gz: Uint8Array; digest: string }>;
+  /** What m1's node tells of itself beyond the fake agent's. */
+  info?: Partial<Info>;
 }
 
 /** A manager over a local machine and an ssh machine m1, whose agents
  * serve a fake display, running until the test ends. */
 function setup(o: SetupOptions = {}) {
   const disp = new FakeDisplay(o.status);
-  const dial = agentDialer({ serve: disp.serve });
+  const dial = agentDialer({ serve: disp.serve, ...(o.info ? { info: { ...TEST_INFO, ...o.info } } : {}) });
   const machines = testMachines([localSpec(), sshSpec('m1')], { dial });
   const settings = testSettings(o.flags);
   const audit = memoryAudit();
@@ -209,6 +211,14 @@ describe('preparing a display', () => {
     expect(t.disp.actions).toContain('video-install linux-amd64-digest');
     expect(t.audit.records().find((r) => r.event === 'gui.video')).toMatchObject({ machine: 'm1', sha256: 'linux-amd64-digest' });
     await waitFor('the log', () => t.logs.includes('gui m1: video encoders [libvpx]'));
+  });
+
+  // A node on musl gets musl's encoder.
+  test("musl's video encoder", async () => {
+    const gz = Buffer.alloc(16, 7);
+    const t = setup({ info: { libc: 'musl' }, encoder: async (os, arch, libc) => ({ gz, digest: `${os}-${arch}-${libc}-digest` }) });
+    await waitFor('the install', () => t.disp.installed !== null);
+    expect(t.disp.actions).toContain('video-install linux-amd64-musl-digest');
   });
 
   // A build without the machine's encoder uses the one the machine build

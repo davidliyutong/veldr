@@ -5,6 +5,7 @@
 // them.
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
+import { onMusl } from '#machine/sys/libc.ts';
 
 const platform = () => `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
 
@@ -32,13 +33,14 @@ export const carriedGPUPick = embeddedFile('gpupick.so', false);
 
 let encoder: Promise<{ gz: Uint8Array; digest: string } | null> | null = null;
 
-/** The video encoder of this platform in the payload archive. */
+/** The video encoder of this platform in the payload archive (musl's on
+ * musl: encoder-linux-<arch>-musl.gz). */
 export function carriedEncoder(): Promise<{ gz: Uint8Array; digest: string } | null> {
   return (encoder ??= (async () => {
     if (!Bun.isStandaloneExecutable) return null;
     const blob = Bun.embeddedFiles.find((f) => (f as File).name?.startsWith('payload'));
     if (!blob) return null;
-    const path = `encoder/encoder-${platform()}.gz`;
+    const path = `encoder/encoder-${platform()}${onMusl() ? '-musl' : ''}.gz`;
     const f = (await new Bun.Archive(blob).files(path)).get(path);
     if (!f) return null;
     const gz = await f.bytes();

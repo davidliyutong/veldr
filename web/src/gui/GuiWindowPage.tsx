@@ -4,6 +4,7 @@ import { t } from '../i18n';
 import { usePrefs } from '../prefs';
 import { useStore } from '../state/store';
 import type { GuiCaps } from './clipboard';
+import { announceCollapsed, announceShown } from './collapsed';
 import { GuiKeyboard } from './GuiKeyboard';
 import { GuiToolbar } from './GuiToolbar';
 import { loadGuiImeMode, type GuiImeMode } from './ime';
@@ -28,7 +29,7 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
   const [session, setSession] = useState<GuiSession>();
   const sessionRef = useRef<GuiSession>(undefined);
   const showStats = useRef(wantsStats());
-  const [title, setTitle] = useState('');
+  const title = useRef('');
   const [keyboard, setKeyboard] = useState(false);
   const inset = useCallback((px: number) => sessionRef.current?.setInset(px), []);
 
@@ -58,7 +59,7 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
             status: setStatus,
             window: (w) => {
               document.title = w.title || t('gui.untitled');
-              setTitle(w.title);
+              title.current = w.title;
             },
             child: (w) => {
               if (!openGuiWindow(m, w)) setBlocked((b) => [...b.filter((x) => x.id !== w.id), w]);
@@ -68,6 +69,7 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
             },
             role: (control) => setViewOnly(!control),
             caps: setCaps,
+            collapsed: (on) => (on ? announceCollapsed : announceShown)({ m, id, title: title.current }),
           },
           canOperate(c.level),
         );
@@ -115,9 +117,6 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
       {status !== 'gone' && (
         <GuiToolbar
           session={session}
-          m={m}
-          id={id}
-          title={title}
           input={input}
           keyboard={keyboard}
           onKeyboard={(on) => {

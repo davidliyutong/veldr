@@ -122,18 +122,25 @@ const toast = (msg: string) => useStore.getState().toast(msg, undefined, undefin
 /** Shows a chat: the pane that shows it, else a new tab of it in the
  * workspace of the pane from (the focused pane's by default). Resolves to
  * the pane's key. */
-export async function openChat(m: string, chat: string, kind: string, from?: string): Promise<string | undefined> {
+export async function openChat(
+  m: string,
+  chat: string,
+  kind: string,
+  from?: string,
+  o: { workspace?: string; select?: boolean } = {},
+): Promise<string | undefined> {
+  const select = o.select !== false;
   // Shown again, an archived chat is taken back (from the Chats panel's
   // archived chats or the earlier sessions).
-  if (chatState(m, chat)?.archived && !useStore.getState().viewOnly) void restoreChat(m, chat, { quiet: true });
+  if (select && chatState(m, chat)?.archived && !useStore.getState().viewOnly) void restoreChat(m, chat, { quiet: true });
   const pane = chatPane(m, chat);
   if (pane) {
-    actions.focusPane(m, pane);
+    if (select) actions.focusPane(m, pane);
     return pane;
   }
   const view: { plugin: string; kind: string } & Record<string, unknown> = { plugin: CHAT_PLUGIN, kind: CHAT_VIEW, chat };
   if (chatAdapter(kind)) view.agent = kind;
-  return actions.openView(m, view, { from, tab: true, reuse: (v) => chatRef(v).chat === chat });
+  return actions.openView(m, view, { from, tab: true, reuse: (v) => chatRef(v).chat === chat, workspace: o.workspace, select });
 }
 
 /** Warns the user when vault preset injection for a new chat was skipped or partial. */

@@ -87,4 +87,6 @@ export const browserPlugin: PluginDef = {
       : []),
   ],
   onMessage: browserMessage,
+  // An agent's page: the user grants a forward it needs (ask).
+  openPage: (m, url, o) => openBrowserTab(m, url, { ask: true, ...o }),
 };

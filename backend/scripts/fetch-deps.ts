@@ -2,7 +2,7 @@
 // dist/deps/ and web/src/vt/ (the helpers built from native/ are not
 // fetched: native/build.sh builds them, backend/scripts/native.ts checks them):
 //   - vt:         web/src/vt/{ghostty-vt.wasm,LICENSE}
-//   - encoder:    dist/deps/encoder/encoder-linux-{amd64,arm64}.gz
+//   - encoder:    dist/deps/encoder/encoder-linux-{amd64,arm64}{,-musl}.gz
 //                 dist/deps/licenses/encoder/*
 //   - ai-runtime: dist/deps/ai-runtime/<platform>/* (plus .staged-<platform>.json beside it)
 //                 or dist/deps/ai-runtime-archives/<slug>-ai-runtime-<platform>.{tar.gz,zip}
@@ -39,6 +39,7 @@ import { SLUG } from '../shared/lib/brand.ts';
 import {
   ALL_SUBMODULES,
   ENCODER_LICENSES,
+  ENCODER_PLATFORMS,
   MAX_AI_RUNTIME_ARCHIVE,
   MAX_DEP_ARCHIVE,
   MAX_DEP_BINARY,
@@ -540,9 +541,9 @@ export async function stageDeps(
           record(join(vtDir, 'LICENSE'), lic);
           if (!opts.quiet) console.log(`    ${vt.repo} ${vt.version} (verified, ${Math.floor(wasm.length / 1000)} kB wasm)`);
         } else if (kind === 'encoder') {
-          for (const [i, arch] of (['amd64', 'arm64'] as const).entries()) {
-            const key = `linux-${arch}`;
-            const a = encoder.artifacts[key]!;
+          for (const [i, key] of ENCODER_PLATFORMS.entries()) {
+            const a = encoder.artifacts[key];
+            if (!a) throw new Error(`${encoder.repo} ${encoder.version}: no archive pinned for ${key}`);
             const archive = await fetchDepArchive(encoder, a, cacheDir, opts.fetchFn);
             const bin = await extract(a, archive, 'encoder', MAX_DEP_BINARY);
             const gz = gzipSync(bin, { level: 9 });

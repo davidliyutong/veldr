@@ -1,8 +1,11 @@
 // A program window collapsed from its browser window (the toolbar's
 // Collapse, GuiToolbar.tsx) is announced to the app's other windows of the
 // same hub (one origin), which mark it collapsed in their lists and offer
-// to show it again (auto.ts). Nothing else crosses: a window's title for
-// the offer, the rest comes from the hub's state.
+// to show it again (auto.ts). It is announced before the window closes (a
+// message posted while a page goes away may never be delivered); a window
+// that stayed open after all announces that it is shown. Nothing else
+// crosses: a window's title for the offer, the rest comes from the hub's
+// state.
 
 import { APP_SLUG } from '../brand';
 
@@ -14,22 +17,33 @@ export interface CollapsedNote {
   title: string;
 }
 
-function note(v: unknown): CollapsedNote | undefined {
-  const c = (v as { collapsed?: Partial<CollapsedNote> } | null)?.collapsed;
+function note(v: unknown): (CollapsedNote & { collapsed: boolean }) | undefined {
+  const d = v as { collapsed?: Partial<CollapsedNote>; shown?: Partial<CollapsedNote> } | null;
+  const c = d?.collapsed ?? d?.shown;
   if (!c || typeof c.m !== 'string' || !Number.isInteger(c.id) || typeof c.title !== 'string') return undefined;
-  return { m: c.m, id: c.id!, title: c.title.slice(0, 256) };
+  return { m: c.m, id: c.id!, title: c.title.slice(0, 256), collapsed: !!d?.collapsed };
 }
 
-/** Tells the app's windows that window id of machine m was collapsed. */
-export function announceCollapsed(n: CollapsedNote) {
+function post(data: unknown) {
   if (typeof BroadcastChannel === 'undefined') return;
   const ch = new BroadcastChannel(CHANNEL);
-  ch.postMessage({ collapsed: n });
+  ch.postMessage(data);
   ch.close();
 }
 
-/** Calls fn for each window collapsed in another browser window. */
-export function onCollapsed(fn: (n: CollapsedNote) => void): () => void {
+/** Tells the app's windows that window id of machine m is collapsed. */
+export function announceCollapsed(n: CollapsedNote) {
+  post({ collapsed: n });
+}
+
+/** Tells them it is shown after all (its browser window did not close). */
+export function announceShown(n: CollapsedNote) {
+  post({ shown: n });
+}
+
+/** Calls fn for each window collapsed (collapsed) or shown again in
+ * another browser window. */
+export function onCollapsed(fn: (n: CollapsedNote & { collapsed: boolean }) => void): () => void {
   if (typeof BroadcastChannel === 'undefined') return () => {};
   const ch = new BroadcastChannel(CHANNEL);
   ch.onmessage = (e) => {

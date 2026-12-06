@@ -13,7 +13,8 @@ import { onCollapsed } from './collapsed';
 import { guiKey, openGuiWindow, useGui } from './state';
 
 export function initGuiAuto() {
-  onCollapsed(({ m, id, title }) => {
+  onCollapsed(({ m, id, title, collapsed }) => {
+    if (!collapsed) return void useGui.getState().markSeen(m, id);
     useGui.getState().markCollapsed(m, id);
     useStore.getState().toast(t('gui.collapsed', { title: title || t('gui.untitled') }), {
       label: t('gui.show'),

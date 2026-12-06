@@ -15,7 +15,7 @@ vi.mock('../components/Picker', () => ({ pick: vi.fn() }));
 
 import { pick } from '../components/Picker';
 import { comboCodes, formatCombo, parseCombo, PRESETS, recentCombos, rememberCombo } from '../gui/combos';
-import { announceCollapsed, onCollapsed } from '../gui/collapsed';
+import { announceCollapsed, announceShown, onCollapsed } from '../gui/collapsed';
 import { GuiKeyboard } from '../gui/GuiKeyboard';
 import { GuiToolbar } from '../gui/GuiToolbar';
 import type { GuiSession } from '../gui/session';
@@ -103,7 +103,7 @@ describe('key combinations', () => {
 });
 
 describe('the toolbar', () => {
-  const props = (s?: GuiSession) => ({ session: s, m: 'm1', id: 7, title: 'Plot', input: true, keyboard: false, onKeyboard: () => {} });
+  const props = (s?: GuiSession) => ({ session: s, input: true, keyboard: false, onKeyboard: () => {} });
   const button = (host: HTMLElement, name: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
 
   it('shows briefly, then only at the top edge or once pinned', async () => {
@@ -118,6 +118,12 @@ describe('the toolbar', () => {
     act(() => void bar.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, relatedTarget: document.body })));
     await act(async () => void vi.advanceTimersByTime(1000));
     act(() => void window.dispatchEvent(new MouseEvent('pointermove', { clientY: 100 }) as PointerEvent));
+    expect(bar.hasAttribute('data-shown')).toBe(false);
+    // At the edge beside it, then down into the window: it goes all the same.
+    act(() => void window.dispatchEvent(new MouseEvent('pointermove', { clientY: 2 }) as PointerEvent));
+    expect(bar.hasAttribute('data-shown')).toBe(true);
+    act(() => void document.body.dispatchEvent(new MouseEvent('pointermove', { clientY: 300, bubbles: true }) as PointerEvent));
+    await act(async () => void vi.advanceTimersByTime(1000));
     expect(bar.hasAttribute('data-shown')).toBe(false);
     act(() => button(host, 'Keep the toolbar shown').click());
     expect(bar.hasAttribute('data-shown')).toBe(true);
@@ -147,14 +153,33 @@ describe('the toolbar', () => {
     expect(sent).toHaveLength(2);
   });
 
-  it('keys and the keyboard are off for a viewer; Collapse is not', () => {
+  it('keys and the keyboard are off for a viewer; Collapse is not, once connected', () => {
     const { s, raw } = fakeSession();
-    const host = render(createElement(GuiToolbar, { ...props(s), input: false }));
+    let host = render(createElement(GuiToolbar, { ...props(undefined), input: false }));
+    expect(button(host, 'Collapse').disabled).toBe(true);
+    act(() => root!.unmount());
+    host = render(createElement(GuiToolbar, { ...props(s), input: false }));
     expect(button(host, 'Send keys').disabled).toBe(true);
     expect(button(host, 'Virtual keyboard').disabled).toBe(true);
     expect(button(host, 'Collapse').disabled).toBe(false);
     act(() => button(host, 'Collapse').click());
     expect(raw.collapse).toHaveBeenCalledOnce();
+  });
+
+  it('names keys in the user’s language, keeping combinations as typed', async () => {
+    setLocale('zh-CN');
+    const { s, sent } = fakeSession();
+    const host = render(createElement(GuiToolbar, props(s)));
+    vi.mocked(pick).mockResolvedValueOnce({ create: 'ctrl+shift+space' } as never);
+    await act(async () => button(host, '发送按键').click());
+    const options = vi.mocked(pick).mock.calls.at(-1)![1] as unknown as {
+      create(q: string): string | undefined;
+      items: { value: string; label: string }[];
+    };
+    expect(options.create('ctrl+space')).toBe('发送 Ctrl+空格');
+    expect(options.items.find((i) => i.value === 'Page Up')?.label).toBe('向上翻页');
+    expect(sent).toEqual(['combo ControlLeft ShiftLeft Space']);
+    expect(recentCombos()).toEqual(['Ctrl+Shift+Space']);
   });
 });
 
@@ -182,6 +207,22 @@ describe('the virtual keyboard', () => {
     tap(key(host, 'AltLeft'));
     tap(key(host, 'AltLeft'));
     expect(sent).toEqual(['down AltLeft', 'up AltLeft']);
+  });
+
+  it('two fingers hold two keys, each let go on its own', () => {
+    const { s, sent } = fakeSession();
+    const host = render(createElement(GuiKeyboard, { session: s, enabled: true, onHeight: () => {} }));
+    const finger = (el: HTMLElement, type: string, pointerId: number) =>
+      act(() => void el.dispatchEvent(Object.assign(new MouseEvent(type, { bubbles: true }), { pointerId })));
+    finger(key(host, 'ControlLeft'), 'pointerdown', 1);
+    finger(key(host, 'ControlLeft'), 'pointerup', 1);
+    finger(key(host, 'KeyA'), 'pointerdown', 1);
+    finger(key(host, 'KeyB'), 'pointerdown', 2);
+    finger(key(host, 'KeyA'), 'pointerup', 1);
+    expect(sent).toEqual(['down ControlLeft', 'down KeyA caps=false', 'down KeyB caps=false', 'up KeyA']);
+    // The latched modifier goes up with the last key let go.
+    finger(key(host, 'KeyB'), 'pointerup', 2);
+    expect(sent.slice(4)).toEqual(['up KeyB', 'up ControlLeft']);
   });
 
   it('Caps Lock is a state each key press carries; letters show it', () => {
@@ -240,7 +281,13 @@ describe('a collapsed window', () => {
     const raw = new BroadcastChannel('veldr-gui');
     raw.postMessage({ collapsed: { m: 'm1', id: 'x', title: 'bad' } });
     raw.close();
-    await vi.waitFor(() => expect(got).toEqual([{ m: 'm1', id: 7, title: 'Plot' }]));
+    await vi.waitFor(() => expect(got).toEqual([{ m: 'm1', id: 7, title: 'Plot', collapsed: true }]));
+    // A window that stayed open after all is shown again.
+    useGui.getState().setState({ m: 'm1', phase: 'ready', windows: [{ id: 7, title: 'Plot', w: 1, h: 1 }] });
+    useGui.getState().markCollapsed('m1', 7);
+    announceShown({ m: 'm1', id: 7, title: 'Plot' });
+    await vi.waitFor(() => expect(got).toHaveLength(2));
+    expect(got[1]).toEqual({ m: 'm1', id: 7, title: 'Plot', collapsed: false });
     stop();
   });
 });

@@ -98,7 +98,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
   const vault = vaultFeature({ verifyKey: o.verifyKey });
   // Program windows give new terminals their display and follow the
   // terminal cores; they type into the terminals' shells.
-  const gui = guiFeature({ encoder: (os, arch) => payloads.encoder(os, arch), shells: (m) => terminals.shells(m) });
+  const gui = guiFeature({ encoder: (os, arch, libc) => payloads.encoder(os, arch, libc), shells: (m) => terminals.shells(m) });
   const terminals = terminalsFeature({
     embeddedHC: (os, arch) => payloads.embeddedHC(os, arch),
     paneEnv: gui.paneEnv,

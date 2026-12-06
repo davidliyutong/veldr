@@ -294,6 +294,10 @@ export interface Info {
   version: string;
   os: string;
   arch: string;
+  /** 'musl' when the node runs on musl (its machine build is a `-musl`
+   * one): the video encoder it takes is musl's. Glibc's and nodes of
+   * earlier releases leave it out. */
+  libc?: 'musl';
   hostname: string;
   home: string;
   user: string;

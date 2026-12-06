@@ -7,6 +7,7 @@ import { HIDDEN_LABEL, hidden } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { ChatFeature } from '#features/chat/hub.ts';
 import type { TerminalsFeature } from '#features/terminals/hub.ts';
+import type { Conn } from '#shared/proto/hc/index.ts';
 import { sanitizeBrowserCdpResult, sanitizeBrowserReadResult, sanitizeBrowserUrl } from '#features/collab/browser.ts';
 import {
   BrowserDeciderKind,
@@ -45,14 +46,41 @@ function isHiddenTermRecord(rec: unknown): boolean {
   return hidden(name, typeof labelVal === 'string' ? labelVal : '');
 }
 
+/** The workspace of each terminal the machine's layout (the pages' document
+ * `layout`, docs/features/22-terminal-protocol.md) has in a tab, by address;
+ * none when the core cannot be asked. */
+async function placedTerminals(conn: Conn | null | undefined, signal?: AbortSignal): Promise<Map<string, string>> {
+  const placed = new Map<string, string>();
+  if (!conn) return placed;
+  let doc: unknown;
+  try {
+    doc = await conn.call<unknown>('doc.get', { name: 'layout' }, { signal });
+  } catch {
+    return placed;
+  }
+  const value = isObject(doc) ? doc.value : undefined;
+  const workspaces = isObject(value) && Array.isArray(value.workspaces) ? value.workspaces : [];
+  const walk = (node: unknown, ws: string, depth: number): void => {
+    if (!isObject(node) || depth > 64) return;
+    if (typeof node.terminal === 'string' && node.terminal) placed.set(node.terminal, ws);
+    if (Array.isArray(node.children)) for (const c of node.children) walk(c, ws, depth + 1);
+  };
+  for (const ws of workspaces) {
+    if (!isObject(ws) || typeof ws.id !== 'string' || !Array.isArray(ws.tabs)) continue;
+    for (const tab of ws.tabs) if (isObject(tab)) walk(tab.root, ws.id, 0);
+  }
+  return placed;
+}
+
 /** Connects collab's terminal tools to terminalsFeature.
  * Always skips hidden terminals (chat-host) and ALWAYS passes `lines: 0`
  * to herdr-core's `terminal.read` so background reads never scroll programs. */
 export function buildCollabTerminalBridge(terminals: TerminalsFeature): TerminalBridge {
   return {
-    async list(nodeId) {
+    async list(nodeId, signal) {
       const b = terminals.existing(nodeId);
       if (!b) return [];
+      const placed = await placedTerminals(b.connection(), signal);
       const out: TerminalInfo[] = [];
       for (const addr of b.live()) {
         if (b.isHidden(addr)) continue;
@@ -62,7 +90,9 @@ export function buildCollabTerminalBridge(terminals: TerminalsFeature): Terminal
         out.push({
           terminalId: addr,
           nodeId,
-          workspaceId: typeof labels.workspace === 'string' ? labels.workspace : undefined,
+          // Where the user sees it; a terminal run_in_pane ran that no
+          // page placed yet by its label.
+          workspaceId: placed.get(addr) ?? (typeof labels.workspace === 'string' ? labels.workspace : undefined),
           title: typeof rec.title === 'string' ? rec.title : typeof rec.name === 'string' ? rec.name : addr,
           state: typeof rec.state === 'string' ? rec.state : 'live',
           cwd: typeof rec.cwd === 'string' ? rec.cwd : undefined,
@@ -106,7 +136,8 @@ export function buildCollabTerminalBridge(terminals: TerminalsFeature): Terminal
       const conn = b?.connection();
       if (!b || !conn) throw new Fail('terminals_unavailable', 503, 'terminal core is not connected');
       const labels: Record<string, string> = { workspace: opts.workspaceId };
-      if (opts.label) labels.label = opts.label;
+      // The pane's name, as the user names one (its tab's title).
+      if (opts.label) labels.name = opts.label;
       const res = await conn.call<Record<string, unknown>>(
         'terminal.run',
         {
@@ -142,8 +173,10 @@ export function buildCollabTerminalBridge(terminals: TerminalsFeature): Terminal
   };
 }
 
-/** How long a chat host has to make a chat. */
-const CHAT_REQUEST_MS = 30_000;
+/** How long a chat host has to make (or close, or delete) a chat, the
+ * host's start and configuration included: as long as a page's POST /new
+ * has (the chat routes' Timing.shortMs). */
+const CHAT_REQUEST_MS = 45_000;
 /** How long a chat has to ack a prompt the call does not wait the turn of:
  * longer than a chat host takes to start the agent (60 s) and to have it
  * take the prompt (30 s), so that a prompt is not told undelivered while
@@ -170,7 +203,7 @@ export function buildCollabChatBridge(chatFeat: ChatFeature): ChatBridge {
       await board().ensureSdk(opts.nodeId, opts.agentKind, within(SDK_MS, opts.signal), { retry: true });
       const res = await board().request(
         opts.nodeId,
-        { op: chat.Op.New, kind: opts.agentKind, cwd: opts.cwd, collab: true },
+        { op: chat.Op.New, kind: opts.agentKind, cwd: opts.cwd, collab: true, ...(opts.title ? { title: opts.title } : {}) },
         { start: true, agent: true, signal: within(CHAT_REQUEST_MS, opts.signal) },
       );
       const created = isObject(res.chat) && typeof res.chat.id === 'string' ? res.chat.id : '';
@@ -179,15 +212,58 @@ export function buildCollabChatBridge(chatFeat: ChatFeature): ChatBridge {
     },
 
     async promptAgent(opts) {
-      // A wait for the turn's end lasts as long as the turn: the caller's
-      // signal ends it (a wake cancelled); an ack has a time limit.
-      const signal = opts.untilTurnEnds ? (opts.signal ?? new AbortController().signal) : within(PROMPT_ACK_MS, opts.signal);
+      // A wait for the agent to take it, or for the turn's end, lasts as
+      // long as that: the caller's signal ends it (a delivery cancelled); an
+      // ack has a time limit.
+      const until = opts.until ?? 'acked';
+      const signal = until !== 'acked' ? (opts.signal ?? new AbortController().signal) : within(PROMPT_ACK_MS, opts.signal);
       await board().prompt(opts.nodeId, opts.sessionId, {
         text: opts.text,
         clientId: opts.clientId,
-        untilTurnEnds: opts.untilTurnEnds,
+        ...(opts.delivery ? { delivery: opts.delivery } : {}),
+        until,
+        ...(opts.onTaken ? { onTaken: opts.onTaken } : {}),
         signal,
       });
+    },
+
+    async stopAgent(opts) {
+      await board().request(
+        opts.nodeId,
+        { op: chat.Op.Close, chat: opts.sessionId },
+        { start: true, agent: false, signal: within(CHAT_REQUEST_MS, opts.signal) },
+      );
+    },
+
+    async deleteAgent(opts) {
+      await board().request(
+        opts.nodeId,
+        { op: chat.Op.Delete, chat: opts.sessionId },
+        { start: true, agent: false, signal: within(CHAT_REQUEST_MS, opts.signal) },
+      );
+    },
+
+    onStates(fn) {
+      return chatFeat.onStates((m, states, o) =>
+        fn(
+          m,
+          states.map((s) => ({
+            id: s.id,
+            state: s.state,
+            ...(s.title ? { title: s.title } : {}),
+            ...(s.archived ? { archived: true } : {}),
+          })),
+          o,
+        ),
+      );
+    },
+
+    agentState(nodeId, sessionId) {
+      const known = chatFeat.switchboard()?.watch.snapshot().machines[nodeId];
+      if (!known) return undefined;
+      const st = known.states.find((s) => s.id === sessionId);
+      if (!st || st.state === chat.State.Deleted) return { state: 'gone' };
+      return { state: st.state, ...(st.title ? { title: st.title } : {}), ...(st.archived ? { archived: true } : {}) };
     },
   };
 }

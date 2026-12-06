@@ -5,16 +5,18 @@ import { LAYOUT } from '#shared/store/shared.ts';
 import type {
   AgentPermissions,
   CollabSession,
+  CollabMessage,
   FirstWaveAgentKind,
-  MailboxMessage,
+  MessagePriority,
+  MessageStatus,
+  MessageVia,
   ObjectKind,
   ObjectOwner,
   TrackedObject,
-  WakeRecord,
-  WakeStatus,
   WorkspaceRef,
   WorkspaceState,
 } from '../types.ts';
+import { isMessagePriority } from '../types.ts';
 
 export const MIGRATIONS: readonly string[] = [
   `CREATE TABLE collab_meta (
@@ -124,6 +126,25 @@ export const MIGRATIONS: readonly string[] = [
   // none, so they reach no owner's browser.
   `ALTER TABLE collab_sessions ADD COLUMN origin TEXT NOT NULL DEFAULT '';
    UPDATE collab_sessions SET origin = principal WHERE principal NOT LIKE 'node:%';`,
+  // Messages go into their receivers' work by priority (a receive queue,
+  // an outbox for their senders) instead of a mailbox the agents read; the
+  // wakes' records go with the mailbox, and every agent's messages wake it
+  // unless the user turned that off.
+  `ALTER TABLE collab_messages ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal';
+   ALTER TABLE collab_messages ADD COLUMN awaits_reply INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE collab_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'queued';
+   ALTER TABLE collab_messages ADD COLUMN via TEXT;
+   ALTER TABLE collab_messages ADD COLUMN error TEXT;
+   UPDATE collab_messages SET status = 'delivered', via = 'fetched' WHERE read_at IS NOT NULL;
+   ALTER TABLE collab_messages RENAME COLUMN read_at TO delivered_at;
+   CREATE INDEX collab_messages_queue ON collab_messages (to_session_id, status);
+   CREATE INDEX collab_messages_from ON collab_messages (from_session_id, created_at);
+   CREATE INDEX collab_messages_reply ON collab_messages (reply_to);
+   DROP TABLE collab_wakes;
+   UPDATE collab_sessions SET wake_enabled = 1;`,
+  // A chat an agent stopped (stop_agent), which a message resumes; one the
+  // user stopped waits for the user.
+  `ALTER TABLE collab_sessions ADD COLUMN agent_stopped INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 export function openMemoryDB(): DB {
@@ -154,10 +175,12 @@ export interface SendMessageInput {
   subject?: string;
   body: string;
   effectivePermissions: AgentPermissions;
+  priority?: MessagePriority;
+  awaitsReply?: boolean;
 }
 
 export interface SendMessageResult {
-  message: MailboxMessage;
+  message: CollabMessage;
   deduplicated: boolean;
   evicted: number;
   prunedExpired: number;
@@ -226,20 +249,13 @@ export interface MessageRow {
   body: string;
   body_bytes: number;
   effective_permissions_json: string;
-  read_at: number | null;
-  created_at: number;
-}
-
-export interface WakeRow {
-  id: string;
-  delivery_id: string;
-  chain_id: string;
-  target_session_id: string;
-  source_session_id: string;
-  message_id: string;
+  priority: string;
+  awaits_reply: number;
   status: string;
+  via: string | null;
+  error: string | null;
+  delivered_at: number | null;
   created_at: number;
-  resolved_at: number | null;
 }
 
 export interface ReleaseRow {
@@ -313,7 +329,7 @@ export function toObject(row: ObjectRow): TrackedObject {
   };
 }
 
-export function toMessage(row: MessageRow): MailboxMessage {
+export function toMessage(row: MessageRow): CollabMessage {
   return {
     id: row.id,
     hubId: row.hub_id,
@@ -328,21 +344,12 @@ export function toMessage(row: MessageRow): MailboxMessage {
     body: row.body,
     bodyBytes: Number(row.body_bytes),
     effectivePermissions: JSON.parse(row.effective_permissions_json) as AgentPermissions,
-    ...(row.read_at !== null ? { readAt: Number(row.read_at) } : {}),
+    priority: isMessagePriority(row.priority) ? row.priority : 'normal',
+    awaitsReply: row.awaits_reply === 1,
+    status: row.status as MessageStatus,
+    ...(row.via ? { via: row.via as MessageVia } : {}),
+    ...(row.delivered_at !== null ? { deliveredAt: Number(row.delivered_at) } : {}),
+    ...(row.error ? { error: row.error } : {}),
     createdAt: Number(row.created_at),
-  };
-}
-
-export function toWake(row: WakeRow): WakeRecord {
-  return {
-    id: row.id,
-    deliveryId: row.delivery_id,
-    chainId: row.chain_id,
-    targetSessionId: row.target_session_id,
-    sourceSessionId: row.source_session_id,
-    messageId: row.message_id,
-    status: row.status as WakeStatus,
-    createdAt: Number(row.created_at),
-    ...(row.resolved_at !== null ? { resolvedAt: Number(row.resolved_at) } : {}),
   };
 }

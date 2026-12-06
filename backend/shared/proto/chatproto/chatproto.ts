@@ -331,7 +331,9 @@ export interface Request {
   refresh?: boolean;
   /** Inclusive upper sequence number bound for Op.Fork, Op.Switch and Op.Export. */
   upToSeq?: number;
-  /** Optional title for Op.Fork's new chat. */
+  /** Optional title of Op.Fork's or Op.New's new chat (a collaborating
+   * agent's nickname, start_agent); the agent's own titles do not replace
+   * it, as after CommandOp.Rename. */
   title?: string;
   /** Destination agent kind for Op.Switch. */
   targetKind?: string;

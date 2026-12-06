@@ -20,9 +20,10 @@ import { settings } from './settings.ts';
 import type { Limits, Timing } from './timing.ts';
 
 export interface GUIOptions {
-  /** The video encoder this build carries for a platform (Payloads.encoder);
-   * without it windows are sent as pictures. */
-  encoder?: (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
+  /** The video encoder this build carries for a platform (Payloads.encoder;
+   * musl's for a node on musl, Info.libc); without it windows are sent as
+   * pictures. */
+  encoder?: (os: string, arch: string, libc?: string) => Promise<{ gz: Uint8Array; digest: string }>;
   /** The shells of a machine's terminals, while its terminal core is
    * connected (the terminals feature's shells), for enabling the display
    * in open terminals. */

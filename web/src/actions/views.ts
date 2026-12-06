@@ -54,6 +54,8 @@ export interface ViewActionDeps {
       endCol?: number;
       from?: string;
       focus?: boolean;
+      workspace?: string;
+      select?: boolean;
     },
   ): Promise<string>;
   openPath(
@@ -66,7 +68,15 @@ export interface ViewActionDeps {
   openView(
     m: string,
     view: { plugin: string; kind: string } & Record<string, unknown>,
-    opts?: { from?: string; reuse?: (v: L.PluginView) => boolean; tab?: boolean; focus?: boolean; id?: string },
+    opts?: {
+      from?: string;
+      reuse?: (v: L.PluginView) => boolean;
+      tab?: boolean;
+      focus?: boolean;
+      id?: string;
+      workspace?: string;
+      select?: boolean;
+    },
   ): Promise<string>;
 }
 
@@ -75,7 +85,7 @@ export function createViewActions(self: ViewActionDeps) {
     /** Opens a file in the File Explorer plugin's editor/preview pane: in a tab
      * of the workspace by default (or split beside from with side, reusing
      * only from's tab's editors), reusing an existing editor for the same path
-     * or an unedited preview editor. */
+     * or an unedited preview editor. workspace and select as openView's. */
     async openEditor(
       m: string,
       path: string,
@@ -88,6 +98,8 @@ export function createViewActions(self: ViewActionDeps) {
         endCol?: number;
         from?: string;
         focus?: boolean;
+        workspace?: string;
+        select?: boolean;
       } = {},
     ) {
       await whenLoaded(m);
@@ -107,17 +119,14 @@ export function createViewActions(self: ViewActionDeps) {
       const view = { plugin: 'files', kind: 'editor', path, ...at };
       const tab = !o.side;
       const layout = terms.layout(m);
-      const ws = layout ? originOf(m, layout, o.from).ws : undefined;
+      const target = o.workspace ? layout?.workspaces.find((w) => w.id === o.workspace) : undefined;
+      const ws = target ?? (layout ? originOf(m, layout, o.from).ws : undefined);
       const openEditors = ws ? L.pluginViews(ws, 'files', 'editor').map((v) => v.view) : [];
+      const place = { tab, from: o.from, focus: o.focus, workspace: target?.id, select: o.select };
       if (openEditors.some((v) => v.path === path))
-        return self.openView(m, preview ? view : { ...view, preview: false }, {
-          reuse: (v) => v.path === path,
-          tab,
-          from: o.from,
-          focus: o.focus,
-        });
+        return self.openView(m, preview ? view : { ...view, preview: false }, { reuse: (v) => v.path === path, ...place });
       const replaceable = (v: L.PluginView) => preview && v.preview === true && !unsavedPanes(m, [L.viewKey(v.id)]).length;
-      return self.openView(m, { ...view, preview }, { reuse: replaceable, tab, from: o.from, focus: o.focus });
+      return self.openView(m, { ...view, preview }, { reuse: replaceable, ...place });
     },
 
     /** Opens a path found in a pane (from; the focused pane by default). A
@@ -217,29 +226,46 @@ export function createViewActions(self: ViewActionDeps) {
      * from's tab first, then (for a pane opened as a tab) any of the
      * workspace's; else a new one opens, in a tab of its own (tab: editors,
      * diffs, graphs, as terminals and VS Code open) or split beside from.
+     * workspace names the workspace instead of from's (where the layout
+     * has it); select false opens it behind, changing nothing shown (no
+     * machine, tab or focus; a pane it reuses gets fields where it is).
      * Returns its key. */
     async openView(
       m: string,
       view: { plugin: string; kind: string } & Record<string, unknown>,
-      opts: { from?: string; reuse?: (v: L.PluginView) => boolean; tab?: boolean; focus?: boolean; id?: string } = {},
+      opts: {
+        from?: string;
+        reuse?: (v: L.PluginView) => boolean;
+        tab?: boolean;
+        focus?: boolean;
+        id?: string;
+        workspace?: string;
+        select?: boolean;
+      } = {},
     ) {
       await whenLoaded(m);
       const layout = terms.layout(m)!;
-      const o = originOf(m, layout, opts.from);
-      useStore.getState().selectMachine(m);
+      const select = opts.select !== false;
+      const target = opts.workspace ? layout.workspaces.find((w) => w.id === opts.workspace) : undefined;
+      const o = target ? { ws: target, tab: target.selected, from: undefined } : originOf(m, layout, opts.from);
+      if (select) useStore.getState().selectMachine(m);
       const views = o.ws ? L.pluginViews(o.ws, view.plugin, view.kind).filter((v) => opts.reuse?.(v.view)) : [];
       // A pane beside from is reused in from's tab only: one in another tab
       // would take the view away from from.
       const found = views.find((v) => v.tab === o.tab) ?? (opts.tab ? views[0] : undefined);
       if (found) {
+        if (!select) {
+          terms.mutate(m, (l) => L.setViewFields(l, found.key, view));
+          return found.key;
+        }
         terms.mutate(m, (l) => L.focusPane(L.setViewFields(l, found.key, view), found.key));
         if (opts.focus !== false) focusDom(m, found.key);
         return found.key;
       }
       const id = opts.id || L.newId();
-      if (opts.tab) terms.mutate(m, (l) => L.openPane(l, { view: { ...view, id } }, o.ws?.id));
+      if (opts.tab || !select) terms.mutate(m, (l) => L.openPane(l, { view: { ...view, id } }, o.ws?.id, select));
       else openBeside(m, { view: { ...view, id } }, o.ws, o.from);
-      if (opts.focus !== false) focusDom(m, L.viewKey(id));
+      if (select && opts.focus !== false) focusDom(m, L.viewKey(id));
       return L.viewKey(id);
     },
 

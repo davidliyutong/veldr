@@ -15,7 +15,59 @@ import {
 } from './constants';
 
 export type { CrossWorkspaceMode, PermissionTier } from './constants';
-export type ApprovalReason = 'close_user_terminal' | 'protected_terminal' | 'ui_focus_change' | 'cross_workspace' | 'browser_automation';
+export type ApprovalReason =
+  'close_user_terminal' | 'end_user_agent' | 'protected_terminal' | 'ui_focus_change' | 'cross_workspace' | 'browser_automation';
+
+/** What an agent made that this page puts in a tab of its workspace (the
+ * hub's CollabOpening, openings.ts). */
+export interface CollabOpening {
+  id: string;
+  action: 'open_agent' | 'open_terminal' | 'open_file' | 'open_preview' | 'open_browser';
+  nodeId: string;
+  workspaceId: string;
+  sessionId?: string;
+  agentKind?: string;
+  terminalId?: string;
+  path?: string;
+  line?: number;
+  url?: string;
+  paneId?: string;
+  focus: boolean;
+  at: number;
+}
+
+/** A browser view the user took over from the agents driving it (their
+ * browser_act stops until the user gives it back; docs/features/48). Its
+ * id is `<machine>|<pane id>` for a browser pane. */
+export interface CollabTakeover {
+  viewId: string;
+  reason?: string;
+  at: number;
+}
+
+/** One tool call of an agent (the hub's ActivityEntry). */
+export interface CollabActivity {
+  id: string;
+  at: number;
+  sessionId: string;
+  nodeId: string;
+  workspaceId: string;
+  tool: string;
+  agent?: string;
+  terminal?: string;
+  path?: string;
+  ok: boolean;
+  error?: string;
+  /** A message's delivery: what became of it so far (queued, taken by a
+   * call that waited, or why it waits). */
+  delivery?: string;
+  /** How a delivery of messages the hub ended went in (turn, steer, queue,
+   * interrupt). */
+  via?: string;
+}
+
+/** The most activity entries the page keeps (as the hub). */
+const MAX_ACTIVITY = 500;
 
 export interface CollabWorkspace {
   hubId: string;
@@ -38,6 +90,18 @@ export interface CollabSession {
   agentKind: string;
   cwd: string;
   status: string;
+  /** Its chat's state as the machine last told it ('unknown' before), and
+   * whether its agent process runs. */
+  state?: string;
+  running?: boolean;
+  /** Its nickname: its chat's title. */
+  nickname?: string;
+  /** The session of the agent that started it. */
+  startedBy?: string;
+  /** A chat's session (shown, stopped and deleted as its chat). */
+  chat?: boolean;
+  chainId?: string | null;
+  chainDepth?: number;
   wakeEnabled: boolean;
   permissions: { tier: PermissionTier; crossWorkspace: CrossWorkspaceMode };
   effectivePermissions: { tier: PermissionTier; crossWorkspace: CrossWorkspaceMode };
@@ -88,7 +152,13 @@ export interface CollabNotification {
   createdAt: number;
 }
 
-export interface CollabMailboxMessage {
+/** How soon a message enters its receiver's work. */
+export type CollabPriority = 'normal' | 'priority' | 'urgent';
+
+/** A message between agents (the hub's CollabMessage): queued for its
+ * receiver, delivered (how: via), withdrawn by its sender, or failed (its
+ * receiver's chat refused it, error). */
+export interface CollabMessage {
   id: string;
   chainId: string;
   replyTo?: string;
@@ -97,8 +167,20 @@ export interface CollabMailboxMessage {
   subject: string;
   body: string;
   bodyBytes: number;
-  readAt?: number;
+  priority: CollabPriority;
+  awaitsReply: boolean;
+  status: 'queued' | 'delivered' | 'withdrawn' | 'failed';
+  via?: string;
+  deliveredAt?: number;
+  error?: string;
   createdAt: number;
+}
+
+/** An agent's messages: what it received (its receive queue first among
+ * them) and what it sent (its outbox), the latest first. */
+export interface CollabMessages {
+  received: CollabMessage[];
+  sent: CollabMessage[];
 }
 
 export interface ExecutableMcpEntry {
@@ -182,12 +264,18 @@ interface CollabStoreState {
   approvals: Record<string, CollabApproval>;
   questions: Record<string, CollabQuestion>;
   notifications: CollabNotification[];
-  mailboxBySession: Record<string, CollabMailboxMessage[]>;
+  messagesBySession: Record<string, CollabMessages>;
   configFiles: CollabConfigFile[];
   configReleases: CollabConfigRelease[];
   nodeActivations: CollabNodeActivation[];
   configRepository: CollabConfigRepository | null;
   pendingConfirmation: PendingExecMcpConfirmation | null;
+  /** What agents made that no page put in a tab yet, by id. */
+  openings: Record<string, CollabOpening>;
+  /** The agents' recent tool calls, the oldest first. */
+  activity: CollabActivity[];
+  /** Views the user took over, by view id (those not dismissed here). */
+  takeovers: Record<string, CollabTakeover>;
 }
 
 export const useCollab = create<CollabStoreState>(() => ({
@@ -199,12 +287,15 @@ export const useCollab = create<CollabStoreState>(() => ({
   approvals: {},
   questions: {},
   notifications: [],
-  mailboxBySession: {},
+  messagesBySession: {},
   configFiles: [],
   configReleases: [],
   nodeActivations: [],
   configRepository: null,
   pendingConfirmation: null,
+  openings: {},
+  activity: [],
+  takeovers: {},
 }));
 
 /** The managed config's routes, below COLLAB_API. */
@@ -226,6 +317,9 @@ export async function loadCollab(): Promise<void> {
         questions: CollabQuestion[];
         configReleases: CollabConfigRelease[];
         nodeActivations: CollabNodeActivation[];
+        openings?: CollabOpening[];
+        activity?: CollabActivity[];
+        takeovers?: CollabTakeover[];
       }>(''),
       req<{
         releases: CollabConfigRelease[];
@@ -250,7 +344,11 @@ export async function loadCollab(): Promise<void> {
       configReleases: cfg.releases,
       nodeActivations: cfg.activations,
       configRepository: cfg.repository ?? null,
+      openings: Object.fromEntries((snap.openings ?? []).map((o) => [o.id, o])),
+      activity: (snap.activity ?? []).slice(-MAX_ACTIVITY),
+      takeovers: Object.fromEntries((snap.takeovers ?? []).map((v) => [v.viewId, v])),
     });
+    for (const o of snap.openings ?? []) openingSink(o);
   } catch (e) {
     useCollab.setState({ loading: false, error: collabErrorText(e) });
   }
@@ -304,12 +402,16 @@ export async function answerQuestion(id: string, input: { answer?: string; cance
   dropQuestion(id);
 }
 
-export async function loadMailbox(sessionId: string): Promise<CollabMailboxMessage[]> {
-  const res = await req<{ messages: CollabMailboxMessage[] }>(`/mailbox/${encodeURIComponent(sessionId)}`);
-  useCollab.setState((s) => ({
-    mailboxBySession: { ...s.mailboxBySession, [sessionId]: res.messages },
-  }));
-  return res.messages;
+export async function loadMessages(sessionId: string): Promise<CollabMessages> {
+  const res = await req<CollabMessages>(`/messages/${encodeURIComponent(sessionId)}`);
+  const got = { received: res.received ?? [], sent: res.sent ?? [] };
+  useCollab.setState((s) => ({ messagesBySession: { ...s.messagesBySession, [sessionId]: got } }));
+  return got;
+}
+
+/** m put in list (in its place, else first). */
+function upsertMessage(list: readonly CollabMessage[], m: CollabMessage): CollabMessage[] {
+  return list.some((x) => x.id === m.id) ? list.map((x) => (x.id === m.id ? m : x)) : [m, ...list];
 }
 
 export async function publishManagedConfig(input: {
@@ -350,6 +452,24 @@ export async function activateManagedConfig(nodeIds: string[], version?: string)
   return res.activations;
 }
 
+function dropTakeover(viewId: string): void {
+  useCollab.setState((s) => {
+    if (!s.takeovers[viewId]) return s;
+    const takeovers = { ...s.takeovers };
+    delete takeovers[viewId];
+    return { takeovers };
+  });
+}
+
+/** Gives a view the user took over back to the agents. */
+export async function giveBackView(viewId: string): Promise<void> {
+  await req(`/browser/${encodeURIComponent(viewId)}/reauthorize`, jsonInit('POST'));
+  dropTakeover(viewId);
+}
+
+/** Keeps the view taken over and stops telling of it on this page. */
+export const keepView = dropTakeover;
+
 export function dismissNotification(id: string): void {
   useCollab.setState((s) => ({ notifications: s.notifications.filter((n) => n.id !== id) }));
 }
@@ -376,10 +496,54 @@ function dropQuestion(id: string): void {
   });
 }
 
+/** A session as the hub sent it, keeping what the page knew of its live
+ * state where the hub sent the bare session (an update). */
 function upsertSession(session: CollabSession): void {
-  useCollab.setState((s) => ({
-    sessions: [session, ...s.sessions.filter((x) => x.sessionId !== session.sessionId)],
-  }));
+  useCollab.setState((s) => {
+    const prev = s.sessions.find((x) => x.sessionId === session.sessionId);
+    const next = prev ? { ...prev, ...session } : session;
+    return { sessions: [next, ...s.sessions.filter((x) => x.sessionId !== session.sessionId)] };
+  });
+}
+
+/** Where an opening goes once known (openings.ts places it); set by the
+ * plugin, so that this module needs no layout. */
+let openingSink: (o: CollabOpening) => void = () => {};
+export function onOpening(fn: (o: CollabOpening) => void): void {
+  openingSink = fn;
+}
+
+/** This page put opening id in its layout: every page drops it. */
+export async function openingDone(id: string): Promise<void> {
+  await req(`/openings/${encodeURIComponent(id)}/done`, jsonInit('POST'));
+  dropOpening(id);
+}
+
+function dropOpening(id: string): void {
+  useCollab.setState((s) => {
+    if (!s.openings[id]) return s;
+    const openings = { ...s.openings };
+    delete openings[id];
+    return { openings };
+  });
+}
+
+/** Stops an agent: its chat's agent process ends, the chat stays, closed. */
+export async function stopAgent(machine: string, chat: string): Promise<void> {
+  const r = await request(`/api/m/${encodeURIComponent(machine)}/p/chat/close?chat=${encodeURIComponent(chat)}`, jsonInit('POST'));
+  await answer(r, failure);
+}
+
+/** Deletes an agent: its chat and log are forgotten and its session ends. */
+export async function deleteAgent(machine: string, chat: string): Promise<void> {
+  const r = await request(`/api/m/${encodeURIComponent(machine)}/p/chat/chat?chat=${encodeURIComponent(chat)}`, { method: 'DELETE' });
+  await answer(r, failure);
+}
+
+/** Ends an agent session whose chat is no more, or another client's. */
+export async function endSession(sessionId: string): Promise<void> {
+  await req(`/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+  useCollab.setState((s) => ({ sessions: s.sessions.filter((x) => x.sessionId !== sessionId) }));
 }
 
 /** Handles live `/ws` `{t: "plugin", plugin: "collab", m, data}` pushes from the hub. */
@@ -456,15 +620,18 @@ export function collabMessage(_m: string, raw: unknown): void {
       }
       break;
     }
-    case 'mailbox_message': {
-      const msg = data.message as CollabMailboxMessage | undefined;
+    case 'message': {
+      // A message sent or moved on: the lists of its receiver and its
+      // sender the page read.
+      const msg = data.message as CollabMessage | undefined;
       if (msg) {
         useCollab.setState((s) => {
-          const prev = s.mailboxBySession[msg.toSessionId] ?? [];
-          if (prev.some((x) => x.id === msg.id)) return s;
-          return {
-            mailboxBySession: { ...s.mailboxBySession, [msg.toSessionId]: [msg, ...prev] },
-          };
+          const by = { ...s.messagesBySession };
+          const to = by[msg.toSessionId];
+          if (to) by[msg.toSessionId] = { ...to, received: upsertMessage(to.received, msg) };
+          const from = by[msg.fromSessionId];
+          if (from) by[msg.fromSessionId] = { ...from, sent: upsertMessage(from.sent, msg) };
+          return { messagesBySession: by };
         });
       }
       break;
@@ -472,6 +639,55 @@ export function collabMessage(_m: string, raw: unknown): void {
     case 'session_updated': {
       const session = data.session as CollabSession | undefined;
       if (session) upsertSession(session);
+      break;
+    }
+    case 'opening': {
+      const o = data.opening as CollabOpening | undefined;
+      if (o && typeof o.id === 'string') {
+        useCollab.setState((s) => ({ openings: { ...s.openings, [o.id]: o } }));
+        openingSink(o);
+      }
+      break;
+    }
+    case 'opening_done': {
+      if (typeof data.id === 'string') dropOpening(data.id);
+      break;
+    }
+    case 'agent_state': {
+      const sessionId = typeof data.sessionId === 'string' ? data.sessionId : '';
+      if (!sessionId) break;
+      useCollab.setState((s) => ({
+        sessions: s.sessions.map((x) =>
+          x.sessionId === sessionId
+            ? {
+                ...x,
+                state: typeof data.state === 'string' ? data.state : x.state,
+                running: data.running === true,
+                nickname: typeof data.nickname === 'string' ? data.nickname : undefined,
+              }
+            : x,
+        ),
+      }));
+      break;
+    }
+    case 'activity': {
+      const e = data.entry as CollabActivity | undefined;
+      if (e && typeof e.id === 'string') useCollab.setState((s) => ({ activity: [...s.activity, e].slice(-MAX_ACTIVITY) }));
+      break;
+    }
+    case 'browser_takeover': {
+      const viewId = typeof data.viewId === 'string' ? data.viewId : '';
+      if (!viewId) break;
+      if (data.takenOver !== true) dropTakeover(viewId);
+      else {
+        const v: CollabTakeover = { viewId, at: typeof data.at === 'number' ? data.at : Date.now() };
+        if (typeof data.reason === 'string') v.reason = data.reason;
+        useCollab.setState((s) => ({ takeovers: { ...s.takeovers, [viewId]: v } }));
+      }
+      break;
+    }
+    case 'browser_view_closed': {
+      if (typeof data.viewId === 'string') dropTakeover(data.viewId);
       break;
     }
     case 'session_ended': {

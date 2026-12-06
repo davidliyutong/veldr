@@ -71,9 +71,11 @@ export async function askHub(hub: Pick<MachineSession, 'ask'>, req: SocketReques
 }
 
 /** Relays req to the hubs of sessions (oldest first, as MachineEnv.sessions
- * lists them). The newest hub answers what needs no agent session; a tool
- * call goes to the hubs newest first until one has the session (a node may
- * serve several hubs, and a session is the hub's that registered it). */
+ * lists them), newest first: a tool call until a hub has the session (a
+ * node may serve several hubs, and a session is the hub's that registered
+ * it), anything else (tools/list, initialize) until a hub answers it
+ * without an error. A hub that refuses the stream (its collab plugin off,
+ * a build without the op) or breaks it is passed over either way. */
 export async function relayToHubs(
   sessions: readonly Pick<MachineSession, 'ask'>[],
   req: SocketRequest,
@@ -81,9 +83,10 @@ export async function relayToHubs(
 ): Promise<Rpc> {
   const hubs = [...sessions].reverse();
   if (hubs.length === 0) return unanswered(req.rpc, 'unavailable', `no ${NAME} hub is connected to this machine`);
-  const tries = req.rpc.method === 'tools/call' ? hubs : hubs.slice(0, 1);
+  const toolCall = req.rpc.method === 'tools/call';
   let failure = '';
-  for (const hub of tries) {
+  let refused: Rpc | undefined;
+  for (const hub of hubs) {
     let res: unknown;
     try {
       res = await askHub(hub, req, signal);
@@ -93,9 +96,15 @@ export async function relayToHubs(
       continue;
     }
     if (isObject(res) && res.unknownSession === true) continue;
-    if (isObject(res) && res.jsonrpc === '2.0') return res as unknown as Rpc;
+    if (isObject(res) && res.jsonrpc === '2.0') {
+      const rpc = res as unknown as Rpc;
+      if (toolCall || !rpc.error) return rpc;
+      refused ??= rpc;
+      continue;
+    }
     failure = 'the hub gave no answer';
   }
+  if (refused) return refused;
   if (failure) return unanswered(req.rpc, 'unavailable', failure);
   return unanswered(req.rpc, 'session_not_found', `no hub connected to this machine has the agent session ${req.session}`);
 }

@@ -11,7 +11,7 @@
 // every herdr-core of --hc (machine/hc.json, which the hub holds the
 // machines' builds to), machine/release.json (its version, its platform and
 // the release's download URL), the bridge extension (--ext <bridge>.vsix),
-// and the Linux video encoders (--encoder encoder-linux-{amd64,arm64}.gz,
+// and the Linux video encoders (--encoder encoder-linux-{amd64,arm64}{,-musl}.gz,
 // embedded in every hub executable so any hub can provision remote Linux
 // machines, and read directly by a Linux machine's carriedEncoder()). From
 // --native (dist/native, built by native/build.sh and checked against its
@@ -30,6 +30,7 @@ import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { keyOfTarget } from '../kernel/machines/transport/builds.ts';
+import { ENCODER_PLATFORMS } from './deps.ts';
 import { nativeFile, readNativeSums, verified } from './native.ts';
 
 const { values: o } = parseArgs({
@@ -92,7 +93,7 @@ if (key && o.native) {
 if (o.ext) for (const name of readdirSync(o.ext)) if (name.endsWith('.vsix')) entries[`ext/${name}`] = readFileSync(join(o.ext, name));
 if (o.encoder) {
   if (!existsSync(o.encoder)) throw new Error(`${o.encoder} is missing; run 'bun backend/scripts/fetch-deps.ts'`);
-  for (const plat of ['linux-amd64', 'linux-arm64']) {
+  for (const plat of ENCODER_PLATFORMS) {
     const name = `encoder-${plat}.gz`;
     const p = join(o.encoder, name);
     if (!existsSync(p)) throw new Error(`missing ${p}; run 'bun backend/scripts/fetch-deps.ts'`);

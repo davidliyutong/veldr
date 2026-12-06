@@ -27,6 +27,9 @@ async function resolveTargetTerminal(
   }
   const tracked = rawTracked && rawTracked.nodeId === nodeId ? rawTracked : undefined;
   const liveWorkspaceId = typeof live?.workspaceId === 'string' && live.workspaceId ? live.workspaceId : undefined;
+  // A user's terminal is in the workspace whose tab holds it; one in no tab
+  // (shown nowhere) is in none, never the caller's.
+  if (live && !tracked && !liveWorkspaceId) throw new Fail('not_found', 404, 'terminal is in no workspace');
   const workspaceId =
     tracked?.workspaceId ??
     liveWorkspaceId ??
@@ -91,7 +94,7 @@ export async function toolListTerminal(
       const obj = trackedById.get(t.terminalId);
       return {
         ...t,
-        workspaceId: obj?.workspaceId ?? (t.workspaceId || workspaceId),
+        workspaceId: obj?.workspaceId ?? t.workspaceId,
         owner: obj?.owner ?? t.owner ?? 'user',
         protected: Boolean(obj?.protected || t.protected),
       };
@@ -292,9 +295,9 @@ export async function toolRunInPane(
     protected: false,
     metadata: { cwd, ...(command ? { command } : {}) },
   });
-  if (focus) {
-    ctx.emit({ kind: 'ui_action', action: 'focus_terminal', nodeId, workspaceId, terminalId: created.terminalId }, nodeId);
-  }
+  // Every terminal run is shown in a tab of its workspace; focus (which the
+  // user confirmed) also selects it.
+  ctx.openings.add({ action: 'open_terminal', nodeId, workspaceId, terminalId: created.terminalId, focus });
   return {
     terminalId: created.terminalId,
     nodeId,

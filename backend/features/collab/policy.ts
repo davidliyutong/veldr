@@ -150,8 +150,17 @@ export interface PolicyCheckInput {
   changesFocus?: boolean;
   /** True when closing a terminal whose ownership is not proven agent-owned. */
   closingTerminal?: boolean;
+  /** True when stopping or deleting an agent (stop_agent, delete_agent):
+   * without confirmation only one another agent started in the caller's
+   * workspace. */
+  endingAgent?: boolean;
   /** True for P9 CDP browser automation actions (ALWAYS requires per-action user approval). */
   browserAutomation?: boolean;
+  /** True for a message the receiver did not ask for (no reply to it, not
+   * to the agent that started the sender) to an agent with more
+   * permissions than the sender (isPrivilegeEscalation): it goes into that
+   * agent's work only once the user allowed it. */
+  escalation?: boolean;
 }
 
 export type PolicyDecision =
@@ -188,6 +197,22 @@ export function evaluateActionPolicy(input: PolicyCheckInput): PolicyDecision {
       };
     }
   }
+  if (input.endingAgent) {
+    const t = input.targetObject;
+    const startedByAgent =
+      t?.objectKind === 'agent' &&
+      t.owner === 'agent' &&
+      !!t.createdBySession &&
+      t.createdBySession !== t.objectId &&
+      t.workspaceKey === input.session.workspaceKey;
+    if (!startedByAgent) {
+      return {
+        decision: 'approve',
+        reason: 'end_user_agent',
+        message: `${input.action === 'delete_agent' ? 'deleting' : 'stopping'} an agent no agent started in this workspace requires user confirmation`,
+      };
+    }
+  }
   if (input.changesFocus) {
     return {
       decision: 'approve',
@@ -200,6 +225,13 @@ export function evaluateActionPolicy(input: PolicyCheckInput): PolicyDecision {
       decision: 'approve',
       reason: 'browser_automation',
       message: `browser automation action '${input.action}' requires explicit user approval`,
+    };
+  }
+  if (input.escalation) {
+    return {
+      decision: 'approve',
+      reason: 'privilege_escalation',
+      message: 'a message to an agent with more permissions than its sender requires user approval',
     };
   }
 

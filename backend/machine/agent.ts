@@ -40,6 +40,7 @@ import { TermEnvStore, serveTermEnv, serveTermEnvOp } from './termenv.ts';
 import { defaultShell } from './shell.ts';
 import { linkMCP, serveVault } from './vault.ts';
 import type { Conn } from './stream.ts';
+import { onMusl } from './sys/libc.ts';
 
 /** How long a stream's header may take. */
 const HEADER_MS = 30_000;
@@ -316,6 +317,7 @@ export class Agent {
       version: VERSION,
       os: process.platform,
       arch: process.arch === 'x64' ? 'amd64' : process.arch,
+      ...(onMusl() ? { libc: 'musl' as const } : {}),
       hostname: hostname(),
       home: this.dirs.home,
       user,

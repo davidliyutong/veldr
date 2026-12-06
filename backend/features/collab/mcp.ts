@@ -1,5 +1,5 @@
 // MCP JSON-RPC 2.0 server surface for Agent Collaboration (PLAN.md §9.3, §10).
-// Exposes all 25 P8 collaboration tools plus P9 CDP browser automation tools
+// Exposes the P8 collaboration tools plus P9 CDP browser automation tools
 // (`browser_act`, `browser_takeover_status`) with JSON Schemas and enforces
 // verified workspace session context before invoking CollabService.
 import type { Tool } from '@modelcontextprotocol/server';
@@ -8,7 +8,7 @@ import type { Client } from '#kernel/http/env.ts';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import type { CollabService } from './service.ts';
-import { BROWSER_CDP_ACTIONS, FIRST_WAVE_AGENT_KINDS } from './types.ts';
+import { BROWSER_CDP_ACTIONS, FIRST_WAVE_AGENT_KINDS, MESSAGE_PRIORITIES } from './types.ts';
 
 export const COLLAB_MCP_SERVER_NAME = `${SLUG}-collab`;
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -17,6 +17,12 @@ const STR = { type: 'string' } as const;
 const BOOL = { type: 'boolean' } as const;
 const NUM = { type: 'number' } as const;
 const INT = { type: 'integer' } as const;
+const PRIORITY = {
+  type: 'string',
+  enum: [...MESSAGE_PRIORITIES],
+  description:
+    "When it enters the receiver's work: normal (default) once it is idle; priority into the turn it runs, at its next step; urgent at once, cancelling that turn",
+};
 
 export const COLLAB_TOOLS: readonly Tool[] = [
   // Identity & discovery
@@ -27,7 +33,7 @@ export const COLLAB_TOOLS: readonly Tool[] = [
   },
   {
     name: 'guide',
-    description: 'Return collaboration rules, permission boundaries, mailbox/wake limits, and safe usage guide.',
+    description: 'Return collaboration rules, permission boundaries, message delivery and limits, and safe usage guide.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -56,8 +62,9 @@ export const COLLAB_TOOLS: readonly Tool[] = [
   },
   {
     name: 'list_agent',
-    description: 'List active managed coding agent sessions and their workspace/wake status.',
-    inputSchema: { type: 'object', properties: { nodeId: STR, workspaceId: STR, approvalId: STR } },
+    description:
+      "List the managed coding agent sessions of a workspace (yours by default; another workspace's as its policy allows): each with its chat's state as the machine last told it (starting, idle, working, waiting, sleeping, failed; closed, archived or gone when ended; unknown while its machine's chats are not read) and whether its agent process runs. Ended agents are left out unless includeEnded is true.",
+    inputSchema: { type: 'object', properties: { nodeId: STR, workspaceId: STR, includeEnded: BOOL, approvalId: STR } },
   },
   // Terminal operations
   {
@@ -104,7 +111,7 @@ export const COLLAB_TOOLS: readonly Tool[] = [
   {
     name: 'run_in_pane',
     description:
-      'Run a command in a new agent-owned terminal bound to the target workspace. Setting focus: true requires user confirmation.',
+      'Run a command in a new agent-owned terminal bound to the target workspace; it opens in a tab of the workspace, named label. focus: true also selects that tab (requires user confirmation).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -130,13 +137,17 @@ export const COLLAB_TOOLS: readonly Tool[] = [
   // Agent collaboration
   {
     name: 'message_agent',
-    description: 'Deliver a message (max 16 KiB) to another agent mailbox with permission intersection and wake rule enforcement.',
+    description:
+      "Send a message (max 16 KiB) to another agent: it goes into the receiver's work by priority (no inbox to read). wait: true waits for the reply (default 300 s, max 600 s) and returns it, or the priority or urgent message that came first; without it the call returns at once and the reply comes into your work later (check_messages, outbox).",
     inputSchema: {
       type: 'object',
       properties: {
         toSessionId: STR,
         subject: STR,
         body: STR,
+        priority: PRIORITY,
+        wait: BOOL,
+        timeoutSec: NUM,
         deliveryId: STR,
         replyTo: STR,
         chainId: STR,
@@ -146,33 +157,54 @@ export const COLLAB_TOOLS: readonly Tool[] = [
     },
   },
   {
-    name: 'inbox',
-    description: 'Read messages in this agent session mailbox (retained 7 days, max 500 messages).',
-    inputSchema: {
-      type: 'object',
-      properties: { unreadOnly: BOOL, limit: INT, markRead: BOOL },
-    },
-  },
-  {
     name: 'reply',
-    description: 'Reply to a received mailbox message within the same collaboration chain.',
+    description:
+      'Reply to a message you received (its id), within its chain: to a sender that waits, the reply ends its wait; otherwise it goes into its work by priority (normal by default).',
     inputSchema: {
       type: 'object',
-      properties: { messageId: STR, body: STR, deliveryId: STR, approvalId: STR },
+      properties: {
+        messageId: STR,
+        body: STR,
+        subject: STR,
+        priority: PRIORITY,
+        wait: BOOL,
+        timeoutSec: NUM,
+        deliveryId: STR,
+        approvalId: STR,
+      },
       required: ['messageId', 'body'],
     },
   },
   {
-    name: 'wait_for_reply',
-    description: 'Wait for a reply to a sent message or chain (default 30s, max 120s).',
+    name: 'check_messages',
+    description:
+      'Check your receive queue: messages not yet delivered into your work are returned and taken (no later turn brings them again). replyTo: the replies to a message you sent, delivered or not; all: delivered ones too. waitSec waits (max 600 s) when nothing matches, for the next that does or a priority or urgent message.',
     inputSchema: {
       type: 'object',
-      properties: { messageId: STR, chainId: STR, timeoutSec: NUM },
+      properties: { replyTo: STR, fromSessionId: STR, chainId: STR, all: BOOL, waitSec: NUM, limit: INT },
+    },
+  },
+  {
+    name: 'outbox',
+    description:
+      "What you sent, the latest first: each message's status (queued: not yet in the receiver's work; delivered: the receiver has it, and how; withdrawn; failed: its chat refused it) and the ids of its replies.",
+    inputSchema: {
+      type: 'object',
+      properties: { status: { type: 'string', enum: ['queued', 'delivered', 'withdrawn', 'failed'] }, toSessionId: STR, limit: INT },
+    },
+  },
+  {
+    name: 'withdraw_message',
+    description: "Take back a message you sent that is still queued (not yet in the receiver's work), to send another instead or none.",
+    inputSchema: {
+      type: 'object',
+      properties: { messageId: STR },
+      required: ['messageId'],
     },
   },
   {
     name: 'start_agent',
-    description: `Start a managed coding agent (${FIRST_WAVE_AGENT_KINDS.join(', ')}) bound to a target workspace without privilege escalation.`,
+    description: `Start a managed coding agent (${FIRST_WAVE_AGENT_KINDS.join(', ')}) bound to a target workspace without privilege escalation. Its chat opens in a tab of the workspace, titled with nickname (up to 64 characters: give one, so the user can tell agents apart); focus: true also selects that tab (requires user confirmation). prompt is its first task, a message it can reply to (taskMessageId); wait: true waits for that reply (default 300 s, max 600 s), otherwise go on and find it later (check_messages, outbox).`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -181,15 +213,39 @@ export const COLLAB_TOOLS: readonly Tool[] = [
         workspaceId: STR,
         cwd: STR,
         prompt: STR,
+        nickname: STR,
         focus: BOOL,
+        wait: BOOL,
+        timeoutSec: NUM,
         approvalId: STR,
       },
       required: ['agentKind'],
     },
   },
   {
+    name: 'stop_agent',
+    description:
+      'Stop a managed coding agent: its agent process ends and its chat stays, closed, in its tab with its log; a message resumes it (an agent the user stopped, only the user resumes). Stopping an agent that no agent started in this workspace requires user confirmation; an agent cannot stop itself.',
+    inputSchema: {
+      type: 'object',
+      properties: { sessionId: STR, approvalId: STR },
+      required: ['sessionId'],
+    },
+  },
+  {
+    name: 'delete_agent',
+    description:
+      "Delete a managed coding agent: its chat and log are forgotten (its agent process ended first; the agent's own session files stay) and its session ends; its tab shows the chat gone. Deleting an agent that no agent started in this workspace requires user confirmation; an agent cannot delete itself.",
+    inputSchema: {
+      type: 'object',
+      properties: { sessionId: STR, approvalId: STR },
+      required: ['sessionId'],
+    },
+  },
+  {
     name: 'handoff',
-    description: 'Hand off task context to another agent session without transferring approvals or credentials.',
+    description:
+      'Hand off task context to another agent session (or one it starts, targetAgentKind) without transferring approvals or credentials: a message to it by priority, or the first task of the agent it starts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -200,7 +256,9 @@ export const COLLAB_TOOLS: readonly Tool[] = [
         cwd: STR,
         subject: STR,
         summary: STR,
+        priority: PRIORITY,
         deliveryId: STR,
+        nickname: STR,
         focus: BOOL,
         approvalId: STR,
       },
@@ -210,7 +268,8 @@ export const COLLAB_TOOLS: readonly Tool[] = [
   // Files, preview & web
   {
     name: 'open_file',
-    description: 'Open a file in the workspace UI. Setting focus: true requires user confirmation.',
+    description:
+      'Open a file in an editor tab of the workspace (at line), behind the tab shown; focus: true also selects it and requires user confirmation.',
     inputSchema: {
       type: 'object',
       properties: { nodeId: STR, workspaceId: STR, path: STR, line: INT, focus: BOOL, approvalId: STR },
@@ -219,7 +278,8 @@ export const COLLAB_TOOLS: readonly Tool[] = [
   },
   {
     name: 'open_preview',
-    description: 'Open a file preview pane in the workspace UI. Setting focus: true requires user confirmation.',
+    description:
+      'Open a file (an image, a PDF, a document) in a preview tab of the workspace, behind the tab shown; focus: true also selects it and requires user confirmation.',
     inputSchema: {
       type: 'object',
       properties: { nodeId: STR, workspaceId: STR, path: STR, focus: BOOL, approvalId: STR },
@@ -228,7 +288,8 @@ export const COLLAB_TOOLS: readonly Tool[] = [
   },
   {
     name: 'open_browser',
-    description: 'Open an http(s) URL in a browser pane bound to the workspace. Setting focus: true requires user confirmation.',
+    description:
+      'Open an http(s) URL in a browser tab of the workspace, behind the tab shown (a loopback address of a remote machine asks the user to forward its port); returns its viewId for read_browser and browser_act. focus: true also selects it and requires user confirmation.',
     inputSchema: {
       type: 'object',
       properties: { nodeId: STR, workspaceId: STR, url: STR, focus: BOOL, approvalId: STR },

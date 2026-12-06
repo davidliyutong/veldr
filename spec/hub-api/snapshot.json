@@ -926,13 +926,18 @@
       "kind": "ws"
     },
     {
+      "method": "POST",
+      "path": "/api/p/collab/mcp",
+      "kind": "http"
+    },
+    {
       "method": "GET",
-      "path": "/api/p/collab/mailbox/:sessionId",
+      "path": "/api/p/collab/messages/:sessionId",
       "kind": "http"
     },
     {
       "method": "POST",
-      "path": "/api/p/collab/mcp",
+      "path": "/api/p/collab/openings/:id/done",
       "kind": "http"
     },
     {
@@ -1711,6 +1716,7 @@
     "bad_window",
     "busy",
     "cancelled",
+    "cannot_end_self",
     "channel_pinned",
     "chat_unavailable",
     "checksum_mismatch",
@@ -1766,6 +1772,7 @@
     "invalid_mcp_json",
     "invalid_name",
     "invalid_node",
+    "invalid_opening",
     "invalid_params",
     "invalid_path",
     "invalid_pid",
@@ -1824,6 +1831,7 @@
     "not_running",
     "not_sqlite",
     "not_ssh",
+    "not_withdrawable",
     "nothing_staged",
     "notification_too_large",
     "off",

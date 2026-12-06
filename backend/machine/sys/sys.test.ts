@@ -31,7 +31,7 @@ import {
   closeQuietly,
 } from './fs.ts';
 import { argvOf, cwdOf, environOf, openFiles, parentOf, peerCred, socketFd, tpgidOf } from './proc.ts';
-import { darwin, libcPath, linux } from './libc.ts';
+import { darwin, libcPath, linux, onMusl } from './libc.ts';
 
 const h = tempHome();
 afterAll(() => h.remove());
@@ -243,6 +243,8 @@ describe('the C library', () => {
     ].join('\n');
     expect(libcPath(musl)).toBe('/lib/ld-musl-x86_64.so.1');
     expect(libcPath(null)).toBe('libc.so.6');
+    // What the node tells the hub (Info.libc), for musl's video encoder.
+    expect([onMusl(glibc), onMusl(musl)]).toEqual([false, true]);
     // This process's own.
     expect(libcPath()).toMatch(/^(libc\.so\.6|\/.*ld-musl-.*)$/);
   });

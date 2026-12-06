@@ -31,6 +31,10 @@ export function libcPath(maps: string | null = readMaps()): string {
   return 'libc.so.6';
 }
 
+/** Whether this process (the one of maps) runs on musl: its loader is
+ * mapped (libcPath). */
+export const onMusl = (maps?: string | null): boolean => linux && libcPath(maps) !== 'libc.so.6';
+
 function readMaps(): string | null {
   try {
     return readFileSync('/proc/self/maps', 'utf8');

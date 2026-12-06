@@ -515,6 +515,14 @@ export class TermModel {
 
   /** Calls fn once the write of a machine's layout on its way is done,
    * whether it was written or not. */
+  /** Resolves once the write of machine m's layout on its way (and those
+   * queued behind it) is done: whether it was written; true at once when
+   * none is on its way. */
+  whenWritten(m: string): Promise<boolean> {
+    if (!this.saving.has(m) && !this.dirty.has(m)) return Promise.resolve(true);
+    return new Promise((resolve) => this.afterWrite(m, resolve));
+  }
+
   private afterWrite(m: string, fn: (ok: boolean) => void) {
     const waiting = this.written.get(m) ?? [];
     waiting.push(fn);

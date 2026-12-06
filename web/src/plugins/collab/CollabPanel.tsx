@@ -4,8 +4,12 @@
 // switches for on/off settings and cards for the forms:
 //   - Workspaces tab: per-workspace Collaboration MCP & Managed Config switches (default OFF),
 //     a workspace configured by choosing its machine and one of its workspaces
-//   - Agents tab: active sessions, per-recipient auto-wake opt-in & cross-workspace access
-//   - Mailbox tab: session inbox viewer (16 KiB / 500 / 7d)
+//   - Agents tab: the agents as a tree of who started whom, each with its
+//     nickname, its chat's live state, Show / Stop / Delete (a session whose
+//     chat is gone: End), and its auto-wake (on by default), tier & cross-workspace access
+//   - Activity tab: what agents did through the tools, the latest first
+//   - Messages tab: an agent's messages, received (still queued, or how they
+//     reached it) and sent (what became of them)
 //   - Managed Config tab: Git-backed skills/agents/rules/mcp publisher with executable MCP confirmation (a dialog) & node activation,
 //     the repository's and the nodes' folders shown in the system's file manager or the file explorer
 import {
@@ -15,11 +19,15 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentProps,
+  type CSSProperties,
   type FormEvent,
   type ReactNode,
 } from 'react';
 import {
+  Activity as ActivityIcon,
   Bot,
+  ChevronDown,
+  ChevronRight,
   FileCog,
   FileText,
   FolderCog,
@@ -30,6 +38,7 @@ import {
   Lock,
   Mail,
   MailOpen,
+  MailX,
   Plus,
   RefreshCw,
   Server,
@@ -37,7 +46,8 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { locale, t, type MessageKey } from '../../i18n';
+import { hasMessage, locale, t, type MessageKey } from '../../i18n';
+import { confirmDialog } from '../../dialog';
 import { useCanAdmin } from '../../access';
 import { workspaceTitle } from '../../actions';
 import { useStore } from '../../state/store';
@@ -48,7 +58,7 @@ import { AgentIcon } from '../../components/AgentIcon';
 import { Picker, type PickerItem } from '../../components/Picker';
 import { agentKind } from '../../conversation/kinds';
 import { FileExplorerService, useService } from '../platform';
-import { usePluginOn } from '../registry';
+import { ensurePluginLoaded, usePluginOn } from '../registry';
 import {
   Badge,
   Dialog,
@@ -58,6 +68,7 @@ import {
   Segmented,
   Select,
   Spinner,
+  StatusBadge,
   Switch as KitSwitch,
   TabPanel,
   Tabs,
@@ -65,26 +76,35 @@ import {
 import {
   activateManagedConfig,
   clearPendingConfirmation,
+  CollabError,
   collabErrorText,
+  deleteAgent,
+  endSession,
   loadCollab,
-  loadMailbox,
+  loadMessages,
   publishManagedConfig,
   setSessionPermissions,
   setSessionWake,
   setWorkspaceToggles,
+  stopAgent,
   useCollab,
+  type CollabActivity,
   type CollabConfigFile,
+  type CollabMessage,
   type CollabSession,
   type CollabWorkspace,
 } from './api';
+import { actionText } from './Approvals';
 import { COLLAB_PLUGIN, CrossWorkspace, Tier, type CrossWorkspaceMode, type PermissionTier } from './constants';
+import type { Status } from '../../ui/status';
 import './collab.css';
 
 /** The panel's tabs. */
 const Tab = {
   Workspaces: 'workspaces',
   Agents: 'agents',
-  Mailbox: 'mailbox',
+  Activity: 'activity',
+  Messages: 'messages',
   Config: 'config',
 } as const;
 type TabId = (typeof Tab)[keyof typeof Tab];
@@ -92,7 +112,8 @@ type TabId = (typeof Tab)[keyof typeof Tab];
 const TABS: ReadonlyArray<readonly [TabId, LucideIcon]> = [
   [Tab.Workspaces, FolderCog],
   [Tab.Agents, Bot],
-  [Tab.Mailbox, Inbox],
+  [Tab.Activity, ActivityIcon],
+  [Tab.Messages, Inbox],
   [Tab.Config, FileCog],
 ];
 
@@ -168,7 +189,8 @@ export function CollabPanel() {
         <TabPanel idBase="collab" value={tab}>
           {tab === Tab.Workspaces && <WorkspacesTab viewOnly={viewOnly} />}
           {tab === Tab.Agents && <AgentsTab viewOnly={viewOnly} />}
-          {tab === Tab.Mailbox && <MailboxTab />}
+          {tab === Tab.Activity && <ActivityTab />}
+          {tab === Tab.Messages && <MessagesTab />}
           {tab === Tab.Config && <ManagedConfigTab viewOnly={viewOnly} />}
         </TabPanel>
       </div>
@@ -533,34 +555,93 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
   );
 }
 
+/** An agent's chat state as the user reads it. */
+const STATE_STATUS: Record<string, Status> = {
+  starting: 'busy',
+  working: 'busy',
+  waiting: 'attention',
+  idle: 'ready',
+  sleeping: 'stopped',
+  failed: 'error',
+  closed: 'stopped',
+  archived: 'off',
+  gone: 'unavailable',
+  unknown: 'unavailable',
+};
+
+/** An agent state's text, or the state itself for one of a newer hub. */
+const stateText = (state: string): string => {
+  const k = `collab.agents.state.${state}`;
+  return hasMessage(k) ? t(k) : state;
+};
+
+/** An agent as the user tells it apart: its nickname, else its kind with
+ * its id's end. */
+export const agentName = (s: Pick<CollabSession, 'nickname' | 'agentKind' | 'sessionId'>): string =>
+  s.nickname || `${agentTitle(s.agentKind)} ${s.sessionId.slice(-6)}`;
+
+/** The sessions in tree order: each after the agent that started it, with
+ * its depth (an agent whose starter is gone is a root). */
+function agentTree(sessions: readonly CollabSession[]): Array<{ s: CollabSession; depth: number }> {
+  const ids = new Set(sessions.map((s) => s.sessionId));
+  const children = new Map<string, CollabSession[]>();
+  const roots: CollabSession[] = [];
+  const byAge = [...sessions].sort((a, b) => a.createdAt - b.createdAt);
+  for (const s of byAge) {
+    if (s.startedBy && ids.has(s.startedBy) && s.startedBy !== s.sessionId) {
+      const list = children.get(s.startedBy) ?? [];
+      list.push(s);
+      children.set(s.startedBy, list);
+    } else roots.push(s);
+  }
+  const out: Array<{ s: CollabSession; depth: number }> = [];
+  const seen = new Set<string>();
+  const walk = (s: CollabSession, depth: number) => {
+    if (seen.has(s.sessionId)) return;
+    seen.add(s.sessionId);
+    out.push({ s, depth });
+    for (const c of children.get(s.sessionId) ?? []) walk(c, depth + 1);
+  };
+  for (const r of roots) walk(r, 0);
+  // A cycle of starters (none a root) is listed flat.
+  for (const s of byAge) walk(s, 0);
+  return out;
+}
+
+/** Shows an agent's chat (its tab, opened where there is none). */
+async function showAgent(s: CollabSession) {
+  const chat = await ensurePluginLoaded('chat');
+  await chat?.viewStatus?.openTarget?.({ kind: 'chat', machine: s.nodeId, chat: s.sessionId, agent: s.agentKind });
+}
+
 function AgentsTab({ viewOnly }: { viewOnly: boolean }) {
   const sessions = useCollab((s) => s.sessions);
   const machines = useStore((s) => s.machines);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState<Record<string, boolean>>({});
+  const tree = useMemo(() => agentTree(sessions), [sessions]);
+  const names = useMemo(() => new Map(sessions.map((s) => [s.sessionId, agentName(s)])), [sessions]);
 
-  const toggleWake = async (sessionId: string, enabled: boolean) => {
+  const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     setErr('');
     try {
-      await setSessionWake(sessionId, enabled);
+      await fn();
     } catch (e) {
       setErr(collabErrorText(e));
     } finally {
       setBusy(false);
     }
   };
-
-  const updatePerm = async (sessionId: string, patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode }) => {
-    setBusy(true);
-    setErr('');
-    try {
-      await setSessionPermissions(sessionId, patch);
-    } catch (e) {
-      setErr(collabErrorText(e));
-    } finally {
-      setBusy(false);
-    }
+  const remove = async (s: CollabSession) => {
+    const ok = await confirmDialog({
+      title: t('collab.agents.deleteTitle', { name: agentName(s) }),
+      message: t('collab.agents.deleteMessage'),
+      confirm: t('collab.agents.delete'),
+      danger: true,
+    });
+    if (ok) await run(() => deleteAgent(s.nodeId, s.sessionId));
   };
 
   return (
@@ -569,46 +650,120 @@ function AgentsTab({ viewOnly }: { viewOnly: boolean }) {
         <EmptyNote icon={Bot} text={t('collab.agents.empty')} />
       ) : (
         <List>
-          {sessions.map((s) => {
+          {tree.map(({ s, depth }) => {
             const kind = agentTitle(s.agentKind);
             const machine = machines[s.nodeId]?.label ?? s.nodeId;
             const where = `${machine}/${s.workspaceId}`;
+            const state = s.state ?? 'unknown';
+            const ended = state === 'gone' || state === 'unknown' || !s.chat;
+            const by = s.startedBy ? (names.get(s.startedBy) ?? s.startedBy) : '';
+            const settings = !!open[s.sessionId];
             return (
-              <Row key={s.sessionId} data-session={s.sessionId}>
+              <Row
+                key={s.sessionId}
+                data-session={s.sessionId}
+                data-depth={depth}
+                style={{ '--collab-depth': depth } as CSSProperties}
+                className="collab-agent"
+              >
                 <RowHead>
                   <AgentIcon kind={s.agentKind} className="collab-agent-icon" title={kind} />
-                  <RowTitle mono>{s.sessionId}</RowTitle>
-                  <Badge className="collab-kind">{kind}</Badge>
+                  <RowTitle>{agentName(s)}</RowTitle>
+                  <StatusBadge status={STATE_STATUS[state] ?? 'unavailable'} data-state={state}>
+                    {stateText(state)}
+                  </StatusBadge>
+                  {s.nickname && <Badge className="collab-kind">{kind}</Badge>}
                 </RowHead>
                 <RowSub ellipsis title={`${where} · ${s.cwd}`}>
                   {machine}/<WorkspaceName node={s.nodeId} id={s.workspaceId} /> · {s.cwd}
                 </RowSub>
-                <Setting label={t('collab.agents.wake')}>
-                  <Switch
-                    checked={s.wakeEnabled}
-                    label={t('collab.agents.wake')}
-                    disabled={viewOnly || busy}
-                    toggle="wake"
-                    onChange={(on) => void toggleWake(s.sessionId, on)}
-                  />
-                </Setting>
-                <Setting label={t('collab.agents.tier')}>
-                  <Segmented
-                    size="sm"
-                    aria-label={t('collab.agents.tier')}
-                    options={TIERS.map((tier) => ({ value: tier, label: t(`collab.agents.tier.${tier}`) }))}
-                    value={s.permissions.tier}
-                    disabled={viewOnly || busy}
-                    onChange={(tier) => void updatePerm(s.sessionId, { tier })}
-                  />
-                </Setting>
-                <Setting label={t('collab.workspaces.crossMode')}>
-                  <CrossModeChoice
-                    value={s.permissions.crossWorkspace}
-                    disabled={viewOnly || busy}
-                    onChange={(mode) => void updatePerm(s.sessionId, { crossWorkspace: mode })}
-                  />
-                </Setting>
+                <RowSub ellipsis>
+                  <span className="mono">{s.sessionId}</span>
+                  {' · '}
+                  {by ? t('collab.agents.startedBy', { name: by }) : t('collab.agents.startedByUser')}
+                  {s.wakeEnabled ? '' : ` · ${t('collab.agents.wakeOff')}`}
+                </RowSub>
+                <div className="collab-row-actions">
+                  {s.chat && state !== 'gone' && (
+                    <button type="button" className="sm" data-action="show" onClick={() => void run(() => showAgent(s))}>
+                      {t('collab.agents.show')}
+                    </button>
+                  )}
+                  {s.chat && s.running && (
+                    <button
+                      type="button"
+                      className="sm"
+                      data-action="stop"
+                      disabled={viewOnly || busy}
+                      onClick={() => void run(() => stopAgent(s.nodeId, s.sessionId))}
+                    >
+                      {t('collab.agents.stop')}
+                    </button>
+                  )}
+                  {s.chat && state !== 'gone' && (
+                    <button
+                      type="button"
+                      className="sm danger"
+                      data-action="delete"
+                      disabled={viewOnly || busy}
+                      onClick={() => void remove(s)}
+                    >
+                      {t('collab.agents.delete')}
+                    </button>
+                  )}
+                  {ended && (
+                    <button
+                      type="button"
+                      className="sm"
+                      data-action="end"
+                      title={t('collab.agents.endTitle')}
+                      disabled={viewOnly || busy}
+                      onClick={() => void run(() => endSession(s.sessionId))}
+                    >
+                      {t('collab.agents.end')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="sm"
+                    data-action="settings"
+                    aria-expanded={settings}
+                    onClick={() => setOpen((o) => ({ ...o, [s.sessionId]: !settings }))}
+                  >
+                    {settings ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
+                    {t('collab.agents.settings')}
+                  </button>
+                </div>
+                {settings && (
+                  <>
+                    <Setting label={t('collab.agents.wake')}>
+                      <Switch
+                        checked={s.wakeEnabled}
+                        label={t('collab.agents.wake')}
+                        disabled={viewOnly || busy}
+                        toggle="wake"
+                        onChange={(on) => void run(() => setSessionWake(s.sessionId, on))}
+                      />
+                    </Setting>
+                    <Setting label={t('collab.agents.tier')}>
+                      <Segmented
+                        size="sm"
+                        aria-label={t('collab.agents.tier')}
+                        options={TIERS.map((tier) => ({ value: tier, label: t(`collab.agents.tier.${tier}`) }))}
+                        value={s.permissions.tier}
+                        disabled={viewOnly || busy}
+                        onChange={(tier) => void run(() => setSessionPermissions(s.sessionId, { tier }))}
+                      />
+                    </Setting>
+                    <Setting label={t('collab.workspaces.crossMode')}>
+                      <CrossModeChoice
+                        value={s.permissions.crossWorkspace}
+                        disabled={viewOnly || busy}
+                        onChange={(mode) => void run(() => setSessionPermissions(s.sessionId, { crossWorkspace: mode }))}
+                      />
+                    </Setting>
+                  </>
+                )}
               </Row>
             );
           })}
@@ -618,11 +773,140 @@ function AgentsTab({ viewOnly }: { viewOnly: boolean }) {
   );
 }
 
-function MailboxTab() {
+/** A tool call's subject as the user reads it: an agent by its name, a
+ * terminal, a file. */
+/** What became of a message's delivery (the hub's delivery statuses), or
+ * of a status of a newer hub. */
+function deliveryText(status: string): string {
+  const k = `collab.activity.delivery.${status}`;
+  return hasMessage(k) ? t(k) : t('collab.activity.delivery.other', { status });
+}
+
+/** How a message reached its receiver, or '' for a way of a newer hub. */
+function viaText(via: string | undefined): string {
+  const k = `collab.messages.via.${via}`;
+  return via && hasMessage(k) ? t(k) : '';
+}
+
+function activitySubject(e: CollabActivity, names: ReadonlyMap<string, string>): string {
+  if (e.agent) return names.get(e.agent) ?? e.agent;
+  if (e.terminal) return t('collab.activity.terminal', { id: e.terminal });
+  return e.path ?? '';
+}
+
+/** What agents did through the collaboration tools, the latest first: who
+ * called which tool about what, whether it was done, and what became of a
+ * message's delivery; and each delivery of messages the hub ended (tool
+ * `wake`: the agent woken, by whom, how). */
+function ActivityTab() {
+  const activity = useCollab((s) => s.activity);
   const sessions = useCollab((s) => s.sessions);
-  const mailboxBySession = useCollab((s) => s.mailboxBySession);
+  const [agent, setAgent] = useState('');
+  const names = useMemo(() => new Map(sessions.map((s) => [s.sessionId, agentName(s)])), [sessions]);
+  const shown = useMemo(
+    () =>
+      activity
+        .filter((e) => !agent || e.sessionId === agent || e.agent === agent)
+        .slice(-200)
+        .reverse(),
+    [activity, agent],
+  );
+  const time = useMemo(() => new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' }), []);
+  return (
+    <TabSection hint={t('collab.activity.hint')}>
+      <Field label={t('collab.activity.agent')} picker data-field="agent">
+        <Select
+          aria-label={t('collab.activity.agent')}
+          items={[
+            { value: '', label: t('collab.activity.allAgents') },
+            ...sessions.map((s) => ({ value: s.sessionId, label: agentName(s), keywords: `${s.agentKind} ${s.sessionId}` })),
+          ]}
+          value={agent}
+          onChange={setAgent}
+        />
+      </Field>
+      {shown.length === 0 ? (
+        <EmptyNote icon={ActivityIcon} text={t('collab.activity.empty')} />
+      ) : (
+        <List>
+          {shown.map((e) => {
+            const subject = activitySubject(e, names);
+            return (
+              <Row key={e.id} data-activity={e.id}>
+                <RowHead>
+                  <span className="collab-activity-time">{time.format(e.at)}</span>
+                  <RowTitle>{names.get(e.sessionId) ?? e.sessionId}</RowTitle>
+                  <StatusBadge status={e.ok ? 'ready' : 'error'}>
+                    {e.ok ? t('collab.activity.done') : t('collab.activity.failed')}
+                  </StatusBadge>
+                </RowHead>
+                <RowSub ellipsis>
+                  {actionText(e.tool)}
+                  {subject ? ` · ${subject}` : ''}
+                  {e.delivery ? ` · ${deliveryText(e.delivery)}` : ''}
+                  {viaText(e.via) ? ` · ${viaText(e.via)}` : ''}
+                  {!e.ok && e.error ? ` · ${collabErrorText(new CollabError(e.error, e.error, 0))}` : ''}
+                </RowSub>
+              </Row>
+            );
+          })}
+        </List>
+      )}
+    </TabSection>
+  );
+}
+
+/** The status badge of a message. */
+const MESSAGE_STATUS: Record<CollabMessage['status'], Status> = {
+  queued: 'busy',
+  delivered: 'ready',
+  withdrawn: 'stopped',
+  failed: 'error',
+};
+
+/** One message as the Messages tab shows it: whom it is from (received) or
+ * to (sent), how urgent, what became of it and how it reached its
+ * receiver. */
+function MessageRow({ m, sent, names }: { m: CollabMessage; sent: boolean; names: ReadonlyMap<string, string> }) {
+  const peer = sent ? m.toSessionId : m.fromSessionId;
+  const name = names.get(peer) ?? peer;
+  const icon = m.status === 'delivered' ? MailOpen : m.status === 'queued' ? Mail : MailX;
+  const how = m.status === 'delivered' ? viaText(m.via) : '';
+  return (
+    <Row className={`collab-message${m.status === 'queued' ? ' unread' : ''}`} data-message={m.id} data-status={m.status}>
+      <RowHead>
+        <RowIcon icon={icon} />
+        <RowTitle>{m.subject || m.id}</RowTitle>
+        {m.priority !== 'normal' && (
+          <Badge tone={m.priority === 'urgent' ? 'danger' : 'accent'} data-priority={m.priority}>
+            {t(`collab.messages.priority.${m.priority}`)}
+          </Badge>
+        )}
+        {m.awaitsReply && <Badge>{t('collab.messages.awaitsReply')}</Badge>}
+        <StatusBadge status={MESSAGE_STATUS[m.status] ?? 'unavailable'}>{t(`collab.messages.status.${m.status}`)}</StatusBadge>
+      </RowHead>
+      <RowSub ellipsis>
+        {sent ? t('collab.messages.to', { name }) : t('collab.messages.from', { name })}
+        {how ? ` · ${how}` : ''}
+        {m.status === 'failed' && m.error ? ` · ${collabErrorText(new CollabError(m.error, m.error, 0))}` : ''}
+        {m.replyTo ? ` · ${t('collab.messages.replyTo', { id: m.replyTo })}` : ''}
+        {` · ${t('collab.messages.chain', { chain: m.chainId })}`}
+      </RowSub>
+      <pre className="collab-message-body">{m.body}</pre>
+    </Row>
+  );
+}
+
+/** An agent's messages: what it received (those still queued for it, and
+ * how the others reached it) and what it sent (its outbox), the latest
+ * first, kept current by the hub's message events. */
+function MessagesTab() {
+  const sessions = useCollab((s) => s.sessions);
+  const messagesBySession = useCollab((s) => s.messagesBySession);
   const [selected, setSelected] = useState(() => sessions[0]?.sessionId ?? '');
+  const [box, setBox] = useState<'received' | 'sent'>('received');
   const [err, setErr] = useState('');
+  const names = useMemo(() => new Map(sessions.map((s) => [s.sessionId, agentName(s)])), [sessions]);
 
   useEffect(() => {
     if (!selected && sessions.length > 0) setSelected(sessions[0]!.sessionId);
@@ -631,42 +915,38 @@ function MailboxTab() {
   useEffect(() => {
     if (!selected) return;
     setErr('');
-    void loadMailbox(selected).catch((e) => setErr(collabErrorText(e)));
+    void loadMessages(selected).catch((e) => setErr(collabErrorText(e)));
   }, [selected]);
 
-  const messages = selected ? (mailboxBySession[selected] ?? []) : [];
+  const messages = selected ? (messagesBySession[selected]?.[box] ?? []) : [];
 
   return (
-    <TabSection hint={t('collab.mailbox.hint')}>
-      <Field label={t('collab.mailbox.selectSession')} picker data-field="session">
+    <TabSection hint={t('collab.messages.hint')}>
+      <Field label={t('collab.messages.agent')} picker data-field="session">
         <Select
-          aria-label={t('collab.mailbox.selectSession')}
-          items={sessions.map((s) => ({
-            value: s.sessionId,
-            label: t('collab.mailbox.session', { session: s.sessionId, agent: agentTitle(s.agentKind) }),
-            keywords: s.agentKind,
-          }))}
+          aria-label={t('collab.messages.agent')}
+          items={sessions.map((s) => ({ value: s.sessionId, label: agentName(s), keywords: `${s.agentKind} ${s.sessionId}` }))}
           value={selected || undefined}
           onChange={setSelected}
         />
       </Field>
+      <Segmented
+        size="sm"
+        aria-label={t('collab.tab.messages')}
+        options={[
+          { value: 'received', label: t('collab.messages.received') },
+          { value: 'sent', label: t('collab.messages.sent') },
+        ]}
+        value={box}
+        onChange={(v) => setBox(v === 'sent' ? 'sent' : 'received')}
+      />
       {err && <ErrorState>{err}</ErrorState>}
       {messages.length === 0 ? (
-        <EmptyNote icon={Inbox} text={t('collab.mailbox.empty')} />
+        <EmptyNote icon={Inbox} text={t(box === 'sent' ? 'collab.messages.emptySent' : 'collab.messages.emptyReceived')} />
       ) : (
         <List>
           {messages.map((m) => (
-            <Row key={m.id} className={m.readAt ? 'collab-message' : 'collab-message unread'} data-message={m.id}>
-              <RowHead>
-                <RowIcon icon={m.readAt ? MailOpen : Mail} />
-                <RowTitle>{m.subject || m.id}</RowTitle>
-                <Badge tone={m.readAt ? 'neutral' : 'accent'}>{m.readAt ? t('collab.mailbox.read') : t('collab.mailbox.unread')}</Badge>
-              </RowHead>
-              <RowSub ellipsis>
-                {t('collab.mailbox.from', { from: m.fromSessionId })} · {t('collab.mailbox.chain', { chain: m.chainId })}
-              </RowSub>
-              <pre className="collab-message-body">{m.body}</pre>
-            </Row>
+            <MessageRow key={m.id} m={m} sent={box === 'sent'} names={names} />
           ))}
         </List>
       )}

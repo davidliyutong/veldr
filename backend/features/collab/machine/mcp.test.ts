@@ -13,6 +13,7 @@ import type { Session } from '#kernel/machines/transport/session.ts';
 import { rig, until, type Rig } from '#machine/testing.ts';
 import { TOOL_TIMEOUT_SEC, collabMcpServer } from '#hosts/machine/collabmcp.ts';
 import { collabMachine } from '../machine.ts';
+import { MAX_REPLY_WAIT_SECONDS } from '../types.ts';
 import { SERVER_NAME, SOCKET_NAME, dialSocket, serveCollabMcp, type CollabMcpOptions } from './mcp.ts';
 import type { SocketRequest } from './relay.ts';
 
@@ -160,6 +161,23 @@ describe("a chat agent's collaboration MCP server", () => {
     expect(older.seen.map((q) => q.rpc.method)).toEqual(['tools/call']);
   });
 
+  test('a listing goes on to an older hub when the newer one refuses it', async () => {
+    const sock = await start();
+    // The newer hub's collab plugin is off: it answers every call with an error.
+    const older = hub(r!.session, (req) => ({ jsonrpc: '2.0', id: req.rpc.id, result: { tools: TOOLS } }));
+    const newer = hub(r!.connect('hub-2'), (req) => ({
+      jsonrpc: '2.0',
+      id: req.rpc.id,
+      error: { code: -32603, message: 'plugin_disabled: the plugin is off' },
+    }));
+    await until(() => r!.agent.liveSessions().length === 2, 'two hubs');
+    const c = client(sock, 'chat_1');
+    await c.init();
+    expect((await c.call('tools/list')).result.tools).toEqual(TOOLS);
+    expect(newer.seen.map((q) => q.rpc.method)).toEqual(['tools/list']);
+    expect(older.seen.map((q) => q.rpc.method)).toEqual(['tools/list']);
+  });
+
   test('a session no hub has, no hub and no node are told as the call’s failure', async () => {
     const sock = await start();
     hub(r!.session, () => ({ unknownSession: true }));
@@ -217,7 +235,7 @@ describe("a chat agent's collaboration MCP server", () => {
       toolTimeoutSec: TOOL_TIMEOUT_SEC,
     });
     // Longer than the hub's longest approval and wait.
-    expect(TOOL_TIMEOUT_SEC).toBeGreaterThan(600 + 120);
+    expect(TOOL_TIMEOUT_SEC).toBeGreaterThan(600 + MAX_REPLY_WAIT_SECONDS);
     expect(collabMcpServer('/run/u', 'chat_7', ['/usr/bin/bun', '/src/main.ts']).args.slice(0, 2)).toEqual(['/src/main.ts', 'collab-mcp']);
   });
 });

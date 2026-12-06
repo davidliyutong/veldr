@@ -76,6 +76,27 @@ describe('collaborating chats', () => {
     expect(await r.call('DELETE', m(`chat?chat=${id}`))).toEqual([200, {}]);
     expect(deleted).toEqual([`gpu/${id}`]);
   });
+
+  // Making chats does not let one collaborate: a caller who may not use
+  // the collab plugin on the machine (its grants, or a mobile device's
+  // class) makes chats that do not collaborate.
+  test('a chat of a caller who may not collaborate does not collaborate', async () => {
+    const started: string[] = [];
+    const collabChats: CollabChats = {
+      enabled: () => true,
+      started: (_c, made) => void started.push(made.id),
+      deleted: () => {},
+    };
+    const r = await start({ collabChats, grants: [{ subject: '*', tag: 'machine:gpu,plugin:chat', level: 'operate' }] });
+    const [status] = await r.call('POST', m('new'), JSON.stringify({ kind: 'claude', cwd: '/work/proj', workspace: 'w_on' }));
+    expect(status).toBe(200);
+    expect(r.host.requests.at(-1)!.collab).toBeUndefined();
+    expect(started).toEqual([]);
+    r.access.setGrant({ subject: '*', tag: 'machine:gpu', level: 'operate' });
+    await r.call('POST', m('new'), JSON.stringify({ kind: 'claude', cwd: '/work/proj', workspace: 'w_on' }));
+    expect(r.host.requests.at(-1)!.collab).toBe(true);
+    expect(started).toHaveLength(1);
+  });
 });
 
 describe("the hub's own prompts", () => {
@@ -117,7 +138,7 @@ describe("the hub's own prompts", () => {
   test('a prompt that waits for its turn resolves when the turn that took it ended, not at its ack', async () => {
     const r = await setup();
     const f = r.host;
-    const st = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId: 'w1', untilTurnEnds: true, signal: AbortSignal.timeout(5000) }));
+    const st = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId: 'w1', until: 'turnEnded', signal: AbortSignal.timeout(5000) }));
     await prompted(r, 1);
     // The chat starts the turn with it, and acks.
     await f.emit(ID, { t: chat.EventType.User, clientId: 'w1', content: [{ type: 'text', text: 'wake' }] });
@@ -135,7 +156,7 @@ describe("the hub's own prompts", () => {
     // Acked after the turn ended (an agent whose prompt call lasts the
     // turn): it settles at the ack.
     f.holdAcks = true;
-    const late = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId: 'w2', untilTurnEnds: true, signal: AbortSignal.timeout(5000) }));
+    const late = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId: 'w2', until: 'turnEnded', signal: AbortSignal.timeout(5000) }));
     await prompted(r, 2);
     await f.emit(ID, { t: chat.EventType.User, clientId: 'w2' });
     await f.emit(ID, turn(chat.TurnState.End, { stopReason: 'end_turn' }));
@@ -149,7 +170,7 @@ describe("the hub's own prompts", () => {
   test('a queued prompt waits for the turn that takes it', async () => {
     const r = await setup();
     const f = r.host;
-    const st = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId: 'q1', untilTurnEnds: true, signal: AbortSignal.timeout(5000) }));
+    const st = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId: 'q1', until: 'turnEnded', signal: AbortSignal.timeout(5000) }));
     await prompted(r, 1);
     // The user's turn runs: the prompt waits in the queue, and that turn's
     // end is not its own.
@@ -169,7 +190,7 @@ describe("the hub's own prompts", () => {
     const f = r.host;
     const run = async (clientId: string, events: chat.Event[]) => {
       const n = f.commands.length + 1;
-      const st = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId, untilTurnEnds: true, signal: AbortSignal.timeout(5000) }));
+      const st = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId, until: 'turnEnded', signal: AbortSignal.timeout(5000) }));
       await prompted(r, n);
       for (const ev of events) await f.emit(ID, ev);
       await waitFor('the prompt to settle', () => st.done);
@@ -191,7 +212,7 @@ describe("the hub's own prompts", () => {
     // A wake cancelled ends the wait and the connection.
     const ac = new AbortController();
     const n = f.commands.length + 1;
-    const st = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId: 'e4', untilTurnEnds: true, signal: ac.signal }));
+    const st = watch(r.board.prompt('gpu', ID, { text: 'wake', clientId: 'e4', until: 'turnEnded', signal: ac.signal }));
     await prompted(r, n);
     ac.abort(new Error('cancelled'));
     await waitFor('the prompt to settle', () => st.done);
