@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { canOperate } from '../access';
 import { t } from '../i18n';
 import { usePrefs } from '../prefs';
 import { useStore } from '../state/store';
 import type { GuiCaps } from './clipboard';
+import { GuiKeyboard } from './GuiKeyboard';
+import { GuiToolbar } from './GuiToolbar';
 import { loadGuiImeMode, type GuiImeMode } from './ime';
 import { GuiSession, type SessionStatus } from './session';
 import { openGuiWindow, type GuiWindow } from './state';
@@ -23,8 +25,12 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
   const [caps, setCaps] = useState<GuiCaps>({ clipboard: false, unicode: false });
   const programClipboard = usePrefs((s) => s.prefs.programClipboard);
   const toasts = useStore((s) => s.toasts);
+  const [session, setSession] = useState<GuiSession>();
   const sessionRef = useRef<GuiSession>(undefined);
   const showStats = useRef(wantsStats());
+  const [title, setTitle] = useState('');
+  const [keyboard, setKeyboard] = useState(false);
+  const inset = useCallback((px: number) => sessionRef.current?.setInset(px), []);
 
   useEffect(() => {
     const changed = () => {
@@ -52,6 +58,7 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
             status: setStatus,
             window: (w) => {
               document.title = w.title || t('gui.untitled');
+              setTitle(w.title);
             },
             child: (w) => {
               if (!openGuiWindow(m, w)) setBlocked((b) => [...b.filter((x) => x.id !== w.id), w]);
@@ -65,6 +72,7 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
           canOperate(c.level),
         );
         sessionRef.current = session;
+        setSession(session);
         setCanControl(canOperate(c.level));
       });
     return () => {
@@ -85,23 +93,39 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
     sessionRef.current?.setImeMode(next);
   };
 
+  const input = status === 'open' && canControl && !viewOnly;
+  const ime = input && caps.clipboard && caps.unicode && programClipboard !== 'off' && (
+    <button
+      type="button"
+      className={`sm gui-ime-toggle ${imeMode === 'paste' ? 'active' : ''}`}
+      aria-pressed={imeMode === 'paste'}
+      title={t(imeMode === 'paste' ? 'gui.ime.pasteHint' : 'gui.ime.keysymHint')}
+      onClick={toggleImeMode}
+    >
+      {t(imeMode === 'paste' ? 'gui.ime.paste' : 'gui.ime.keysym')}
+    </button>
+  );
+
   return (
     <div className="gui-page">
       <div className="gui-host" ref={host} />
+      {keyboard && <GuiKeyboard session={session} enabled={input} onHeight={inset} />}
       {status !== 'open' && <div className="gui-overlay">{t(`gui.status.${status}`)}</div>}
       {stats && <StatsPanel s={stats} />}
-      {status === 'open' && canControl && !viewOnly && caps.clipboard && caps.unicode && programClipboard !== 'off' && (
-        <div className="gui-ime-bar">
-          <button
-            type="button"
-            className={`sm gui-ime-toggle ${imeMode === 'paste' ? 'active' : ''}`}
-            aria-pressed={imeMode === 'paste'}
-            title={t(imeMode === 'paste' ? 'gui.ime.pasteHint' : 'gui.ime.keysymHint')}
-            onClick={toggleImeMode}
-          >
-            {t(imeMode === 'paste' ? 'gui.ime.paste' : 'gui.ime.keysym')}
-          </button>
-        </div>
+      {status !== 'gone' && (
+        <GuiToolbar
+          session={session}
+          m={m}
+          id={id}
+          title={title}
+          input={input}
+          keyboard={keyboard}
+          onKeyboard={(on) => {
+            setKeyboard(on);
+            session?.focus();
+          }}
+          ime={ime || undefined}
+        />
       )}
       {viewOnly && status === 'open' && (
         <div className="gui-banner">

@@ -7,7 +7,7 @@ import type { Logger } from '#shared/lib/log.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { listenUnix } from '#machine/sockets.ts';
 import { closeQuietly, tryLock } from '#machine/sys/fs.ts';
-import type { Adapters, ClientInfo } from '../../adapter.ts';
+import type { Adapters, ClientInfo, McpServer } from '../../adapter.ts';
 import { validOption } from '../chat.ts';
 import type { Env } from '../env.ts';
 import type { SubscriberLimits } from '../subscriber.ts';
@@ -137,6 +137,11 @@ export interface HostOptionsBase<THost = unknown> {
   subscriberLimits?: SubscriberLimits;
   /** Replaces QUEUED_WINDOW_MAX (tests). */
   queuedWindowMax?: number;
+  /** The collaboration MCP server a collaborating chat's agent gets as the
+   * agent session chat (Request.collab; hosts/machine/chathost.ts: this
+   * build's collab-mcp command on the run directory's collab socket); a
+   * host without it gives none. */
+  collabMcp?: (chat: string) => McpServer;
 }
 
 /** A refusal of a request. */

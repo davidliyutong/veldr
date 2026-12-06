@@ -141,6 +141,10 @@ export class GUI {
   /** What H.264 encoders on NVIDIA GPUs may use (CUDA_VISIBLE_DEVICES):
    * the GPU chosen, or the GPUs not blocked; '' for any. */
   private encoderGPUs = '';
+  /** The render node VA-API encodes on first: the display's GPU when it
+   * is not NVIDIA's (H.264 then follows the GPU the windows are drawn
+   * with); 0 for none. */
+  private encoderRender = 0;
 
   private readonly env: MachineEnv;
   private readonly o: GUIMachineOptions;
@@ -215,6 +219,7 @@ export class GUI {
           // hubs attach again to the next one.
           if (h.action === 'restart-display') this.endWM();
           await this.display.start(h.args?.[0] ?? GUIDisplay.Auto, want, h.action === 'restart-display');
+          this.encoderRender = await this.display.vaapiNode();
           break;
         }
         case 'pick':
@@ -349,7 +354,7 @@ export class GUI {
       });
     const wm = new WindowManager({
       send: (b) => input?.send(b),
-      tools: () => ({ ...this.video.tools(), gpus: this.encoderGPUs }),
+      tools: () => ({ ...this.video.tools(), gpus: this.encoderGPUs, render: this.encoderRender }),
       logger: this.env.logger,
     });
     let ready!: () => void;

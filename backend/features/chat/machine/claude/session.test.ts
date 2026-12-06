@@ -324,6 +324,26 @@ describe('the program', () => {
     expect(env.KEEP_ME).toBe('1');
   }, 30_000);
 
+  test("the session's own MCP servers reach the program beside its settings' (a collaborating chat's)", async () => {
+    const server = { name: 'test-collab', command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], env: { A: '1' } };
+    const { r, s } = await started(initLines(), { edit: (p) => (p.mcpServers = [server]) });
+    await r.until(s, -1);
+    const argv = r.records()[0]!.argv as string[];
+    const i = argv.indexOf('--mcp-config');
+    expect(i).toBeGreaterThan(-1);
+    expect(JSON.parse(argv[i + 1]!)).toEqual({
+      mcpServers: { 'test-collab': { type: 'stdio', command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], env: { A: '1' } } },
+    });
+    // The settings' servers stay: no strict MCP configuration.
+    expect(argv).not.toContain('--strict-mcp-config');
+  }, 30_000);
+
+  test('a session without servers of its own passes the program none', async () => {
+    const { r, s } = await started(initLines());
+    await r.until(s, -1);
+    expect(r.records()[0]!.argv as string[]).not.toContain('--mcp-config');
+  }, 30_000);
+
   test("the host's own environment keeps what the SDK sets in it for the program", async () => {
     const before = process.env.CLAUDE_AGENT_SDK_VERSION;
     const { r, s } = await started(initLines());

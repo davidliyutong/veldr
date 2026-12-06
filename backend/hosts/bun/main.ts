@@ -82,6 +82,10 @@ async function main(argv: string[]): Promise<void> {
       const { mcpCommand } = await import('#hosts/machine/mcp.ts');
       process.exit(await mcpCommand(process.argv0, argv));
     }
+    case 'collab-mcp': {
+      const { collabMcpCommand } = await import('#hosts/machine/collabmcp.ts');
+      process.exit(await collabMcpCommand(argv));
+    }
     case 'chat-host': {
       const { chatHostCommand } = await import('#hosts/machine/chathost.ts');
       process.exit(await chatHostCommand(argv));

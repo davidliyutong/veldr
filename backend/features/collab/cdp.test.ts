@@ -36,7 +36,7 @@ import type {
 import { muxChild, muxParent } from '#hosts/desktop/mux.ts';
 import { serveParent } from '#hosts/desktop/serve.ts';
 import { collabFeature } from './hub.ts';
-import { createNodeCollabMcpRelay } from './machine.ts';
+import { createNodeCollabMcpRelay } from './machine/relay.ts';
 import {
   DESKTOP_PRINCIPAL,
   devicePrincipal,

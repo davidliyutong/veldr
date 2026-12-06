@@ -345,6 +345,15 @@ export class Display {
     return this.vgl;
   }
 
+  /** The minor of the render node the running GPU display draws with when
+   * it is not an NVIDIA GPU (VA-API encodes there first); 0 otherwise. */
+  async vaapiNode(): Promise<number> {
+    const st = await this.readState();
+    if (st.kind !== GUIDisplay.Xwayland || st.gpu || !st.node) return 0;
+    const m = /^\/dev\/dri\/renderD(\d+)$/.exec(st.node);
+    return m ? Number(m[1]) : 0;
+  }
+
   /** The display's state as the hub sees it. */
   async status(): Promise<GUIStatus> {
     const isLinux = this.o.linux ?? linux;

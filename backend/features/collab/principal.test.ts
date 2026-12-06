@@ -19,7 +19,9 @@ import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { collabFeature } from './hub.ts';
-import { createNodeCollabMcpRelay } from './machine.ts';
+import { createNodeCollabMcpRelay } from './machine/relay.ts';
+import { askHub, type Rpc } from './machine/relay.ts';
+import type { Ctx } from '#kernel/http/env.ts';
 import { devicePrincipal, nodePrincipal, type ChatBridge } from './types.ts';
 
 const cleanups: Array<() => void> = [];
@@ -44,7 +46,7 @@ async function makeHub() {
       spawned++;
       return { sessionId: `spawned_${spawned}` };
     },
-    async wakeAgent() {},
+    async promptAgent() {},
   };
   const feature = collabFeature({ dbPath: join(dir, 'hub.db'), configRepoDir: join(dir, 'collab-config'), hubId: 'hub_p', chats });
   const agents = new Map<string, FakeAgent>();
@@ -114,7 +116,21 @@ async function makeHub() {
     });
     return result(await relay.call(sessionId, rpc(name, args)));
   };
-  return { service, req, register, call, relayed, audit };
+  /** One request node nodeId relays over its own agent connection: the
+   * hub's answer as it is. */
+  const ask = async (nodeId: string, sessionId: string, request: unknown) => {
+    const agent = agents.get(nodeId)!;
+    return askHub(
+      {
+        async ask(h) {
+          const conn = await agent.open(h);
+          return { conn, reply: await readLine<Reply>(conn.reader) };
+        },
+      },
+      { session: sessionId, rpc: request as Rpc },
+    );
+  };
+  return { feature, service, req, register, call, relayed, ask, audit };
 }
 
 describe('agent sessions bound to their caller', () => {
@@ -217,5 +233,52 @@ describe('agent sessions bound to their caller', () => {
     const own = await h.relayed('gpu', child, 'whoami');
     expect(own.isError).toBe(false);
     expect(own.body).toMatchObject({ sessionId: child, agentKind: 'codex' });
+  });
+
+  test("a collaborating chat a client made is the agent session of its id: its node's, its chain the client's", async () => {
+    const h = await makeHub();
+    // What a chat route of the paired device dev_a hands the feature.
+    const fromDevice = { var: { client: 'remote' }, env: { deviceId: 'dev_a' } } as unknown as Ctx;
+    expect(h.feature.chatCollaborates('gpu', 'ws')).toBe(true);
+    expect(h.feature.chatCollaborates('gpu', 'ws_off')).toBe(false);
+    expect(h.feature.chatCollaborates('box', 'ws')).toBe(false);
+
+    h.feature.registerChat(fromDevice, { machine: 'gpu', workspace: 'ws', id: 'C0chat1', kind: 'codex', cwd: '/w/proj' });
+    expect(h.service.store.sessionPrincipal('C0chat1')).toBe(nodePrincipal('gpu'));
+    expect(h.service.store.sessionOrigin('C0chat1')).toBe(devicePrincipal('dev_a'));
+    expect(h.service.store.getSession('C0chat1')).toMatchObject({ nodeId: 'gpu', workspaceId: 'ws', agentKind: 'codex', cwd: '/w/proj' });
+
+    // Its agent calls over the node's connection; the client that made the
+    // chat, and another node, are other callers.
+    const own = await h.relayed('gpu', 'C0chat1', 'whoami');
+    expect(own.isError).toBe(false);
+    expect(own.body).toMatchObject({ sessionId: 'C0chat1', nodeId: 'gpu', workspaceId: 'ws' });
+    expect((await h.call(DEVICE_A, 'C0chat1', 'whoami')).body.error).toBe('session_principal_mismatch');
+    expect((await h.relayed('box', 'C0chat1', 'whoami')).body.error).toBe('session_principal_mismatch');
+
+    // Its session ends with the chat, on its own node only; a session another
+    // caller registered is not a chat's.
+    h.feature.endChat('box', 'C0chat1');
+    expect(h.service.store.getSession('C0chat1')!.status).not.toBe('closed');
+    h.feature.endChat('gpu', 'C0chat1');
+    expect(h.service.store.getSession('C0chat1')!.status).toBe('closed');
+    expect((await h.relayed('gpu', 'C0chat1', 'whoami')).body.error).toBe('session_not_found');
+    expect((await h.register(DEVICE_A, 's_a')).status).toBe(200);
+    h.feature.endChat('gpu', 's_a');
+    expect(h.service.store.getSession('s_a')!.status).not.toBe('closed');
+  });
+
+  test('a tool call of a session the hub never registered goes back to the node, for its next hub', async () => {
+    const h = await makeHub();
+    const call = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'whoami', arguments: {} } };
+    expect(await h.ask('gpu', 'C0other', call)).toEqual({ unknownSession: true });
+    // What needs no session is answered.
+    const listed = (await h.ask('gpu', 'C0other', { jsonrpc: '2.0', id: 2, method: 'tools/list' })) as { result: { tools: unknown[] } };
+    expect(listed.result.tools.length).toBeGreaterThan(0);
+    // A session it has, of another caller, is refused as such.
+    expect((await h.register(DEVICE_A, 's_a')).status).toBe(200);
+    const refused = (await h.ask('gpu', 's_a', call)) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    expect(refused.result.isError).toBe(true);
+    expect(JSON.parse(refused.result.content[0]!.text).error).toBe('session_principal_mismatch');
   });
 });

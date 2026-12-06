@@ -33,6 +33,7 @@ function WindowsButton({
 }) {
   const [open, setOpen] = useState(false);
   const unseen = useGui((g) => entries.some((e) => g.unseen[guiKey(e.m, e.w.id)]));
+  const collapsed = useGui((g) => g.collapsed);
   const labels = useStore(useShallow((s) => Object.fromEntries(Object.entries(s.machines).map(([id, st]) => [id, st.label]))));
   const gpuItems = (gpus?.list ?? []).map((g) => ({
     value: `gpu:${g.uuid}`,
@@ -53,7 +54,7 @@ function WindowsButton({
         ...entries.map((e) => ({
           value: guiKey(e.m, e.w.id),
           label: title(e),
-          description: `${e.w.w}×${e.w.h}`,
+          description: collapsed[guiKey(e.m, e.w.id)] ? `${e.w.w}×${e.w.h} · ${t('gui.collapsedMark')}` : `${e.w.w}×${e.w.h}`,
           icon: <AppWindow />,
           group: machines.size > 1 || gpuItems.length ? (labels[e.m] ?? e.m) : undefined,
         })),

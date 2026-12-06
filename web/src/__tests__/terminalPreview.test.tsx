@@ -18,6 +18,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { actions } from '../actions';
 import { APP_SLUG, storage } from '../brand';
 import { FRACTION_VAR, TerminalPreviewCurtain } from '../components/terminalPreview/TerminalPreviewCurtain';
 import { DragClass } from '../drag';
@@ -46,6 +47,7 @@ import {
 import { createTranscriptSource } from '../components/terminalPreview/transcript';
 import { clearDrafts } from '../conversation/Composer';
 import { useConversationAiHooks } from '../conversation/aiHooks';
+import type { MachineState } from '../lib/machine';
 import { clearInputHistory } from '../conversation/inputHistory';
 import { terminalComposerId } from '../components/terminalPreview/terminalComposer';
 import { t } from '../i18n';
@@ -482,6 +484,73 @@ describe('TerminalPreviewCurtain component behavior', () => {
       await new Promise((r) => setTimeout(r, 30));
     });
     expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
+  });
+
+  // The transcript's files open as the chat pane's do, from the terminal's
+  // pane: in split and full screen alike, a path under the home directory
+  // (~/) and one relative to the terminal's directory.
+  it('opens the files the transcript names, in split and full screen, from the terminal pane', async () => {
+    const openSpy = vi.spyOn(actions, 'openPath').mockResolvedValue(undefined);
+    const s = useStore.getState();
+    const before = s.machines;
+    s.setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+    const fetchTail = vi.fn(async (url: string) => {
+      if (url.includes('~0~b')) {
+        return {
+          tails: [
+            {
+              kind: 'opencode',
+              session: 'ses_live1234',
+              file: 'f1',
+              first: 0,
+              next: 1,
+              events: [
+                {
+                  seq: 0,
+                  t: 'update',
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'Check `~/notes.md:12:4` and src/app.ts:42:8' },
+                  },
+                },
+              ],
+            },
+          ],
+        };
+      }
+      return new Promise<never>(() => {});
+    });
+    try {
+      await act(async () => {
+        root.render(
+          createElement(TerminalPreviewCurtain, {
+            m: 'm',
+            terminal: 't1',
+            focused: true,
+            shown: true,
+            sourceOptions: { fetchTail, waitMs: 5000 },
+          }),
+        );
+      });
+      for (const mode of [CurtainMode.Split, CurtainMode.Fullscreen]) {
+        openSpy.mockClear();
+        await act(async () => {
+          useTerminalPreviewState.getState().setMode('m', 't1', mode);
+        });
+        await vi.waitFor(async () => {
+          await act(settle);
+          expect(host.querySelectorAll('.conv-agent a[data-file-path]')).toHaveLength(2);
+        });
+        const [homeLink, relLink] = [...host.querySelectorAll<HTMLElement>('.conv-agent a[data-file-path]')];
+        await act(async () => void homeLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+        expect(openSpy).toHaveBeenLastCalledWith('m', '/home/u/notes.md', { line: 12, col: 4, from: 't1' });
+        await act(async () => void relLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+        expect(openSpy).toHaveBeenLastCalledWith('m', '/work/proj/src/app.ts', { line: 42, col: 8, from: 't1' });
+      }
+    } finally {
+      openSpy.mockRestore();
+      useStore.setState({ machines: before });
+    }
   });
 
   // The Send to Terminal bar: a list on the terminal's screen refuses the

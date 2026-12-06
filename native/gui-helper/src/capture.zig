@@ -110,7 +110,7 @@ pub const Capture = struct {
     /// meanwhile.
     pub fn open(c: *Capture, o: proto.VideoOpen) !void {
         const bin = c.encoder orelse return c.ready(o.stream, null, "no encoder");
-        const e = video.spawn(c.gpa, bin, c.envp, o.w, o.h, o.kinds[0..o.nkinds], o.gpus) catch |err| {
+        const e = video.spawn(c.gpa, bin, c.envp, o.w, o.h, o.kinds[0..o.nkinds], o.gpus, o.render) catch |err| {
             var b: [64]u8 = undefined;
             return c.ready(o.stream, null, std.fmt.bufPrint(&b, "encoder: {s}", .{@errorName(err)}) catch "encoder did not start");
         };

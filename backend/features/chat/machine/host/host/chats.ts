@@ -128,6 +128,7 @@ async function newChatTurn(
     fresh: resume === '',
     renamed: false,
     untrustedTold: false,
+    ...(req.collab ? { collab: true } : {}),
   };
   h.prepareChatConfig(r, false);
   try {

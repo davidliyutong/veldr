@@ -272,22 +272,27 @@ export interface TerminalBridge {
 
 /** Clean bridge from collab to the chat feature (wired in compose.ts). */
 export interface ChatBridge {
+  /** Makes a chat of agentKind in cwd on nodeId whose agent has the
+   * collaboration MCP server; its session id is the chat's id. The chat
+   * takes no prompt yet: its session is registered first (promptAgent). */
   startAgent(opts: {
     nodeId: string;
     workspaceId: string;
     agentKind: FirstWaveAgentKind;
     cwd: string;
-    prompt?: string;
     signal?: AbortSignal;
   }): Promise<{ sessionId: string }>;
-  wakeAgent(opts: {
+  /** Sends text to the chat of sessionId as a prompt of clientId, which the
+   * chat takes once. Resolves once the chat acked it, or with untilTurnEnds
+   * once the turn that took it ended; rejects with the chat's refusal, a
+   * turn that failed or was cancelled, a prompt withdrawn before the agent
+   * took it, or a connection that broke. */
+  promptAgent(opts: {
     nodeId: string;
     sessionId: string;
-    messageId: string;
-    fromSessionId: string;
-    chainId: string;
-    subject: string;
-    body: string;
+    clientId: string;
+    text: string;
+    untilTurnEnds?: boolean;
     signal?: AbortSignal;
   }): Promise<void>;
   handoffAgent?(opts: { nodeId: string; fromSessionId: string; toSessionId: string; summary: string; signal?: AbortSignal }): Promise<void>;

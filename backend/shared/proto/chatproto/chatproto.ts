@@ -290,6 +290,11 @@ export interface Request {
   /** Additional environment variables for Op.New's agent process (kept in
    * memory only, never persisted to the journal or logged). */
   env?: Record<string, string>;
+  /** Op.New's, Op.Fork's and Op.Switch's chat collaborates: its agent gets
+   * the collaboration MCP server (docs/features/47-agent-collab.md) as the
+   * agent session of the chat's id, at each start; the host keeps it with
+   * the chat. A host of an earlier build ignores it. */
+  collab?: boolean;
   /** The chat of Op.Attach, Op.Close, Op.Delete, Op.Archive, Op.Unarchive
    * and Op.Seen. */
   chat?: string;

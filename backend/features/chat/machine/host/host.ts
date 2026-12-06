@@ -11,7 +11,7 @@ import type { Logger } from '#shared/lib/log.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { inode } from '#machine/sockets.ts';
-import type { Adapter, ClientInfo, Session } from '../adapter.ts';
+import type { Adapter, ClientInfo, McpServer, Session } from '../adapter.ts';
 import { AgentProcesses, signalGroup } from '../agentproc.ts';
 import { isEmbeddedRuntime } from '../runtime.ts';
 import { Chat, errorOf, now, perr } from './chat.ts';
@@ -454,6 +454,10 @@ export class Host {
     if (!adapter) return perr(chat.Code.Unsupported, `this host has no adapter ${spec.adapter}`);
     if (spec.argv.length === 0 && !isEmbeddedRuntime(adapter, spec)) return perr(chat.Code.Unsupported, 'the kind has no chat');
     return { spec, adapter };
+  }
+
+  collabMcp(chat: string): McpServer | undefined {
+    return this.opts.collabMcp?.(chat);
   }
 
   async checkCwd(cwd: string | undefined): Promise<chat.ChatError | undefined> {

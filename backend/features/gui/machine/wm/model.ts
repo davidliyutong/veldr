@@ -306,9 +306,10 @@ export interface FrameCost {
 export interface WMOptions {
   /** Sends a message to the helper. */
   send(b: Buffer): void;
-  /** The encoder, the stream kinds it makes (none: pictures only) and the
-   * NVIDIA GPUs it may use (CUDA_VISIBLE_DEVICES; '' or absent: any). */
-  tools?: () => { bin: string; kinds: string[]; gpus?: string };
+  /** The encoder, the stream kinds it makes (none: pictures only), the
+   * NVIDIA GPUs it may use (CUDA_VISIBLE_DEVICES; '' or absent: any) and
+   * the render node VA-API tries first (its minor; 0 or absent: none). */
+  tools?: () => { bin: string; kinds: string[]; gpus?: string; render?: number };
   logger: Logger;
   /** Milliseconds, monotonic. */
   now?: () => number;

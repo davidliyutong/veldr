@@ -159,6 +159,13 @@ async function serveNodeMcp(
     const req = await within(readLine<NodeMcpRequest>(reader), NODE_REQUEST_MS);
     if (!req || typeof req !== 'object') return;
     const sessionId = typeof req.session === 'string' ? req.session : '';
+    // A tool call of an agent session this hub never registered is another
+    // hub's of the node (a node serves several): the node asks the next.
+    const rpc = req.rpc as { method?: unknown } | null;
+    if (typeof rpc === 'object' && rpc !== null && rpc.method === 'tools/call' && sessionId && !service.store.getSession(sessionId)) {
+      await within(writeLine(stream, { unknownSession: true }), NODE_REPLY_MS);
+      return;
+    }
     void reader.chunk().then(
       () => gone.abort(),
       () => gone.abort(),
@@ -224,6 +231,15 @@ export interface CollabFeature extends FeatureDef {
     sessionId?: string,
     signal?: AbortSignal,
   ): Promise<Record<string, string>>;
+  /** Whether a chat made in (nodeId, workspaceId) collaborates: its agent
+   * gets the collaboration MCP server (Collaboration MCP is on there). */
+  chatCollaborates(nodeId: string, workspaceId: string): boolean;
+  /** Registers a collaborating chat the caller of c made on its node as the
+   * agent session of the chat's id: bound to the node, whose connection its
+   * agent's calls come over, its chain started by the caller. */
+  registerChat(c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }): void;
+  /** Ends the agent session of a chat of nodeId that was deleted. */
+  endChat(nodeId: string, chatId: string): void;
 }
 
 function lazyTerminalBridge(src?: TerminalBridge | (() => TerminalBridge | undefined)): TerminalBridge | undefined {
@@ -254,7 +270,7 @@ function lazyChatBridge(src?: ChatBridge | (() => ChatBridge | undefined)): Chat
   };
   return {
     startAgent: (o) => get().startAgent(o),
-    wakeAgent: (o) => get().wakeAgent(o),
+    promptAgent: (o) => get().promptAgent(o),
     handoffAgent: (o) => (get().handoffAgent ? get().handoffAgent!(o) : Promise.resolve()),
   };
 }
@@ -723,5 +739,23 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
     hasPruneTimer: () => hasPruneTimerRef(),
     workspaceConfigEnv: (nodeId: string, workspaceId: string, agentKind = 'claude', sessionId?: string, signal?: AbortSignal) =>
       svc ? svc.resolveSessionConfigEnv(nodeId, workspaceId, agentKind, sessionId, signal) : Promise.resolve({}),
+    chatCollaborates: (nodeId: string, workspaceId: string) => (svc ? svc.isWorkspaceMcpEnabled(nodeId, workspaceId) : false),
+    registerChat: (c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }) => {
+      if (!svc) throw new Fail('unavailable', 503, 'collaboration is not set up');
+      svc.registerSession({
+        sessionId: chat.id,
+        principal: nodePrincipal(chat.machine),
+        origin: principalOf(c) ?? '',
+        nodeId: chat.machine,
+        workspaceId: chat.workspace,
+        agentKind: chat.kind,
+        cwd: chat.cwd,
+      });
+    },
+    endChat: (nodeId: string, chatId: string) => {
+      if (!svc || !validCollabId(chatId)) return;
+      const s = svc.store.getSession(chatId);
+      if (s && s.nodeId === nodeId && svc.store.sessionPrincipal(chatId) === nodePrincipal(nodeId)) svc.endSession(chatId);
+    },
   });
 }

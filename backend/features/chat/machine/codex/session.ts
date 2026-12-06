@@ -351,8 +351,8 @@ export class CodexSession implements Session {
       const method = resume !== '' ? 'thread/resume' : 'thread/start';
       const res =
         resume !== ''
-          ? await conn.call('thread/resume', threadParams(resume, this.p.cwd, model), deadline)
-          : await conn.call('thread/start', threadParams('', this.p.cwd, model), deadline);
+          ? await conn.call('thread/resume', threadParams(resume, this.p.cwd, model, this.p.mcpServers), deadline)
+          : await conn.call('thread/start', threadParams('', this.p.cwd, model, this.p.mcpServers), deadline);
       const id = isObj(res) && isObj(res.thread) && typeof res.thread.id === 'string' ? res.thread.id : '';
       if (id === '') throw perr(Code.StartFailed, `${method} answered no thread`);
       if (first) this.thread = id;

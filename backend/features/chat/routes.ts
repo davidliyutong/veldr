@@ -12,8 +12,10 @@
 //     an agent kept for a directory ({sessions, nextCursor}); a change, as
 //     listing them may run the agent; audited as chat.sessions;
 //   - POST   /api/m/{id}/p/chat/new: a new chat from the body {kind, cwd,
-//     resume?, import?, options?{model, effort, mode, models}} ({chat}), audited as
-//     chat.new;
+//     resume?, import?, workspace?, options?{model, effort, mode, models}}
+//     ({chat}), audited as chat.new; in a workspace whose Collaboration MCP
+//     is on, the chat collaborates (CollabChats), as do the chats fork and
+//     switch make there;
 //   - POST   /api/m/{id}/p/chat/close?chat=: ends a chat's agent and keeps
 //     the chat ({}), audited as chat.close;
 //   - DELETE /api/m/{id}/p/chat/chat?chat=: forgets a chat and its log
@@ -168,6 +170,21 @@ export interface WorkspaceEnvLookup {
 
 export type CollabEnvLookup = (machine: string, workspace: string) => Promise<Record<string, string>>;
 
+/** How chats collaborate (docs/features/47-agent-collab.md), as compose.ts
+ * wires the collab feature: a chat made in a workspace whose Collaboration
+ * MCP is on collaborates (chatproto Request.collab), and is registered as
+ * the agent session of its id once made. */
+export interface CollabChats {
+  /** Whether a chat made in the machine's workspace collaborates. */
+  enabled(machine: string, workspace: string): boolean;
+  /** Registers chat, which collaborates, made on the machine for the caller
+   * of c: the agent session of its id, bound to the machine's node, its
+   * chain started by the caller. */
+  started(c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }): void;
+  /** Ends the agent session of a chat of the machine that was deleted. */
+  deleted(machine: string, chat: string): void;
+}
+
 const OK = {};
 
 /** The request's own signal, bounded by ms. */
@@ -182,8 +199,31 @@ export function routes(
   timing: Timing,
   workspaceEnv?: WorkspaceEnvLookup,
   collabEnv?: CollabEnvLookup,
+  collabChats?: CollabChats,
 ): void {
   const api = ctx.machineApi;
+  /** Whether the chat a route makes in workspace collaborates. */
+  const collaborates = (c: Ctx, workspace: string): boolean =>
+    workspace !== '' && collabChats !== undefined && collabChats.enabled(c.var.machine.id, workspace);
+  /** Registers the collaborating chat a route made, audited; the chat is
+   * made either way, and its agent's calls are refused while its session is
+   * not registered. */
+  const registerCollab = (c: Ctx, workspace: string, made: Record<string, unknown>) => {
+    const id = typeof made.id === 'string' ? made.id : '';
+    try {
+      collabChats!.started(c, {
+        machine: c.var.machine.id,
+        workspace,
+        id,
+        kind: typeof made.kind === 'string' ? made.kind : '',
+        cwd: typeof made.cwd === 'string' ? made.cwd : '',
+      });
+      c.var.audit.collab = true;
+    } catch (e) {
+      c.var.audit.collab = false;
+      ctx.logger(`chat ${id}: no collaboration session: ${(e as Error).message}`);
+    }
+  };
   const query = (c: Ctx, name: string) => c.req.query(name) ?? '';
   /** One request of the machine's chat host within ms: start starts the
    * host when none serves, agent configures it first. */
@@ -344,6 +384,7 @@ export function routes(
     } catch (e) {
       throw failOf(e);
     }
+    const collab = collaborates(c, b.workspace);
     const res = await ask(
       c,
       {
@@ -354,12 +395,14 @@ export function routes(
         ...(b.import ? { import: true } : {}),
         ...(options ? { options } : {}),
         ...(env ? { env } : {}),
+        ...(collab ? { collab: true } : {}),
       },
       { start: true, agent: true },
     );
     const id = res.chat?.id;
     if (typeof id !== 'string' || !chat.validChatID(id)) throw failOf(protocolError("the chat host's answer has no chat"));
     c.var.audit.chat = id;
+    if (collab) registerCollab(c, b.workspace, res.chat!);
     return c.json({ chat: res.chat, ...(vault ? { vault } : {}) });
   });
 
@@ -369,7 +412,13 @@ export function routes(
     return c.json(OK);
   };
   api.post('/close', ctx.mutating('close'), simple(chat.Op.Close));
-  api.delete('/chat', ctx.mutating('delete'), simple(chat.Op.Delete));
+  api.delete('/chat', ctx.mutating('delete'), async (c) => {
+    const id = chatParam(c);
+    await ask(c, { op: chat.Op.Delete, chat: id }, { start: true });
+    // A deleted chat's agent session ends with it.
+    collabChats?.deleted(c.var.machine.id, id);
+    return c.json(OK);
+  });
   api.post('/archive', ctx.mutating('archive'), simple(chat.Op.Archive));
   api.post('/unarchive', ctx.mutating('unarchive'), simple(chat.Op.Unarchive));
 
@@ -509,6 +558,7 @@ export function routes(
         throw failOf(e);
       }
     }
+    const collab = collaborates(c, b.workspace);
     const res = await ask(
       c,
       {
@@ -518,12 +568,14 @@ export function routes(
         ...(title ? { title } : {}),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
         ...(env ? { env } : {}),
+        ...(collab ? { collab: true } : {}),
       },
       { ms: timing.sessionsMs, start: true, agent: true },
     );
     const newId = res.chat?.id;
     if (typeof newId !== 'string' || !chat.validChatID(newId)) throw failOf(protocolError("the chat host's answer has no chat"));
     c.var.audit.forked_chat = newId;
+    if (collab) registerCollab(c, b.workspace, res.chat!);
     return c.json({ chat: res.chat, ...(vault ? { vault } : {}) });
   });
 
@@ -560,6 +612,7 @@ export function routes(
     } catch (e) {
       throw failOf(e);
     }
+    const collab = collaborates(c, b.workspace);
     const res = await ask(
       c,
       {
@@ -570,12 +623,14 @@ export function routes(
         ...(b.maxBytes != null ? { maxBytes: b.maxBytes } : {}),
         ...(options ? { options } : {}),
         ...(env ? { env } : {}),
+        ...(collab ? { collab: true } : {}),
       },
       { ms: timing.sessionsMs, start: true, agent: true },
     );
     const newId = res.chat?.id;
     if (typeof newId !== 'string' || !chat.validChatID(newId)) throw failOf(protocolError("the chat host's answer has no chat"));
     c.var.audit.switched_chat = newId;
+    if (collab) registerCollab(c, b.workspace, res.chat!);
     return c.json({ chat: res.chat, ...(vault ? { vault } : {}) });
   });
 

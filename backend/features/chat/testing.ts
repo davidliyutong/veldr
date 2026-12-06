@@ -515,6 +515,8 @@ export interface RigOptions {
   host?: (h: FakeChatHost) => void;
   /** Optional vault workspace env resolver. */
   workspaceEnv?: import('./hub.ts').ChatOptions['workspaceEnv'];
+  /** Whether chats collaborate (feature 47). */
+  collabChats?: import('./hub.ts').ChatOptions['collabChats'];
 }
 
 export interface Rig {
@@ -566,6 +568,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     now: () => Date.now() + offset,
     version: () => o.version ?? 'test',
     workspaceEnv: o.workspaceEnv,
+    collabChats: o.collabChats,
   });
   const store = new Settings('', { modules: [chatSettings, toggles([feature])] });
   const audit = memoryAudit();

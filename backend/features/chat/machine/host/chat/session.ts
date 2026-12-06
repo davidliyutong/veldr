@@ -5,7 +5,7 @@ import type { ChatSpec } from '#shared/agents/kinds.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Notice, noticeMethod } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
-import type { Adapter, ClientInfo, Session, Sink, StartParams } from '../../adapter.ts';
+import type { Adapter, ClientInfo, McpServer, Session, Sink, StartParams } from '../../adapter.ts';
 import type { AgentProcesses } from '../../agentproc.ts';
 import { resolveAdapterCommand } from '../../runtime.ts';
 import { agentEnv, type Env } from '../env.ts';
@@ -40,6 +40,9 @@ export interface SessionRuntimeHost {
   extraEnv?: Record<string, string>;
   settings(): chat.ClampedHostSettings;
   spec(kind: string): { spec: ChatSpec; adapter: Adapter } | chat.ChatError;
+  /** The collaboration MCP server of this chat's agent session, given
+   * whatever the chat says (ChatHost.collabMcp). */
+  collabMcp(): McpServer | undefined;
   checkCwd(cwd: string): Promise<chat.ChatError | undefined>;
   env(signal: AbortSignal): Promise<Env>;
   trusted(cwd: string): Promise<boolean>;
@@ -177,6 +180,9 @@ async function startAdapterSession(h: SessionRuntimeHost, st: Start, resume: str
     h.updates.fullAccessOff(st, opts.mode);
     opts.mode = chat.Mode.Default;
   }
+  // A collaborating chat's agent gets its collaboration server at each
+  // start (Request.collab).
+  const collab = h.row.collab ? h.collabMcp() : undefined;
   const p: StartParams = {
     kind,
     argv: resolved.argv,
@@ -189,6 +195,7 @@ async function startAdapterSession(h: SessionRuntimeHost, st: Start, resume: str
     trusted: await h.trusted(cwd),
     client: h.client,
     settings,
+    ...(collab ? { mcpServers: [collab] } : {}),
     procs: h.procs,
     logger: (l) => h.logger(`chat ${id}: ${l}`),
   };

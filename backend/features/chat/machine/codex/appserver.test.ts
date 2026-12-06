@@ -14,6 +14,7 @@ import { NAME } from '#shared/lib/brand.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { MODES } from '#shared/proto/chatproto/index.ts';
 import { CODEX_VERSION, SCHEMA_SHA256 } from './appserver.gen.ts';
+import type { McpServer } from '../adapter.ts';
 import { forkParams, modelListParams, policy, threadParams, turnParams } from './config.ts';
 import { toUserInput } from './mapping.ts';
 import { ServerRequest, type Conn } from './rpc.ts';
@@ -122,6 +123,22 @@ describe("Codex's app-server schema", () => {
       expect(invalid('AskForApproval', p.approval)).toBe('');
       expect(invalid('SandboxPolicy', p.sandbox)).toBe('');
     }
+    // The session's own MCP servers, as overrides of the thread's
+    // configuration: a key each, the user's servers kept.
+    const mcp: McpServer[] = [
+      { name: 'test-collab', command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], env: {}, toolTimeoutSec: 900 },
+      { name: 'other', command: '/bin/o', args: [], env: { A: '1' } },
+    ];
+    const config = {
+      'mcp_servers.test-collab': { command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], tool_timeout_sec: 900 },
+      'mcp_servers.other': { command: '/bin/o', args: [], env: { A: '1' } },
+    };
+    expect(threadParams('', '/w', 'm', mcp).config).toEqual(config);
+    expect(threadParams('t', '/w', '', mcp).config).toEqual(config);
+    expect(threadParams('', '/w', 'm').config).toBeUndefined();
+    expect(threadParams('', '/w', 'm', []).config).toBeUndefined();
+    expect(request('thread/start', threadParams('', '/w', 'm', mcp))).toBe('');
+    expect(request('thread/resume', threadParams('t', '/w', 'm', mcp))).toBe('');
     for (const model of ['', 'm']) {
       expect(request('thread/start', threadParams('', '/w', model))).toBe('');
       expect(request('thread/resume', threadParams('t', '/w', model))).toBe('');

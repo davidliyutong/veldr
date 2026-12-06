@@ -265,16 +265,21 @@ button.gui-note:hover {
   height: var(--ic-sm);
 }
 
-/* The page of a browser window showing one program window. */
+/* The page of a browser window showing one program window, the virtual
+   keyboard below it while shown. */
 .gui-page {
   position: fixed;
   inset: 0;
+  display: flex;
+  flex-direction: column;
   background: var(--bg);
   overflow: hidden;
 }
 .gui-host {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
   touch-action: none;
   user-select: none;
 }
@@ -354,24 +359,151 @@ button.gui-note:hover {
   resize: none;
   pointer-events: none;
 }
-.gui-ime-bar {
+/* The toolbar (gui/GuiToolbar.tsx): at the top edge, behind a handle
+   until the pointer comes to it. */
+.gui-toolbar {
   position: absolute;
-  right: 8px;
-  bottom: 8px;
-  z-index: 10;
+  top: 0;
+  left: 50%;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.gui-toolbar > * {
+  pointer-events: auto;
+}
+.gui-toolbar-bar {
   display: flex;
   align-items: center;
-  gap: 4px;
-}
-.gui-ime-toggle {
+  gap: 2px;
+  margin-top: 4px;
+  padding: 3px;
   background: var(--float);
   border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px var(--shadow);
+  transition:
+    transform 0.15s ease,
+    opacity 0.15s ease,
+    visibility 0s linear 0.15s;
+  transform: translateY(calc(-100% - 8px));
+  opacity: 0;
+  visibility: hidden;
+}
+.gui-toolbar[data-shown] .gui-toolbar-bar {
+  transform: none;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    transform 0.15s ease,
+    opacity 0.15s ease;
+}
+.gui-toolbar-bar button.icon {
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0;
+}
+.gui-toolbar-bar button.icon .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.gui-toolbar-bar button[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.gui-toolbar-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--line-2);
+}
+.gui-toolbar-handle {
+  position: absolute;
+  top: 0;
+  width: 44px;
+  height: 7px;
+  min-height: 0;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-top: none;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  background: var(--float);
+  opacity: 0.7;
+  cursor: pointer;
+}
+.gui-toolbar[data-shown] .gui-toolbar-handle {
+  visibility: hidden;
+}
+/* The virtual keyboard (gui/GuiKeyboard.tsx): 15 key units for the main
+   block, 3 for the navigation keys, as wide as the window allows. */
+.gui-kbd {
+  --u: min(40px, calc((100vw - 28px) / 18.5));
+  --kg: 3px;
+  /* A key's width in key units, which each key sets. */
+  --w: 1;
+  flex: none;
+  display: flex;
+  justify-content: center;
+  gap: calc(var(--u) * 0.5);
+  padding: 6px 8px 8px;
+  background: var(--bg-2);
+  border-top: 1px solid var(--line-2);
+  user-select: none;
+  touch-action: none;
+}
+.gui-kbd-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--kg);
+}
+.gui-kbd-row {
+  display: flex;
+  height: calc(var(--u) * 0.85);
+}
+.gui-kbd-row.gui-kbd-fn {
+  height: calc(var(--u) * 0.65);
+  margin-bottom: calc(var(--u) * 0.15);
+}
+.gui-kbd-gap,
+.gui-kbd-key {
+  flex: none;
+  width: calc(var(--u) * var(--w) - var(--kg));
+  margin-right: var(--kg);
+}
+.gui-kbd-key {
+  height: 100%;
+  min-height: 0;
+  padding: 0 2px;
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-3);
+  color: var(--fg);
+  font-size: calc(var(--u) * 0.3);
+  line-height: 1;
+  white-space: nowrap;
+}
+.gui-kbd-key:active,
+.gui-kbd-key[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.gui-kbd-key:disabled {
+  opacity: 0.5;
+}
+/* The IME's input mode, in the toolbar. */
+.gui-ime-toggle {
+  background: transparent;
+  border: 1px solid transparent;
   color: var(--fg-dim);
-  opacity: 0.75;
 }
 .gui-ime-toggle:hover,
 .gui-ime-toggle.active {
-  opacity: 1;
   color: var(--fg);
 }
 .gui-ime-toggle.active {

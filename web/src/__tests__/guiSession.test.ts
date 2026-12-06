@@ -104,6 +104,55 @@ describe('a viewed program window', () => {
   // the lock as it was, and Chrome there reports the key as a keydown when
   // the lock comes on and a keyup when it goes off: the key is not sent, each
   // key press carries the lock's state.
+  it('sends the toolbar’s combinations and keys in order, only while it controls the windows', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
+    await new Promise((r) => setTimeout(r, 0));
+    const ws = FakeWS.last;
+    const keys = () =>
+      ws.sent.filter((c) => c.cmd === 'key').map((c) => `${c.keycode}${c.down ? 'v' : '^'}${'capsLock' in c ? c.capsLock : ''}`);
+    // Ctrl (37) Alt (64) T (28): pressed in order, released in reverse;
+    // the display's Lock is left alone. A key the display lacks is dropped.
+    expect(s.sendCombo(['ControlLeft', 'AltLeft', 'KeyT', 'Fn'])).toBe(true);
+    expect(keys()).toEqual(['37v', '64v', '28v', '28^', '64^', '37^']);
+    ws.sent.length = 0;
+    expect(s.pressKey('KeyA', true, true)).toBe(true);
+    expect(s.pressKey('KeyA', false, true)).toBe(true);
+    expect(keys()).toEqual(['38vtrue', '38^']);
+    expect(s.sendCombo(['Fn'])).toBe(false);
+    ws.event({ ev: 'role' }); // another connection controls
+    ws.sent.length = 0;
+    expect(s.sendCombo(['KeyT'])).toBe(false);
+    expect(s.pressKey('KeyT', true)).toBe(false);
+    expect(keys()).toEqual([]);
+    s.dispose();
+  });
+
+  it('closes the program window when its browser window closes, unless collapsed', async () => {
+    const fetchMock = vi.fn(() => Promise.resolve(new Response()));
+    vi.stubGlobal('fetch', fetchMock);
+    const close = vi.spyOn(window, 'close').mockImplementation(() => {});
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    try {
+      let s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
+      window.dispatchEvent(new Event('pagehide'));
+      expect(fetchMock).toHaveBeenCalledWith('/m/m1/gui/7/close', expect.objectContaining({ method: 'POST', keepalive: true }));
+      s.dispose();
+      fetchMock.mockClear();
+      s = new GuiSession('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);
+      s.collapse();
+      expect(close).toHaveBeenCalledOnce();
+      window.dispatchEvent(new Event('pagehide'));
+      expect(fetchMock).not.toHaveBeenCalled();
+      s.dispose();
+    } finally {
+      close.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps Caps Lock local and sends its state with each key press', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);

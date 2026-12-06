@@ -195,6 +195,7 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
         fresh: !native,
         renamed: !!(customTitle || src.r.renamed || title),
         untrustedTold: false,
+        ...(req.collab ? { collab: true } : {}),
       };
       h.prepareChatConfig(r, false);
       try {
@@ -374,6 +375,7 @@ export async function switchChatOp(h: TransferHost, req: Request): Promise<chat.
         fresh: true,
         renamed: !!title,
         untrustedTold: false,
+        ...(req.collab ? { collab: true } : {}),
       };
       h.prepareChatConfig(r, false);
       try {

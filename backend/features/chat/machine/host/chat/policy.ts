@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
-import type { Adapter, ClientInfo, Session } from '../../adapter.ts';
+import type { Adapter, ClientInfo, McpServer, Session } from '../../adapter.ts';
 import type { AgentProcesses } from '../../agentproc.ts';
 import type { Env } from '../env.ts';
 import { capStderr, isWellFormed, lineOf } from '../events.ts';
@@ -21,6 +21,9 @@ export interface ChatHost {
   readonly stopping: boolean;
   settings(): chat.ClampedHostSettings;
   spec(kind: string | undefined): { spec: ChatSpec; adapter: Adapter } | chat.ChatError;
+  /** The collaboration MCP server of the agent session chat; undefined when
+   * the host has none to give (HostOptionsBase.collabMcp). */
+  collabMcp(chat: string): McpServer | undefined;
   checkCwd(cwd: string | undefined): Promise<chat.ChatError | undefined>;
   env(signal: AbortSignal): Promise<Env>;
   trusted(dir: string): Promise<boolean>;

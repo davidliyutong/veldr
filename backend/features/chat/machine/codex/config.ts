@@ -2,6 +2,7 @@
 // parameters of its threads and turns, and its configuration options (the
 // models model/list offers, their efforts, the modes).
 import * as chat from '#shared/proto/chatproto/index.ts';
+import type { McpServer } from '../adapter.ts';
 import { Mode, MODES, type Capabilities, type ConfigOption, type ModelOption, type SlashCommand } from '#shared/proto/chatproto/index.ts';
 import type {
   AskForApproval,
@@ -95,11 +96,36 @@ export function turnParams(thread: string, cwd: string, clientMessage: string, i
   return p;
 }
 
+/** The configuration overrides that give a thread the session's own MCP
+ * servers (StartParams.mcpServers): a key of its own each
+ * (mcp_servers.<name>), so that the user's servers stay. Overrides go with
+ * the request: nothing is written to ~/.codex/config.toml. */
+export function mcpConfig(servers: readonly McpServer[]): Record<string, unknown> | undefined {
+  if (servers.length === 0) return undefined;
+  return Object.fromEntries(
+    servers.map((s) => [
+      `mcp_servers.${s.name}`,
+      {
+        command: s.command,
+        args: [...s.args],
+        ...(Object.keys(s.env).length > 0 ? { env: { ...s.env } } : {}),
+        ...(s.toolTimeoutSec ? { tool_timeout_sec: s.toolTimeoutSec } : {}),
+      },
+    ]),
+  );
+}
+
 /** thread/start's parameters (resume "") or thread/resume's: always
- * read-only, asking the user (the real policy goes with each turn). */
-export function threadParams(resume: '', cwd: string, model: string): ThreadStartParams;
-export function threadParams(resume: string, cwd: string, model: string): ThreadResumeParams;
-export function threadParams(resume: string, cwd: string, model: string): ThreadStartParams | ThreadResumeParams {
+ * read-only, asking the user (the real policy goes with each turn), with
+ * the session's own MCP servers. */
+export function threadParams(resume: '', cwd: string, model: string, mcp?: readonly McpServer[]): ThreadStartParams;
+export function threadParams(resume: string, cwd: string, model: string, mcp?: readonly McpServer[]): ThreadResumeParams;
+export function threadParams(
+  resume: string,
+  cwd: string,
+  model: string,
+  mcp: readonly McpServer[] = [],
+): ThreadStartParams | ThreadResumeParams {
   const p: ThreadStartParams & Partial<ThreadResumeParams> = {
     cwd,
     approvalPolicy: 'on-request',
@@ -107,6 +133,8 @@ export function threadParams(resume: string, cwd: string, model: string): Thread
     sandbox: 'read-only',
   };
   if (model !== '') p.model = model;
+  const config = mcpConfig(mcp);
+  if (config) p.config = config;
   if (resume !== '') return { ...p, threadId: resume, excludeTurns: true } satisfies ThreadResumeParams;
   return p;
 }

@@ -9,11 +9,10 @@ import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { Fail } from '#kernel/fail.ts';
-import { defineMachine, type MachineEnv, type MachineSession } from '#machine/feature.ts';
+import { defineMachine, type MachineEnv } from '#machine/feature.ts';
 import { env as brandEnv } from '#shared/lib/brand.ts';
-import { Op, readLine, writeLine } from '#shared/proto/agentproto/index.ts';
-import { closeStream } from '#shared/proto/yamux.ts';
 import { computeBundleDigest, scanCredentials, sha256Hex, validateConfigPath } from './managedConfig.ts';
+import { serveCollabSocket, type CollabSocketOptions } from './machine/mcp.ts';
 import { collabProtocol } from './protocol.ts';
 import { MAX_RETAINED_CONFIG_VERSIONS } from './types.ts';
 
@@ -308,40 +307,10 @@ export class ManagedConfigReceiver {
 
 export interface CollabMachineOptions {
   maxRetained?: number;
-}
-
-/** How long the hub has to take a relayed call's stream. The hub bounds a
- * call's own waits (wait_for, approvals) itself. */
-const RELAY_ASK_MS = 15_000;
-
-export interface NodeCollabMcpRelayOptions {
-  /** The session of the hub the agents' calls go to (the hub that started
-   * them); null while none is connected. */
-  hub: () => Pick<MachineSession, 'ask'> | null;
-}
-
-/** Node-side MCP relay for the `agent -> Node -> Backend` call chain (§10):
- * each call is a stream of op collab.mcp the node opens over its own agent
- * connection to the hub, which takes the node's identity from that
- * connection (the relay claims none) and lets it act only as the agent
- * sessions bound to the node. */
-export function createNodeCollabMcpRelay(opts: NodeCollabMcpRelayOptions) {
-  return {
-    async call(sessionId: string, rpcRequest: unknown, signal?: AbortSignal): Promise<unknown> {
-      if (!sessionId) throw new Fail('invalid_session', 401, 'node collab relay requires a sessionId');
-      const hub = opts.hub();
-      if (!hub) throw new Fail('unavailable', 503, 'no hub is connected');
-      const { conn, reply } = await hub.ask({ op: Op.CollabMcp }, RELAY_ASK_MS, signal);
-      try {
-        if (!reply.ok) throw new Fail(reply.code || 'unavailable', 503, reply.error || 'the hub refused the call');
-        await writeLine(conn.stream, { session: sessionId, rpc: rpcRequest });
-        return await readLine<unknown>(conn.reader);
-      } finally {
-        conn.reader.release();
-        closeStream(conn.stream);
-      }
-    },
-  };
+  /** How often the collaboration socket is checked (#machine/sockets.ts). */
+  socketWatchMs?: number;
+  /** Who connected to the socket (tests). */
+  peerCred?: CollabSocketOptions['peerCred'];
 }
 
 export function collabMachine(opts: CollabMachineOptions = {}) {
@@ -349,6 +318,15 @@ export function collabMachine(opts: CollabMachineOptions = {}) {
     const receiver = new ManagedConfigReceiver(join(env.base, 'collab-config'), {
       maxRetained: opts.maxRetained,
     });
+    // The agents of collaborating chats call through <run>/collab.sock.
+    const socket = serveCollabSocket({
+      run: env.run,
+      sessions: env.sessions,
+      signal: env.signal,
+      logger: env.logger,
+      everyMs: opts.socketWatchMs,
+      peerCred: opts.peerCred,
+    }).catch((e) => env.logger(`collab: ${(e as Error).message}`));
     return {
       actions: {
         activateConfig: (params) => receiver.activate(params),
@@ -356,6 +334,9 @@ export function collabMachine(opts: CollabMachineOptions = {}) {
         sessionConfigEnv: (params) => receiver.sessionEnv(params),
       },
       housekeep: (now) => receiver.housekeep(now),
+      async close() {
+        await socket;
+      },
     };
   });
 }

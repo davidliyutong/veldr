@@ -529,6 +529,47 @@ describe('the ACP adapter', () => {
     });
   }
 
+  // A session's own MCP servers (a collaborating chat's) go with
+  // session/new, session/resume and session/load, as the stdio servers
+  // every agent of the protocol runs.
+  test("the session's own MCP servers go with the session it makes or takes up", async () => {
+    const servers = `[{"name":"test-collab","command":"/opt/test/bin","args":["collab-mcp","--session","C1"],"env":[{"name":"A","value":"1"}]}]`;
+    const withLoad = `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}`;
+    for (const tt of [
+      {
+        resume: '',
+        steps: (d: string) => [
+          msgLine('out', init),
+          msgLine('in', withLoad),
+          msgLine('out', `{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"${d}","mcpServers":${servers}}}`),
+          msgLine('in', `{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}`),
+        ],
+        code: chat.Code.AuthRequired,
+      },
+      {
+        resume: 's1',
+        steps: (d: string) => [
+          msgLine('out', init),
+          msgLine('in', withLoad),
+          msgLine(
+            'out',
+            `{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1","cwd":"${d}","mcpServers":${servers}}}`,
+          ),
+          msgLine('in', `{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"Resource not found","data":{"uri":"s1"}}}`),
+        ],
+        code: chat.Code.NotFound,
+      },
+    ]) {
+      const h = new Harness();
+      const p = h.params(tt.steps(h.dir));
+      p.resume = tt.resume;
+      p.mcpServers = [{ name: 'test-collab', command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], env: { A: '1' } }];
+      // The agent's answer after the line it expected: a line of other
+      // params would have ended the fake otherwise.
+      expect((await rejects(h.a.start(p, h.host, AbortSignal.timeout(PATIENCE)))).code).toBe(tt.code);
+    }
+  });
+
   test('a start that takes too long, or is called off', async () => {
     const h = new Harness();
     const slow = [msgLine('out', init)];

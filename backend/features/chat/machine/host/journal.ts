@@ -44,7 +44,8 @@ const DELETE_BATCH = 2000;
  * with its type, item and time. Times are milliseconds since the epoch, 0
  * for none. A chat is fresh while its agent's session never had a turn;
  * renamed when the user named it; untrusted_told when its log tells that
- * its agent started without the project's own settings. trusted lists the
+ * its agent started without the project's own settings; collab when its
+ * agent gets the collaboration MCP server. trusted lists the
  * directories the user trusted, with when, and the device and inode the
  * directory had then. */
 export const MIGRATIONS: readonly string[] = [
@@ -100,6 +101,9 @@ export const MIGRATIONS: readonly string[] = [
 	ALTER TABLE trusted ADD COLUMN ino INTEGER NOT NULL DEFAULT 0;`,
   // archived: when the chat was archived (Op.Archive), 0 while it is not.
   `ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`,
+  // collab: the chat's agent gets the collaboration MCP server
+  // (Request.collab).
+  `ALTER TABLE chats ADD COLUMN collab INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** What the journal keeps of a chat. */
@@ -116,6 +120,8 @@ export interface Row {
   /** The log tells that the agent started without the project's own
    * settings, since its last start in a trusted folder. */
   untrustedTold: boolean;
+  /** The chat's agent gets the collaboration MCP server (Request.collab). */
+  collab?: boolean;
 }
 
 /** An event as the journal keeps it. */
@@ -303,7 +309,7 @@ export class Journal {
     return {
       sql: `UPDATE chats SET kind = ?, title = ?, cwd = ?, session_id = ?, state = ?, error = ?, created = ?, seen = ?,
 		closed = ?, handed_off = ?, agent_version = ?, config = ?, commands = ?, usage = ?, capabilities = ?, options = ?,
-		fresh = ?, renamed = ?, untrusted_told = ?, archived = ? WHERE id = ?`,
+		fresh = ?, renamed = ?, untrusted_told = ?, archived = ?, collab = ? WHERE id = ?`,
       params: [
         c.kind,
         c.title,
@@ -325,6 +331,7 @@ export class Journal {
         r.renamed ? 1 : 0,
         r.untrustedTold ? 1 : 0,
         ms(c.archived),
+        r.collab ? 1 : 0,
         c.id,
       ],
     };
@@ -367,7 +374,7 @@ export class Journal {
   async loadChats(): Promise<(Row & { first: number })[]> {
     const rows = await this.all(`SELECT id, kind, title, cwd, session_id, state, error, created, updated, seq, seen,
 		closed, handed_off, agent_version, config, commands, usage, capabilities, turn_end, options, history_after, bytes,
-		fresh, renamed, untrusted_told, archived,
+		fresh, renamed, untrusted_told, archived, collab,
 		(SELECT MIN(seq) FROM events WHERE chat = chats.id) AS first FROM chats`);
     return rows.map((r) => {
       const c: chat.Chat = {
@@ -408,6 +415,7 @@ export class Journal {
         fresh: num(r.fresh!) !== 0,
         renamed: num(r.renamed!) !== 0,
         untrustedTold: num(r.untrusted_told!) !== 0,
+        ...(num(r.collab!) !== 0 ? { collab: true } : {}),
       };
     });
   }

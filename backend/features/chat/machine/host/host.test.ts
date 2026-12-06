@@ -1878,3 +1878,55 @@ describe('the chat host', () => {
 void writeFileSync;
 void mkdtempSync;
 void tmpdir;
+
+// A collaborating chat (chatproto Request.collab, docs/features/47): its
+// agent gets the collaboration MCP server for the agent session of the
+// chat's id at every start, after the host started again too; the chats a
+// fork or a switch makes collaborate when their request says so.
+describe('collaborating chats', () => {
+  const server = (id: string) => ({ name: 'test-collab', command: '/bin/test', args: ['collab-mcp', '--session', id], env: {} });
+
+  test("a collaborating chat's agent gets the collaboration server at each start; another chat's none", async () => {
+    const h = await host((t) => (t.o.collabMcp = server));
+    const { chat: c, s } = await h.newChat({ collab: true });
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(c.id)]);
+    await h.newChat();
+    expect(h.fake.starts.at(-1)!.mcpServers).toBeUndefined();
+
+    // A fork and a switch: as their requests say.
+    const a = await h.attach(c.id, 0);
+    await a.until((e) => e.t === chat.EventType.State && e.state === chat.State.Idle);
+    await a.command({ op: chat.CommandOp.Prompt, content: text('one') });
+    await s.expect('prompt:one');
+    s.endTurn('end_turn');
+    await a.until((e) => e.t === chat.EventType.State && e.state === chat.State.Idle);
+    a.close();
+    h.fake.forkErr = { code: chat.Code.Unsupported, message: 'no native fork' };
+    const forked = await h.request({ op: chat.Op.Fork, chat: c.id, collab: true });
+    await h.fake.session();
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(forked.chat!.id)]);
+    const plainFork = await h.request({ op: chat.Op.Fork, chat: c.id });
+    expect(plainFork.ok).toBe(true);
+    await h.fake.session();
+    expect(h.fake.starts.at(-1)!.mcpServers).toBeUndefined();
+    const switched = await h.request({ op: chat.Op.Switch, chat: c.id, targetKind: FAKE_KIND, collab: true });
+    await h.fake.session();
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(switched.chat!.id)]);
+
+    // The journal keeps it: the agent started again after the host did.
+    await h.restart();
+    const starts = h.fake.starts.length;
+    const b = await h.attach(c.id);
+    expect(await b.command({ op: chat.CommandOp.Prompt, content: text('again') })).toBeUndefined();
+    await eventually('the agent to start again', () => h.fake.starts.length > starts);
+    expect(h.fake.starts.at(-1)!.resume).not.toBe('');
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(c.id)]);
+    b.close();
+  });
+
+  test('a host with no collaboration server gives a collaborating chat none', async () => {
+    const h = await host();
+    await h.newChat({ collab: true });
+    expect(h.fake.starts.at(-1)!.mcpServers).toBeUndefined();
+  });
+});

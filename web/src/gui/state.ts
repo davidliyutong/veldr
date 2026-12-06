@@ -1,7 +1,9 @@
 // Windows of programs on machines (docs/features/14-gui-windows.md). The
 // hub sends each machine's display state; a window that appeared while
 // this page was open is "unseen" until it is opened, and marked on its
-// terminal's pane.
+// terminal's pane. A window collapsed from its browser window (its
+// toolbar) is "collapsed" until it is shown again: the program runs on,
+// nothing of it is sent.
 
 import { create } from 'zustand';
 import { APP_SLUG } from '../brand';
@@ -88,24 +90,35 @@ interface GuiStore {
   /** Machines whose display error the user dismissed; it shows again once
    * the display left the error phase and failed again. */
   dismissed: Record<string, true>;
+  /** Windows collapsed from their browser window, by guiKey. */
+  collapsed: Record<string, true>;
   setState(st: GuiState): void;
   markSeen(m: string, id: number): void;
+  markCollapsed(m: string, id: number): void;
   dismiss(m: string): void;
+}
+
+/** keys without those of machine m's windows not in ids. */
+function present(keys: Record<string, true>, m: string, ids: Set<number>): Record<string, true> {
+  const out = { ...keys };
+  for (const k of Object.keys(out)) {
+    const i = k.lastIndexOf('|');
+    if (k.slice(0, i) === m && !ids.has(Number(k.slice(i + 1)))) delete out[k];
+  }
+  return out;
 }
 
 export const useGui = create<GuiStore>((set) => ({
   machines: {},
   unseen: {},
   dismissed: {},
+  collapsed: {},
   setState: (st) =>
     set((s) => {
       const prev = s.machines[st.m];
-      const unseen = { ...s.unseen };
       const ids = new Set(st.windows.map((w) => w.id));
-      for (const k of Object.keys(unseen)) {
-        const [m, id] = k.split('|');
-        if (m === st.m && !ids.has(Number(id))) delete unseen[k];
-      }
+      const unseen = present(s.unseen, st.m, ids);
+      const collapsed = present(s.collapsed, st.m, ids);
       // Windows present when the page loaded are not new.
       if (prev) {
         const before = new Set(prev.windows.map((w) => w.id));
@@ -116,16 +129,24 @@ export const useGui = create<GuiStore>((set) => ({
         dismissed = { ...dismissed };
         delete dismissed[st.m];
       }
-      return { machines: { ...s.machines, [st.m]: st }, unseen, dismissed };
+      return { machines: { ...s.machines, [st.m]: st }, unseen, dismissed, collapsed };
     }),
   dismiss: (m) => set((s) => ({ dismissed: { ...s.dismissed, [m]: true } })),
   markSeen: (m, id) =>
     set((s) => {
       const k = guiKey(m, id);
-      if (!s.unseen[k]) return s;
+      if (!s.unseen[k] && !s.collapsed[k]) return s;
       const unseen = { ...s.unseen };
+      const collapsed = { ...s.collapsed };
       delete unseen[k];
-      return { unseen };
+      delete collapsed[k];
+      return { unseen, collapsed };
+    }),
+  markCollapsed: (m, id) =>
+    set((s) => {
+      const k = guiKey(m, id);
+      if (s.collapsed[k] || !s.machines[m]?.windows.some((w) => w.id === id)) return s;
+      return { collapsed: { ...s.collapsed, [k]: true } };
     }),
 }));
 

@@ -25,7 +25,7 @@ import {
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { AgentProcess } from '../agentproc.ts';
-import type { PromptParams, Session, Sink, StartParams } from '../adapter.ts';
+import type { McpServer, PromptParams, Session, Sink, StartParams } from '../adapter.ts';
 import type { SessionObserver } from '../observer.ts';
 import { acpExtension } from './extensions.ts';
 import {
@@ -137,6 +137,23 @@ interface Queued {
   clientId: string;
   content: unknown[];
   wireContent?: unknown[];
+}
+
+/** The session's own MCP servers (StartParams.mcpServers) as session/new,
+ * session/resume and session/load take them: stdio servers, which every
+ * agent of the protocol runs. */
+export function acpMcpServers(servers: readonly McpServer[]): Array<{
+  name: string;
+  command: string;
+  args: string[];
+  env: Array<{ name: string; value: string }>;
+}> {
+  return servers.map((s) => ({
+    name: s.name,
+    command: s.command,
+    args: [...s.args],
+    env: Object.entries(s.env).map(([name, value]) => ({ name, value })),
+  }));
 }
 
 /** The error of a command or a turn, from the error of the call to the
@@ -387,6 +404,7 @@ export class AcpSession implements Session {
     const init = await initialize(this.conn, p.client, this.t.initialize, signal);
     this.caps = init.capabilities;
     const meta = p.newSessionMeta ? { _meta: p.newSessionMeta } : {};
+    const mcpServers = acpMcpServers(p.mcpServers ?? []);
     let res: unknown;
     let id = p.resume;
     const loadSession = async () => {
@@ -395,24 +413,20 @@ export class AcpSession implements Session {
       this.sid = id;
       this.replaying = true;
       try {
-        return await this.conn.call('session/load', { sessionId: id, cwd: p.cwd, mcpServers: [], ...meta }, { ms: this.t.load, signal });
+        return await this.conn.call('session/load', { sessionId: id, cwd: p.cwd, mcpServers, ...meta }, { ms: this.t.load, signal });
       } finally {
         this.replaying = false;
       }
     };
     if (p.resume === '') {
-      res = await this.conn.call('session/new', { cwd: p.cwd, mcpServers: [], ...meta }, { ms: this.t.session, signal });
+      res = await this.conn.call('session/new', { cwd: p.cwd, mcpServers, ...meta }, { ms: this.t.session, signal });
       if (!isObj(res) || typeof res.sessionId !== 'string' || res.sessionId === '')
         throw new Error('acp: session/new: an answer without a sessionId');
       id = res.sessionId;
     } else if (this.caps.resume) {
       this.sid = id;
       try {
-        res = await this.conn.call(
-          'session/resume',
-          { sessionId: id, cwd: p.cwd, mcpServers: [], ...meta },
-          { ms: this.t.session, signal },
-        );
+        res = await this.conn.call('session/resume', { sessionId: id, cwd: p.cwd, mcpServers, ...meta }, { ms: this.t.session, signal });
       } catch (err) {
         if (
           this.caps.loadSession &&

@@ -42,6 +42,7 @@ import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { actions } from '../../actions';
 import { Composer } from '../../conversation/Composer';
 import { Conversation, type ConversationHandle } from '../../conversation/Conversation';
 import { agentKind } from '../../conversation/kinds';
@@ -454,7 +455,17 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
 
   const agentTitle = agentKind(agent)?.title ?? agent;
   const cwd = terms.directory(m, terminal);
-  const base = useMemo(() => (cwd ? { m, dir: cwd } : undefined), [m, cwd]);
+  const home = useStore((s) => s.machines[m]?.info?.home);
+  const base = useMemo(() => (cwd ? { m, dir: cwd, ...(home ? { home } : {}) } : undefined), [m, cwd, home]);
+  // A file the transcript names opens as the chat pane's do, from this
+  // terminal's pane.
+  const onOpenFile = useCallback(
+    (path: string, line?: number, col?: number) => {
+      const resolved = path.startsWith('~/') && home ? home + path.slice(1) : path;
+      void actions.openPath(m, resolved, { line, col, from: terminal });
+    },
+    [m, terminal, home],
+  );
 
   // Full by Switch Agent Preview Layout: the keyboard goes to the Send to
   // Terminal bar, the terminal being out of sight (cycle.ts).
@@ -634,6 +645,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                 imagePlaceholderOnly
                 minimap={minimap}
                 onUserPrompts={setPrompts}
+                onOpenFile={onOpenFile}
               />
             )}
           </div>

@@ -60,6 +60,7 @@ const request = z.object({
     .record(z.string(), z.string())
     .nullish()
     .transform((v) => v ?? undefined),
+  collab: bool,
   chat: str,
   from: seq,
   tail: int,

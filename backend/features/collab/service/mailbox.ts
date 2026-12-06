@@ -13,7 +13,7 @@ import {
   validCollabId,
   workspaceKey,
 } from '../types.ts';
-import type { WakeOutcome } from '../wake.ts';
+import { wakePrompt, type WakeOutcome } from '../wake.ts';
 import { clampWaitMs, validCleanPosixPath, type ServiceContext } from './types.ts';
 
 /** Waiters blocked in wait_for_reply keyed by target sessionId. */
@@ -276,7 +276,7 @@ export async function toolStartAgent(
   });
 
   const spawnedId = ctx.chats
-    ? (await ctx.chats.startAgent({ nodeId, workspaceId, agentKind, cwd, prompt, signal })).sessionId
+    ? (await ctx.chats.startAgent({ nodeId, workspaceId, agentKind, cwd, signal })).sessionId
     : `sess_${randomBytes(12).toString('hex')}`;
 
   // Spawned session gets target workspace defaults intersected with caller's
@@ -322,6 +322,25 @@ export async function toolStartAgent(
   if (focus) {
     ctx.emit({ kind: 'ui_action', action: 'focus_agent', nodeId, workspaceId, sessionId: created.sessionId }, nodeId);
   }
+  // The first task goes to the chat once its session is registered, so
+  // that the agent's first calls act as it. The agent runs either way: a
+  // task the chat refused is told, for the caller to send it again
+  // (message_agent).
+  let firstTask: { delivered: boolean; error?: string; message?: string } | undefined;
+  if (prompt && ctx.chats) {
+    try {
+      await ctx.chats.promptAgent({
+        nodeId,
+        sessionId: created.sessionId,
+        clientId: `collab-task-${created.sessionId}`,
+        text: taskPrompt(session.sessionId, created.chainId ?? '', prompt),
+        signal,
+      });
+      firstTask = { delivered: true };
+    } catch (e) {
+      firstTask = { delivered: false, ...failureOf(e) };
+    }
+  }
   return {
     sessionId: created.sessionId,
     agentKind: created.agentKind,
@@ -329,7 +348,26 @@ export async function toolStartAgent(
     workspaceId: created.workspaceId,
     workspaceKey: created.workspaceKey,
     effectivePermissions: created.effectivePermissions,
+    ...(firstTask ? { firstTask } : {}),
   };
+}
+
+/** The first task start_agent gives the agent it started, with who gave it
+ * in which chain, so that the agent can reply. */
+export function taskPrompt(fromSessionId: string, chainId: string, prompt: string): string {
+  return `[collab task from ${fromSessionId}${chainId ? ` (chain ${chainId})` : ''}]\n${prompt}`;
+}
+
+/** The code and text of a failure of the chat feature (a ChatProtoError's
+ * error) or another. */
+function failureOf(e: unknown): { error: string; message: string } {
+  if (e instanceof Fail) return { error: e.code, message: e.message };
+  const inner = typeof e === 'object' && e !== null && 'error' in e ? (e as { error: unknown }).error : undefined;
+  if (typeof inner === 'object' && inner !== null && typeof (inner as { code?: unknown }).code === 'string') {
+    const ce = inner as { code: string; message?: unknown };
+    return { error: ce.code, message: typeof ce.message === 'string' ? ce.message : '' };
+  }
+  return { error: 'failed', message: e instanceof Error ? e.message : String(e) };
 }
 
 export async function toolHandoff(
@@ -354,6 +392,9 @@ export async function toolHandoff(
   });
 
   let targetSessionId = typeof args.targetSessionId === 'string' ? args.targetSessionId : '';
+  // A target the handoff starts takes the handoff as its first task: its
+  // session's wake is off.
+  const startsTarget = !targetSessionId;
   if (!targetSessionId) {
     if (typeof args.targetAgentKind !== 'string' || !args.targetAgentKind) {
       throw new Fail('invalid_params', 400, 'handoff requires targetSessionId or targetAgentKind');
@@ -409,6 +450,7 @@ export async function toolHandoff(
 
   const effectiveDeliveryId = deliveryId ?? sent.message.id;
   let wake: WakeOutcome;
+  let firstTask: { delivered: boolean; error?: string; message?: string } | undefined;
   if (sent.deduplicated) {
     wake = { woken: false, status: 'deduplicated' };
   } else {
@@ -429,6 +471,20 @@ export async function toolHandoff(
       message: sent.message,
       deliveryId: effectiveDeliveryId,
     });
+    if (startsTarget && ctx.chats) {
+      try {
+        await ctx.chats.promptAgent({
+          nodeId: receiver.nodeId,
+          sessionId: receiver.sessionId,
+          clientId: `collab-task-${receiver.sessionId}`,
+          text: wakePrompt(sent.message),
+          signal,
+        });
+        firstTask = { delivered: true };
+      } catch (e) {
+        firstTask = { delivered: false, ...failureOf(e) };
+      }
+    }
   }
 
   return {
@@ -441,5 +497,6 @@ export async function toolHandoff(
     approvalsTransferred: false,
     credentialsTransferred: false,
     wake,
+    ...(firstTask ? { firstTask } : {}),
   };
 }

@@ -169,6 +169,15 @@ export function buildRunOptions(args: RunOptionsParams): Options {
     // and CLAUDE.md) only in a folder someone trusted: Claude Code asks
     // nothing of a program it runs headless.
     settingSources: trusted ? ['user', 'project', 'local'] : ['user'],
+    // The session's own servers (a collaborating chat's) beside those of
+    // the settings.
+    ...(p.mcpServers?.length
+      ? {
+          mcpServers: Object.fromEntries(
+            p.mcpServers.map((m) => [m.name, { type: 'stdio' as const, command: m.command, args: [...m.args], env: { ...m.env } }]),
+          ),
+        }
+      : {}),
     permissionMode: claudeMode(mode),
     ...(full ? { allowDangerouslySkipPermissions: true } : {}),
     includePartialMessages: true,

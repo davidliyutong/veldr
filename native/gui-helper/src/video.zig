@@ -1,5 +1,7 @@
 //! A running video encoder (the encoder repository's: ffmpeg's libraries) for one
-//! window size: started with `-w W -h H -kinds k,…`, it answers `ok <name>
+//! window size: started with `-w W -h H -kinds k,…` (and `-device
+//! /dev/dri/renderDN`, the render node VA-API tries first, which an encoder
+//! of an earlier release ignores), it answers `ok <name>
 //! <coded w> <coded h>`, then takes [u32 flags][W×H×4 BGRX] per frame and
 //! answers [u32 size][u32 flags][packet]. Its process is in a group of its
 //! own and is killed when the helper dies; it ends at the end of its input.
@@ -52,9 +54,10 @@ pub const Encoder = struct {
 };
 
 /// Starts the encoder process for a w×h window making the first of kinds
-/// it can; its first line is read by waitReady. Runs on the helper's main
-/// thread: the process dies with the thread that started it.
-pub fn spawn(gpa: std.mem.Allocator, bin: [:0]const u8, envp_in: [*:null]const ?[*:0]const u8, w: u32, h: u32, kinds: []const proto.Kind, gpus: []const u8) !*Encoder {
+/// it can, VA-API first on render node minor render (0: none); its first
+/// line is read by waitReady. Runs on the helper's main thread: the
+/// process dies with the thread that started it.
+pub fn spawn(gpa: std.mem.Allocator, bin: [:0]const u8, envp_in: [*:null]const ?[*:0]const u8, w: u32, h: u32, kinds: []const proto.Kind, gpus: []const u8, render: u8) !*Encoder {
     // CUDA_VISIBLE_DEVICES=gpus in place of the helper's own: NVENC
     // encodes on the first GPU it names.
     var env: std.ArrayList(?[*:0]const u8) = .empty;
@@ -84,7 +87,13 @@ pub fn spawn(gpa: std.mem.Allocator, bin: [:0]const u8, envp_in: [*:null]const ?
         kl.appendSliceAssumeCapacity(@tagName(k));
     }
     kl.appendAssumeCapacity(0);
-    const argv = [_:null]?[*:0]const u8{ bin.ptr, "-w", ws.ptr, "-h", hs.ptr, "-kinds", @ptrCast(kl.items.ptr) };
+    var db: [32]u8 = undefined;
+    const dev = try std.mem.printSentinel(&db, "/dev/dri/renderD{d}", .{render}, 0);
+    var argv = [_:null]?[*:0]const u8{ bin.ptr, "-w", ws.ptr, "-h", hs.ptr, "-kinds", @ptrCast(kl.items.ptr), null, null };
+    if (render >= 128) {
+        argv[7] = "-device";
+        argv[8] = dev.ptr;
+    }
     const in = try sys.pipe2(sys.O_CLOEXEC);
     errdefer {
         sys.close(in[0]);

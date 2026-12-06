@@ -325,6 +325,21 @@ describe('GPUs', () => {
     expect((await gpuNode(await nvidiaGPUs(p), p)).node).toBe('');
   });
 
+  // H.264 through VA-API is encoded first on the GPU the display draws
+  // with, when that is not an NVIDIA GPU (NVENC follows the chosen one).
+  test('the render node VA-API encodes on', async () => {
+    const { d } = display();
+    expect(await d.vaapiNode()).toBe(0);
+    await d.writeState({ display: 1, kind: 'xwayland', node: '/dev/dri/renderD129' });
+    expect(await d.vaapiNode()).toBe(129);
+    await d.writeState({ display: 1, kind: 'xwayland', node: '/dev/dri/renderD128', minor: 0, gpu: 'GPU-00000000-ef14' });
+    expect(await d.vaapiNode()).toBe(0);
+    await d.writeState({ display: 1, kind: 'xvfb' });
+    expect(await d.vaapiNode()).toBe(0);
+    await d.writeState({ display: 1, kind: 'xwayland', node: '/dev/dri/card1' });
+    expect(await d.vaapiNode()).toBe(0);
+  });
+
   // A GPU whose description lacks the minor or a well-formed UUID, or that
   // the driver excludes, is not listed: its UUID goes into environments.
   test('malformed descriptions', async () => {
@@ -416,6 +431,14 @@ describe('the GUI helper', () => {
     expect([o.readUInt32LE(0), o[4]]).toEqual([12, In.VideoOpen]);
     expect([...o.subarray(5)]).toEqual([7, 0, 0, 0, 0x80, 2, 0x68, 1, 2, 1, 2]);
     expect(() => videoOpen(7, 640, 360, ['nope'])).toThrow();
+    // The NVIDIA GPUs it may use, and the render node VA-API tries first
+    // (with no GPUs: an empty list before it); anything but a render
+    // node's minor is left out.
+    const head = [7, 0, 0, 0, 0x80, 2, 0x68, 1, 1, 1, 0];
+    expect([...videoOpen(7, 640, 360, ['avc1'], 'GPU-a').subarray(5)]).toEqual([...head, 5, ...Buffer.from('GPU-a')]);
+    expect([...videoOpen(7, 640, 360, ['avc1'], 'GPU-a', 129).subarray(5)]).toEqual([...head, 5, ...Buffer.from('GPU-a'), 129]);
+    expect([...videoOpen(7, 640, 360, ['avc1'], '', 128).subarray(5)]).toEqual([...head, 0, 128]);
+    for (const bad of [127, 256, 0, 1.5]) expect([...videoOpen(7, 640, 360, ['avc1'], '', bad).subarray(5)]).toEqual(head);
   });
 
   test('a stream that started, or not', () => {

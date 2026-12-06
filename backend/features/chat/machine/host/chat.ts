@@ -247,6 +247,7 @@ export class Chat {
       },
       settings: () => h.settings(),
       spec: (k) => h.spec(k),
+      collabMcp: () => h.collabMcp(r.chat.id),
       checkCwd: (cwd) => h.checkCwd(cwd),
       env: (sig) => h.env(sig),
       trusted: (cwd) => h.trusted(cwd),

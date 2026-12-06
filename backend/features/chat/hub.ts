@@ -28,7 +28,7 @@ import { ChatSwitchboard } from './switchboard.ts';
 import { SdkProvision, type CachedSdkStatus, type SdkProvisionOptions } from './sdkprovision.ts';
 import { chatProtocol } from './protocol.ts';
 import { invalidateOverviews } from './overview.ts';
-import { routes } from './routes.ts';
+import { routes, type CollabChats } from './routes.ts';
 import { settings } from './settings.ts';
 import { DEFAULT_LIMITS, DEFAULT_TIMING, type Limits, type Timing } from './timing.ts';
 
@@ -67,6 +67,9 @@ export interface ChatOptions {
   /** Optional session-only managed config env variables injected into chat-host
    * sessions when Managed Config is enabled for (machine, workspace) (feature 47). */
   collabEnv?: (machine: string, workspace: string) => Promise<Record<string, string>>;
+  /** Whether chats collaborate, and their agent sessions (feature 47);
+   * none collaborates when absent. */
+  collabChats?: CollabChats;
 }
 
 export interface ChatFeature extends FeatureDef {
@@ -110,7 +113,7 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         limits: { ...DEFAULT_LIMITS, ...o.limits },
       });
       board = h;
-      routes(ctx, h, timing, o.workspaceEnv, o.collabEnv);
+      routes(ctx, h, timing, o.workspaceEnv, o.collabEnv, o.collabChats);
       const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('remote');
       const kinds = new Set(agentkinds.chatKinds().map((k) => k.id));
       o.registry?.().extend('agent', {

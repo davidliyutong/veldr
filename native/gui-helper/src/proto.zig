@@ -31,7 +31,7 @@ pub const In = enum(u8) {
     clipboard_set = 11, // nonzero seq u32, len u32, UTF-8 bytes
     clipboard_request = 12, // nonzero seq u32
     keysym_map = 13, // keycode u8, keysym u32
-    video_open = 14, // stream u32, w u16, h u16, nkinds u8, kinds[2], optionally CUDA_VISIBLE_DEVICES (u8 n, bytes)
+    video_open = 14, // stream u32, w u16, h u16, nkinds u8, kinds[2], optionally CUDA_VISIBLE_DEVICES (u8 n, bytes) and then a render node's minor (u8, 128..255)
 };
 
 /// The helper's messages.
@@ -98,6 +98,9 @@ pub const VideoOpen = struct {
     /// The NVIDIA GPUs its encoder may use (CUDA_VISIBLE_DEVICES: UUIDs
     /// and commas), empty for any; valid while the message is.
     gpus: []const u8 = "",
+    /// The minor of the render node VA-API tries first (/dev/dri/renderD
+    /// 128 to 255: the GPU the display draws with), 0 for none.
+    render: u8 = 0,
 };
 
 /// Encoders take at least this a side.
@@ -211,11 +214,20 @@ pub fn parse(t: u8, p: []const u8) Error!Msg {
             return .{ .keysym_map = .{ .keycode = p[0], .keysym = keysym } };
         },
         .video_open => {
-            if (p.len != 11 and (p.len < 13 or p.len != 12 + @as(usize, p[11]))) return error.BadMessage;
+            // [11 bytes], or with [u8 n][n bytes of GPUs], then optionally
+            // [u8 render node minor].
+            if (p.len < 11 or p.len == 12) return error.BadMessage;
             var o: VideoOpen = .{ .stream = rd(u32, p, 0), .w = rd(u16, p, 4), .h = rd(u16, p, 6), .nkinds = p[8], .kinds = undefined };
             if (p.len > 11) {
-                o.gpus = p[12..];
+                const end = 12 + @as(usize, p[11]);
+                if (p.len != end and p.len != end + 1) return error.BadMessage;
+                o.gpus = p[12..end];
                 for (o.gpus) |c| if (!std.ascii.isAlphanumeric(c) and c != ',' and c != '-') return error.BadMessage;
+                if (p.len == end + 1) {
+                    o.render = p[end];
+                    if (o.render < 128) return error.BadMessage;
+                }
+                if (o.gpus.len == 0 and o.render == 0) return error.BadMessage;
             }
             if (o.stream == 0 or o.nkinds == 0 or o.nkinds > 2) return error.BadMessage;
             if (o.w < min_video_side or o.h < min_video_side or o.w > max_video_side or o.h > max_video_side) return error.BadMessage;
@@ -473,6 +485,22 @@ test "a stream to open is checked" {
     var bad = gpu;
     bad[13] = '=';
     try testing.expectError(error.BadMessage, parse(open, &bad));
+    // The render node VA-API tries first, with GPUs or without.
+    const both = gpu ++ [_]u8{129};
+    const ob = (try parse(open, &both)).video_open;
+    try testing.expectEqualStrings("GPU-a", ob.gpus);
+    try testing.expectEqual(@as(u8, 129), ob.render);
+    const node = [_]u8{ 7, 0, 0, 0, 0x80, 2, 0x68, 1, 1, 1, 0, 0, 128 };
+    const on = (try parse(open, &node)).video_open;
+    try testing.expectEqualStrings("", on.gpus);
+    try testing.expectEqual(@as(u8, 128), on.render);
+    var low = node;
+    low[12] = 127; // not a render node
+    try testing.expectError(error.BadMessage, parse(open, &low));
+    // Neither GPUs nor a node, or bytes past the node.
+    try testing.expectError(error.BadMessage, parse(open, node[0..12]));
+    try testing.expectError(error.BadMessage, parse(open, &(node ++ [_]u8{0})));
+    try testing.expect((try parse(open, gpu[0..11])).video_open.render == 0);
 }
 
 test "reader frames messages and refuses huge ones" {

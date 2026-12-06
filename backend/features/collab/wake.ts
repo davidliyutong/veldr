@@ -18,6 +18,12 @@ export type WakeOutcomeStatus =
   | 'chain_limit_reached'
   | 'agent_queue_full';
 
+/** The prompt a wake gives the recipient's chat: the message, with who
+ * sent it in which chain, so that the agent can reply. */
+export function wakePrompt(m: Pick<MailboxMessage, 'id' | 'fromSessionId' | 'chainId' | 'subject' | 'body'>): string {
+  return `[collab message ${m.id} from ${m.fromSessionId} (chain ${m.chainId})]${m.subject ? ` ${m.subject}:` : ''}\n${m.body}`;
+}
+
 export interface WakeOutcome {
   woken: boolean;
   status: WakeOutcomeStatus;

@@ -55,6 +55,56 @@ export interface SwitchboardOptions {
 
 /** The id of the one command of a handoff's connection. */
 const HANDOFF_ID = 'handoff';
+/** The id of the one command of a hub prompt's connection (HubPrompt). */
+const PROMPT_ID = 'prompt';
+
+/** A prompt the hub sends a chat of its own accord (an agent's
+ * collaboration: its first task, a wake; docs/features/47). */
+export interface HubPrompt {
+  text: string;
+  /** The prompt's Command.clientId: a chat takes a prompt of an id once. */
+  clientId: string;
+  /** Waits for the end of the turn that took the prompt, not only for the
+   * chat's ack of it. */
+  untilTurnEnds?: boolean;
+  signal: AbortSignal;
+}
+
+/** What an attached connection's line says, as far as a hub's own command
+ * follows it. */
+interface Head {
+  t?: unknown;
+  id?: unknown;
+  error?: unknown;
+  clientId?: unknown;
+  state?: unknown;
+  stopReason?: unknown;
+  parent?: unknown;
+}
+
+/** The next line of c that is a JSON object. */
+async function nextHead(c: HostConn): Promise<Head> {
+  for (;;) {
+    let line: Buffer;
+    try {
+      line = await c.readLine();
+    } catch (e) {
+      if (e === chat.ERR_TOO_LARGE)
+        throw new chat.ChatProtoError({ code: chat.Code.Protocol, message: 'a line longer than the protocol takes' });
+      throw c.broken(e);
+    }
+    try {
+      const head: unknown = JSON.parse(line.toString('utf8'));
+      if (typeof head === 'object' && head !== null) return head as Head;
+    } catch {
+      // not a line of the protocol: skipped
+    }
+  }
+}
+
+/** The stop reason of a turn the user cancelled (the Agent Client
+ * Protocol's). */
+const CANCELLED = 'cancelled';
 
 /** The request of a handoff's connection: an attach to chat id after every
  * stored event (chat.AFTER_ALL), whose one command is the handoff. */
@@ -227,26 +277,83 @@ export class ChatSwitchboard {
         throw c.broken(e);
       }
       for (;;) {
-        let line: Buffer;
-        try {
-          line = await c.readLine();
-        } catch (e) {
-          if (e === chat.ERR_TOO_LARGE)
-            throw new chat.ChatProtoError({ code: chat.Code.Protocol, message: 'a line longer than the protocol takes' });
-          throw c.broken(e);
-        }
-        let head: { t?: unknown; id?: unknown; error?: unknown };
-        try {
-          head = JSON.parse(line.toString('utf8'));
-        } catch {
-          continue;
-        }
-        if (typeof head !== 'object' || head === null || head.t !== chat.EventType.Ack || head.id !== HANDOFF_ID) continue;
+        const head = await nextHead(c);
+        if (head.t !== chat.EventType.Ack || head.id !== HANDOFF_ID) continue;
         const e = readError(head.error);
         if (e) throw new chat.ChatProtoError(e);
         return;
       }
     } finally {
+      c.close();
+    }
+  }
+
+  /** Attaches to chat id after every stored event and sends it p's text as a
+   * prompt. Resolves once the chat acked it, or with p.untilTurnEnds once
+   * the turn that took it ended: the prompt was taken (its EventType.User,
+   * or its EventType.Queued taken, by p.clientId), and the next turn's end
+   * of the main agent came; the ack may come before or after. Rejects with
+   * the chat's refusal, a turn that failed or was cancelled, the prompt
+   * withdrawn before the agent took it, and a connection that broke or
+   * p.signal ended. */
+  async prompt(m: string, id: string, p: HubPrompt): Promise<void> {
+    const c = await this.connect(m, { start: true, agent: true, signal: p.signal });
+    // A wait for a turn's end ends with the signal, as a write does.
+    const stop = () => c.destroy();
+    p.signal.addEventListener('abort', stop, { once: true });
+    if (p.signal.aborted) stop();
+    try {
+      // The attach is answered within the routes' time, whatever p waits for.
+      const late = setTimeout(stop, this.o.timing.shortMs);
+      try {
+        await c.send({ op: chat.Op.Attach, chat: id, from: chat.AFTER_ALL });
+      } finally {
+        clearTimeout(late);
+      }
+      try {
+        await c.write(
+          chat.line({ op: chat.CommandOp.Prompt, id: PROMPT_ID, content: [{ type: 'text', text: p.text }], clientId: p.clientId }),
+        );
+      } catch (e) {
+        throw c.broken(e);
+      }
+      let acked = false;
+      let taken = false;
+      let ended = false;
+      for (;;) {
+        const head = await nextHead(c);
+        switch (head.t) {
+          case chat.EventType.Ack: {
+            if (head.id !== PROMPT_ID) break;
+            const e = readError(head.error);
+            if (e) throw new chat.ChatProtoError(e);
+            acked = true;
+            break;
+          }
+          case chat.EventType.User:
+            if (head.clientId === p.clientId) taken = true;
+            break;
+          case chat.EventType.Queued:
+            if (head.clientId !== p.clientId) break;
+            if (head.state === chat.QueuedState.Taken) taken = true;
+            else if (head.state === chat.QueuedState.Cancelled)
+              throw new chat.ChatProtoError({ code: chat.Code.Ended, message: 'the prompt was withdrawn before the agent took it' });
+            break;
+          case chat.EventType.Turn:
+            if (!taken || head.parent !== undefined) break;
+            if (head.state === chat.TurnState.Error)
+              throw new chat.ChatProtoError(readError(head.error) ?? { code: chat.Code.Failed, message: 'the turn failed' });
+            if (head.state === chat.TurnState.End) {
+              if (head.stopReason === CANCELLED)
+                throw new chat.ChatProtoError({ code: chat.Code.Ended, message: 'the turn was cancelled' });
+              ended = true;
+            }
+            break;
+        }
+        if (acked && (!p.untilTurnEnds || ended)) return;
+      }
+    } finally {
+      p.signal.removeEventListener('abort', stop);
       c.close();
     }
   }

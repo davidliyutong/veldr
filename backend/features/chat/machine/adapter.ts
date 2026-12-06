@@ -236,6 +236,20 @@ export interface RunParams {
   logger: Logger;
 }
 
+/** An MCP server an agent gets for a session, which it runs on stdio. */
+export interface McpServer {
+  /** The server's name in the agent's configuration. */
+  name: string;
+  /** The program, an absolute path, and its arguments. */
+  command: string;
+  args: string[];
+  /** Variables the program gets besides what the agent gives its servers. */
+  env: Record<string, string>;
+  /** How long the agent waits for one of its tool calls, where its
+   * configuration says it (Codex's tool_timeout_sec); its own otherwise. */
+  toolTimeoutSec?: number;
+}
+
 /** What start runs. */
 export interface StartParams extends RunParams {
   /** The session to take up; "" for a new one. The host starts a new
@@ -259,6 +273,10 @@ export interface StartParams extends RunParams {
   client: ClientInfo;
   /** The host's settings, clamped. */
   settings: chat.ClampedHostSettings;
+  /** MCP servers the session gets besides those of the agent's own
+   * configuration (the collaboration server of a chat that collaborates,
+   * Request.collab), without writing that configuration; none when absent. */
+  mcpServers?: readonly McpServer[];
 }
 
 /** What sessions lists. */

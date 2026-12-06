@@ -25,7 +25,7 @@ import {
   type WorkspaceState,
   validCollabId,
 } from './types.ts';
-import { WakeController } from './wake.ts';
+import { WakeController, wakePrompt } from './wake.ts';
 import { enforcePolicy, requireActiveSession } from './service/approvals.ts';
 import {
   BrowserAutomationRuntime,
@@ -132,16 +132,16 @@ export class CollabService {
     this.wake = new WakeController({
       store: this.store,
       isWorkspaceMcpEnabled: (nodeId, workspaceId) => this.isWorkspaceMcpEnabled(nodeId, workspaceId),
+      // A wake runs until the turn the message started ended: completed
+      // then, failed when the chat refused it or the turn failed.
       dispatch: this.chats
         ? async (task) => {
-            await this.chats!.wakeAgent({
+            await this.chats!.promptAgent({
               nodeId: task.target.nodeId,
               sessionId: task.target.sessionId,
-              messageId: task.message.id,
-              fromSessionId: task.message.fromSessionId,
-              chainId: task.message.chainId,
-              subject: task.message.subject,
-              body: task.message.body,
+              clientId: `collab-wake-${task.wake.id}`,
+              text: wakePrompt(task.message),
+              untilTurnEnds: true,
               signal: task.controller.signal,
             });
           }

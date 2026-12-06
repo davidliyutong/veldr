@@ -13,7 +13,10 @@
 // stream has the window sent as pictures (command pictures), also after a
 // reconnect. While another connection controls the machine's windows (role
 // {control: false}) the window is only viewed: no input is sent until this
-// one takes control (takeControl).
+// one takes control (takeControl). The toolbar sends keys the keyboard
+// lacks or the computer takes for itself (sendCombo, pressKey), and
+// collapse closes this browser window leaving the program window open:
+// nothing is sent for it until it is shown again.
 
 import { GuiClipboardBridge, isRemotePasteShortcut, type GuiCaps } from './clipboard';
 import { GuiImeController, loadGuiImeMode, type GuiImeMode } from './ime';
@@ -96,6 +99,12 @@ export class GuiSession {
   private pressed = new Set<string>();
   private suppressedPasteKeyup?: string;
   private inputEpoch = 0;
+  /** Collapsed: this browser window closes without closing the program
+   * window. */
+  private collapsed = false;
+  /** Height this page shows below the window (the virtual keyboard): the
+   * browser window is that much taller than the program window. */
+  private inset = 0;
 
   constructor(
     private m: string,
@@ -116,6 +125,11 @@ export class GuiSession {
       send: (cmd) => this.input(cmd),
     });
     this.listen(window, 'resize', () => this.fit());
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => this.fit());
+      ro.observe(host);
+      this.cleanup.push(() => ro.disconnect());
+    }
     if (typeof document !== 'undefined') {
       const onVisibility = () => this.setPaused(!isPageVisible());
       document.addEventListener('visibilitychange', onVisibility);
@@ -126,7 +140,8 @@ export class GuiSession {
     // briefly, so a reload keeps it). A keepalive request survives the page
     // going away and, unlike a body-less beacon, carries the page's Origin.
     this.listen(window, 'pagehide', () => {
-      if (input) void fetch(`/m/${encodeURIComponent(m)}/gui/${id}/close`, { method: 'POST', keepalive: true }).catch(() => {});
+      if (input && !this.collapsed)
+        void fetch(`/m/${encodeURIComponent(m)}/gui/${id}/close`, { method: 'POST', keepalive: true }).catch(() => {});
     });
     if (input) this.bindInput();
     if (on.stats && !this.paused) this.startStats();
@@ -234,6 +249,58 @@ export class GuiSession {
    * it; a role event follows. */
   takeControl() {
     this.send({ cmd: 'control' });
+  }
+
+  /** Gives the keyboard back to the program window (after a menu). */
+  focus() {
+    this.ime?.focus();
+  }
+
+  /** Presses physical keys (KeyboardEvent.code) in order and releases them
+   * in reverse: a key combination from the toolbar. The display's Lock is
+   * left as it is. False when nothing was sent (another connection
+   * controls the windows, or no key the display has). */
+  sendCombo(codes: readonly string[]): boolean {
+    const keycodes = codes.map((c) => xKeycode(c)).filter((k): k is number => k !== undefined);
+    if (!this.control || this.disposed || keycodes.length === 0) return false;
+    this.clipboard.recordInput();
+    for (const keycode of keycodes) this.input({ cmd: 'key', keycode, down: true });
+    for (const keycode of keycodes.reverse()) this.input({ cmd: 'key', keycode, down: false });
+    this.ime?.focus();
+    return true;
+  }
+
+  /** Presses or releases one physical key (the virtual keyboard's); a
+   * press with capsLock sets the display's Lock to it first. */
+  pressKey(code: string, down: boolean, capsLock?: boolean): boolean {
+    const keycode = xKeycode(code);
+    if (!this.control || this.disposed || keycode === undefined) return false;
+    if (down) this.clipboard.recordInput();
+    this.input(down && capsLock !== undefined ? { cmd: 'key', keycode, down, capsLock } : { cmd: 'key', keycode, down });
+    return true;
+  }
+
+  /** Shows px below the program window (the virtual keyboard): the
+   * browser window grows by the difference, where the browser lets it. */
+  setInset(px: number) {
+    const d = Math.round(px) - this.inset;
+    if (!d) return;
+    this.inset += d;
+    try {
+      window.resizeBy(0, d);
+    } catch {
+      // Not a script-opened window: the window scales into what is left.
+    }
+  }
+
+  /** Closes this browser window without closing the program window: the
+   * program goes on, its window is no longer sent here, and the app shows
+   * it again (its pane's header, the status bar). */
+  collapse() {
+    this.collapsed = true;
+    window.close();
+    // A window the page may not close stays as it was.
+    window.setTimeout(() => (this.collapsed = false), 1000);
   }
 
   private message(e: MessageEvent) {
@@ -481,9 +548,9 @@ export class GuiSession {
     this.stage.style.height = `${h}px`;
     // Follow the program's window size (browsers allow it for windows they
     // opened by script); the content scales when the user resizes.
-    if (!first || Math.abs(innerWidth - w) > 2 || Math.abs(innerHeight - h) > 2) {
+    if (!first || Math.abs(innerWidth - w) > 2 || Math.abs(innerHeight - this.inset - h) > 2) {
       try {
-        window.resizeTo(w + (outerWidth - innerWidth), h + (outerHeight - innerHeight));
+        window.resizeTo(w + (outerWidth - innerWidth), h + this.inset + (outerHeight - innerHeight));
       } catch {
         // Not a script-opened window.
       }

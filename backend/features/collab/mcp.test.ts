@@ -364,10 +364,10 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       async startAgent() {
         return { sessionId: 'spawned_1' };
       },
-      async wakeAgent(o) {
+      async promptAgent(o) {
         await new Promise<void>((resolve) => {
           o.signal?.addEventListener('abort', () => {
-            wakesAborted.push(o.messageId);
+            wakesAborted.push(o.clientId);
             resolve();
           });
         });
@@ -892,7 +892,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       async startAgent() {
         return { sessionId: 'unused' };
       },
-      async wakeAgent() {
+      async promptAgent() {
         wakeCalls++;
       },
       async handoffAgent() {
@@ -944,5 +944,146 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(handoffCalls).toBe(1);
     expect(wakeCalls).toBe(1);
     expect(service.store.countInbox('h_to')).toBe(1);
+  });
+});
+
+// What the chats of agents get from collaboration: the task start_agent or
+// a handoff gives the agent it started, once its session is registered,
+// and a wake that runs until the turn of its message ended.
+describe('first tasks and wakes through the chats', () => {
+  type PromptCall = Parameters<ChatBridge['promptAgent']>[0];
+  /** A chat bridge that records the prompts, with whether the session was
+   * registered when each came; settle decides each prompt. */
+  const recording = (settle: (p: PromptCall) => Promise<void> = async () => {}) => {
+    const calls: Array<PromptCall & { registered: boolean }> = [];
+    let n = 0;
+    let svc: ReturnType<typeof makeTestHub>['service'] | undefined;
+    const chats: ChatBridge = {
+      async startAgent() {
+        return { sessionId: `chat_${++n}` };
+      },
+      async promptAgent(p) {
+        calls.push({ ...p, registered: svc?.store.getSession(p.sessionId) !== undefined });
+        await settle(p);
+      },
+    };
+    return { chats, calls, bind: (s: NonNullable<typeof svc>) => void (svc = s) };
+  };
+  const register = (service: ReturnType<typeof makeTestHub>['service'], sessionId: string) =>
+    service.registerSession({
+      principal: DESKTOP_PRINCIPAL,
+      sessionId,
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      agentKind: 'claude',
+      cwd: '/repo',
+    });
+
+  test('start_agent gives the agent it started its first task once its session is registered', async () => {
+    const rec = recording();
+    const { service, mcp } = makeTestHub({ chats: rec.chats });
+    rec.bind(service);
+    service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    register(service, 'lead');
+
+    const started = await mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo', prompt: 'Write the tests of module X' });
+    expect(started.isError).toBe(false);
+    expect(started.body.sessionId).toBe('chat_1');
+    expect(started.body.firstTask).toEqual({ delivered: true });
+    expect(rec.calls).toHaveLength(1);
+    const call = rec.calls[0]!;
+    expect(call).toMatchObject({ nodeId: 'local', sessionId: 'chat_1', clientId: 'collab-task-chat_1', registered: true });
+    expect(call.untilTurnEnds).toBeFalsy();
+    // Who gave the task, in which chain, then the task.
+    expect(call.text).toBe(`[collab task from lead (chain ${service.store.getSession('chat_1')!.chainId})]\nWrite the tests of module X`);
+
+    // Without a task the agent only starts.
+    const idle = await mcp('lead', 'start_agent', { agentKind: 'codex', cwd: '/repo' });
+    expect(idle.body.firstTask).toBeUndefined();
+    expect(rec.calls).toHaveLength(1);
+  });
+
+  test('a first task the chat refused is told, and the agent stays started', async () => {
+    const rec = recording(async () => {
+      throw Object.assign(new Error('the agent wants the user to sign in first'), {
+        error: { code: 'auth_required', message: 'the agent wants the user to sign in first' },
+      });
+    });
+    const { service, mcp } = makeTestHub({ chats: rec.chats });
+    rec.bind(service);
+    service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    register(service, 'lead');
+    const started = await mcp('lead', 'start_agent', { agentKind: 'claude', cwd: '/repo', prompt: 'Fix it' });
+    expect(started.isError).toBe(false);
+    expect(started.body.firstTask).toEqual({
+      delivered: false,
+      error: 'auth_required',
+      message: 'the agent wants the user to sign in first',
+    });
+    expect(service.store.getSession(started.body.sessionId)).toBeDefined();
+  });
+
+  test('a handoff that starts its target gives it the handoff as its first task', async () => {
+    const rec = recording();
+    const { service, mcp } = makeTestHub({ chats: rec.chats });
+    rec.bind(service);
+    service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    register(service, 'lead');
+    const res = await mcp('lead', 'handoff', { targetAgentKind: 'codex', summary: 'Finish the migration', subject: 'Migration' });
+    expect(res.isError).toBe(false);
+    expect(res.body.targetSessionId).toBe('chat_1');
+    expect(res.body.firstTask).toEqual({ delivered: true });
+    expect(rec.calls).toHaveLength(1);
+    expect(rec.calls[0]).toMatchObject({ sessionId: 'chat_1', clientId: 'collab-task-chat_1', registered: true });
+    expect(rec.calls[0]!.text).toBe(
+      `[collab message ${res.body.handoffMessageId} from lead (chain ${res.body.chainId})] Migration:\nFinish the migration`,
+    );
+    // A handoff to an agent that runs is a message, woken by its wake.
+    register(service, 'peer');
+    const toPeer = await mcp('lead', 'handoff', { targetSessionId: 'peer', summary: 'Over to you' });
+    expect(toPeer.body.firstTask).toBeUndefined();
+    expect(rec.calls).toHaveLength(1);
+  });
+
+  test('a wake runs until the turn of its message ended: completed then, failed when the chat refused it or the turn failed', async () => {
+    const turns: Array<{ p: PromptCall; end: (e?: Error) => void }> = [];
+    const rec = recording(
+      (p) =>
+        new Promise<void>((resolve, reject) => {
+          turns.push({ p, end: (e) => (e ? reject(e) : resolve()) });
+        }),
+    );
+    const { service, mcp } = makeTestHub({ chats: rec.chats });
+    rec.bind(service);
+    service.setWorkspace('local', 'ws1', { mcpEnabled: true });
+    register(service, 'a');
+    register(service, 'b');
+    service.setSessionWake('b', true);
+
+    const sent = await mcp('a', 'message_agent', { toSessionId: 'b', subject: 'Review', body: 'Please check PR #42', deliveryId: 'd1' });
+    expect(sent.body.wake).toMatchObject({ woken: true, status: 'queued' });
+    const wakeId = sent.body.wake.wakeId as string;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.p).toMatchObject({ sessionId: 'b', clientId: `collab-wake-${wakeId}`, untilTurnEnds: true });
+    expect(turns[0]!.p.text).toBe(
+      `[collab message ${sent.body.messageId} from a (chain ${sent.body.chainId})] Review:\nPlease check PR #42`,
+    );
+    // The chat took it and the turn runs: the wake runs.
+    expect(service.store.getWakeByDelivery('b', 'd1')?.status).toBe('running');
+    // A second message waits in the one queued slot meanwhile.
+    const second = await mcp('a', 'message_agent', { toSessionId: 'b', body: 'One more', deliveryId: 'd2' });
+    expect(second.body.wake.status).toBe('queued');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(turns).toHaveLength(1);
+
+    turns[0]!.end();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(service.store.getWakeByDelivery('b', 'd1')?.status).toBe('completed');
+    // Then the queued one runs, and a turn that failed fails its wake.
+    expect(turns).toHaveLength(2);
+    turns[1]!.end(new Error('the turn failed'));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(service.store.getWakeByDelivery('b', 'd2')?.status).toBe('failed');
   });
 });

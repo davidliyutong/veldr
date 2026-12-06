@@ -142,41 +142,52 @@ export function buildCollabTerminalBridge(terminals: TerminalsFeature): Terminal
   };
 }
 
+/** How long a chat host has to make a chat. */
+const CHAT_REQUEST_MS = 30_000;
+/** How long a chat has to ack a prompt the call does not wait the turn of:
+ * longer than a chat host takes to start the agent (60 s) and to have it
+ * take the prompt (30 s), so that a prompt is not told undelivered while
+ * the chat still takes it. */
+const PROMPT_ACK_MS = 120_000;
+/** How long a machine has to get Anthropic's Agent SDK for a Claude Code
+ * chat, as the chat routes give it. */
+const SDK_MS = 10 * 60_000;
+
+const within = (ms: number, signal?: AbortSignal) =>
+  signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
+
 /** Connects collab's start_agent / wake / handoff tools to chatFeature. */
 export function buildCollabChatBridge(chatFeat: ChatFeature): ChatBridge {
+  const board = () => {
+    const b = chatFeat.switchboard();
+    if (!b) throw new Fail('chat_unavailable', 503, 'chat switchboard unavailable');
+    return b;
+  };
   return {
     async startAgent(opts) {
-      const board = chatFeat.switchboard();
-      if (!board) throw new Fail('chat_unavailable', 503, 'chat switchboard unavailable');
-      const res = await board.request(
+      // A Claude Code chat runs on Anthropic's Agent SDK, which the machine
+      // gets first, as for a chat the user starts.
+      await board().ensureSdk(opts.nodeId, opts.agentKind, within(SDK_MS, opts.signal), { retry: true });
+      const res = await board().request(
         opts.nodeId,
-        {
-          op: chat.Op.New,
-          kind: opts.agentKind,
-          cwd: opts.cwd,
-        },
-        { start: true, agent: true, signal: opts.signal ?? AbortSignal.timeout(30_000) },
+        { op: chat.Op.New, kind: opts.agentKind, cwd: opts.cwd, collab: true },
+        { start: true, agent: true, signal: within(CHAT_REQUEST_MS, opts.signal) },
       );
       const created = isObject(res.chat) && typeof res.chat.id === 'string' ? res.chat.id : '';
       if (!created) throw new Fail('start_agent_failed', 502, 'chat host returned no chat id');
       return { sessionId: created };
     },
 
-    async wakeAgent(opts) {
-      const board = chatFeat.switchboard();
-      if (!board) throw new Fail('chat_unavailable', 503, 'chat switchboard unavailable');
-      const c = await board.connect(opts.nodeId, {
-        start: true,
-        agent: true,
-        signal: opts.signal ?? AbortSignal.timeout(30_000),
+    async promptAgent(opts) {
+      // A wait for the turn's end lasts as long as the turn: the caller's
+      // signal ends it (a wake cancelled); an ack has a time limit.
+      const signal = opts.untilTurnEnds ? (opts.signal ?? new AbortController().signal) : within(PROMPT_ACK_MS, opts.signal);
+      await board().prompt(opts.nodeId, opts.sessionId, {
+        text: opts.text,
+        clientId: opts.clientId,
+        untilTurnEnds: opts.untilTurnEnds,
+        signal,
       });
-      try {
-        await c.sendLine(`{"op":${JSON.stringify(chat.Op.Attach)},"chat":${JSON.stringify(opts.sessionId)},"from":18446744073709551615}\n`);
-        const promptText = `[collab message ${opts.messageId} from ${opts.fromSessionId} (chain ${opts.chainId})]${opts.subject ? ` ${opts.subject}:` : ''}\n${opts.body}`;
-        await c.write(chat.line({ op: chat.CommandOp.Prompt, id: `wake-${opts.messageId}`, text: promptText }));
-      } finally {
-        c.close();
-      }
     },
   };
 }
