@@ -75,13 +75,13 @@ describe('terminal service row', () => {
     expect(r.textContent).toContain('0.8.0');
     expect(r.textContent).not.toContain('internal-');
     expect(r.querySelector('[data-status]')?.getAttribute('data-status')).toBe('running');
-    expect(r.textContent).not.toContain('this release only');
+    expect(r.textContent).not.toContain('kept as a fallback');
   });
 
-  it('marks herdr-core as the fallback of this release', async () => {
+  it('marks herdr-core as the fallback', async () => {
     await render(machine({ state: 'ready', version: '0.1.22', kind: 'herdr-core' }));
     expect(coreRow()!.querySelector('[data-kind]')?.textContent).toBe('herdr-core');
-    expect(coreRow()!.textContent).toContain('this release only');
+    expect(coreRow()!.textContent).toContain('kept as a fallback');
   });
 
   it('none before a service answered', async () => {

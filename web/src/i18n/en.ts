@@ -919,9 +919,9 @@ export const en = {
   'core.pending':
     'This machine is set to start the other terminal service. It applies when the terminal service next starts: stop it in Troubleshooting and start it again (stopping ends its terminals).',
   'core.fallbackNote':
-    'herdr-core is the external terminal service of earlier releases, kept as a fallback for this release only. The next release runs the built-in one.',
+    'herdr-core is the external terminal service of earlier releases, kept as a fallback until a future release removes it.',
   'settings.machines.terminalCore.desc':
-    'Which terminal service a machine starts when none runs. Built-in keeps each terminal in a small process of its own, so terminals outlive the machine’s agent; herdr-core is the external service of earlier releases, kept for this release only. A running service is kept: stop it in Troubleshooting to switch, which ends its terminals.',
+    'Which terminal service a machine starts when none runs. Built-in keeps each terminal in a small process of its own, so terminals outlive the machine’s agent; herdr-core is the external service of earlier releases, kept as a fallback until a future release removes it. A running service is kept: stop it in Troubleshooting to switch, which ends its terminals.',
   'settings.machines.terminalCore.auto': 'Automatic (built-in)',
   'settings.machines.terminalCore.internal': 'Built-in',
   'settings.machines.terminalCore.herdr-core': 'herdr-core',

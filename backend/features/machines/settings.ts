@@ -47,7 +47,7 @@ export const settings = defineModule({
       effect: 'coreStart',
       advanced: true,
       usage:
-        "the terminal core a machine starts when none runs: auto (the node's own, one pty-holder per terminal, where the build carries one), internal, or herdr-core (the external core, kept for one release); a running core is kept until it is stopped",
+        "the terminal core a machine starts when none runs: auto (the node's own, one pty-holder per terminal, where the build carries one), internal, or herdr-core (the external core, kept as a fallback); a running core is kept until it is stopped",
     }),
   },
 });

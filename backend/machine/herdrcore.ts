@@ -1,8 +1,8 @@
 // herdr-core, the external terminal core (docs/features/21-terminal-core.md),
-// kept for one release beside the node's own as a fallback: an executable
+// kept beside the node's own as a fallback: an executable
 // the hub uploads or the machine build carries (the release
 // backend/scripts/hcdist.ts pins), one core per instance in a session of its
-// own, which outlives the node until the stop action. The next release
+// own, which outlives the node until the stop action. A future release
 // removes this file; a herdr-core still answering on hc.sock is then adopted
 // and stopped with its own `server stop` as long as its executable is there.
 import { join } from 'node:path';

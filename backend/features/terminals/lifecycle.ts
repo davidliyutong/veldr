@@ -1,7 +1,7 @@
 // A machine's terminal core as its agent runs it (op hc): its status, started
 // when none runs (the kind the machine's setting asks for; a running one is
 // kept whatever it is), restarted when asked (its successor adopts the
-// programs). For herdr-core, kept for one release beside the node's own
+// programs). For herdr-core, kept as a fallback beside the node's own
 // core, the executable this build carries is installed where it differs; the
 // agent hashes it again and runs it only when it is the build's. Nodes of
 // earlier releases report no kind: they run herdr-core.

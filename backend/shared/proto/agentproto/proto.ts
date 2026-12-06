@@ -345,8 +345,7 @@ export interface CSStatus {
 }
 
 /** The terminal cores a node runs: its own (one pty-holder per terminal,
- * the node serving the hc protocol) or herdr-core, kept for one release as
- * a fallback. */
+ * the node serving the hc protocol) or herdr-core, kept as a fallback. */
 export type CoreKind = 'internal' | 'herdr-core';
 /** What the hub asks for when no core runs (terminals.core). */
 export type CoreChoice = 'auto' | CoreKind;

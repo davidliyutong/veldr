@@ -1,7 +1,7 @@
 // restore_screen of the user's herdr-core configuration: herdr-core then
 // shows a kept terminal's last screen above the new shell itself, after a
 // stop of the terminal core but not after the machine lost its power. Read
-// only while herdr-core is the machine's core (kept for one release): the
+// only while herdr-core, the fallback, is the machine's core: the
 // node's own core restores no screen. The
 // answer is advisory: a page uses it only until a capture of the new
 // shell tells (the generation's restored).

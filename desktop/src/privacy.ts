@@ -19,7 +19,7 @@ export type TerminalCoreKind = 'internal' | 'herdr-core';
 /** The program the terminals' Full Disk Access is granted to, of an
  * instance on this computer, for the kind of core the hub reports: the node's
  * own core's pty-holder, ~/.<slug>[-<instance>]/hosts/<host>/pty-holder, or
- * herdr-core's executable, hosts/<host>/hc/herdr-core, kept for one release
+ * herdr-core's executable, hosts/<host>/hc/herdr-core, the fallback
  * (backend/shared/lib/brand.ts dataDir, shared/host/hostdirs.ts,
  * machine/core.ts): of the instance's hosts' the most recently changed (a
  * renamed Mac has another host directory); '' for none. macOS gives the

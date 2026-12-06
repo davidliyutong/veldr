@@ -28,8 +28,8 @@ export interface MachineHC {
   state: 'starting' | 'ready' | 'error';
   code?: string;
   version?: string;
-  /** The core that answers: the node's own (built-in) or herdr-core, kept
-   * for one release; absent until one answers. */
+  /** The core that answers: the node's own (built-in) or herdr-core, the
+   * fallback; absent until one answers. */
   kind?: 'internal' | 'herdr-core';
 }
 

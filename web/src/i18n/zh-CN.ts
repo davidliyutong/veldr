@@ -894,9 +894,9 @@ export const zhCN: Messages = {
   'core.state.starting': '正在启动',
   'core.state.error': '未运行',
   'core.pending': '这台机器设置为启动另一种终端服务，下次启动终端服务时生效：请在“故障排查”中停止它再重新启动（停止会结束它的所有终端）。',
-  'core.fallbackNote': 'herdr-core 是之前版本的外部终端服务，仅在本版本中作为回退保留。下一个版本将改用内置服务。',
+  'core.fallbackNote': 'herdr-core 是之前版本的外部终端服务，暂作回退保留，将在未来的某个版本中移除。',
   'settings.machines.terminalCore.desc':
-    '机器在没有终端服务运行时启动哪一种。内置服务让每个终端各由一个小进程托管，终端不随机器端代理退出而结束；herdr-core 是之前版本的外部服务，只保留这一个版本。已在运行的服务会保留：要切换，请在“故障排查”中停止它，这会结束它的所有终端。',
+    '机器在没有终端服务运行时启动哪一种。内置服务让每个终端各由一个小进程托管，终端不随机器端代理退出而结束；herdr-core 是之前版本的外部服务，暂作回退保留，将在未来的某个版本中移除。已在运行的服务会保留：要切换，请在“故障排查”中停止它，这会结束它的所有终端。',
   'settings.machines.terminalCore.auto': '自动（内置）',
   'settings.machines.terminalCore.internal': '内置',
   'settings.machines.terminalCore.herdr-core': 'herdr-core',
