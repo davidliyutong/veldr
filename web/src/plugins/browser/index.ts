@@ -75,15 +75,19 @@ export const browserPlugin: PluginDef = {
   },
   newTabItems: () => [
     { id: BROWSER_PLUGIN, title: 'browser.title', icon: Globe, run: (m) => void openBrowserTab(m) },
-    // The desktop app's Web Apps, each with its icon and its name.
+    // The desktop app's Web Apps, each with its icon and its name: those
+    // the user keeps in the menu (the sidebar's Web Apps lists them all).
     ...(hostCaps().webApps
-      ? useWebApps.getState().apps.map((app) => ({
-          id: `${BROWSER_PLUGIN}.app.${app.id}`,
-          title: 'browser.webApps.title' as const,
-          label: app.name,
-          icon: appIconComponent(app),
-          run: (m: string) => void openWebApp(app, undefined, m),
-        }))
+      ? useWebApps
+          .getState()
+          .apps.filter((app) => app.newTabMenu !== false)
+          .map((app) => ({
+            id: `${BROWSER_PLUGIN}.app.${app.id}`,
+            title: 'browser.webApps.title' as const,
+            label: app.name,
+            icon: appIconComponent(app),
+            run: (m: string) => void openWebApp(app, undefined, m),
+          }))
       : []),
   ],
   onMessage: browserMessage,

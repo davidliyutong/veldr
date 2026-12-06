@@ -159,7 +159,11 @@ describe('Web App icons in the UI', () => {
 
   it('a Web App tab’s pane header and the new-tab menu use the app’s icon', () => {
     useWebApps.setState({
-      apps: [{ id: 'mail', name: 'Mail', url: 'https://mail.example.com/', icon: { kind: 'lucide', name: 'mail' } }],
+      apps: [
+        { id: 'mail', name: 'Mail', url: 'https://mail.example.com/', icon: { kind: 'lucide', name: 'mail' } },
+        // Kept out of the new-tab menu by the user.
+        { id: 'wiki', name: 'Wiki', url: 'https://wiki.example.com/', newTabMenu: false },
+      ],
       profiles: [],
       loaded: true,
       rev: 1,

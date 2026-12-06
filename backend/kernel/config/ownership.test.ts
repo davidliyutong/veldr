@@ -66,6 +66,7 @@ describe('composed hub setting ownership', () => {
       'files.showHidden',
       'git.changesView',
       'monitor.refreshSeconds',
+      'chat.newTabMenu.claude',
     ]) {
       expect(ownerOf(uiKey), uiKey).toBe('ui');
     }

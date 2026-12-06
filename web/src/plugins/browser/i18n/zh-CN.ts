@@ -159,6 +159,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'browser.webApps.invalidName': '请输入名称（最多 64 个字符）。',
   'browser.webApps.invalidUrl': '请输入有效的 http(s) 网址，不能包含凭据，也不能指向应用自身地址。',
   'browser.webApps.saveFailed': '无法保存 Web Apps：{error}',
+  'browser.webApps.appNewTabMenu': '在新建标签页菜单中显示',
+  'browser.webApps.appNewTabMenuHint': '在标签栏 + 旁的菜单中列出此应用。关闭可让菜单更简洁；仍可从侧栏的 Web Apps 打开。',
   'browser.webApps.appUserAgent': 'User-Agent',
   'browser.webApps.userAgentStandard': '标准（Chromium）',
   'browser.webApps.userAgentEmbedded': '内嵌（标明 Electron）',

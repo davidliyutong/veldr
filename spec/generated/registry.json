@@ -812,6 +812,7 @@
     "settings.chat.maxLive",
     "settings.chat.maxTotalMB",
     "settings.chat.minimap",
+    "settings.chat.newTabMenu.$agent",
     "settings.chat.permissionMode",
     "settings.chat.permissionMode.$agent",
     "settings.chat.retentionDays",
@@ -1950,6 +1951,36 @@
     "chat.maxChatMB": {
       "atMost": "chat.maxTotalMB"
     },
+    "chat.newTabMenu.agy": {
+      "entity": {
+        "kind": "agent",
+        "id": "agy"
+      }
+    },
+    "chat.newTabMenu.claude": {
+      "entity": {
+        "kind": "agent",
+        "id": "claude"
+      }
+    },
+    "chat.newTabMenu.codex": {
+      "entity": {
+        "kind": "agent",
+        "id": "codex"
+      }
+    },
+    "chat.newTabMenu.grok": {
+      "entity": {
+        "kind": "agent",
+        "id": "grok"
+      }
+    },
+    "chat.newTabMenu.kimi": {
+      "entity": {
+        "kind": "agent",
+        "id": "kimi"
+      }
+    },
     "chat.permissionMode": {
       "effect": "newChats",
       "vocab": "chat.mode",
@@ -2415,6 +2446,11 @@
     "chat.maxLive": "backend",
     "chat.maxTotalMB": "backend",
     "chat.minimap": "ui",
+    "chat.newTabMenu.agy": "ui",
+    "chat.newTabMenu.claude": "ui",
+    "chat.newTabMenu.codex": "ui",
+    "chat.newTabMenu.grok": "ui",
+    "chat.newTabMenu.kimi": "ui",
     "chat.permissionMode": "backend",
     "chat.permissionMode.agy": "backend",
     "chat.permissionMode.claude": "backend",
@@ -2609,6 +2645,11 @@
     "chat.maxLive": 8,
     "chat.maxTotalMB": 512,
     "chat.minimap": true,
+    "chat.newTabMenu.agy": true,
+    "chat.newTabMenu.claude": true,
+    "chat.newTabMenu.codex": true,
+    "chat.newTabMenu.grok": true,
+    "chat.newTabMenu.kimi": true,
     "chat.permissionMode": "default",
     "chat.permissionMode.agy": "inherit",
     "chat.permissionMode.claude": "inherit",

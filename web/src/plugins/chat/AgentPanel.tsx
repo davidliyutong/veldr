@@ -1,7 +1,8 @@
 // The chat plugin's part of an agent's page in Settings › AI (a provider
 // panel, web/src/ai/panels.ts): whether chats offer the agent and, when
 // not, every reason why; the machines that have it; the model a chat starts
-// with and the permission mode it starts in. What decides an agent's chats
+// with, the permission mode it starts in, and whether the tab bar's new-tab
+// menu lists it. What decides an agent's chats
 // is said here once, beside the agent, rather than on several pages.
 import { useShallow } from 'zustand/react/shallow';
 import type { ProviderPanelProps } from '../../ai/panels';
@@ -35,7 +36,9 @@ export function ChatAgentPanel({ provider, viewOnly }: ProviderPanelProps) {
   ].filter((x): x is string => !!x);
   const has = machines.filter((m) => agents[m!.id]?.list.some((a) => a.kind === kind && a.available)).map((m) => m!.label);
   const asked = machines.filter((m) => agents[m!.id]).length;
-  const rows = [purposeKey, `chat.permissionMode.${kind}`].map((key) => defs.find((d) => d.key === key)).filter((d) => d !== undefined);
+  const rows = [purposeKey, `chat.permissionMode.${kind}`, `chat.newTabMenu.${kind}`]
+    .map((key) => defs.find((d) => d.key === key))
+    .filter((d) => d !== undefined);
   return (
     <Section title={t('chat.agent.title')} data-agent-chats={kind}>
       <div className="chat-agent-state">

@@ -28,7 +28,7 @@ import {
   rememberModel,
   startModelOptions,
 } from '../plugins/chat/api';
-import { chatMenu, cleanDir, useChatUi } from '../plugins/chat/ops';
+import { chatMenu, cleanDir, kindsMenu, useChatUi } from '../plugins/chat/ops';
 import { STATES_PATH, type ChatState } from '../plugins/chat/protocol';
 import { chatSource, dropSources } from '../plugins/chat/source';
 import { agentReach, ChatAgentReach } from '../plugins/chat/AgentReach';
@@ -513,6 +513,17 @@ describe('new chats', () => {
     chatPlugin.newTabItems!('n');
     await settle();
     expect(chatPlugin.newTabItems!('n').map((i) => i.id)).toEqual(['chat.codex']);
+  });
+
+  it('leave out of the new-tab menu the agents the user took out of it, which New Agent Chat still offers', () => {
+    useSettings.setState({
+      values: {
+        'chat.newTabMenu.codex': { value: false, source: 'global' },
+        'chat.newTabMenu.kimi': { value: true, source: 'global' },
+      },
+    });
+    expect(chatPlugin.newTabItems!('m').map((i) => i.id)).toEqual(['chat.claude', 'chat.agy', 'chat.kimi', 'chat.grok']);
+    expect(kindsMenu('m').map((e) => (typeof e === 'object' ? e.label : e))).toContain('Codex');
   });
 
   it('start in the focused terminal’s directory, in the setting’s mode, in a new tab', async () => {

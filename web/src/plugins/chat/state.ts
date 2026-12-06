@@ -19,7 +19,7 @@ import { chatKinds, type AgentKind } from '../../conversation/kinds';
 import type { ChatInfo, Usage } from '../../conversation/model';
 import type { MachineState } from '../../lib/machine';
 import { isPluginOn } from '../registry';
-import { useSettings } from '../../settings';
+import { settingValue, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { ChatFailure, chatApi, isChatProviderEnabled, MAX_CHATS, readStates, type States } from './api';
 import { CHAT_PLUGIN } from './view';
@@ -397,6 +397,11 @@ export function offeredKinds(m: string): AgentKind[] {
   const ok = new Set(known.list.filter((a) => a.available).map((a) => a.kind));
   return enabled.filter((k) => ok.has(k.id));
 }
+
+/** Whether the tab bar's new-tab menu lists agent kind (chat.newTabMenu.<kind>,
+ * on its page in Settings › AI): the user may keep the menu short; the
+ * Chats panel and New Agent Chat offer the agent all the same. */
+export const inNewTabMenu = (kind: string): boolean => settingValue(`chat.newTabMenu.${kind}`) !== false;
 
 /** Whether machine m said which agents it can start. */
 export const agentsKnown = (m: string): boolean => !!useChats.getState().agents[m];

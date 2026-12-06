@@ -213,7 +213,10 @@ describe('settings', () => {
         continue;
       }
       const wantScope =
-        /^chat\.lastModel\./.test(d.key) || d.key === 'chat.handoffMaxKB' || d.key === 'chat.compactOptions' || d.key === 'chat.minimap'
+        /^chat\.(lastModel|newTabMenu)\./.test(d.key) ||
+        d.key === 'chat.handoffMaxKB' ||
+        d.key === 'chat.compactOptions' ||
+        d.key === 'chat.minimap'
           ? 'app'
           : 'machine';
       expect([d.key, d.scope, d.section]).toEqual([d.key, wantScope, 'chat']);
@@ -228,6 +231,9 @@ describe('settings', () => {
       expect(st.get(`chat.permissionMode.${k}`, 'm')).toBe('inherit');
       // On, with the agent's own default model; '' hides the agent in chats.
       expect([st.get(`purpose.chat.${k}` as never, ''), st.get(`chat.lastModel.${k}`, '')]).toEqual([`${k}/`, '']);
+      // Listed in the new-tab menu, a client's own choice the host never sees.
+      expect(st.get(`chat.newTabMenu.${k}`, '')).toBe(true);
+      expect(isHostSettingKey(`chat.newTabMenu.${k}`)).toBe(false);
     }
     st.set('purpose.chat.claude', '', 'claude/@last');
     st.set('purpose.chat.codex', '', 'codex/gpt-6-luna');

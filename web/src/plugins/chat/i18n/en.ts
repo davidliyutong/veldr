@@ -251,6 +251,9 @@ export const en = {
   'settings.chat.lastModel.grok.desc': 'The model last chosen in a Grok chat, kept while new chats start with it.',
   'settings.chat.permissionMode.$agent': 'Permission mode of {name}',
   'settings.chat.permissionMode.$agent.desc': 'What {name} may do without asking in a new chat. A chat can change it.',
+  'settings.chat.newTabMenu.$agent': 'Show {name} in the new tab menu',
+  'settings.chat.newTabMenu.$agent.desc':
+    'Lists a new {name} chat in the menu beside the tab bar’s +. Off keeps the menu short; the Chats panel and New Agent Chat still start one.',
   'settings.chat.permissionMode.kimi.full.detail': 'Kimi Code calls it YOLO',
   'settings.chat.permissionMode.agy.full.detail': 'Antigravity calls it auto mode',
   'settings.group.chatPermissions': 'Permissions',

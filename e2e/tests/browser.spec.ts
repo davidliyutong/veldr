@@ -432,3 +432,71 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
     await site.close();
   }
 });
+
+test.describe('the new-tab menu', () => {
+  // It changes the app's Web Apps and UI settings: an app of its own.
+  test.use({ appOptions: { isolated: true } });
+
+  test('lists each Web App and agent until its own switch in Settings takes it out', async ({ app, remoteClient }, testInfo) => {
+    await remoteClient.desktop.api('PUT', '/api/web-apps', {
+      version: 1,
+      profiles: [],
+      apps: [
+        { id: 'wiki', name: 'Wiki', url: 'https://wiki.example.com/' },
+        { id: 'mail', name: 'Mail', url: 'https://mail.example.com/' },
+      ],
+    });
+    const menuItems = async () => {
+      await app.getByRole('tablist', { name: 'Tabs' }).getByRole('button', { name: 'New tab menu' }).click();
+      const menu = app.getByRole('menu');
+      await expect(menu.getByRole('menuitem', { name: 'Terminal' })).toBeVisible();
+      const names = (await menu.getByRole('menuitem').allTextContents()).map((s) => s.trim());
+      await app.keyboard.press('Escape');
+      await expect(menu).toHaveCount(0);
+      return names;
+    };
+    await expect.poll(menuItems).toEqual(expect.arrayContaining(['Wiki', 'Mail', 'Kimi Code Chat']));
+
+    // Settings › Browser › Web Apps & Profiles: Wiki's switch.
+    await app.locator('.sidebar-head button').last().click();
+    const settings = app.locator('[role=tabpanel] .settings-page');
+    await settings
+      .locator('.settings-nav button')
+      .filter({ hasText: /^Browser$/ })
+      .click();
+    await settings.getByRole('tab', { name: 'Web Apps & Profiles' }).click();
+    await settings.getByTestId('webapps-select-app-wiki').click();
+    const appSwitch = settings.locator('[data-testid="webapps-app-new-tab-menu"] [role=switch]');
+    await expect(appSwitch).toHaveAttribute('aria-checked', 'true');
+    await appSwitch.click();
+    await expect(appSwitch).toHaveAttribute('aria-checked', 'false');
+    await app.screenshot({ path: testInfo.outputPath('new-tab-menu-web-app.png') });
+    const saved = await remoteClient.desktop.api<{ apps: Array<{ id: string; newTabMenu?: boolean }> }>('GET', '/api/web-apps');
+    expect(saved.apps).toEqual([
+      expect.objectContaining({ id: 'wiki', newTabMenu: false }),
+      expect.not.objectContaining({ newTabMenu: false }),
+    ]);
+
+    // Settings › AI Providers › Kimi Code: the agent's switch.
+    await settings
+      .locator('.settings-nav button')
+      .filter({ hasText: /^AI Providers$/ })
+      .click();
+    await settings.locator('.provider-row[data-provider="kimi"]').click();
+    const agentSwitch = settings.locator('[data-agent-chats="kimi"] [data-key="chat.newTabMenu.kimi"] [role=switch]');
+    await expect(settings.locator('[data-agent-chats="kimi"] [data-key="chat.newTabMenu.kimi"]')).toContainText(
+      'Show Kimi Code in the new tab menu',
+    );
+    await expect(agentSwitch).toHaveAttribute('aria-checked', 'true');
+    await agentSwitch.click();
+    await expect(agentSwitch).toHaveAttribute('aria-checked', 'false');
+    await app.screenshot({ path: testInfo.outputPath('new-tab-menu-agent.png') });
+
+    // Out of the menu; the others stay.
+    await expect.poll(menuItems).not.toEqual(expect.arrayContaining(['Wiki']));
+    const names = await menuItems();
+    expect(names).toContain('Mail');
+    expect(names).not.toContain('Kimi Code Chat');
+    expect(names).toContain('Browser');
+  });
+});

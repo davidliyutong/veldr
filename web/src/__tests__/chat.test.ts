@@ -63,6 +63,11 @@ describe('the chat plugin', () => {
       'chat.maxLive',
       'chat.maxTotalMB',
       'chat.minimap',
+      'chat.newTabMenu.agy',
+      'chat.newTabMenu.claude',
+      'chat.newTabMenu.codex',
+      'chat.newTabMenu.grok',
+      'chat.newTabMenu.kimi',
       'chat.permissionMode',
       'chat.permissionMode.agy',
       'chat.permissionMode.claude',
@@ -76,6 +81,8 @@ describe('the chat plugin', () => {
       // Chats with each agent are a purpose of the AI provider registry, on by default with the agent's own model.
       expect(defaults[`purpose.chat.${k}`]).toBe(`${k}/`);
       expect(defaults[`chat.lastModel.${k}`]).toBe('');
+      // Each agent is in the new-tab menu until the user takes it out.
+      expect(defaults[`chat.newTabMenu.${k}`]).toBe(true);
     }
     // The modes' words are one vocabulary, shared with the chat's own menu.
     for (const mode of P.MODES) expect(registry.i18n).toContain(`vocab.chat.mode.${mode}`);

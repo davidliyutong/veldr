@@ -136,6 +136,15 @@ export const settings = defineModule({
         }),
       ]),
     ),
+    /** Each agent's item in the tab bar's new-tab menu (a client's own
+     * choice, shown on the agent's page): off keeps the menu short, the
+     * agent's chats stay offered everywhere else. */
+    ...Object.fromEntries(
+      CHAT_PROVIDERS.map((k, i): [string, Setting] => [
+        `chat.newTabMenu.${k}`,
+        bool({ owner: 'ui', default: true, scope: 'app', section, group: 'chatAgents', order: 100 + i, entity: { kind: 'agent', id: k } }),
+      ]),
+    ),
     /** Each agent's chats: on, and the model they start with. */
     ...purposeSettings(CHAT_PURPOSES),
     /** Per-provider model chosen last in a chat's model picker, kept while
@@ -153,7 +162,7 @@ const MIB = 1 << 20;
 
 /** Keys that affect hostSettings() and require Op.Configure on live chat hosts.
  * Hub/UI-only keys (chat.handoffMaxKB, chat.compactOptions, chat.minimap, purpose.chat.*,
- * chat.lastModel.*)
+ * chat.lastModel.*, chat.newTabMenu.*)
  * do not affect the host process and should not trigger Op.Configure churn. */
 const HOST_SETTING_KEYS = new Set<string>([
   'chat.permissionMode',

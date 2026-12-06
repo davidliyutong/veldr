@@ -282,6 +282,24 @@ describe('WebApps store', () => {
     ).toThrow(/invalid user agent/);
   });
 
+  test('newTabMenu: only false is stored (absent lists the app in the new-tab menu), other values are refused', () => {
+    const store = new WebApps('');
+    const saved = store.set({
+      version: 1,
+      profiles: [],
+      apps: [
+        { id: 'a', name: 'A', url: 'https://a.example.com', newTabMenu: false },
+        { id: 'b', name: 'B', url: 'https://b.example.com', newTabMenu: true },
+        { id: 'c', name: 'C', url: 'https://c.example.com' },
+      ],
+    });
+    expect(saved.apps.map((a) => a.newTabMenu)).toEqual([false, undefined, undefined]);
+    expect('newTabMenu' in saved.apps[1]!).toBe(false);
+    expect(() =>
+      store.set({ version: 1, profiles: [], apps: [{ id: 'x', name: 'X', url: 'https://x.example.com', newTabMenu: 'no' }] }),
+    ).toThrow();
+  });
+
   test('icon: auto is stored as nothing, lucide names are curated, images are bounded raster data URLs of the type they declare', () => {
     const store = new WebApps('');
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
@@ -345,6 +363,7 @@ describe('WebApps store', () => {
         name: 'N'.repeat(64),
         url: `https://app${i}.example.com/${'p'.repeat(2000)}`,
         icon: { kind: 'image', data },
+        newTabMenu: false,
       })),
     };
     expect(store.set(doc).apps).toHaveLength(MAX_WEB_APPS);

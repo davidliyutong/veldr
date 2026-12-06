@@ -57,15 +57,19 @@ export interface WebApp {
   profile?: string;
   userAgent?: Exclude<WebAppUserAgent, 'standard'>;
   icon?: WebAppIcon;
+  /** false: the tab bar's new-tab menu does not list the app (absent: it does). */
+  newTabMenu?: false;
 }
 
-/** An app with its fields as the hub stores them: the default user agent and
- * the `auto` icon are no fields, and a user agent needs a profile. */
+/** An app with its fields as the hub stores them: the default user agent,
+ * the `auto` icon and being in the new-tab menu are no fields, and a user
+ * agent needs a profile. */
 export function normalizeWebApp(app: WebApp): WebApp {
   const out: WebApp = { id: app.id, name: app.name, url: app.url };
   if (app.profile) out.profile = app.profile;
   if (app.profile && app.userAgent && app.userAgent !== DEFAULT_WEB_APP_USER_AGENT) out.userAgent = app.userAgent;
   if (app.icon) out.icon = app.icon;
+  if (app.newTabMenu === false) out.newTabMenu = false;
   return out;
 }
 

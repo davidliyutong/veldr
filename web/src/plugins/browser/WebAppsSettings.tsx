@@ -13,7 +13,7 @@ import type { CorePageProps } from '../../components/settings/pages';
 import { confirmDialog } from '../../dialog';
 import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
-import { EmptyState, ErrorState, List, ListRow, LoadingState, Section, Segmented, Select, type SelectItem } from '../../ui';
+import { EmptyState, ErrorState, List, ListRow, LoadingState, Section, Segmented, Select, Switch, type SelectItem } from '../../ui';
 import { AppIcon, iconFromFile, WEB_APP_ICON_FILE_TYPES, WEB_APP_LUCIDE_ICONS } from './appIcons';
 import {
   DEFAULT_WEB_APP_USER_AGENT,
@@ -54,7 +54,12 @@ interface AppDraft {
   userAgent: WebAppUserAgent;
   /** Undefined: detected from the site (`auto`). */
   icon?: WebAppIcon;
+  /** Listed in the tab bar's new-tab menu. */
+  newTabMenu: boolean;
 }
+
+/** A new app's draft. */
+const NEW_APP: AppDraft = { name: '', url: '', profile: '', userAgent: DEFAULT_WEB_APP_USER_AGENT, newTabMenu: true };
 
 /** What the detail side shows. */
 type Selected = { kind: 'app' | 'profile'; id: string } | { kind: 'newApp' | 'newProfile' };
@@ -72,6 +77,7 @@ const draftOf = (app: WebApp): AppDraft => ({
   profile: app.profile ?? '',
   userAgent: app.userAgent ?? DEFAULT_WEB_APP_USER_AGENT,
   ...(app.icon ? { icon: app.icon } : {}),
+  newTabMenu: app.newTabMenu !== false,
 });
 
 /** Whether every word of the query is in one of the texts. */
@@ -398,6 +404,19 @@ function AppFields({
         onChange={(icon) => onChange({ icon })}
         onError={onError}
       />
+      <div className="webapps-field" data-testid="webapps-app-new-tab-menu">
+        <span>{t('browser.webApps.appNewTabMenu')}</span>
+        <Switch
+          checked={value.newTabMenu}
+          disabled={disabled}
+          aria-label={t('browser.webApps.appNewTabMenu')}
+          aria-describedby={`webapps-new-tab-menu-hint-${editingId ?? 'new'}`}
+          onChange={(newTabMenu) => onChange({ newTabMenu })}
+        />
+        <span className="muted webapps-hint" id={`webapps-new-tab-menu-hint-${editingId ?? 'new'}`}>
+          {t('browser.webApps.appNewTabMenuHint')}
+        </span>
+      </div>
     </>
   );
 }
@@ -462,7 +481,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
   const [failed, setFailed] = useState(false);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Selected>();
-  const [appDraft, setAppDraft] = useState<AppDraft>({ name: '', url: '', profile: '', userAgent: DEFAULT_WEB_APP_USER_AGENT });
+  const [appDraft, setAppDraft] = useState<AppDraft>(NEW_APP);
   const [profileDraft, setProfileDraft] = useState<ProfileDraft>({ name: '', color: PROFILE_COLORS[0]! });
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -504,6 +523,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
       ...(profile ? { profile } : {}),
       ...(profile && d.userAgent !== DEFAULT_WEB_APP_USER_AGENT ? { userAgent: d.userAgent as 'embedded' } : {}),
       ...(d.icon ? { icon: d.icon } : {}),
+      ...(d.newTabMenu ? {} : { newTabMenu: false as const }),
     };
   };
 
@@ -591,7 +611,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
 
   const startApp = () => {
     setError('');
-    setAppDraft({ name: '', url: '', profile: '', userAgent: DEFAULT_WEB_APP_USER_AGENT });
+    setAppDraft(NEW_APP);
     setSelected({ kind: 'newApp' });
   };
   const startProfile = () => {

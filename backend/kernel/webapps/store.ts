@@ -43,6 +43,8 @@ export interface WebApp {
   userAgent?: Exclude<WebAppUserAgent, 'standard'>;
   /** Absent is `{kind: 'auto'}`: detected from the app's pages. */
   icon?: WebAppIcon;
+  /** false: the tab bar's new-tab menu does not list the app (absent: it does). */
+  newTabMenu?: false;
 }
 
 export interface WebProfile {
@@ -81,6 +83,7 @@ const rawAppSchema = z.object({
   profile: z.string().nullish(),
   userAgent: z.string().nullish(),
   icon: z.unknown().nullish(),
+  newTabMenu: z.boolean().nullish(),
 });
 
 const USER_AGENTS: ReadonlySet<string> = new Set(WEB_APP_USER_AGENTS);
@@ -199,6 +202,7 @@ export function parseWebAppsDoc(raw: unknown, hub?: HubAddressContext): WebAppsD
       ...(profile ? { profile } : {}),
       ...(agent !== DEFAULT_WEB_APP_USER_AGENT ? { userAgent: agent as Exclude<WebAppUserAgent, 'standard'> } : {}),
       ...(icon ? { icon } : {}),
+      ...(a.newTabMenu === false ? { newTabMenu: false as const } : {}),
     });
   }
 

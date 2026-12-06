@@ -16,7 +16,19 @@ import { ChatsActions } from './ChatsActions';
 import { chatImportApi } from './imports';
 import { agentName, brandKindIcon, chatMenu, kindIcon, kindsMenu, machineLabel, newChat, newTabTitle, startRename } from './ops';
 import { chatViewStatus } from './status';
-import { agentsKnown, applyMessage, chatCwd, chatGone, chatTitle, follow, loadAgents, offeredKinds, probeAgents, useChats } from './state';
+import {
+  agentsKnown,
+  applyMessage,
+  chatCwd,
+  chatGone,
+  chatTitle,
+  follow,
+  inNewTabMenu,
+  loadAgents,
+  offeredKinds,
+  probeAgents,
+  useChats,
+} from './state';
 import { watchHosts } from './hostReminder';
 import { CHAT_PLUGIN, CHAT_VIEW, chatRef, keptTitle } from './view';
 
@@ -116,12 +128,14 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
     newTabItems(m) {
       follow();
       void loadAgents(m);
-      return offeredKinds(m).map((k) => ({
-        id: `chat.${k.id}`,
-        title: newTabTitle(k.id),
-        icon: kindIcon(k.id),
-        run: (machine: string, ws: string) => void newChat(machine, k.id, { workspace: ws }),
-      }));
+      return offeredKinds(m)
+        .filter((k) => inNewTabMenu(k.id))
+        .map((k) => ({
+          id: `chat.${k.id}`,
+          title: newTabTitle(k.id),
+          icon: kindIcon(k.id),
+          run: (machine: string, ws: string) => void newChat(machine, k.id, { workspace: ws }),
+        }));
     },
     // A new workspace's agents are known before the user picks one: its
     // machine is asked, starting its chat host (which idles out).

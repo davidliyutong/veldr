@@ -168,6 +168,27 @@ describe('Web Apps settings: a master–detail list', () => {
     expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(1);
   });
 
+  it('takes an app out of the new-tab menu with its switch, and puts it back', async () => {
+    const calls = fakeBrowserApi();
+    seed();
+    await mount();
+    await click(q('[data-testid="webapps-select-app-console"]'));
+    const toggle = () => q<HTMLButtonElement>('[data-testid="webapps-app-new-tab-menu"] [role="switch"]')!;
+    expect(toggle().getAttribute('aria-checked')).toBe('true');
+
+    await click(toggle());
+    await flush();
+    const saved = () => (calls.filter((c) => c.method === 'PUT').at(-1)!.body as { apps: WebApp[] }).apps[0];
+    expect(saved()).toEqual({ ...CONSOLE, newTabMenu: false });
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+
+    // Back in the menu: stored as no field.
+    await click(toggle());
+    await flush();
+    expect(saved()).toEqual(CONSOLE);
+    expect(toggle().getAttribute('aria-checked')).toBe('true');
+  });
+
   it('edits a profile in place and lists the apps using it', async () => {
     const calls = fakeBrowserApi();
     seed();

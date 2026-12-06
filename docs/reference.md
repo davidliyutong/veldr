@@ -198,6 +198,11 @@ Every setting is defined in the hub (`backend/kernel/config` and the features' `
 | `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
 | `chat.permissionMode.kimi` | `inherit`, `default`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
 | `chat.permissionMode.grok` | `inherit`, `default`, `acceptEdits`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.newTabMenu.claude` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.newTabMenu.codex` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.newTabMenu.agy` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.newTabMenu.kimi` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.newTabMenu.grok` | `true`, `false` | `true` | – | – | `ui` |
 | `chat.lastModel.claude` | string | `""` | – | – | `backend` |
 | `chat.lastModel.codex` | string | `""` | – | – | `backend` |
 | `chat.lastModel.agy` | string | `""` | – | – | `backend` |

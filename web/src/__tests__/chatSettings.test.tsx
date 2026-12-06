@@ -14,6 +14,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }))
 
 import { storage } from '../brand';
 import { setLocale, t } from '../i18n';
+import { ChatAgentPanel } from '../plugins/chat/AgentPanel';
 import { ChatSettingsPage } from '../plugins/chat/SettingsPage';
 import {
   isChatProviderEnabled,
@@ -48,6 +49,16 @@ const DEFS: SettingDef[] = [
     group: 'chatAgents',
     order: 80,
     inheritsFrom: 'chat.permissionMode',
+    entity: { kind: 'agent', id: 'claude' },
+  },
+  {
+    key: 'chat.newTabMenu.claude',
+    type: 'bool',
+    default: true,
+    scope: 'app',
+    section: 'chat',
+    group: 'chatAgents',
+    order: 100,
     entity: { kind: 'agent', id: 'claude' },
   },
   { key: 'chat.lastModel.claude', type: 'string', default: '', scope: 'app', section: 'chat', group: 'chatAgents', order: 120 },
@@ -102,7 +113,8 @@ describe('ChatSettingsPage', () => {
       root.render(
         createElement(ChatSettingsPage, {
           viewOnly: false,
-          defs: DEFS,
+          // A machine's scope has its settings only (SettingsPage: machineScoped).
+          defs: DEFS.filter((d) => !machine || d.scope !== 'app'),
           rows: (list) => createElement('div', { 'data-rows': list.map((d) => d.key).join(',') }),
           lead: createElement('div', { 'data-lead': '1' }),
           footer: createElement('div', { 'data-footer': '1' }),
@@ -134,6 +146,17 @@ describe('ChatSettingsPage', () => {
     const rows = Array.from(host.querySelectorAll('[data-rows]')).map((e) => e.getAttribute('data-rows'));
     expect(rows).toEqual(['chat.permissionMode,chat.idleStopMinutes,chat.permissionMode.claude']);
     expect(host.querySelector('[data-chat-agents]')).toBeNull();
+  });
+});
+
+describe("an agent's page", () => {
+  it('has its chats’ rows: the start model, the mode and whether the new-tab menu lists it', async () => {
+    await act(async () => root.render(createElement(ChatAgentPanel, { provider: agent('claude'), viewOnly: false })));
+    await act(settle);
+    const row = host.querySelector<HTMLElement>('[data-agent-chats="claude"] [data-key="chat.newTabMenu.claude"]')!;
+    expect(row.textContent).toContain('Show Claude Code in the new tab menu');
+    expect(row.querySelector('[role="switch"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(host.querySelector('[data-key="chat.permissionMode.claude"]')).toBeTruthy();
   });
 });
 

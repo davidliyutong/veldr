@@ -261,14 +261,15 @@ test('one-shots', () => {
 });
 
 // What the features derive from the kinds, as the registry's settings
-// write it: each chat kind's permission mode, purpose and last model, and
-// each usage provider's switch.
+// write it: each chat kind's permission mode, purpose, last model and item
+// in the new-tab menu, and each usage provider's switch.
 test('the settings of each kind', () => {
   const settings = registry().settings as Record<string, unknown>;
   for (const id of chatIds()) {
     expect(settings[`chat.permissionMode.${id}`]).toBe('inherit');
     expect(settings[`purpose.chat.${id}`]).toBe(`${id}/`);
     expect(settings[`chat.lastModel.${id}`]).toBe('');
+    expect(settings[`chat.newTabMenu.${id}`]).toBe(true);
   }
   for (const k of all()) if (k.usageProvider) expect(settings[`usage.providers.${k.usageProvider}`]).toBe(true);
 });

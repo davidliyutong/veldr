@@ -244,6 +244,9 @@ export const zhCN: Record<keyof typeof en, string> = {
   'settings.chat.lastModel.grok.desc': '在 Grok 对话中最后选择的模型；仅在新对话沿用上次选择时记录。',
   'settings.chat.permissionMode.$agent': '{name} 的权限模式',
   'settings.chat.permissionMode.$agent.desc': '新对话中 {name} 无需询问即可做的事。每个对话可以自行更改。',
+  'settings.chat.newTabMenu.$agent': '在新建标签页菜单中显示 {name}',
+  'settings.chat.newTabMenu.$agent.desc':
+    '在标签栏 + 旁的菜单中列出新建 {name} 对话。关闭可让菜单更简洁；仍可从“对话”面板或“新建对话”命令新建。',
   'settings.chat.permissionMode.kimi.full.detail': 'Kimi Code 中称为 YOLO',
   'settings.chat.permissionMode.agy.full.detail': 'Antigravity 中称为自动模式',
   'settings.group.chatPermissions': '权限',

@@ -170,6 +170,9 @@ export const en = {
     'Every page of the profile uses it. Standard suits most sites; choose Embedded only for a site that refuses to work unless the browser says it is embedded.',
   'browser.webApps.userAgentShared': 'Also changes it for the other Web Apps of this profile: {apps}',
   'browser.webApps.userAgentDefaultHint': 'The Default profile always uses Standard. Give the app a profile of its own to change it.',
+  'browser.webApps.appNewTabMenu': 'Show in the new tab menu',
+  'browser.webApps.appNewTabMenuHint':
+    'Lists the app in the menu beside the tab bar’s +. Off keeps the menu short; the sidebar’s Web Apps still open it.',
   'browser.webApps.appIcon': 'Icon',
   'browser.webApps.iconAuto': 'From the site',
   'browser.webApps.iconLucide': 'Symbol',
