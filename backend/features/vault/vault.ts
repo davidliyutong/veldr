@@ -423,6 +423,12 @@ export class Vault {
   unlocked(sealedMs: number): void {
     this.#lockCap = shorter(this.autoLockSetting(), sealedMs);
     this.gate.dropLockedNonces();
+    if (this.ctx.enabledFor('desktop')) {
+      for (const e of this.#store?.listSSH() ?? []) {
+        const m = this.ctx.machines.get(e.machine);
+        if (m?.state().status === 'auth_required') queueMicrotask(() => m.wake());
+      }
+    }
   }
 
   /** Locks the vault, with the key's lock held: the key, every session and

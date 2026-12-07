@@ -11,7 +11,8 @@
 import * as fs from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { hostFile, machineFiles } from '#shared/store/host.ts';
+import * as hostid from '#shared/host/hostid.ts';
+import { hostFile, hostFileName, machineFiles } from '#shared/store/host.ts';
 
 /** Another hub of the namespace runs on this host. */
 export class HubLocked extends Error {
@@ -34,9 +35,16 @@ export function lockHub(settingsFile: string): { release(): void } {
   const dir = dirname(p);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const paths = new Set([p, ...machineFiles(dir, 'hub.lock').map((n) => join(dir, n))]);
+  // Hold both the host-id lock and the legacy hostname-key lock when the host
+  // has a machine id, so neither start order (new-then-old nor old-then-new)
+  // can start two hubs of this namespace on the same host.
+  if (hostid.keySuffix() !== '') {
+    paths.add(join(dir, hostFileName('hub.lock', hostid.id())));
+    paths.add(join(dir, hostFileName('hub.lock', hostid.key())));
+  }
   const held: DatabaseSync[] = [];
   try {
-    for (const q of paths) held.push(lockFile(q));
+    for (const q of [...paths].sort()) held.push(lockFile(q));
   } catch (e) {
     for (const db of held) db.close();
     throw e;

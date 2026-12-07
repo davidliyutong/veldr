@@ -179,7 +179,7 @@ export function parseLsof(out: string): Port[] {
 }
 
 async function listeningDarwin(signal: AbortSignal): Promise<Port[]> {
-  const r = await execa('/usr/sbin/lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-u', String(process.getuid!()), '-F', 'pcn'], {
+  const r = await execa('/usr/sbin/lsof', ['+c', '0', '-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-u', String(process.getuid!()), '-F', 'pcn'], {
     env: { PATH: '/usr/sbin:/usr/bin:/bin', LC_ALL: 'C' },
     extendEnv: false,
     reject: false,

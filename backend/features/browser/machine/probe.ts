@@ -2,7 +2,7 @@
 // (docs/features/32-browser-and-ports.md): connects to loopback only
 // (127.0.0.1, else ::1), checks in order:
 //   1. wait 250 ms for a server-initiated banner (non-HTTP/HTTPS -> 'other');
-//   2. send `HEAD / HTTP/1.0\r\n\r\n` (no Host header) and read up to 512 B;
+//   2. send `GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n` and read up to 512 B;
 //   3. attempt a TLS handshake without certificate verification.
 // Bounded by 1.5 s per port, concurrency 8, and 5 s total budget.
 import { connect as connectTCP, type Socket } from 'node:net';
@@ -15,7 +15,7 @@ export const PROBE_PORT_MS = 1_500;
 export const PROBE_CONCURRENCY = 8;
 export const PROBE_TOTAL_MS = 5_000;
 
-const HTTP_PROBE_REQUEST = 'HEAD / HTTP/1.0\r\n\r\n';
+const HTTP_PROBE_REQUEST = 'GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n';
 const HTTP_RESPONSE_RE = /^HTTP\/\d/i;
 
 export interface ProbeOptions {
@@ -115,8 +115,8 @@ interface HttpProbeOutcome {
   kind: 'http' | 'non_http' | 'closed' | 'timeout' | 'aborted';
 }
 
-/** Step 2: send `HEAD / HTTP/1.0\r\n\r\n` (no Host header) on sock and read
- * at most PROBE_HTTP_MAX_BYTES bytes. Always destroys sock before resolving. */
+/** Step 2: send `GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n`
+ * on sock and read at most PROBE_HTTP_MAX_BYTES bytes. Always destroys sock before resolving. */
 function probeHTTP(sock: Socket, waitMs: number, signal: AbortSignal): Promise<HttpProbeOutcome> {
   if (signal.aborted) {
     sock.destroy();

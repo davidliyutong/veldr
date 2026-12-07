@@ -161,8 +161,7 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
       });
       machines.storedLogin = (spec, signal) => logins.auto(spec, signal);
       ctx.onForget((id) => {
-        logins.cancel(id);
-        void logins.forget(id).catch(() => {});
+        logins.forgetLocal(id);
       });
       ctx.service('ssh-logins', async (signal) => {
         await new Promise((r) => (signal.aborted ? r(null) : signal.addEventListener('abort', r, { once: true })));

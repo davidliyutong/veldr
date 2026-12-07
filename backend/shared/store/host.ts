@@ -118,11 +118,17 @@ export function pruneHostFiles(dir: string, name: string, retention = HOST_FILE_
   const e = extname(name);
   const stem = name.slice(0, name.length - e.length) + '-';
   const otherInstances = instancesBeside(names, name);
-  const removed: string[] = [];
+  const candidates: Array<{ name: string; host: string }> = [];
   for (const n of names) {
     if (!n.startsWith(stem) || !n.endsWith(e) || n.length < stem.length + e.length) continue;
     const host = n.slice(stem.length, n.length - e.length);
-    if (hostid.ofThisMachine(host) || !validHostKey(host) || hasInstancePrefix(host, otherInstances)) continue;
+    if (!validHostKey(host) || hasInstancePrefix(host, otherInstances)) continue;
+    candidates.push({ name: n, host });
+  }
+  const ambiguous = hostid.ambiguousLegacySuffixes(candidates.map((c) => c.host));
+  const removed: string[] = [];
+  for (const { name: n, host } of candidates) {
+    if (hostid.ofThisMachine(host) || ambiguous.has(hostid.legacyKeySuffix(host))) continue;
     const p = join(dir, n);
     if (!stale(p, retention, now) || openHere(p)) continue;
     let ok: boolean;

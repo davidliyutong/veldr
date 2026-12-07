@@ -6,6 +6,9 @@ import * as chat from '#shared/proto/chatproto/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { pgidOf, startToken } from '#machine/sys/proc.ts';
+import { discard } from '#shared/lib/log.ts';
+import type { MachineEnv } from '#machine/feature.ts';
+import { chatMachine } from '../machine.ts';
 import { AgentProcesses } from './agentproc.ts';
 import { GROUPS_DIR, GroupLedger, parseRecord, sweepGroups, type GroupRecord } from './groups.ts';
 import { Client, eventually } from './host/testing.ts';
@@ -312,6 +315,39 @@ describe('what a host that was killed left', () => {
       await eventually('the group is gone', () => !groupThere(pid), 10_000);
       await eventually('its record is gone', () => readdirSync(records).length === 0, 5000);
       expect(next.exitCode).toBeNull();
+    });
+
+    test('chatMachine.housekeep wires sweepGroups to <run>/chat-agents', async () => {
+      const { run, cwd, records } = setup();
+      const orphan = detached('exec sleep 300', cwd);
+      const pid = orphan.pid!;
+      const start = startToken(pid);
+      expect(start).toBeTruthy();
+      writeRecord(records, record({ pgid: pid, start: start! }));
+      const base = join(run, '..', 'b');
+      mkdirSync(base, { recursive: true, mode: 0o700 });
+      const ac = new AbortController();
+      const envObj: MachineEnv = {
+        instance: '',
+        home: join(run, '..'),
+        base,
+        host: join(base, 'host'),
+        run,
+        hcSocket: join(run, 'hc.sock'),
+        logger: discard,
+        expand: (p) => p,
+        environ: () => ({}),
+        coreKind: async () => null,
+        runHidden: async () => {},
+        killHidden: async () => false,
+        sessions: () => [],
+        signal: ac.signal,
+      };
+      const feat = chatMachine({ groupsTiming: { termMs: 100, pollMs: 10 } }).start(envObj);
+      expect(feat.housekeep).toBeDefined();
+      await feat.housekeep!(new Date());
+      await eventually('the orphan group is gone', () => !groupThere(pid), 5000);
+      expect(readdirSync(records)).toEqual([]);
     });
 
     extended('the next host ends an agent that ignores its input and SIGTERM, SIGKILL after the grace', async () => {

@@ -254,6 +254,23 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     expect(pruneHostFiles(join(dir, 'missing'), MACHINE_DB)).toEqual([]);
   });
 
+  // On a shared home, another machine's ambiguous legacy candidates sharing
+  // a machine-id suffix stay untouched rather than being auto-pruned.
+  test('TestPruneHostFilesKeepsAmbiguousLegacyCandidates', () => {
+    const dir = temp();
+    const a1 = join(dir, 'hub-hosta-11223344.db');
+    const a2 = join(dir, 'hub-hosta-2-11223344.db');
+    const single = join(dir, 'hub-hostb-55667788.db');
+    for (const p of [a1, a2, single]) {
+      makeDB(p);
+      age(p, MONTH);
+    }
+    expect(pruneHostFiles(dir, 'hub.db', HOST_FILE_RETENTION, new Date())).toEqual(['hub-hostb-55667788.db']);
+    expect(exists(a1)).toBe(true);
+    expect(exists(a2)).toBe(true);
+    expect(exists(single)).toBe(false);
+  });
+
   // A database whose journal file was written within the retention is in
   // use: it stays.
   test('TestPruneHostFilesRecentJournal', () => {

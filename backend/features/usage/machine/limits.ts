@@ -16,7 +16,7 @@
 //   - DeepSeek: the key file the panel writes, DEEPSEEK_API_KEY, or Claude
 //     Code's settings when they point at DeepSeek; /user/balance.
 //   - Kimi Code (kimi.ts) and Antigravity (antigravity.ts).
-import { chmod, mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 import { antigravityAccounts } from './antigravity.ts';
@@ -586,6 +586,38 @@ export async function setDeepseekKey(base: string, key: string): Promise<void> {
     await rename(tmp, p);
   } finally {
     await rm(tmp, { force: true });
+  }
+}
+
+export async function hasDeepseekKeyFile(base: string): Promise<boolean> {
+  if (!base) return false;
+  const k = (await text(posix.join(base, DEEPSEEK_KEY_FILE)))?.trim();
+  return !!k;
+}
+
+const DEEPSEEK_TMP_RE = /^\.deepseek-[0-9a-f]+$/;
+
+/** Removes orphaned DeepSeek key temp files (> maxAgeMs old) left behind in
+ * `<base>/usage/` after an abrupt crash during write. Never follows symlinks. */
+export async function sweepUsageTemps(base: string, nowMs: number, maxAgeMs = 3_600_000): Promise<void> {
+  if (!base) return;
+  const dir = posix.dirname(posix.join(base, DEEPSEEK_KEY_FILE));
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!DEEPSEEK_TMP_RE.test(name)) continue;
+    const p = posix.join(dir, name);
+    try {
+      const st = await lstat(p);
+      if (!st.isFile() || nowMs - st.mtimeMs <= maxAgeMs) continue;
+      await rm(p, { force: true });
+    } catch {
+      // gone or unreadable
+    }
   }
 }
 

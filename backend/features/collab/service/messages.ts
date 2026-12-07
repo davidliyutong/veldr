@@ -30,9 +30,13 @@ import {
 } from '../types.ts';
 import { clampWaitMs, type ServiceContext } from './types.ts';
 
+const WITHDRAWN = Symbol('withdrawn');
+
 interface Waiter {
   match: (m: CollabMessage) => boolean;
   take: (m: CollabMessage) => void;
+  replyTo?: string;
+  onWithdrawn?: () => void;
 }
 
 /** The calls of agents that wait for a message, by the waiting session. */
@@ -50,15 +54,24 @@ export class MessageWaiters {
     return false;
   }
 
+  /** Wakes every waiter of sessionId that is waiting for a reply to sentId
+   * once sentId is withdrawn so the caller does not hang until timeout. */
+  withdrawn(sessionId: string, sentId: string): void {
+    for (const w of [...(this.bySession.get(sessionId) ?? [])]) {
+      if (w.replyTo === sentId) w.onWithdrawn?.();
+    }
+  }
+
   /** Waits until a message to sessionId that match accepts is offered
-   * (resolves with it) or timeoutMs passed (undefined); rejects when signal
-   * ends. */
+   * (resolves with it), the awaited message is withdrawn (WITHDRAWN), or
+   * timeoutMs passed (undefined); rejects when signal ends. */
   wait(
     sessionId: string,
     match: (m: CollabMessage) => boolean,
     timeoutMs: number,
     signal: AbortSignal,
-  ): Promise<CollabMessage | undefined> {
+    replyTo?: string,
+  ): Promise<CollabMessage | typeof WITHDRAWN | undefined> {
     return new Promise((resolve, reject) => {
       const set = this.bySession.get(sessionId) ?? new Set<Waiter>();
       this.bySession.set(sessionId, set);
@@ -74,6 +87,15 @@ export class MessageWaiters {
           done();
           resolve(m);
         },
+        ...(replyTo
+          ? {
+              replyTo,
+              onWithdrawn: () => {
+                done();
+                resolve(WITHDRAWN);
+              },
+            }
+          : {}),
       };
       const onAbort = () => {
         done();
@@ -174,16 +196,20 @@ async function awaitMessage(
   match: (m: CollabMessage) => boolean,
   timeoutMs: number,
   signal: AbortSignal,
-): Promise<CollabMessage | undefined> {
+  replyTo?: string,
+): Promise<CollabMessage | typeof WITHDRAWN | undefined> {
+  if (replyTo && ctx.store.getMessage(replyTo)?.status === 'withdrawn') return WITHDRAWN;
   const takes = (m: CollabMessage) => match(m) || m.priority !== 'normal';
   const ready = ctx.store.listQueued(session.sessionId).find((m) => takes(m) && !ctx.delivery.isInFlight(m.id));
   if (ready) return delivered(ctx, ready, 'call');
-  const got = await ctx.waiters.wait(session.sessionId, takes, timeoutMs, signal);
+  const got = await ctx.waiters.wait(session.sessionId, takes, timeoutMs, signal, replyTo);
+  if (got === WITHDRAWN) return WITHDRAWN;
   return got ? (ctx.store.getMessage(got.id) ?? got) : undefined;
 }
 
-/** What a call that waited for the reply to sentId tells: the reply, or the
- * priority or urgent message that ended the wait, or that it timed out. */
+/** What a call that waited for the reply to sentId tells: the reply, that the
+ * message was withdrawn, the priority or urgent message that ended the wait,
+ * or that it timed out. */
 async function waitForReply(
   ctx: ServiceContext,
   session: CollabSession,
@@ -197,8 +223,9 @@ async function waitForReply(
     MAX_REPLY_WAIT_SECONDS,
   );
   const started = ctx.now();
-  const got = await awaitMessage(ctx, session, (m) => m.replyTo === sentId, timeoutMs, signal);
+  const got = await awaitMessage(ctx, session, (m) => m.replyTo === sentId, timeoutMs, signal, sentId);
   const elapsedMs = ctx.now() - started;
+  if (got === WITHDRAWN) return { replied: false, withdrawn: true, elapsedMs };
   if (!got) return { replied: false, timedOut: true, elapsedMs };
   if (got.replyTo === sentId) return { replied: true, reply: shown(got), elapsedMs };
   return { replied: false, interruptedBy: shown(got), elapsedMs };
@@ -372,7 +399,16 @@ export async function toolCheckMessages(ctx: ServiceContext, session: CollabSess
   }
   const timeoutMs = clampWaitMs(waitSec, DEFAULT_REPLY_WAIT_SECONDS, MAX_REPLY_WAIT_SECONDS);
   const started = ctx.now();
-  const got = await awaitMessage(ctx, session, match, timeoutMs, signal);
+  const got = await awaitMessage(ctx, session, match, timeoutMs, signal, replyTo);
+  if (got === WITHDRAWN) {
+    return {
+      sessionId: session.sessionId,
+      messages: [],
+      withdrawn: true,
+      elapsedMs: ctx.now() - started,
+      queued: ctx.store.listQueued(session.sessionId).length,
+    };
+  }
   return {
     sessionId: session.sessionId,
     messages: got ? [shown(got)] : [],
@@ -429,6 +465,7 @@ export function withdraw(ctx: ServiceContext, m: CollabMessage): CollabMessage {
   }
   const now = ctx.store.getMessage(m.id) ?? m;
   tellMessage(ctx, now);
+  ctx.waiters.withdrawn(m.fromSessionId, m.id);
   return now;
 }
 

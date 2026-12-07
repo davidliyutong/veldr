@@ -426,7 +426,7 @@ describe('capture', () => {
   });
 
   test('rotates a pre-boot snapshot to previous with pid 0 even when the restarted shell reuses the same pid', async () => {
-    const start = Date.UTC(2026, 10, 22, 10);
+    const start = Math.floor(Date.now() / 1000) * 1000 - 10 * 60_000;
     let boot = start - 60_000;
     const e = await setup({ start, bootedAt: () => boot });
     const { f } = e;

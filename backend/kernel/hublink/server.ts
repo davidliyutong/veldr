@@ -245,6 +245,15 @@ export class HublinkServer {
     return closed;
   }
 
+  /** Counts open sessions over transports of kind (`socket` or `wss`). */
+  countTransportKind(kind: TransportKind): number {
+    let n = 0;
+    for (const active of this.sessions) {
+      if (active.session.transportKind === kind) n++;
+    }
+    return n;
+  }
+
   /** Closes every session, paired or pairing-only, over transports of kind
    * (`socket` covers dial relays and direct client.sock connections alike). */
   closeTransportKind(kind: TransportKind, reason: string): number {

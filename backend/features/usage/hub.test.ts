@@ -150,13 +150,25 @@ test('snapshot and spend', async () => {
 });
 
 test('refresh and the DeepSeek key', async () => {
-  const { request, of, audit } = await withHub(answers);
-  let res = await request('POST', '/api/p/usage/refresh');
+  let savedKey = false;
+  const { request, of, audit } = await withHub((action, p) => {
+    if (action === 'setDeepseekKey') {
+      savedKey = Boolean(p.key);
+      return { ok: true, plugin: { set: savedKey } };
+    }
+    if (action === 'deepseekKeyStatus') return { ok: true, plugin: { saved: savedKey } };
+    return answers(action, p);
+  });
+  let res = await request('GET', '/api/m/box/p/usage/deepseek-key');
+  expect([res.status, await res.json()]).toEqual([200, { saved: false }]);
+  res = await request('POST', '/api/p/usage/refresh');
   const r = (await res.json()) as { queued: boolean; at: number };
   expect([res.status, r.queued, typeof r.at]).toEqual([202, true, 'number']);
   res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: JSON.stringify({ key: 'sk-secret' }) });
   expect([res.status, await res.json()]).toEqual([200, { ok: true }]);
   expect(of('setDeepseekKey')).toEqual([{ key: 'sk-secret' }]);
+  res = await request('GET', '/api/m/box/p/usage/deepseek-key');
+  expect([res.status, await res.json()]).toEqual([200, { saved: true }]);
   res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: 'x'.repeat(5000) });
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
   // A body without its key is not one that removes it.
@@ -166,6 +178,13 @@ test('refresh and the DeepSeek key', async () => {
   // The key is not audited.
   expect(audit.text()).not.toContain('sk-secret');
   expect(audit.records().map((a) => a.event)).toEqual(['usage.refresh', 'usage.deepseek_key', 'usage.deepseek_key', 'usage.deepseek_key']);
+
+  // Older node without deepseekKeyStatus degrades gracefully to { saved: false }.
+  const old = await withHub((action, p) =>
+    action === 'deepseekKeyStatus' ? { ok: false, code: 'bad_params', error: 'unknown action "deepseekKeyStatus"' } : answers(action, p),
+  );
+  const oldRes = await old.request('GET', '/api/m/box/p/usage/deepseek-key');
+  expect([oldRes.status, await oldRes.json()]).toEqual([200, { saved: false }]);
 });
 
 const session = (request: Awaited<ReturnType<typeof withHub>>['request'], kind: string, id: string, m = 'box') =>

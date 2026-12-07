@@ -178,6 +178,7 @@ export const usageProtocol = defineProtocol('usage', {
   limits: { params: limitsParams, result: z.object({ accounts: zero(z.array(account), []) }), timeoutMs: LIMITS_MS },
   cost: { params: costParams, result: costReport, timeoutMs: COST_MS },
   setDeepseekKey: { params: z.object({ key: z.string() }), result: z.object({ set: optFlag }) },
+  deepseekKeyStatus: { params: z.object({}), result: z.object({ saved: z.boolean() }) },
   session: {
     params: z.object({
       kind: z.string(),

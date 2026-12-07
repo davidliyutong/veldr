@@ -37,7 +37,8 @@ import {
   type UsageTiming,
   type Urls,
 } from './machine/env.ts';
-import { BadKey, limits, setDeepseekKey } from './machine/limits.ts';
+import { sweepKimiTemps } from './machine/kimi.ts';
+import { BadKey, hasDeepseekKeyFile, limits, setDeepseekKey, sweepUsageTemps } from './machine/limits.ts';
 import { validPrices } from './machine/pricing.ts';
 import { CacheWorker } from './machine/cache-worker.ts';
 import { CostScanner } from './machine/scan.ts';
@@ -185,6 +186,10 @@ export function usageMachine(o: UsageMachineOptions = {}) {
           return { set: p.key !== '' };
         },
 
+        async deepseekKeyStatus() {
+          return { saved: await hasDeepseekKeyFile(env.base) };
+        },
+
         async session(p, ctx) {
           if (!validPrices(p.prices)) throw badPrices();
           // Only a known kind and a valid session id (or absolute cwd) reach
@@ -246,8 +251,14 @@ export function usageMachine(o: UsageMachineOptions = {}) {
       },
 
       /** The cost cache of a data directory no scan saved for the
-       * retention (the feature off there) goes. */
-      housekeep: (when) => scanner.housekeep(when.getTime()),
+       * retention (the feature off there) goes, and orphaned credential
+       * write temp files older than an hour are swept. */
+      housekeep: async (when) => {
+        const nowMs = when.getTime();
+        await scanner.housekeep(nowMs);
+        await sweepUsageTemps(env.base, nowMs);
+        await sweepKimiTemps(env.home, nowMs, undefined, env.environ().KIMI_SHARE_DIR?.trim());
+      },
       close: () => {
         sessions.close();
         resolver.close();

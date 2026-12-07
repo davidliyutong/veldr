@@ -159,8 +159,9 @@ test('audit targets', () => {
   expect(f).toEqual({ path: '/a', to: '/b' });
   f = {};
   const many = Array.from({ length: 60 }, (_, i) => `/d/${i}`);
-  auditTargets(f, { paths: many, dir: '/to' });
-  expect(f).toEqual({ paths: many.slice(0, 50), count: 60, dir: '/to' });
+  const dests = Array.from({ length: 60 }, (_, i) => `/r/${i}`);
+  auditTargets(f, { paths: many, dests, dir: '/to' });
+  expect(f).toEqual({ paths: many.slice(0, 50), count: 60, dests: dests.slice(0, 50), dir: '/to' });
 });
 
 test('conflictOf', () => {
@@ -217,6 +218,11 @@ describe('through the machine', () => {
         },
       });
     }
+    if (action === 'untrash') {
+      const ps = params.paths as string[];
+      if (ps[0] === '/old') return reply({ ok: false, code: 'bad_params', error: 'bad_params: unknown action "untrash"' });
+      return reply({ ok: true, plugin: { paths: params.dests as string[] } });
+    }
     if (path === '/exists') return reply({ ok: false, code: 'exists', error: 'exists: /exists' });
     if (path === '/missing') return reply({ ok: false, code: 'not_found', error: 'not_found: /missing' });
     return reply({ ok: true, plugin: { paths: [path || String(params.dir)] } });
@@ -248,6 +254,12 @@ describe('through the machine', () => {
     expect([res.status, calls.at(-1)!.params]).toEqual([200, { paths: many, dir: '/to' }]);
     expect(lastAudit()).toMatchObject({ event: 'files.copy', count: 60, dir: '/to' });
     expect(lastAudit().paths).toHaveLength(50);
+
+    res = await post('untrash', JSON.stringify({ paths: ['/trash/a'], dests: ['/home/a'] }));
+    expect([res.status, await res.json()]).toEqual([200, { paths: ['/home/a'] }]);
+    expect(lastAudit()).toMatchObject({ event: 'files.untrash', paths: ['/trash/a'], dests: ['/home/a'], count: 1, status: 200 });
+    res = await post('untrash', JSON.stringify({ paths: ['/old'], dests: ['/home/old'] }));
+    expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'outdated']);
 
     // The machine's codes, with the statuses the UI knows.
     res = await post('create', JSON.stringify({ path: '/exists' }));

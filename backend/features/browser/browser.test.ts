@@ -968,6 +968,17 @@ test('kept forwards across a restart', async () => {
   expect(await (await dial('127.0.0.1', keptLocal)).line('again')).toBe('echo: again');
   expect(b.audit.records().filter((x) => x.event === 'browser.forward_restore')).toMatchObject([{ m: 'x', port: kept, local: keptLocal }]);
 
+  // Turning the browser plugin off stops the kept forward without forgetting it;
+  // turning it back on restores it on the same local port with its label and mode.
+  b.settings.set('plugins.browser.enabled', '', false);
+  await waitFor('forwards stopped when plugin off', () => b.forwards.list().length === 0);
+  expect(await refusedAt('127.0.0.1', keptLocal)).toBe(true);
+  expect(recs.size).toBe(2);
+  b.settings.set('plugins.browser.enabled', '', true);
+  await waitFor('kept forward restored when plugin back on', () => b.forwards.list().length === 1);
+  expect(await (await dial('127.0.0.1', keptLocal)).line('re-enabled')).toBe('echo: re-enabled');
+  expect(b.forwards.list()).toMatchObject([{ port: kept, local: keptLocal, mode: 'manual', label: 'API' }]);
+
   // Retry is on the port it had, and no other.
   r = await b.request('PUT', `/api/m/x/p/browser/forwards/${lost}`, { body: '{}' });
   expect(r.status).toBe(409);

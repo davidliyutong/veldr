@@ -29,7 +29,7 @@
 //
 // Tokens appear in no reply, log or error.
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, utimes, type FileHandle } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, utimes, type FileHandle } from 'node:fs/promises';
 import * as os from 'node:os';
 import { posix } from 'node:path';
 import { retryDelay } from '#shared/lib/wait.ts';
@@ -461,6 +461,38 @@ async function writeKimiFile(file: string, data: string): Promise<void> {
     await fh?.close().catch(() => {});
     await rm(tmp, { force: true });
     throw err;
+  }
+}
+
+const KIMI_TMP_RE = /\.tmp\.\d+\.[0-9a-f]+$/;
+
+/** Removes orphaned Kimi credential write temp files (`*.tmp.<pid>.<hex>`,
+ * > maxAgeMs old) left behind after an abrupt crash. Never follows symlinks. */
+export async function sweepKimiTemps(home: string, nowMs: number, maxAgeMs = 3_600_000, extraHome?: string): Promise<void> {
+  const dirs = new Set<string>();
+  if (home) {
+    dirs.add(posix.join(home, '.kimi-code', 'credentials'));
+    dirs.add(posix.join(home, '.kimi', 'credentials'));
+  }
+  if (extraHome) dirs.add(posix.join(expand(home, extraHome), 'credentials'));
+  for (const dir of dirs) {
+    let names: string[];
+    try {
+      names = await readdir(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!KIMI_TMP_RE.test(name)) continue;
+      const p = posix.join(dir, name);
+      try {
+        const st = await lstat(p);
+        if (!st.isFile() || nowMs - st.mtimeMs <= maxAgeMs) continue;
+        await rm(p, { force: true });
+      } catch {
+        // gone or unreadable
+      }
+    }
   }
 }
 

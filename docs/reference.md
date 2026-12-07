@@ -586,6 +586,7 @@ Plugin routes answer `404 plugin_disabled` while their plugin is off; changes ar
 | `GET /api/p/usage/cost` | – | Log cost at API prices by day, provider, model, project and machine (`?days=` 1–90, `&tz=`), and each machine's quarters of an hour with spend since `recentSince` (8 days back) by provider; `ETag`. |
 | `POST /api/p/usage/refresh` | writes | Polls every machine now, at most every 30 s (`202 {queued, at}`). |
 | `POST /api/m/{id}/p/usage/agy-read` | writes | The same poll, reading Antigravity with `agy` on that machine once, whatever `usage.antigravityCli` says (`202 {queued, at}`). |
+| `GET /api/m/{id}/p/usage/deepseek-key` | reads | Whether the machine has a saved DeepSeek key file (`{"saved"}`); never returns the key. |
 | `PUT /api/m/{id}/p/usage/deepseek-key` | writes | Writes the machine's DeepSeek key (`{"key"}`, `""` removes); never read back. |
 | `GET /api/m/{id}/p/usage/session` | – | One agent session's use at API prices (`?kind=claude\|codex\|grok\|kimi\|agy\|opencode`, `&session=` UUID or OpenCode `ses_*`, or unambiguous `&cwd=` and optional `&pid=`). |
 | `GET /api/m/{id}/p/agents/resolve` | – | Whether a session's transcript exists and ran in a directory (`?kind=&session=&cwd=`): `{ok}` or `{ok: false, code}` ([33](features/33-workspace-restore.md)). |

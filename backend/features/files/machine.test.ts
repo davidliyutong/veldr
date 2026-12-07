@@ -281,6 +281,24 @@ describe('changes', () => {
     expect(read(p)).toBe('m');
     expect(readdirSync(join(f.home, '.Trash'))).toEqual([]);
   });
+
+  test('untrash does not follow a symlinked trash info directory', async () => {
+    const f = await files();
+    const p = join(f.home, 's.txt');
+    write(p, 's');
+    const [inTrash] = (await f.act('trash', { paths: [p] })).paths!;
+    const infoDir = join(f.home, '.local', 'share', 'Trash', 'info');
+    const outside = join(f.home, 'outside-info');
+    mkdirSync(outside);
+    const victim = join(outside, 's.txt.trashinfo');
+    write(victim, `[Trash Info]\nPath=${p}\nDeletionDate=2026-01-01T00:00:00\n`);
+    rmSync(infoDir, { recursive: true });
+    symlinkSync(outside, infoDir);
+    await f.act('untrash', { paths: [inTrash], dests: [p] });
+    expect(read(p)).toBe('s');
+    // The symlinked info directory's file was never unlinked.
+    expect(existsSync(victim)).toBe(true);
+  });
 });
 
 describe('protected paths', () => {
@@ -915,16 +933,27 @@ describe('uploads', () => {
     const { uploadFile } = await import('./machine/save.ts');
     const { ChunkReader } = await import('#shared/proto/agentproto/index.ts');
     const { Reader } = await import('#shared/lib/streamio.ts');
-    const makeChunks = (data: string, onRead: () => void) => {
+    const makeChunks = (data: string, onRead?: () => void) => {
       const [a, b] = duplexPair();
       const cw = new ChunkWriter(a);
       void (async () => {
         await cw.write(Buffer.from(data));
-        onRead();
         await cw.finish();
         a.end();
       })();
-      return new ChunkReader(new Reader(b));
+      const reader = new ChunkReader(new Reader(b));
+      if (!onRead) return reader;
+      const orig = reader.read.bind(reader);
+      let fired = false;
+      reader.read = async () => {
+        const chunk = await orig();
+        if (!fired && chunk !== null) {
+          fired = true;
+          onRead();
+        }
+        return chunk;
+      };
+      return reader;
     };
 
     // 1. Target file replaced with a symlink mid-upload: refused with conflict, secret untouched.
@@ -963,6 +992,24 @@ describe('uploads', () => {
     );
     expect(err2).toBe('conflict');
     expect(read(secret)).toBe('secret');
+
+    // 3. checkDir re-validates the resolved parent target after realpath (Guard TOCTOU).
+    const guarded = join(f.home, 'guarded');
+    symlinkSync(f.base, guarded);
+    const err3 = await uploadFile({
+      base: f.base,
+      path: join(guarded, 'sneak.txt'),
+      chunks: makeChunks('attacker'),
+      limit: 1024,
+      checkDir: (realTarget) => {
+        if (realTarget.startsWith(f.base)) throw new Fail('refused', 403, 'protected');
+      },
+    }).then(
+      () => 'ok',
+      (e) => (e instanceof Fail ? e.code : String(e)),
+    );
+    expect(err3).toBe('refused');
+    expect(existsSync(join(f.base, 'sneak.txt'))).toBe(false);
   });
 
   test("old files of broken-off uploads go; recent ones and other directories' files stay", async () => {

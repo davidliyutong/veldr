@@ -562,6 +562,23 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect((await mcp('agent_c', 'withdraw_message', { messageId: origId })).body.error).toBe('message_not_found');
     expect((await mcp('agent_c', 'check_messages')).body.messages).toEqual([]);
 
+    // Withdrawing a queued message immediately wakes a sender waiting for its reply,
+    // and check_messages(replyTo, waitSec) returns withdrawn immediately both mid-wait and after.
+    const waitedSend = mcp('agent_a', 'message_agent', { toSessionId: 'agent_c', body: 'Will withdraw', wait: true, timeoutSec: 60 });
+    await new Promise((r) => setTimeout(r, 15));
+    const queuedForWithdraw = (await mcp('agent_a', 'outbox', { status: 'queued' })).body.messages[0];
+    expect(queuedForWithdraw.preview).toBe('Will withdraw');
+    const waitingCheck = mcp('agent_a', 'check_messages', { replyTo: queuedForWithdraw.id, waitSec: 60 });
+    await new Promise((r) => setTimeout(r, 15));
+    expect((await mcp('agent_a', 'withdraw_message', { messageId: queuedForWithdraw.id })).body.withdrawn).toBe(true);
+    const sendDone = await waitedSend;
+    expect(sendDone.body).toMatchObject({ replied: false, withdrawn: true });
+    expect(sendDone.body.elapsedMs).toBeLessThan(5000);
+    const checkDone = await waitingCheck;
+    expect(checkDone.body).toMatchObject({ messages: [], withdrawn: true });
+    const alreadyWithdrawn = await mcp('agent_a', 'check_messages', { replyTo: queuedForWithdraw.id, waitSec: 60 });
+    expect(alreadyWithdrawn.body).toMatchObject({ messages: [], withdrawn: true });
+
     // handoff rejects credentials/approvals and never transfers them
     const badHandoff = await mcp('agent_a', 'handoff', {
       targetSessionId: 'agent_c',

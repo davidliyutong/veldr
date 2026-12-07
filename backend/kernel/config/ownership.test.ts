@@ -270,4 +270,47 @@ describe('route, WebSocket and /ws event ownership', () => {
       stop();
     }
   });
+
+  test('/api/backend/config exposes ambiguous_dbs (basenames only) strictly to admin peers', async () => {
+    const features = describedFeatures();
+    const settings = new Settings('', { modules: hubModules(features) });
+    const hub = createHub({
+      guard: new Guard({ allowedOrigins: [], logger: discard }),
+      audit: noAudit,
+      access: new Access([{ subject: '*', tag: '*', level: 'view' }]),
+      logger: discard,
+      machines: new Machines({
+        specs: [],
+        registry: Registry.memory(),
+        logger: discard,
+        dial: () => Promise.reject(new Error('no machines')),
+      }),
+      settings,
+      features,
+    });
+    const stop = hostRoutes(hub, {
+      settings,
+      keybindings: new Keybindings(''),
+      sshLogin: false,
+      ambiguousDbs: () => [{ chosen: 'hub-mac2-a1b2c3d4.db', others: ['hub-mac1-a1b2c3d4.db'] }],
+    });
+    try {
+      const fetchCfg = async (desktop: boolean) => {
+        const res = await hub.fetch(new Request('http://localhost:7780/api/backend/config', { headers: { Host: 'localhost:7780' } }), {
+          desktop,
+          remote: desktop ? undefined : '127.0.0.1',
+        });
+        return (await res.json()) as Record<string, unknown>;
+      };
+      const viewer = await fetchCfg(false);
+      expect(viewer.level).toBe('view');
+      expect('ambiguous_dbs' in viewer).toBe(false);
+
+      const admin = await fetchCfg(true);
+      expect(admin.level).toBe('admin');
+      expect(admin.ambiguous_dbs).toEqual([{ chosen: 'hub-mac2-a1b2c3d4.db', others: ['hub-mac1-a1b2c3d4.db'] }]);
+    } finally {
+      stop();
+    }
+  });
 });

@@ -23,7 +23,7 @@ import { discard } from '#shared/lib/log.ts';
 import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
 import { SUBSCRIPTION_KINDS, type SubscriptionKind } from '#features/ai/providers/subscription.ts';
-import { createBunSubscriptionRunner } from '#hosts/bun/ai-subscriptions.ts';
+import { createBunSubscriptionRunner, DEFAULT_SUBSCRIPTION_GATE } from '#hosts/bun/ai-subscriptions.ts';
 import { lookPath, type Env } from './host/env.ts';
 
 const STATE_TARGETS: Readonly<Record<SubscriptionKind, readonly string[]>> = {
@@ -118,7 +118,7 @@ function diffSnapshots(before: Map<string, FileStamp>, after: Map<string, FileSt
 
 const selectedKinds: readonly SubscriptionKind[] = (() => {
   const raw = process.env.AI_VERIFY_CLIS?.trim();
-  if (!raw) return SUBSCRIPTION_KINDS;
+  if (!raw) return SUBSCRIPTION_KINDS.filter((k) => DEFAULT_SUBSCRIPTION_GATE[k].verified);
   const wanted = new Set(raw.split(',').map((s) => s.trim()));
   return SUBSCRIPTION_KINDS.filter((k) => wanted.has(k));
 })();
@@ -135,8 +135,11 @@ extendedDescribe('Real-CLI 6-point subscription isolation acceptance harness', (
           return;
         }
 
-        const home = process.env.HOME || homedir();
+        const isOptIn = DEFAULT_SUBSCRIPTION_GATE[kind].isolation === 'opt_in';
         const work = mkdtempSync(join(tmpdir(), `ai-iso-${kind}-`));
+        // Never run an unisolated opt_in CLI (e.g. agy) against the user's real HOME (AGENTS.md Rule 1).
+        const home = isOptIn ? join(work, 'optin-home') : process.env.HOME || homedir();
+        if (isOptIn) mkdirSync(home, { recursive: true, mode: 0o700 });
         const baseDir = join(work, 'base');
         const scratchRoot = join(work, 'scratch');
         mkdirSync(baseDir, { recursive: true, mode: 0o700 });
@@ -183,6 +186,7 @@ extendedDescribe('Real-CLI 6-point subscription isolation acceptance harness', (
           logger: discard,
           environ: async () => ({
             ...hostEnv,
+            ...(isOptIn ? { HOME: home } : {}),
             VELDR_CANARY_SECRET: secretToken,
             CLAUDECODE: '1',
             CODEX_THREAD_ID: 'should-be-stripped',

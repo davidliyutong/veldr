@@ -2,10 +2,10 @@
 // trash (the home trash, or the trash at the top of the path's mount when
 // it is on another file system). A path no trash can take fails with
 // trash_unavailable, and the explorer offers to delete it for good instead.
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
-import { renameNoReplace } from '#machine/sys/fs.ts';
+import { closeQuietly, openDirAt, renameNoReplace, unlinkAt } from '#machine/sys/fs.ts';
 import { errCode, realPath } from './guard.ts';
 
 const { basename, dirname, extname, join, relative } = posix;
@@ -148,10 +148,11 @@ export function trashInfoOf(p: string, orig: string): string | undefined {
   const files = dirname(p);
   if (basename(files) !== 'files') return undefined;
   const dir = dirname(files);
-  const info = join(dir, 'info', `${basename(p)}.trashinfo`);
+  const infoDir = join(dir, 'info');
+  const info = join(infoDir, `${basename(p)}.trashinfo`);
   let body: string;
   try {
-    if (!lstatSync(info).isFile()) return undefined;
+    if (!lstatSync(dir).isDirectory() || !lstatSync(infoDir).isDirectory() || !lstatSync(info).isFile()) return undefined;
     body = readFileSync(info, 'utf8');
   } catch {
     return undefined;
@@ -173,6 +174,36 @@ export function trashInfoOf(p: string, orig: string): string | undefined {
   // A mount's trash is $top/.Trash-$uid or $top/.Trash/$uid.
   const named$ = named.startsWith('/') ? [named] : [join(dirname(dir), named), join(dirname(dirname(dir)), named)];
   return named$.some((n) => origs.has(n)) ? info : undefined;
+}
+
+/** Removes a verified freedesktop.org .trashinfo file through an O_NOFOLLOW
+ * directory descriptor of info/ so a concurrent symlink swap on the trash
+ * directory or info/ never unlinks outside it. */
+export function unlinkTrashInfo(info: string): void {
+  const infoDir = dirname(info);
+  const trashDir = dirname(infoDir);
+  const name = basename(info);
+  if (basename(infoDir) !== 'info' || !name.endsWith('.trashinfo')) return;
+  let parentFd = -1;
+  let trashFd = -1;
+  let infoFd = -1;
+  try {
+    const parentReal = realpathSync(dirname(trashDir));
+    parentFd = openSync(parentReal, constants.O_RDONLY | constants.O_DIRECTORY);
+    const trashBase = basename(trashDir);
+    trashFd = openDirAt(parentFd, parentReal, trashBase);
+    infoFd = openDirAt(trashFd, join(parentReal, trashBase), 'info');
+    if (!lstatSync(join(parentReal, trashBase, 'info', name)).isFile()) return;
+    unlinkAt(infoFd, name, 0, info);
+  } catch (e) {
+    const code = errCode(e);
+    if (code === 'ENOENT' || code === 'ELOOP' || code === 'ENOTDIR') return;
+    throw e;
+  } finally {
+    if (infoFd >= 0) closeQuietly(infoFd);
+    if (trashFd >= 0) closeQuietly(trashFd);
+    if (parentFd >= 0) closeQuietly(parentFd);
+  }
 }
 
 /** Moves p into the trash dir (~/.Trash) under its own name, or "stem

@@ -393,4 +393,55 @@ describe('a session', () => {
       requests: 1,
     });
   });
+
+  test('deepseekKeyStatus reports saved key presence and housekeep sweeps stale credential temp files', async () => {
+    const { existsSync, utimesSync } = await import('node:fs');
+    const { home, base, m } = await start();
+    expect(await call(m, usageProtocol, 'deepseekKeyStatus', {})).toEqual({ saved: false });
+    await call(m, usageProtocol, 'setDeepseekKey', { key: 'sk-live-test' });
+    expect(await call(m, usageProtocol, 'deepseekKeyStatus', {})).toEqual({ saved: true });
+    await call(m, usageProtocol, 'setDeepseekKey', { key: '' });
+    expect(await call(m, usageProtocol, 'deepseekKeyStatus', {})).toEqual({ saved: false });
+
+    const oldDeepseek = join(base, 'usage', '.deepseek-0123456789ab');
+    const freshDeepseek = join(base, 'usage', '.deepseek-fedcba987654');
+    const oldKimi = join(home, '.kimi-code', 'credentials', 'kimi-code.json.tmp.999.a1b2c3d4');
+    const freshKimi = join(home, '.kimi-code', 'credentials', 'kimi-code.json.tmp.999.e5f60718');
+    const keepKimi = join(home, '.kimi-code', 'credentials', 'kimi-code.json');
+    for (const p of [oldDeepseek, freshDeepseek, oldKimi, freshKimi, keepKimi]) write(p, 'data');
+    const nowMs = Date.now();
+    const oldTime = new Date(nowMs - 2 * 3_600_000);
+    const freshTime = new Date(nowMs - 10 * 60_000);
+    utimesSync(oldDeepseek, oldTime, oldTime);
+    utimesSync(oldKimi, oldTime, oldTime);
+    utimesSync(freshDeepseek, freshTime, freshTime);
+    utimesSync(freshKimi, freshTime, freshTime);
+    utimesSync(keepKimi, oldTime, oldTime);
+
+    const ac = new AbortController();
+    const feat = usageMachine().start({
+      instance: '',
+      home,
+      base,
+      host: join(base, 'host'),
+      run: join(base, 'run'),
+      hcSocket: join(base, 'run', 'hc.sock'),
+      logger: () => {},
+      expand: (p) => p,
+      environ: () => ({}),
+      coreKind: async () => null,
+      runHidden: async () => {},
+      killHidden: async () => false,
+      sessions: () => [],
+      signal: ac.signal,
+    });
+    await feat.housekeep!(new Date(nowMs));
+    feat.close?.();
+
+    expect(existsSync(oldDeepseek)).toBe(false);
+    expect(existsSync(freshDeepseek)).toBe(true);
+    expect(existsSync(oldKimi)).toBe(false);
+    expect(existsSync(freshKimi)).toBe(true);
+    expect(existsSync(keepKimi)).toBe(true);
+  });
 });

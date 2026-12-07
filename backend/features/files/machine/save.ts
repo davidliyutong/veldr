@@ -349,6 +349,8 @@ export interface UploadFileOptions {
   replaceRename?: (from: string, to: string) => Promise<void> | void;
   /** In-place writer used on fallback (default copyInto; injectable for tests). */
   fill?: Fill;
+  /** Re-validates the resolved parent target path against Guard after realpath. */
+  checkDir?: (realTarget: string) => void;
 }
 
 /** Rejects a non-regular file target (directory, FIFO, device) before streaming
@@ -382,6 +384,7 @@ export async function uploadFile(opts: UploadFileOptions): Promise<Entry> {
   let tempErr: unknown;
   try {
     realDir = await realpath(dirname(abs));
+    opts.checkDir?.(join(realDir, basename(abs)));
     for (let i = 0; i < 100 && fd < 0; i++) {
       const candidate = join(realDir, `${UPLOAD_TMP_PREFIX}${randomBytes(8).toString('hex')}`);
       try {

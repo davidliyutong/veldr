@@ -8,9 +8,10 @@ import { basename, dirname } from 'node:path';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
+import { ambiguousHostEntries } from '#shared/host/hostentry.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { cleanHubName } from '#shared/proto/pairing/offer.ts';
-import { hubName as hubNameOf } from '#kernel/hublink/hubname.ts';
+import { defaultHubName, hubName as hubNameOf } from '#kernel/hublink/hubname.ts';
 import { Access, DEFAULT_GRANTS } from '#kernel/access/index.ts';
 import { accessRoutes, knownCapabilities } from '#kernel/access/routes.ts';
 import { open as openAgent } from '#kernel/agent.ts';
@@ -207,6 +208,8 @@ export function hostRoutes(
      * tells its devices (default: kernel/hublink/hubname.ts with no
      * setting, the computer's name). */
     hubName?: () => string;
+    /** Override for ambiguous hub DB entries reported to admins (tests). */
+    ambiguousDbs?: () => Array<{ chosen: string; others: string[] }>;
   },
 ): () => void {
   const identity = o.identity ?? ephemeralHubIdentity();
@@ -245,11 +248,24 @@ export function hostRoutes(
         pluginIds: o.pluginIds ?? [],
       }),
     );
+  const ambiguousHubDbs = (): Array<{ chosen: string; others: string[] }> => {
+    if (o.ambiguousDbs) return o.ambiguousDbs();
+    const dir = o.settings.path ? dirname(o.settings.path) : '';
+    const stem = o.settings.path ? hubDBName(o.settings.path, 'settings').replace(/\.db$/, '-') : 'hub-';
+    return ambiguousHostEntries()
+      .filter((e) => {
+        const name = basename(e.path);
+        if (!name.startsWith(stem) || !name.endsWith('.db')) return false;
+        return !dir || dirname(e.path) === dir;
+      })
+      .map((e) => ({ chosen: basename(e.path), others: e.others.map((other) => basename(other)) }));
+  };
   // Backend-only runtime config (build version, authorization level,
   // capabilities, SSH login support, and the hub's name, which a paired
   // phone reads on every connection to name the hub by).
-  hub.http.app.get('/api/backend/config', (c) =>
-    c.json({
+  hub.http.app.get('/api/backend/config', (c) => {
+    const ambiguousDbs = c.var.hubLevel === 'admin' ? ambiguousHubDbs() : [];
+    return c.json({
       version: VERSION,
       hub_name: hubName(),
       level: c.var.hubLevel ?? null,
@@ -257,8 +273,9 @@ export function hostRoutes(
       device_class: c.var.deviceClass,
       user: c.var.who.user ?? null,
       capabilities: capabilitiesOf(c),
-    }),
-  );
+      ...(ambiguousDbs.length > 0 ? { ambiguous_dbs: ambiguousDbs } : {}),
+    });
+  });
   // Combined legacy config kept for all-in-one callers; UI-side info lives at GET /api/ui/config.
   hub.http.app.get('/api/config', (c) =>
     c.json({
@@ -518,7 +535,7 @@ export function composeHub(o: ComposeOptions): Composed {
       logger(`machine ${s.id}: its ssh target is refused (invalid_target); it is shown in error and never connected`);
   const ssh = o.ssh ?? [];
   const extra = ssh.map((t) => ({ id: t, label: t, target: t, enabled: true }));
-  const specs = selectSpecs(loadSpecs(registry.specs(), extra, hostname()), o.localMachineOnly, ssh, o.only ?? []);
+  const specs = selectSpecs(loadSpecs(registry.specs(), extra, defaultHubName() || hostname()), o.localMachineOnly, ssh, o.only ?? []);
 
   const builds = payloads.machine.bind(payloads);
   const downloadFailures = new DownloadFailures();

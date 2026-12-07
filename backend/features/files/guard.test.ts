@@ -402,6 +402,16 @@ describe('hub state file API permission boundary', () => {
       );
       expect((await h.req('POST', '/api/m/local/p/files/move', JSON.stringify({ paths: [fx.userFile], dir: dirLink }))).status).toBe(403);
       expect((await h.req('POST', '/api/m/local/p/files/remove', JSON.stringify({ paths: [fx.providersPath] }))).status).toBe(403);
+      expect(
+        (await h.req('POST', '/api/m/local/p/files/untrash', JSON.stringify({ paths: [fx.providersPath], dests: [fx.userFile] }))).status,
+      ).toBe(403);
+      expect(
+        (await h.req('POST', '/api/m/local/p/files/untrash', JSON.stringify({ paths: [fx.userFile], dests: [fx.providersPath] }))).status,
+      ).toBe(403);
+      expect(
+        (await h.req('POST', '/api/m/local/p/files/untrash', JSON.stringify({ paths: [fx.userFile], dests: [join(dirLink, 'x.json')] })))
+          .status,
+      ).toBe(403);
 
       // Nothing reached the agent write handler for any blocked target.
       expect(h.writes).toEqual([]);
@@ -493,6 +503,12 @@ describe('hub state file API permission boundary', () => {
         expect((await h.req('GET', `/api/m/local/download?path=${enc(secretFile)}`)).status).toBe(403);
         expect((await h.req('POST', `/api/m/local/p/files/write?path=${enc(secretFile)}&force=1`, '{}')).status).toBe(403);
         expect((await h.req('POST', '/api/m/local/p/files/remove', JSON.stringify({ paths: [secretFile] }))).status).toBe(403);
+        expect(
+          (await h.req('POST', '/api/m/local/p/files/untrash', JSON.stringify({ paths: [secretFile], dests: [fx.userFile] }))).status,
+        ).toBe(403);
+        expect(
+          (await h.req('POST', '/api/m/local/p/files/untrash', JSON.stringify({ paths: [fx.userFile], dests: [secretFile] }))).status,
+        ).toBe(403);
       }
       expect((await h.req('GET', `/api/m/local/download?path=${enc(fx.dataDir)}`)).status).toBe(403);
       expect(h.audit.text()).not.toContain('hub-priv-secret');

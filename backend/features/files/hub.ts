@@ -356,12 +356,16 @@ async function download(ctx: FeatureContext, c: Ctx, t: Followed): Promise<Respo
 const MAX_AUDIT_PATHS = 50;
 
 /** Adds the paths a change acts on to its audit record. */
-export function auditTargets(fields: AuditFields, p: { path?: string; paths?: string[]; to?: string; dir?: string }): void {
+export function auditTargets(
+  fields: AuditFields,
+  p: { path?: string; paths?: string[]; dests?: string[]; to?: string; dir?: string },
+): void {
   if (p.path) fields.path = p.path;
   if (p.paths?.length) {
     fields.paths = p.paths.slice(0, MAX_AUDIT_PATHS);
     fields.count = p.paths.length;
   }
+  if (p.dests?.length) fields.dests = p.dests.slice(0, MAX_AUDIT_PATHS);
   if (p.to) fields.to = p.to;
   if (p.dir) fields.dir = p.dir;
 }

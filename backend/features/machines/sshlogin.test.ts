@@ -33,6 +33,7 @@ interface F {
   auto(): Promise<boolean>;
   audited(): string;
   hub: ReturnType<typeof testHub>;
+  machines: ReturnType<typeof testMachines>;
   /** The machines file's entries of the vault's file. */
   stored(): Array<{ machine: string; kind: string }>;
 }
@@ -71,6 +72,7 @@ async function fixture(o: { controlDir?: string; passphrase?: boolean } = {}): P
     vaultPath,
     token: '',
     hub,
+    machines,
     async call(method, path, body, asViewer = false) {
       const res = await (asViewer ? viewer : hub).request(method, path, {
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -287,5 +289,26 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
     const r = await f.call('POST', '/api/m/gpu/auth/login', {});
     expect([r.status, r.json.error]).toEqual([501, 'ssh_login_unsupported']);
     expect(await f.auto()).toBe(false);
+  });
+
+  test('unlocking the vault wakes auth_required machines that have a saved SSH secret', async () => {
+    const f = await fixture();
+    f.ssh.server('password', { password: SECRET });
+    expect((await signIn(f, [{ value: SECRET, remember: true }])).done.saved).toBe(true);
+    // Lock the vault, place the machine in auth_required, and spy on wake().
+    expect((await f.call('POST', '/api/p/vault/lock')).status).toBe(200);
+    const m = f.machines.get('gpu')!;
+    let woken = 0;
+    const origState = m.state.bind(m);
+    const origWake = m.wake.bind(m);
+    m.state = () => ({ ...origState(), status: 'auth_required' });
+    m.wake = () => {
+      woken++;
+      origWake();
+    };
+    const res = await f.call('POST', '/api/p/vault/session', { passphrase: PASS });
+    expect(res.status).toBe(200);
+    await new Promise<void>((r) => queueMicrotask(r));
+    expect(woken).toBe(1);
   });
 });

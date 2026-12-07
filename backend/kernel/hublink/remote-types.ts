@@ -123,6 +123,8 @@ export interface RemoteStatus {
     authorizedKeysPrefix: string;
     /** An example `pair` command line. */
     pairExample: string;
+    /** Number of active SSH/socket hublink sessions. */
+    activeSessions: number;
     error?: string;
   };
   wss: {
@@ -131,6 +133,8 @@ export interface RemoteStatus {
     /** Set by a command-line flag, so the settings cannot change it. */
     locked: boolean;
     listening: boolean;
+    /** Number of active direct WSS hublink sessions. */
+    activeSessions: number;
     /** The address bound, `wss://host:port/hublink` (the port chosen for port 0). */
     bound?: string;
     /** The URLs pairing offers carry (remote.wss.advertise, else computed), at most 4. */

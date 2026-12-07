@@ -173,7 +173,7 @@ describe('the status', () => {
         listening: false,
         socket: join(r.dir, 'client.sock'),
       }),
-      wss: { listen: '', locked: false, listening: false, urls: [] },
+      wss: { listen: '', locked: false, listening: false, activeSessions: 0, urls: [] },
       pairing: { code: true, requests: true, codeTtlMs: 300_000, maxCodes: 4, liveCodes: 0, pendingRequests: 0 },
       cloud: {
         url: '',
@@ -317,6 +317,8 @@ describe('the endpoints follow the settings', () => {
     expect(on.bound).toMatch(/^wss:\/\/127\.0\.0\.1:\d+\/hublink$/);
     expect(on.urls).toEqual([on.bound!]);
     expect(on.spkiPin).toMatch(/^sha256\//);
+    expect(r.publisher.status().ssh.activeSessions).toBe(0);
+    expect(on.activeSessions).toBe(0);
     // The pin the offer carries is the endpoint's.
     expect(r.publisher.offerEndpoints().wss).toEqual([{ url: on.bound!, pin: on.spkiPin! }]);
     expect(r.publisher.endpoint()).toEqual({ url: on.bound!, spkiPin: on.spkiPin!, selfSigned: true });

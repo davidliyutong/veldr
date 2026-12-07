@@ -618,11 +618,17 @@ export function attachPtyHolder(sockPath: string, opts: AttachPtyHolderOptions &
   return new Promise<PtyHolderClient>((resolve, reject) => {
     const socket = connect(sockPath);
     let settled = false;
+    let connected = false;
     let buf: Buffer = Buffer.alloc(0);
+
+    const onConnect = () => {
+      connected = true;
+    };
 
     const cleanup = () => {
       clearTimeout(timer);
       sig?.removeEventListener('abort', onAbort);
+      socket.off('connect', onConnect);
       socket.off('data', onData);
       socket.off('error', onError);
       socket.off('close', onClose);
@@ -670,11 +676,14 @@ export function attachPtyHolder(sockPath: string, opts: AttachPtyHolderOptions &
     };
 
     const timer = setTimeout(() => {
-      fail(new Error(`pty-holder: timed out waiting for HELLO on ${sockPath} after ${timeoutMs}ms`));
+      const err = new Error(`pty-holder: timed out waiting for HELLO on ${sockPath} after ${timeoutMs}ms`) as NodeJS.ErrnoException;
+      if (connected) err.code = 'ETIMEDOUT';
+      fail(err);
     }, timeoutMs);
     timer.unref?.();
 
     sig?.addEventListener('abort', onAbort, { once: true });
+    socket.once('connect', onConnect);
     socket.on('data', onData);
     socket.on('error', onError);
     socket.on('close', onClose);

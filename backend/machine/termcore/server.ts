@@ -40,6 +40,9 @@ const PRUNE_FINISHED_MS = 60 * 60_000;
 /** Waits between the tries to attach again to a holder that closed the
  * connection but still listens. */
 const REATTACH_WAITS_MS = [0, 500, 2000];
+/** Quiet retry interval when the socket is still live (connect succeeded)
+ * but HELLO timed out (e.g. a SIGSTOPped holder). */
+const REATTACH_LIVE_WAIT_MS = 10_000;
 const ALLOWED_SIGNALS_SET: ReadonlySet<string> = new Set(PTY_ALLOWED_SIGNALS);
 
 export interface InternalCoreServerOptions {
@@ -56,6 +59,10 @@ export interface InternalCoreServerOptions {
   foregroundPollMs?: number;
   exitGraceMs?: number;
   ringBytes?: number;
+  /** Reattach HELLO timeout and live-socket retry waits (tests). */
+  reattachTimeoutMs?: number;
+  reattachWaitsMs?: readonly number[];
+  reattachLiveWaitMs?: number;
   /** The time (tests). */
   now?: () => number;
 }
@@ -265,15 +272,12 @@ export class InternalCoreServer {
     for (const { discovered: d, client } of await discoverAndAttachHolders(this.ptyDir, this.logger)) {
       store.ensureNextAddressAbove(d.addr);
       const prev = persisted.get(d.addr);
-      const base = prev
-        ? { ...prev, sock_path: d.sockPath, state: 'live', cols: d.info.cols, rows: d.info.rows, pid: d.info.pid }
-        : db.newPersistedTerminal(d.addr, {
-            sock_path: d.sockPath,
-            cwd: this.opts.dirs.home,
-            cols: d.info.cols,
-            rows: d.info.rows,
-            pid: d.info.pid,
-          });
+      if (!prev) {
+        this.logger(`termcore: stopping unrecorded holder ${d.addr}`);
+        await client.stop().catch((e) => this.logger(`termcore: stop unrecorded ${d.addr}: ${(e as Error).message}`));
+        continue;
+      }
+      const base = { ...prev, sock_path: d.sockPath, state: 'live', cols: d.info.cols, rows: d.info.rows, pid: d.info.pid };
       const term = makeManaged(base, false);
       this.bindHolder(term, client);
       this.terminals.set(d.addr, term);
@@ -370,17 +374,26 @@ export class InternalCoreServer {
   private async reattach(term: ManagedTerminal, closed: PtyHolderClient): Promise<void> {
     const sockPath = term.meta.sock_path ?? closed.sockPath;
     const current = () => !this.stopping && term.holder === closed && term.meta.state === 'live';
+    const fastWaits = this.opts.reattachWaitsMs ?? REATTACH_WAITS_MS;
+    const liveWait = this.opts.reattachLiveWaitMs ?? REATTACH_LIVE_WAIT_MS;
+    const timeoutMs = this.opts.reattachTimeoutMs ?? 3000;
     let why = 'nothing listens';
-    for (const wait of REATTACH_WAITS_MS) {
+    let attempt = 0;
+    while (current() && !term.killRequested && !term.stopRequested) {
+      const wait = attempt < fastWaits.length ? fastWaits[attempt]! : liveWait;
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-      if (!current()) return;
+      if (!current() || term.killRequested || term.stopRequested) return;
       let client: PtyHolderClient;
       try {
-        client = await attachPtyHolder(sockPath, { timeoutMs: 3000 });
+        client = await attachPtyHolder(sockPath, { timeoutMs });
       } catch (e) {
         why = (e as Error).message;
         const code = (e as NodeJS.ErrnoException).code;
         if (code === 'ECONNREFUSED' || code === 'ENOENT') break;
+        attempt++;
+        // A live socket that accepted connect() but timed out waiting for HELLO
+        // (e.g. SIGSTOPped holder) keeps retrying quietly instead of becoming holder_lost.
+        if (code !== 'ETIMEDOUT' && attempt >= fastWaits.length) break;
         continue;
       }
       if (!current()) return client.disconnect();
@@ -688,6 +701,21 @@ export class InternalCoreServer {
 
     const address = this.store.nextAddress();
     const sockPath = join(this.ptyDir, `${address}.sock`);
+    const provisional = db.newPersistedTerminal(address, {
+      name: r.name,
+      sock_path: sockPath,
+      argv: r.argv,
+      cwd: r.cwd,
+      cols: r.cols,
+      rows: r.rows,
+      pid: 0,
+      parent: r.parent,
+      labels: r.labels,
+      keep: r.keep,
+    });
+    // Record ownership before spawning the holder so a crash between spawn and
+    // completion never leaves an unrecorded holder behind.
+    this.store.upsertTerminal(provisional);
     let client: PtyHolderClient;
     try {
       client = await spawnPtyHolder(this.opts.ptyHolderBin, {
@@ -704,6 +732,11 @@ export class InternalCoreServer {
         ringBytes: this.opts.ringBytes,
       });
     } catch (e) {
+      try {
+        this.store?.deleteTerminal(address);
+      } catch {
+        // store already closed
+      }
       return cli.fail(id, 'spawn_failed', (e as Error).message);
     }
     // The core stopped while the holder started: nothing would own it.
@@ -714,22 +747,14 @@ export class InternalCoreServer {
     }
 
     const term = makeManaged(
-      db.newPersistedTerminal(address, {
-        name: r.name,
-        sock_path: sockPath,
-        argv: r.argv,
-        cwd: r.cwd,
+      {
+        ...provisional,
         cols: client.info.cols,
         rows: client.info.rows,
         pid: client.info.pid,
-        parent: r.parent,
-        labels: r.labels,
-        keep: r.keep,
-      }),
+      },
       r.autoRm,
     );
-    // Recorded before anything is awaited: a holder without a record would
-    // come back nameless after the node's next start.
     try {
       store.upsertTerminal(toPersisted(term));
     } catch (e) {

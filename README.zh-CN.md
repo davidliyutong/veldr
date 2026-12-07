@@ -316,6 +316,7 @@ hub 默认不监听任何 TCP 端口，不内置任何硬编码 Cloud 地址，�
 Linux 与 macOS 上的无头 `veldr serve` 仅在 `0600` Unix socket（`<run>/client.sock`）上接受端到端加密的 Noise IK hublink 会话，可通过 SSH 访问（`veldr dial`、`veldr pair`、`veldr devices`；非 owner 用户可通过受限 SSH 密钥 `command="veldr dial --instance X",restrict` 提交配对请求并由管理员审批）。
 管理员在「设置 › 远程访问」中发布 hub（无头 `veldr serve` 与桌面应用内置 hub 方式完全一致，后者发布前不监听任何端口）：可启用 SSH、直连 WSS 端点（`remote.wss.listen` 或 `veldr serve --wss-listen <host:port>`，配合 `--wss-cert`/`--wss-key` 提供手机浏览器信任的证书），或连接可选自建的 Cloudflare Workers Cloud 服务（`cloud/`，如 `cloud.xxx.yy`，搭配部署在同站子域名 `mobile.xxx.yy` 且通过 `/config.json` 配置的纯静态 Mobile PWA `mobile/`），经 WebRTC DataChannels（`veldr-rtc`）穿透 NAT 连接手机，同时 Noise IK 加密全程端到端。
 设备用「配对设备」签发的一次性直连配对码或 v1 Cloud 二维码配对：设备扫描二维码或粘贴配对文本，管理员核对两端显示的密钥指纹后批准；有 SSH 登录权限的桌面应用也可以通过 SSH 配对。
+每个 hub 默认使用所在电脑的名称，也可以在「设置 › 远程访问」（`remote.name`）中自定义名称，方便已配对的桌面端、手机和 Cloud 目录区分多个 hub。
 已配对的桌面应用与 Mobile PWA（`device_class: "mobile"`，仅限注意力收件箱、聊天与终端）可以同时使用同一个 hub。
 每个用户能做什么（查看、操作、管理）由 hub 数据库中的标签授权与设备类别决定，从不由命令行参数决定；新数据库默认给所有用户完全权限。
 可通过 `--audit-log` 记录安全相关事件；桌面应用的内置 hub 把它们记在 `~/.veldr/audit.log`。

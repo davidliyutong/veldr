@@ -73,8 +73,13 @@ describe.skipIf(process.platform === 'win32')('pty-holder ownership', () => {
   beforeAll(() => {
     // Short: macOS limits unix socket paths to 104 bytes.
     tmpRoot = mkdtempSync('/tmp/tl-');
-    holderBin = posix.join(tmpRoot, 'pty-holder');
-    execFileSync(BUILD_SH, ['host', 'pty-holder', holderBin], { stdio: 'pipe' });
+    const explicit = process.env.PTY_HOLDER_BIN;
+    if (explicit && existsSync(explicit)) {
+      holderBin = explicit;
+    } else {
+      holderBin = posix.join(tmpRoot, 'pty-holder');
+      execFileSync(BUILD_SH, ['host', 'pty-holder', holderBin], { stdio: 'pipe' });
+    }
   });
   afterEach(async () => {
     for (const c of cores.splice(0)) await c.stop({ killTerminals: true }).catch(() => {});
@@ -330,6 +335,107 @@ describe.skipIf(process.platform === 'win32')('pty-holder ownership', () => {
     },
     30_000,
   );
+
+  test('adoptHolders stops unrecorded holders instead of adopting nameless terminals', async () => {
+    const dirs = nextDirs('u');
+    const ptyDir = posix.join(dirs.run, 'pty');
+    mkdirSync(ptyDir, { recursive: true, mode: 0o700 });
+    const stray = await spawnPtyHolder(holderBin, {
+      sockPath: posix.join(ptyDir, 't99.sock'),
+      argv: ['/bin/sh', '-c', 'sleep 300'],
+    });
+    pids.push(stray.holderPid!, stray.info.pid);
+    stray.disconnect();
+    const core = newCore(dirs);
+    await core.start();
+    const conn = await dialCore(core.socketPath);
+    try {
+      const list = await conn.call<{ terminals: Terminal[] }>('terminal.list', {});
+      expect(list.terminals).toEqual([]);
+      await waitFor(() => !alive(stray.holderPid!) && !alive(stray.info.pid), 3000, 'unrecorded holder stopped');
+    } finally {
+      conn.close();
+    }
+  });
+
+  test('a live holder that times out HELLO past the fast retries stays live and recovers', async () => {
+    const dirs = nextDirs('t');
+    const ptyDir = posix.join(dirs.run, 'pty');
+    mkdirSync(ptyDir, { recursive: true, mode: 0o700 });
+    const sockPath = posix.join(ptyDir, 't1.sock');
+    const hello = encodeFrame(
+      PtyMsgKind.Hello,
+      Buffer.from(
+        JSON.stringify({
+          v: 1,
+          pid: process.pid,
+          pgid: process.pid,
+          cols: 80,
+          rows: 24,
+          exited: false,
+          exit_code: 0,
+          signal: 0,
+          ring_start_seq: 0,
+          ring_end_seq: 0,
+        }),
+      ),
+    );
+    const replayEnd = encodeFrame(PtyMsgKind.ReplayEnd, Buffer.alloc(8));
+    let connects = 0;
+    let initialSock: import('node:net').Socket | null = null;
+    const handleFrame = (s: import('node:net').Socket) => (d: Buffer) => {
+      if (d[0] === PtyMsgKind.Stop) {
+        s.end();
+        srv.close();
+        rmSync(sockPath, { force: true });
+      } else if (d[0] === PtyMsgKind.Replay) {
+        s.write(replayEnd);
+      }
+    };
+    const srv = createServer((s) => {
+      s.on('error', () => {});
+      connects++;
+      if (connects === 1) {
+        // Initial adoption succeeds.
+        initialSock = s;
+        s.write(hello);
+        s.on('data', handleFrame(s));
+      } else if (connects <= 4) {
+        // Next 3 reconnect attempts accept the socket but stall HELLO (ETIMEDOUT).
+      } else {
+        // 5th connection (after fast retries + live retry) answers HELLO again.
+        s.write(hello);
+        s.on('data', handleFrame(s));
+      }
+    });
+    servers.push(srv);
+    await new Promise<void>((res) => srv.listen(sockPath, res));
+    // Seed a DB record so adoptHolders adopts t1.
+    const { TermcoreStore, newPersistedTerminal } = await import('./store.ts');
+    const dbPath = posix.join(dirs.base, 't-reattach.db');
+    const st = TermcoreStore.open(dbPath);
+    st.upsertTerminal(newPersistedTerminal('t1', { sock_path: sockPath, cols: 80, rows: 24, pid: process.pid }));
+    st.close();
+
+    const core = newCore(dirs, {
+      dbPath,
+      reattachTimeoutMs: 60,
+      reattachWaitsMs: [0, 20, 20],
+      reattachLiveWaitMs: 30,
+    });
+    await core.start();
+    const conn = await dialCore(core.socketPath);
+    try {
+      expect((await conn.call<Terminal>('terminal.get', { terminal: 't1' })).state).toBe('live');
+      // Drop the initial connection so reattach triggers.
+      initialSock!.destroy();
+      await waitFor(() => connects >= 5, 3000, 'reattach to retry past fast waits and recover');
+      await Bun.sleep(50);
+      expect((await conn.call<Terminal>('terminal.get', { terminal: 't1' })).state).toBe('live');
+    } finally {
+      conn.close();
+    }
+  });
 
   extended(
     'a holder that dropped its node for making no progress is attached to again',

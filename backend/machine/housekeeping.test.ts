@@ -69,6 +69,35 @@ describe('housekeeping', () => {
     expect(existsSync(join(dir, 'me'))).toBe(true);
     expect(existsSync(join(dir, 'recent'))).toBe(true);
   });
+
+  test('ambiguous multi-candidate legacy host directories of another machine stay untouched', async () => {
+    const dir = join(h.home, 'hosts-ambiguous');
+    for (const name of ['me', 'alpha-11223344', 'alpha-2-11223344', 'solo-55667788']) {
+      mkdirSync(join(dir, name), { recursive: true });
+      writeFileSync(join(dir, name, 'node.log'), 'log');
+      age(join(dir, name), 200 * DAY);
+    }
+    await pruneHosts(dir, 'me', new Date(), discard);
+    expect(existsSync(join(dir, 'alpha-11223344', 'node.log'))).toBe(true);
+    expect(existsSync(join(dir, 'alpha-2-11223344', 'node.log'))).toBe(true);
+    expect(existsSync(join(dir, 'solo-55667788'))).toBe(false);
+  });
+
+  test('housekeepOnce wires sweepPending against host/pending', async () => {
+    const base = join(h.home, '.hk-pend');
+    const host = join(base, 'hosts', 'me');
+    const user = join(h.home, '.hk-pend-user');
+    mkdirSync(join(host, PENDING_DIR), { recursive: true });
+    mkdirSync(user, { recursive: true });
+    const tmp = join(user, `${UPLOAD_TEMP_PREFIX}deadbeef`);
+    writeFileSync(tmp, 'partial');
+    const note = join(host, PENDING_DIR, 'stale.json');
+    writeFileSync(note, JSON.stringify({ path: tmp, pid: process.pid, start: 'other-start' }));
+    age(note, 2 * DAY);
+    await housekeepOnce(base, host, discard, new Date(), []);
+    expect(existsSync(tmp)).toBe(false);
+    expect(existsSync(note)).toBe(false);
+  });
 });
 
 test("another host's terminal core state goes with its directory, after 180 days unused; this host's is touched", async () => {

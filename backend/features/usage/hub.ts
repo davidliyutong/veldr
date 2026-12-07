@@ -157,6 +157,20 @@ export const usageFeature = (o: UsageOptions = {}) =>
         c.json({ queued: true, at: Math.floor(usage.refresh(c.var.machine.id) / 1000) }, 202),
       );
 
+      ctx.machineApi.get('/deepseek-key', async (c) => {
+        c.header('Cache-Control', 'no-store');
+        try {
+          const r = await ctx.call(c.var.machine, usageProtocol, 'deepseekKeyStatus', {}, { signal: c.req.raw.signal });
+          return c.json(r);
+        } catch (e) {
+          // Earlier-release nodes lack deepseekKeyStatus: report not saved rather than failing.
+          if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
+            return c.json({ saved: false });
+          }
+          throw e;
+        }
+      });
+
       ctx.machineApi.put('/deepseek-key', ctx.mutating('deepseek_key'), async (c) => {
         const body = await readJSON(c, 4096, keyBody);
         await ctx.call(c.var.machine, usageProtocol, 'setDeepseekKey', { key: body.key }, { signal: c.req.raw.signal });

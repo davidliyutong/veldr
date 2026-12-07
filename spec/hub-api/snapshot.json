@@ -766,6 +766,11 @@
       "kind": "http"
     },
     {
+      "method": "GET",
+      "path": "/api/m/:id/p/usage/deepseek-key",
+      "kind": "http"
+    },
+    {
       "method": "PUT",
       "path": "/api/m/:id/p/usage/deepseek-key",
       "kind": "http"

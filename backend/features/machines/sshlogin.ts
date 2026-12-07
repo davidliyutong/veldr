@@ -95,6 +95,13 @@ export class SSHLogins {
     return (await this.o.secrets()?.forget(machine)) ?? false;
   }
 
+  /** Clears in-memory login and quiet state for a forgotten machine without
+   * rewriting vault persistence (owned by vaultFeature's ctx.onForget). */
+  forgetLocal(machine: string): void {
+    this.cancel(machine);
+    this.quiet.delete(machine);
+  }
+
   /** Starts a page's sign-in to a machine, ending the one under way for
    * it; resolves with ssh's first prompt, or how it ended without one. */
   start(m: { id: string; target: string }): Promise<LoginStep> {

@@ -35,7 +35,7 @@ import {
 } from './machine/save.ts';
 import { Stater } from './machine/stat.ts';
 import { findFiles, type FindOptions } from './machine/find.ts';
-import { trash, trashInfoOf } from './machine/trash.ts';
+import { trash, trashInfoOf, unlinkTrashInfo } from './machine/trash.ts';
 import { copyTree, exists, moveNoReplace, removeTree } from './machine/tree.ts';
 import { measure, type UsageOptions } from './machine/usage.ts';
 import { DirWatches, WatchSession, type DirWatchesOptions } from './machine/watch.ts';
@@ -399,7 +399,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
                 info = undefined;
               }
             const back = await renameTo(g, x, to, ctx.signal);
-            if (info) await rm(info, { force: true });
+            if (info) unlinkTrashInfo(info);
             return back;
           });
         },
@@ -471,6 +471,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
               replace: p.replace,
               rename,
               fill,
+              checkDir: (p2) => void g.resolve(p2),
             });
           } catch (err) {
             return answer(s, saveErr(err));

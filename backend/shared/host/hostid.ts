@@ -246,3 +246,27 @@ function lowerASCII(ch: string): string {
 export function validKey(k: string): boolean {
   return k !== '' && k.length <= MAX_NAME + 9 && !k.startsWith('.') && !k.endsWith('.') && /^[a-z0-9_.-]+$/.test(k);
 }
+
+const LEGACY_SUFFIX = /-[0-9a-f]{8}$/;
+
+/** The trailing "-<8 hex>" machine-id suffix of a legacy host key
+ * (<name>-<hash>), or "" for a bare host id or a key without one. */
+export function legacyKeySuffix(k: string): string {
+  if (!validKey(k)) return '';
+  const m = LEGACY_SUFFIX.exec(k);
+  return m && m.index > 0 ? m[0] : '';
+}
+
+/** Legacy machine-id suffixes that appear more than once in keys (another
+ * machine's ambiguous legacy candidates left behind after its host name
+ * changed, which pruning on a shared home must leave untouched). */
+export function ambiguousLegacySuffixes(keys: readonly string[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const k of keys) {
+    const s = legacyKeySuffix(k);
+    if (s !== '') counts.set(s, (counts.get(s) ?? 0) + 1);
+  }
+  const out = new Set<string>();
+  for (const [s, n] of counts) if (n > 1) out.add(s);
+  return out;
+}

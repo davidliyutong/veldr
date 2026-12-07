@@ -21,6 +21,7 @@
 import { randomBytes } from 'node:crypto';
 import { hostname as osHostname } from 'node:os';
 import { isAbsolute } from 'node:path';
+import * as hostid from '#shared/host/hostid.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
 import { HistoryLimits, validHistoryTerminal, type HistorySnapshot } from '#shared/proto/agentproto/index.ts';
 import { DB, MACHINE_DB, NewerError, exists, hostFile, openShared } from '#shared/store/index.ts';
@@ -195,6 +196,9 @@ export const PROCESS_ID = randomBytes(8).toString('hex');
 /** Tells this computer's writers from those of another sharing the data
  * directory, whose processes cannot be looked at. */
 export const HOSTNAME = osHostname();
+/** Stable host id written to history_lease.host so DHCP/Bonjour hostname
+ * changes on the same machine do not block dead-lease reclamation. */
+export const HOST_ID = hostid.id();
 
 /** Whether the process of writer owner, pid of this host, is there: this
  * process when owner is one of its writers, not when owner is of an
@@ -320,13 +324,13 @@ export class Store {
       const row = db.get<{ owner: string; host: string; pid: Int; expires: Int }>(
         'SELECT owner, host, pid, expires FROM history_lease WHERE id = 1',
       );
-      if (row && row.owner !== this.owner && Number(row.expires) > now && (row.host !== HOSTNAME || alive(Number(row.pid), row.owner)))
-        return false;
+      const sameHost = row ? row.host === HOST_ID || row.host === HOSTNAME : false;
+      if (row && row.owner !== this.owner && Number(row.expires) > now && (!sameHost || alive(Number(row.pid), row.owner))) return false;
       db.run(
         `INSERT INTO history_lease (id, owner, host, pid, expires) VALUES (1, ?, ?, ?, ?)
 			ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, host = excluded.host, pid = excluded.pid, expires = excluded.expires`,
         this.owner,
-        HOSTNAME,
+        HOST_ID,
         process.pid,
         now + LEASE_TTL_MS,
       );

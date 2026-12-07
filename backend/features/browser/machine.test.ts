@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createTLSServer } from 'node:tls';
@@ -16,8 +17,16 @@ import { browserProtocol, MAX_PROBE_PORTS } from './protocol.ts';
 
 let r: Rig | undefined;
 const servers: Server[] = [];
+const children: ChildProcess[] = [];
 afterEach(async () => {
   for (const s of servers.splice(0)) s.close();
+  for (const c of children.splice(0)) {
+    try {
+      c.kill('SIGKILL');
+    } catch {
+      // exited
+    }
+  }
   await r?.close();
   r = undefined;
 });
@@ -135,7 +144,9 @@ describe('listening', () => {
     r = await rig({ features: [browserMachine()] });
     const { ports } = await call(machineOf(r.session), browserProtocol, 'listening', {});
     expect(ports.map((p) => p.port)).toContain(port);
-    expect(ports.find((p) => p.port === port)?.process?.length).toBeGreaterThan(0);
+    const found = ports.find((p) => p.port === port);
+    expect(found?.process?.length).toBeGreaterThan(0);
+    expect(found?.pid).toBe(process.pid);
   });
 
   // The kernel's tables as /proc/net/tcp and tcp6 print them on a
@@ -287,6 +298,50 @@ describe('stop', () => {
     listed = [{ port: 3000, process: 'vite', pid: 5000 }];
     expect(await refused({ port: 3000, pid: 4242 })).toBe('stale');
   });
+
+  test.skipIf(process.platform === 'win32')('stops a real listening child process discovered by OS port listing', async () => {
+    const script = `
+      const net = require('node:net');
+      const s = net.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        process.stdout.write(JSON.stringify({ port: s.address().port, pid: process.pid }) + '\\n');
+      });
+    `;
+    const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    children.push(child);
+    let exited = false;
+    child.once('exit', () => {
+      exited = true;
+    });
+    const line = await new Promise<string>((resolve, reject) => {
+      let buf = '';
+      child.stdout!.on('data', (chunk: Buffer) => {
+        buf += chunk.toString();
+        const nl = buf.indexOf('\n');
+        if (nl >= 0) resolve(buf.slice(0, nl));
+      });
+      child.once('exit', (code) => reject(new Error(`child exited early: ${code}`)));
+    });
+    const info = JSON.parse(line) as { port: number; pid: number };
+    r = await rig({ features: [browserMachine()] });
+    const m = machineOf(r.session);
+    const { ports } = await call(m, browserProtocol, 'listening', {});
+    const found = ports.find((p) => p.port === info.port);
+    expect(found?.pid).toBe(info.pid);
+    const stopped = await call(m, browserProtocol, 'stop', { port: info.port, pid: info.pid });
+    expect(stopped.pid).toBe(info.pid);
+    await until(() => exited, 'child to exit', 5000);
+    // Confirm the port refuses connections once the child has exited.
+    const closed = await new Promise<boolean>((resolve) => {
+      const sock = connect({ host: '127.0.0.1', port: info.port });
+      sock.once('connect', () => {
+        sock.destroy();
+        resolve(false);
+      });
+      sock.once('error', () => resolve(true));
+    });
+    expect(closed).toBe(true);
+  });
 });
 
 // Self-signed ECDSA P-256 test certificate for loopback TLS probe tests.
@@ -322,7 +377,7 @@ async function rawServer(handler: (c: Socket) => void, host = '127.0.0.1'): Prom
 }
 
 describe('probe', () => {
-  test('detects server banner, HTTP (no Host header, 512 B cap), self-signed TLS, non-HTTP TCP, and silent timeouts', async () => {
+  test('detects server banner, HTTP (GET with Host, 512 B cap), self-signed TLS, non-HTTP TCP, and silent timeouts', async () => {
     // 1. Server-initiated banner (e.g. SSH): must NOT receive HTTP probe.
     let bannerGotInput = false;
     const bannerPort = (await rawServer((c) => {
@@ -405,9 +460,58 @@ describe('probe', () => {
     expect(unlistedPort in byPort).toBe(false);
     expect(unlistedDialed).toBe(false);
     expect(bannerGotInput).toBe(false);
-    // Exact HTTP probe request: HEAD / HTTP/1.0 with no Host header.
-    expect(httpReceived).toBe('HEAD / HTTP/1.0\r\n\r\n');
-    expect(httpReceived.toLowerCase()).not.toContain('host:');
+    // Exact HTTP probe request: GET / HTTP/1.0 with Host and Connection: close.
+    expect(httpReceived).toBe('GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+  });
+
+  test('never dials ports owned by Claude IDE locks, coding agents, semver claude binaries, or MCP runtimes', async () => {
+    const dialed = new Set<number>();
+    const makeTrap = async () =>
+      (await rawServer((c) => {
+        const addr = c.localPort;
+        if (addr) dialed.add(addr);
+        c.end('HTTP/1.1 200 OK\r\n\r\n');
+      }))!;
+    const ideLockPort = await makeTrap();
+    const claudeBinPort = await makeTrap();
+    const semverPort = await makeTrap();
+    const mcpNodePort = await makeTrap();
+    const ownPidPort = await makeTrap();
+    const normalHttpPort = (await rawServer((c) => {
+      c.once('data', () => c.end('HTTP/1.1 200 OK\r\n\r\n'));
+    }))!;
+
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => [
+            { port: ideLockPort, process: 'custom', pid: 40001 },
+            { port: claudeBinPort, process: 'claude', pid: 40002 },
+            { port: semverPort, process: '2.1.90', pid: 40003 },
+            { port: mcpNodePort, process: 'node', pid: 40004 },
+            { port: ownPidPort, process: 'bun', pid: 40005 },
+            { port: normalHttpPort, process: 'node', pid: 40006 },
+          ],
+          own: [40005],
+          readCmdlines: async () =>
+            new Map([
+              [40004, 'node /usr/local/lib/node_modules/@modelcontextprotocol/server-memory/dist/index.js'],
+              [40006, 'node /app/server.js'],
+            ]),
+          probeBannerMs: 40,
+          probePortMs: 400,
+          probeTotalMs: 2_000,
+        }),
+      ],
+    });
+    mkdirSync(join(r.home, '.claude', 'ide'), { recursive: true });
+    writeFileSync(join(r.home, '.claude', 'ide', `${ideLockPort}.lock`), JSON.stringify({ port: ideLockPort, pid: 99999 }));
+
+    const { results } = await call(machineOf(r.session), browserProtocol, 'probe', {
+      ports: [ideLockPort, claudeBinPort, semverPort, mcpNodePort, ownPidPort, normalHttpPort],
+    });
+    expect(results).toEqual([{ port: normalHttpPort, protocol: 'http' }]);
+    expect([...dialed]).toEqual([]);
   });
 
   test('probes IPv6 ::1 loopback services', async () => {

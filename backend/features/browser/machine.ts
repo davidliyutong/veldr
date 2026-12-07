@@ -3,7 +3,11 @@
 // loopback interface, the way ssh -L does, and lists what listens there.
 // Nothing listens on the machine for it: the hub opens a stream per
 // connection.
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { connect, type Socket } from 'node:net';
+import { posix } from 'node:path';
+import { execa } from 'execa';
+import { SLUG } from '#shared/lib/brand.ts';
 import { CoalesceCache } from '#shared/lib/cache.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
@@ -33,6 +37,159 @@ export interface BrowserMachineOptions {
   terminate?: (pid: number) => void;
   /** The node's own process and its parent, never stopped (tests). */
   own?: number[];
+  /** Override command-line lookup for probe skip checks (tests). */
+  readCmdlines?: (pids: number[], signal: AbortSignal) => Promise<Map<number, string>>;
+}
+
+const SKIP_PROCESS_NAMES: ReadonlySet<string> = new Set([
+  'claude',
+  'codex',
+  'kimi',
+  'gemini',
+  'opencode',
+  'aider',
+  'goose',
+  'qwen',
+  'agy',
+  'antigravity',
+  'pty-holder',
+  SLUG,
+]);
+const SEMVER_BIN_RE = /^\d+\.\d+\.\d+/;
+const GENERIC_RUNTIME_RE = /^(?:node|bun|deno|uv|python\d*(?:\.\d+)*)$/;
+const SKIP_CMDLINE_TOKENS = ['claude', 'codex', 'mcp', '@modelcontextprotocol', '.claude/'] as const;
+const CLAUDE_LOCK_RE = /^(\d+)\.lock$/;
+const MAX_LOCK_BYTES = 64 * 1024;
+
+function isSkippedProcessName(name: string): boolean {
+  const low = name.trim().toLowerCase();
+  if (!low) return false;
+  return SKIP_PROCESS_NAMES.has(low) || SEMVER_BIN_RE.test(low);
+}
+
+function isGenericRuntime(name: string): boolean {
+  return GENERIC_RUNTIME_RE.test(name.trim().toLowerCase());
+}
+
+/** Reads command lines for the given pids best-effort: `/proc/<pid>/cmdline`
+ * on Linux, one batched `/bin/ps` call on macOS. */
+async function readProcessCmdlines(pids: number[], signal: AbortSignal): Promise<Map<number, string>> {
+  const out = new Map<number, string>();
+  if (pids.length === 0 || signal.aborted) return out;
+  if (process.platform === 'linux') {
+    await Promise.all(
+      pids.map(async (pid) => {
+        try {
+          const raw = await readFile(`/proc/${pid}/cmdline`);
+          const text = raw.toString('utf8').replace(/\0+/g, ' ').trim();
+          if (text) out.set(pid, text);
+        } catch {
+          // exited or unreadable
+        }
+      }),
+    );
+    return out;
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const r = await execa('/bin/ps', ['-o', 'pid=,command=', '-p', pids.join(',')], {
+        env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+        extendEnv: false,
+        reject: false,
+        timeout: 1000,
+        cancelSignal: signal,
+        stdin: 'ignore',
+      });
+      if (typeof r.stdout === 'string') {
+        for (const line of r.stdout.split('\n')) {
+          const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+          if (m) out.set(Number(m[1]), m[2]!.trim());
+        }
+      }
+    } catch {
+      // best effort
+    }
+  }
+  return out;
+}
+
+/** Collects ports that must not be actively probed (Claude Code IDE/MCP lock
+ * files, the node's own pids, known coding-agent/MCP/internal binaries, and
+ * generic runtimes whose command line runs Claude/Codex/MCP servers). */
+export async function skipProbePorts(
+  listed: readonly Port[],
+  signal: AbortSignal,
+  opts: {
+    home: string;
+    env?: Record<string, string | undefined>;
+    own: readonly number[];
+    readCmdlines?: (pids: number[], signal: AbortSignal) => Promise<Map<number, string>>;
+  },
+): Promise<Set<number>> {
+  const skip = new Set<number>();
+
+  // (a) Claude Code IDE lock files (~/.claude/ide/<port>.lock or $CLAUDE_CONFIG_DIR/ide).
+  const claudeCfg = opts.env?.CLAUDE_CONFIG_DIR?.trim();
+  const ideDir = claudeCfg ? posix.join(claudeCfg, 'ide') : opts.home ? posix.join(opts.home, '.claude', 'ide') : '';
+  if (ideDir) {
+    try {
+      const names = await readdir(ideDir);
+      await Promise.all(
+        names.map(async (name) => {
+          const m = CLAUDE_LOCK_RE.exec(name);
+          if (!m) return;
+          const lockPort = Number(m[1]);
+          if (lockPort > 0 && lockPort <= 65535) skip.add(lockPort);
+          try {
+            const p = posix.join(ideDir, name);
+            const st = await stat(p);
+            if (!st.isFile() || st.size > MAX_LOCK_BYTES) return;
+            const parsed = JSON.parse(await readFile(p, 'utf8')) as { port?: unknown };
+            if (typeof parsed?.port === 'number' && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535) {
+              skip.add(parsed.port);
+            }
+          } catch {
+            // malformed or vanished
+          }
+        }),
+      );
+    } catch {
+      // absent or unreadable
+    }
+  }
+
+  const ownSet = new Set(opts.own);
+  const checkCmdline: Port[] = [];
+  for (const entry of listed) {
+    if (skip.has(entry.port)) continue;
+    // (b) Own node / parent pids.
+    if (entry.pid !== undefined && ownSet.has(entry.pid)) {
+      skip.add(entry.port);
+      continue;
+    }
+    // (c) Known coding agents / MCP / internal binaries / semver native binaries.
+    if (entry.process && isSkippedProcessName(entry.process)) {
+      skip.add(entry.port);
+      continue;
+    }
+    // (d) Generic runtimes that may host MCP / coding-agent servers.
+    if (entry.pid !== undefined && entry.process && isGenericRuntime(entry.process)) {
+      checkCmdline.push(entry);
+    }
+  }
+
+  if (checkCmdline.length > 0 && !signal.aborted) {
+    const pids = [...new Set(checkCmdline.map((e) => e.pid!))];
+    const cmdlines = await (opts.readCmdlines ?? readProcessCmdlines)(pids, signal);
+    for (const entry of checkCmdline) {
+      const cmd = cmdlines.get(entry.pid!)?.toLowerCase();
+      if (cmd && SKIP_CMDLINE_TOKENS.some((tok) => cmd.includes(tok))) {
+        skip.add(entry.port);
+      }
+    }
+  }
+
+  return skip;
 }
 
 /** Connects to port of host within timeoutMs. */
@@ -60,7 +217,7 @@ function dialTCP(host: string, port: number, timeoutMs: number, signal: AbortSig
 }
 
 export function browserMachine(o: BrowserMachineOptions = {}) {
-  return defineMachine(browserProtocol, () => {
+  return defineMachine(browserProtocol, (env) => {
     const listeningCache = new CoalesceCache<Port[]>({
       ttlMs: o.listeningCacheMs ?? 2_000,
       maxEntries: 1,
@@ -123,12 +280,18 @@ export function browserMachine(o: BrowserMachineOptions = {}) {
           const listed = await listeningCache.get('listening', { signal: ctx.signal, timeoutMs: o.listeningMs ?? 10_000 }, async (signal) =>
             tidy(await (o.listPorts ?? listening)(signal)),
           );
+          const skipped = await skipProbePorts(listed, ctx.signal, {
+            home: env.home,
+            env: env.environ(),
+            own: o.own ?? [process.pid, process.ppid],
+            readCmdlines: o.readCmdlines,
+          });
           const allowed = new Set(listed.map((x) => x.port));
           const requested = p.ports ?? listed.map((x) => x.port);
           const targets: number[] = [];
           const seen = new Set<number>();
           for (const port of requested) {
-            if (!allowed.has(port) || seen.has(port)) continue;
+            if (!allowed.has(port) || skipped.has(port) || seen.has(port)) continue;
             seen.add(port);
             targets.push(port);
             if (targets.length >= MAX_PROBE_PORTS) break;

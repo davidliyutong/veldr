@@ -9,6 +9,7 @@
 // builds unused for 14 days, transport/ssh.ts). Every call is
 // asynchronous: the node's thread never waits for the file system. A link
 // is never followed: what it names is not this data directory's.
+import type { Stats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
 import { AGENT_DIR, DATA_DIR_NAME, SLUG } from '#shared/lib/brand.ts';
@@ -113,11 +114,13 @@ export async function housekeepOnce(base: string, host: string, logger: Logger, 
 
 /** Other hosts' directories in dir; mine is this host's, and those this
  * machine made under another name stay too (hostid.ofThisMachine: only
- * their user removes what the host did not adopt). An entry that is not a
- * directory itself (a link to one) is left alone. */
+ * their user removes what the host did not adopt), as do any other
+ * machine's ambiguous multi-candidate legacy directories sharing a
+ * machine-id suffix on a shared home. An entry that is not a directory
+ * itself (a link to one) is left alone. */
 export async function pruneHosts(dir: string, mine: string, now: Date, logger: Logger): Promise<void> {
+  const dirs: Array<{ name: string; p: string; st: Stats }> = [];
   for (const name of await entries(dir)) {
-    if (name === mine || hostid.ofThisMachine(name)) continue;
     const p = posix.join(dir, name);
     let st;
     try {
@@ -126,6 +129,11 @@ export async function pruneHosts(dir: string, mine: string, now: Date, logger: L
       continue;
     }
     if (!st.isDirectory()) continue;
+    dirs.push({ name, p, st });
+  }
+  const ambiguous = hostid.ambiguousLegacySuffixes(dirs.map((d) => d.name));
+  for (const { name, p, st } of dirs) {
+    if (name === mine || hostid.ofThisMachine(name) || ambiguous.has(hostid.legacyKeySuffix(name))) continue;
     const age = now.getTime() - st.mtimeMs;
     if (age < HOST_RETENTION_MS) continue;
     if (age >= HOST_EXE_RETENTION_MS) {

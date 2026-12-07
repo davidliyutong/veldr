@@ -57,8 +57,13 @@ describe.skipIf(process.platform === 'win32')('pty-holder', () => {
   beforeAll(() => {
     // Keep socket paths short (macOS sun_path limit is 104 bytes).
     tmpDir = mkdtempSync('/tmp/ph-');
-    binPath = posix.join(tmpDir, 'pty-holder');
-    execFileSync(BUILD_SH, ['host', 'pty-holder', binPath], { stdio: 'pipe' });
+    const explicit = process.env.PTY_HOLDER_BIN;
+    if (explicit && existsSync(explicit)) {
+      binPath = explicit;
+    } else {
+      binPath = posix.join(tmpDir, 'pty-holder');
+      execFileSync(BUILD_SH, ['host', 'pty-holder', binPath], { stdio: 'pipe' });
+    }
   });
 
   afterEach(async () => {

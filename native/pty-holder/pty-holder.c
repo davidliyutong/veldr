@@ -1287,7 +1287,9 @@ static int compute_poll_timeout_ms(const HolderState *st, int64_t now) {
     }
 
     if (st->master_fd < 0 && !st->child_exited) {
-        if (timeout < 0 || 20 < timeout) timeout = 20;
+        /* SIGCHLD arrives via sig_read_fd as soon as the child exits;
+         * poll at a quiet 2000 ms safety fallback instead of busy-polling. */
+        if (timeout < 0 || 2000 < timeout) timeout = 2000;
     }
 
     if (st->client.fd < 0 && !st->stopping && !st->child_exited) {

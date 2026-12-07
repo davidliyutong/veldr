@@ -254,6 +254,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/p/usage/cost', 'backend'),
   r('POST', '/api/p/usage/refresh', 'backend'),
   r('POST', '/api/m/:id/p/usage/agy-read', 'backend'),
+  r('GET', '/api/m/:id/p/usage/deepseek-key', 'backend'),
   r('PUT', '/api/m/:id/p/usage/deepseek-key', 'backend'),
   r('GET', '/api/m/:id/p/usage/session', 'backend'),
 

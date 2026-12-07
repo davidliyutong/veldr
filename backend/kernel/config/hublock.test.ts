@@ -46,10 +46,45 @@ describe('the hub lock', () => {
       other.close();
     }
     const mine = lockHub(s);
-    // The lock found is the one kept: no second lock file appears.
+    // The existing lock is adopted, and both host-id and current legacy locks
+    // are held so neither old nor new releases can start alongside it.
     expect(hubLockPath(s)).toBe(old);
-    expect(fs.readdirSync(dirname(s)).filter((n) => n.endsWith('.lock'))).toEqual([basename(old)]);
+    const locks = fs
+      .readdirSync(dirname(s))
+      .filter((n) => n.endsWith('.lock'))
+      .sort();
+    const expected = [...new Set([basename(old), `hub-${hostid.id()}.lock`, `hub-${hostid.key()}.lock`])].sort();
+    expect(locks).toEqual(expected);
     mine.release();
+  });
+
+  test.skipIf(hostid.keySuffix() === '')('starting a new hub first also blocks an earlier-release hub on the legacy key lock', () => {
+    const s = settingsFile();
+    const mine = lockHub(s);
+    const legacyPath = join(dirname(s), `hub-${hostid.key()}.lock`);
+    const idPath = join(dirname(s), `hub-${hostid.id()}.lock`);
+    expect(fs.existsSync(legacyPath)).toBe(true);
+    expect(fs.existsSync(idPath)).toBe(true);
+    for (const p of [legacyPath, idPath]) {
+      const probe = new DatabaseSync(p, { timeout: 0 });
+      try {
+        probe.exec('PRAGMA locking_mode = EXCLUSIVE');
+        expect(() => probe.exec('BEGIN EXCLUSIVE')).toThrow(/busy|locked/i);
+      } finally {
+        probe.close();
+      }
+    }
+    mine.release();
+    // After release, an earlier-release hub can take the legacy lock, and then
+    // starting a new hub is refused.
+    const oldHub = new DatabaseSync(legacyPath, { timeout: 0 });
+    try {
+      oldHub.exec('PRAGMA locking_mode = EXCLUSIVE');
+      oldHub.exec('BEGIN EXCLUSIVE');
+      expect(() => lockHub(s)).toThrow(HubLocked);
+    } finally {
+      oldHub.close();
+    }
   });
 
   test('hubs of two namespaces do not meet', () => {
