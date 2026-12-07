@@ -25,6 +25,8 @@ import { MathPopover } from './MathPopover';
 import { FindBar } from './FindBar';
 import { TerminalPreviewCurtain } from './terminalPreview/TerminalPreviewCurtain';
 import { hasMessage, t } from '../i18n';
+import { errorText } from '../lib/api';
+import { ErrorState } from '../ui/States';
 
 interface Props {
   m: string;
@@ -66,6 +68,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
   const theme = useThemeKind();
   const appearanceKey = usePrefs((s) => terminalAppearanceKey(s.prefs, theme));
   const [closed, setClosed] = useState<{ reason: string; code?: number }>();
+  const [attachError, setAttachError] = useState<string>();
   const [math, setMath] = useState<ShownMath>();
   const [drop, setDrop] = useState<'files' | 'paths'>();
   const [flash, setFlash] = useState(false);
@@ -132,8 +135,14 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
         },
         onMath: setMath,
         onFind: (text) => openFind(m, terminal, text),
-        onClosed: (reason, code) => setClosed({ reason, code }),
-        onReopen: () => setClosed(undefined),
+        onClosed: (reason, code) => {
+          setAttachError(undefined);
+          setClosed({ reason, code });
+        },
+        onReopen: () => {
+          setAttachError(undefined);
+          setClosed(undefined);
+        },
         onBell: () => {
           const mode = getPrefs().bell;
           const layout = useTerms.getState().machines[m]?.layout;
@@ -162,7 +171,11 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
           host.dataset.renderer = kind;
         },
         // A terminal that lost its agent with its core gets it back (restore.ts).
-        onAttached: () => terms.resumeAgent(m, terminal, pane),
+        onAttached: () => {
+          setAttachError(undefined);
+          terms.resumeAgent(m, terminal, pane);
+        },
+        onAttachFailed: (err) => setAttachError(errorText(err)),
         remoteSize: () => {
           const r = useTerms.getState().machines[m]?.terminals[terminal];
           return r && typeof r.cols === 'number' && typeof r.rows === 'number' ? { cols: r.cols, rows: r.rows } : undefined;
@@ -359,6 +372,18 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
       {closed && (
         <div className="term-ended soft">
           <span>{closed.code !== undefined ? t('term.exitedCode', { code: closed.code }) : closedText(closed.reason)}</span>
+        </div>
+      )}
+      {attachError && !closed && (
+        <div className="term-ended soft" data-term-overlay="">
+          <ErrorState
+            onRetry={() => {
+              setAttachError(undefined);
+              paneRef.current?.retryAttach();
+            }}
+          >
+            {t('term.attachFailed', { error: attachError })}
+          </ErrorState>
         </div>
       )}
     </div>

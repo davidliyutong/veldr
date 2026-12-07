@@ -144,6 +144,8 @@ export const en = {
   'usage.deepseek.saved': 'Saved.',
   'usage.deepseek.removed': 'Removed.',
   'usage.deepseek.failed': 'Could not save the key: {error}',
+  'usage.deepseek.statusSaved': 'Key saved',
+  'usage.deepseek.statusNotSet': 'Not set',
   'usage.cost.today': 'Today',
   'usage.cost.days': '{n} days',
   'usage.cost.loading': 'Reading the logs…',

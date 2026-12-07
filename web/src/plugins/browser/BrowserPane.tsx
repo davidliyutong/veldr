@@ -9,7 +9,7 @@
 // "Manage forwards…" in its footer. The toolbar uses CSS container queries to
 // collapse the machine:port chip and external-open button into "⋯" when narrow.
 
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type ComponentType, type RefObject } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -22,13 +22,15 @@ import {
   Network,
   RotateCw,
   Terminal,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { t } from '../../i18n';
-import { hostCaps } from '../../host';
+import { host, hostCaps } from '../../host';
+import { CollabLinkService, useService } from '../platform';
 import { useDismiss } from '../../components/useDismiss';
 import { Badge } from '../../ui/Badge';
 import { copyWithFeedback } from '../../ui/toast';
@@ -52,6 +54,7 @@ import {
   clearPage,
   forwardKey,
   frameKey,
+  nativeViewId,
   openDevTools,
   registerAddressFocus,
   reloadPage,
@@ -63,6 +66,7 @@ import {
 } from './frames';
 import { BrowserSlot } from './BrowserLayer';
 import {
+  confirmAndClearProfileData,
   effectiveProfileId,
   isAppView,
   profileFieldForView,
@@ -356,6 +360,15 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
         onStop={() => stopPage(k)}
         onOpenOutside={realUrl ? () => outside(realUrl) : undefined}
         onDevTools={page ? () => void openDevTools(k) : undefined}
+        onClearData={
+          host().profiles.canClearData && !useStore.getState().viewOnly
+            ? () => {
+                void confirmAndClearProfileData(profileId ?? '', profileDef?.name ?? t('browser.profile.default')).then((cleared) => {
+                  if (cleared) reloadPage(k);
+                });
+              }
+            : undefined
+        }
       />
       {forwarded && local !== undefined && local !== port && (
         <div className="browser-note muted">{t('browser.portNotice', { local, port: port! })}</div>
@@ -535,6 +548,7 @@ function Toolbar(props: {
   onStop(): void;
   onOpenOutside?: () => void;
   onDevTools?: () => void;
+  onClearData?: () => void;
 }) {
   const { url, vm, port, local, k, empty } = props;
   const [draft, setDraft] = useState(url);
@@ -567,6 +581,8 @@ function Toolbar(props: {
   }, [empty]);
 
   const caps = hostCaps();
+  const collab = useService(CollabLinkService);
+  const TakeoverButton = (collab as { BrowserTakeoverButton?: ComponentType<{ viewId: string }> } | null)?.BrowserTakeoverButton;
   const chip = vm && port !== undefined;
   const chipText =
     chip && local !== undefined && local !== port
@@ -653,6 +669,7 @@ function Toolbar(props: {
           else if (e.key === 'Escape') setDraft(url);
         }}
       />
+      {TakeoverButton && <TakeoverButton viewId={nativeViewId(props.k)} />}
       <button
         ref={portsBtnRef}
         className={`icon ${portsOpen ? 'on' : ''}`}
@@ -721,6 +738,7 @@ function Toolbar(props: {
           url={props.url}
           onOpenOutside={props.onOpenOutside}
           onDevTools={props.onDevTools}
+          onClearData={props.onClearData}
           close={() => setMoreOpen(false)}
         />
       )}
@@ -802,6 +820,7 @@ function MorePopover({
   url,
   onOpenOutside,
   onDevTools,
+  onClearData,
   close,
 }: {
   owner: RefObject<HTMLElement | null>;
@@ -810,6 +829,7 @@ function MorePopover({
   url: string;
   onOpenOutside?: () => void;
   onDevTools?: () => void;
+  onClearData?: () => void;
   close(): void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -855,6 +875,20 @@ function MorePopover({
         <Terminal />
         <span>{t('browser.devtools')}</span>
       </button>
+      {onClearData && (
+        <button
+          className="browser-menu-item"
+          role="menuitem"
+          data-testid="browser-clear-data"
+          onClick={() => {
+            close();
+            onClearData();
+          }}
+        >
+          <Trash2 />
+          <span>{t('browser.webApps.clearData')}</span>
+        </button>
+      )}
     </div>
   );
 }

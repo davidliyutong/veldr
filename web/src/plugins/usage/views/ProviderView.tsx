@@ -1,12 +1,12 @@
 // Single-provider tab of the AI usage panel: merged summary, account cards, diagnostics, spend, and DeepSeek key form.
 import { confirmDialog } from '../../../dialog';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../../../state/store';
 import { useSettings } from '../../../settings';
 import { t } from '../../../i18n';
 import { codeText } from '../../../lib/api';
-import { accountCollapseKey, loadCollapsedAccounts, saveCollapsedAccounts, setDeepseekKey, useUsage } from '../state';
+import { accountCollapseKey, getDeepseekKeyStatus, loadCollapsedAccounts, saveCollapsedAccounts, setDeepseekKey, useUsage } from '../state';
 import {
   costOf,
   cycleWindowLabel,
@@ -28,7 +28,7 @@ import { Bar, KindBreakdown, MetricSwitch, ModelBreakdown, Stat, clampShown, lev
 import { AccountCard } from './AccountCard';
 import { ProviderDiagnostics } from './ProviderDiagnostics';
 import { DailyBars } from './UsageChart';
-import { Select } from '../../../ui';
+import { Select, StatusBadge } from '../../../ui';
 
 export function ProviderView({
   provider,
@@ -176,17 +176,44 @@ function DeepseekKey() {
   const [m, setM] = useState('');
   const [key, setKey] = useState('');
   const [msg, setMsg] = useState<string>();
+  const [saved, setSaved] = useState<boolean>();
+  const target = m || machines[0]?.id || '';
+  useEffect(() => {
+    if (!target) {
+      setSaved(undefined);
+      return;
+    }
+    const ac = new AbortController();
+    let live = true;
+    setSaved(undefined);
+    void getDeepseekKeyStatus(target, ac.signal).then((s) => {
+      if (live) setSaved(s);
+    });
+    return () => {
+      live = false;
+      ac.abort();
+    };
+  }, [target]);
   if (!machines.length) return null;
-  const target = m || machines[0].id;
   const save = async (value: string) => {
     setMsg(undefined);
     const err = await setDeepseekKey(target, value);
     setMsg(err ? t('usage.deepseek.failed', { error: codeText(err) }) : value ? t('usage.deepseek.saved') : t('usage.deepseek.removed'));
-    if (!err) setKey('');
+    if (!err) {
+      setKey('');
+      setSaved(Boolean(value));
+    }
   };
   return (
     <section className="usage-card" data-deepseek="">
-      <div className="usage-heading">{t('usage.deepseek.title')}</div>
+      <div className="usage-card-line">
+        <span className="usage-heading">{t('usage.deepseek.title')}</span>
+        {saved !== undefined && (
+          <StatusBadge status={saved ? 'ready' : 'off'} data-deepseek-status={saved ? 'saved' : 'none'}>
+            {t(saved ? 'usage.deepseek.statusSaved' : 'usage.deepseek.statusNotSet')}
+          </StatusBadge>
+        )}
+      </div>
       <p className="usage-footnote muted">{t('usage.deepseek.about')}</p>
       <div className="usage-deepseek-form">
         <Select
@@ -209,6 +236,7 @@ function DeepseekKey() {
         </button>
         <button
           data-deepseek-remove=""
+          disabled={saved === false}
           onClick={async () => {
             // The key file goes from the machine: asked first, naming it.
             const machine = machines.find((x) => x.id === target)?.label ?? target;

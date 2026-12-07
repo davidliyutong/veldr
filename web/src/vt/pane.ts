@@ -585,6 +585,11 @@ export class TermPane {
     this.find.openFind();
   }
 
+  /** Retries stream attachment after a permanent attach failure. */
+  retryAttach() {
+    this.streamCtrl.retryAttach();
+  }
+
   /** Typing, clicking and scrolling move on from a formula. */
   hideMath() {
     this.hoverMath.hideMath();

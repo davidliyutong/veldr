@@ -611,38 +611,17 @@
   margin: 4px 0;
   font-size: var(--fs-sm);
 }
-/* A row that is chosen as a whole: its name's button covers it. */
-.webapps-pickable {
-  position: relative;
-}
+/* A row that is chosen as a whole (ListRow onOpen). */
 .webapps-pickable[data-selected] {
   border-color: var(--accent);
   background: var(--bg-2);
 }
-.webapps-pickable:has(.webapps-pick:focus-visible) {
+.webapps-pickable:has(.ui-row-main:focus-visible) {
   outline: 2px solid var(--focus-ring);
   outline-offset: -1px;
 }
-.webapps-pickable .ui-row-actions {
-  position: relative;
-  z-index: 1;
-}
-.webapps-pick {
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.webapps-pick:focus-visible {
+.webapps-pickable .ui-row-main:focus-visible {
   outline: none;
-}
-.webapps-pick::after {
-  content: '';
-  position: absolute;
-  inset: 0;
 }
 .webapps-detail {
   min-width: 0;

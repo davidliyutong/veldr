@@ -81,6 +81,7 @@ export const en = {
   'aiProviders.models.loading': 'Loading models…',
   'aiProviders.models.none': 'No models yet.',
   'aiProviders.models.noneApi': 'No models yet. Refresh to load the list, or add a model below.',
+  'aiProviders.models.removedManual': 'Removed model {model}',
   'aiProviders.models.noneAgent': 'No models yet. Refresh to ask the agent for its list, or add a model below.',
   'aiProviders.models.noMatch': 'No model matches “{query}”.',
   'aiProviders.models.keepOne': 'Keep at least one model.',

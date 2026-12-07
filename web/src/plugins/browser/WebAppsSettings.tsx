@@ -15,7 +15,6 @@ import { ExternalLink, Plus, Search, Trash2, X } from 'lucide-react';
 import { anyString, useSettingsMemory } from '../../components/settings/memory';
 import type { CorePageProps } from '../../components/settings/pages';
 import { useStore } from '../../state/store';
-import { confirmDialog } from '../../dialog';
 import { host } from '../../host';
 import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
@@ -23,6 +22,7 @@ import { EmptyState, ErrorState, List, ListRow, LoadingState, Section, Segmented
 import { AppIcon, iconFromFile, WEB_APP_ICON_FILE_TYPES, WEB_APP_LUCIDE_ICONS } from './appIcons';
 import {
   DEFAULT_WEB_APP_USER_AGENT,
+  confirmAndClearProfileData,
   deleteProfileWithFlow,
   loadWebApps,
   makeWebAppId,
@@ -635,17 +635,8 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
   // go, which cannot be undone, so it asks first, naming them.
   const canClear = host().profiles.canClearData && !viewOnly;
   const clearSiteData = async (profileId: string, name: string) => {
-    const ok = await confirmDialog({
-      title: t('browser.webApps.clearDataTitle', { profile: name }),
-      message: t('browser.webApps.clearDataConfirm', { profile: name }),
-      confirm: t('browser.webApps.clearData'),
-      danger: true,
-    });
-    if (!ok) return;
     setError('');
-    const done = await host().profiles.clearData(profileId);
-    if (done) useStore.getState().toast(t('browser.webApps.clearDataDone', { profile: name }));
-    else setError(t('browser.webApps.clearDataFailed', { profile: name }));
+    await confirmAndClearProfileData(profileId, name, { onFailed: setError });
   };
 
   const startApp = () => {
@@ -738,18 +729,11 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
                   className="webapps-pickable"
                   data-testid={`webapps-app-row-${app.id}`}
                   data-selected={on ? '' : undefined}
+                  selected={on}
+                  onOpen={() => select({ kind: 'app', id: app.id })}
+                  openProps={{ 'aria-pressed': on }}
                   icon={<AppMark app={app} profile={resolveProfile(app.profile, profiles)} />}
-                  title={
-                    <button
-                      type="button"
-                      className="webapps-pick"
-                      aria-pressed={on}
-                      data-testid={`webapps-select-app-${app.id}`}
-                      onClick={() => select({ kind: 'app', id: app.id })}
-                    >
-                      {app.name}
-                    </button>
-                  }
+                  title={<span data-testid={`webapps-select-app-${app.id}`}>{app.name}</span>}
                   meta={`${app.url} · ${profileName(app.profile)}`}
                   actions={
                     <button
@@ -822,18 +806,11 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
                   className="webapps-pickable"
                   data-testid={`webapps-profile-row-${p.id}`}
                   data-selected={on ? '' : undefined}
+                  selected={on}
+                  onOpen={() => select({ kind: 'profile', id: p.id })}
+                  openProps={{ 'aria-pressed': on }}
                   icon={<ProfileDot profile={p} />}
-                  title={
-                    <button
-                      type="button"
-                      className="webapps-pick"
-                      aria-pressed={on}
-                      data-testid={`webapps-select-profile-${p.id}`}
-                      onClick={() => select({ kind: 'profile', id: p.id })}
-                    >
-                      {p.name}
-                    </button>
-                  }
+                  title={<span data-testid={`webapps-select-profile-${p.id}`}>{p.name}</span>}
                   meta={users.length ? users.map((a) => a.name).join(', ') : t('browser.webApps.profileUnused')}
                 />
               );

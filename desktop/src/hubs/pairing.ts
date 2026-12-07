@@ -1,4 +1,5 @@
 // SSH pairing, restricted-SSH pairing requests, one-time code pairing, and self-revocation helpers.
+import { execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
 import {
   HublinkHandshakeError,
@@ -48,6 +49,53 @@ export interface HubPairingContext {
   readonly connect: (hubId: string) => Promise<unknown>;
 }
 
+let cachedMacComputerName: string | undefined;
+
+function readMacComputerName(): string {
+  if (process.platform !== 'darwin') return '';
+  if (cachedMacComputerName !== undefined) return cachedMacComputerName;
+  try {
+    cachedMacComputerName = execFileSync('/usr/sbin/scutil', ['--get', 'ComputerName'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    cachedMacComputerName = '';
+  }
+  return cachedMacComputerName;
+}
+
+export function resolveDefaultDeviceName(sys?: {
+  platform?: NodeJS.Platform;
+  computerName?: () => string;
+  hostname?: () => string;
+}): string {
+  const plat = sys?.platform ?? process.platform;
+  const mac = plat === 'darwin';
+  if (mac) {
+    let name = '';
+    try {
+      name = (sys?.computerName ?? readMacComputerName)()
+        .replace(/\s*\(\d+\)\s*$/, '')
+        .trim();
+    } catch {
+      name = '';
+    }
+    if (name) return name;
+  }
+  let host = '';
+  try {
+    host = (sys?.hostname ?? hostname)()
+      .trim()
+      .replace(/\.local\.?$/i, '');
+  } catch {
+    host = '';
+  }
+  if (mac) host = host.replace(/(.)-\d+$/, '$1');
+  return host || 'Desktop';
+}
+
 /** Pairs with a remote Hub over SSH (`<slug> pair --instance X`), or submits a
  * P6 non-owner pairing request over restricted dial-only SSH when `serverPubkey`
  * is supplied. Locks the returned `{hubId, pubkey}` permanently in `hubs.json`. */
@@ -60,7 +108,7 @@ export async function runSshPairing(ctx: HubPairingContext, args: PairSshArgs): 
       message: 'System keychain (safeStorage) is unavailable; cannot generate device key.',
     };
   }
-  const deviceName = (args.deviceName || ctx.opts.defaultDeviceName || hostname() || 'Desktop').trim().slice(0, 128);
+  const deviceName = (args.deviceName || ctx.opts.defaultDeviceName || resolveDefaultDeviceName()).trim().slice(0, 128);
   const displayName = (args.name || args.target).trim().slice(0, CONTRACT_LIMITS.maxHubNameLen);
   const address: KnownHubAddress = {
     kind: 'ssh',
@@ -268,7 +316,7 @@ export async function runCodeOfferPairing(ctx: HubPairingContext, args: PairOffe
     {
       keyPair: identity.keyPair,
       hello: ctx.clientHello(),
-      defaultDeviceName: ctx.opts.defaultDeviceName || hostname() || 'Desktop',
+      defaultDeviceName: ctx.opts.defaultDeviceName || resolveDefaultDeviceName(),
       handshakeTimeoutMs: ctx.opts.handshakeTimeoutMs,
       ...ctx.opts.pairTiming,
       dial: (address, o) => ctx.dialAddress(address, 'pairing', o.onStderr, { signal: o.signal, timeoutMs: o.timeoutMs }),

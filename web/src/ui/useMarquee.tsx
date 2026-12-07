@@ -98,9 +98,13 @@ export function useMarquee(o: MarqueeOptions): { onPointerDown(ev: React.Pointer
       const dy = at.y < b.top + EDGE ? -near(at.y - b.top) : at.y > b.bottom - EDGE ? near(b.bottom - at.y) : 0;
       if (!dy) return;
       const before = el.scrollTop;
-      el.scrollTop = before + dy;
-      if (el.scrollTop !== before) update();
-      frame = requestAnimationFrame(scroll);
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      const nextTop = Math.max(0, Math.min(maxScroll, before + dy));
+      if (nextTop !== before) {
+        el.scrollTop = nextTop;
+        update();
+        frame = requestAnimationFrame(scroll);
+      }
     };
     const move = (e: PointerEvent) => {
       at = { x: e.clientX, y: e.clientY };

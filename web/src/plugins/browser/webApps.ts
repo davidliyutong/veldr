@@ -235,6 +235,30 @@ export function markProfileDeleted(profileId: string): void {
   useWebApps.setState((s) => (s.deletedProfiles[profileId] ? s : { deletedProfiles: { ...s.deletedProfiles, [profileId]: true } }));
 }
 
+/** Confirms and clears a browser profile's cookies, storage, and cache. */
+export async function confirmAndClearProfileData(
+  profileId: string,
+  profileName: string,
+  opts?: { onFailed?: (msg: string) => void },
+): Promise<boolean> {
+  const ok = await confirmDialog({
+    title: t('browser.webApps.clearDataTitle', { profile: profileName }),
+    message: t('browser.webApps.clearDataConfirm', { profile: profileName }),
+    confirm: t('browser.webApps.clearData'),
+    danger: true,
+  });
+  if (!ok) return false;
+  const done = await host().profiles.clearData(profileId);
+  if (done) {
+    useStore.getState().toast(t('browser.webApps.clearDataDone', { profile: profileName }));
+    return true;
+  }
+  const failed = t('browser.webApps.clearDataFailed', { profile: profileName });
+  if (opts?.onFailed) opts.onFailed(failed);
+  else useStore.getState().toast(failed, undefined, undefined, 'error');
+  return false;
+}
+
 /** Generates a safe unique identifier for a new Web App or Profile. */
 export function makeWebAppId(prefix: string, name: string, existing: readonly string[]): string {
   const taken = new Set(existing);

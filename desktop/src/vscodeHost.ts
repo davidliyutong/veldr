@@ -321,12 +321,17 @@ export class VscodeHost {
     }
     if (!entry.view) return false;
 
-    if (entry.state === 'frozen') void this.unfreezeEntry(entry);
+    const view = entry.view;
+    const wasFrozen = entry.state === 'frozen';
     entry.visible = true;
     entry.hiddenAt = undefined;
     entry.lastShownAt = this.now();
-    entry.view.setBounds(scaleBounds(rect, win.getScaleFactor()));
-    entry.view.setVisible(true);
+    view.setBounds(scaleBounds(rect, win.getScaleFactor()));
+    if (wasFrozen) {
+      void this.showAfterUnfreeze(entry, view);
+    } else {
+      view.setVisible(true);
+    }
     this.scheduler.sweep();
     return true;
   }
@@ -496,6 +501,7 @@ export class VscodeHost {
     });
 
     wc.on('focus', () => {
+      if (!entry.visible) return;
       const win = this.deps.getWindow(entry.windowId);
       if (win && !win.isDestroyed()) {
         const payload: VscodeViewFocus = { viewId: entry.viewId, machineId: entry.info.machineId };
@@ -524,7 +530,7 @@ export class VscodeHost {
     });
 
     wc.on('destroyed', () => {
-      if (entry.tearingDown) return;
+      if (entry.tearingDown || entry.view?.webContents !== wc) return;
       this.cleanupEntryState(entry, false);
       this.scheduler.sweep();
     });
@@ -545,6 +551,13 @@ export class VscodeHost {
     if (entry.state !== 'frozen' || !entry.view) return;
     entry.state = 'loaded';
     await unfreezeWebContents(entry.view.webContents);
+  }
+
+  private async showAfterUnfreeze(entry: VscodeViewEntry, view: VscodeWebContentsViewLike): Promise<void> {
+    await this.unfreezeEntry(entry);
+    if (entry.visible && entry.view === view && !view.webContents.isDestroyed()) {
+      view.setVisible(true);
+    }
   }
 
   private unloadEntry(entry: VscodeViewEntry): void {
@@ -580,7 +593,8 @@ export class VscodeHost {
 
   private cleanupEntryState(entry: VscodeViewEntry, closeWebContents: boolean): void {
     entry.tearingDown = true;
-    this.registry.delete(regKey(entry.windowId, entry.viewId));
+    const key = regKey(entry.windowId, entry.viewId);
+    if (this.registry.get(key) === entry) this.registry.delete(key);
     if (this.byViewId.get(entry.viewId) === entry) this.byViewId.delete(entry.viewId);
     const view = entry.view;
     entry.view = undefined;

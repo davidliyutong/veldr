@@ -155,6 +155,35 @@ function SettingsBody({ view }: { view: SettingsView }) {
     />
   );
   const Core = currentPage?.core?.component;
+  const canAdmin = caps?.canAdmin === true;
+  const [ambiguousDbs, setAmbiguousDbs] = useState<Array<{ chosen: string; others: string[] }>>([]);
+  useEffect(() => {
+    if (!canAdmin || typeof fetch !== 'function') {
+      setAmbiguousDbs([]);
+      return;
+    }
+    let live = true;
+    void fetch('/api/backend/config', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : undefined))
+      .then((data: { ambiguous_dbs?: unknown } | undefined) => {
+        if (!live) return;
+        const list = Array.isArray(data?.ambiguous_dbs)
+          ? data.ambiguous_dbs.filter(
+              (x): x is { chosen: string; others: string[] } =>
+                !!x &&
+                typeof x === 'object' &&
+                typeof (x as { chosen?: unknown }).chosen === 'string' &&
+                Array.isArray((x as { others?: unknown }).others) &&
+                (x as { others: unknown[] }).others.every((o) => typeof o === 'string'),
+            )
+          : [];
+        setAmbiguousDbs(list);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [canAdmin, visit]);
 
   return (
     <div className="settings-page" ref={rootRef} aria-label={t('settings.title')}>
@@ -208,6 +237,19 @@ function SettingsBody({ view }: { view: SettingsView }) {
                     </div>
                   ))}
                   {!viewOnly && fileProblems.some((p) => p.code === 'unknown') && <RemoveUnknown />}
+                </div>
+              </div>
+            )}
+            {ambiguousDbs.length > 0 && current !== KEYS_PAGE && (
+              <div className="settings-problems" data-ambiguous-dbs="">
+                <AlertTriangle />
+                <div>
+                  <div>{t('settings.ambiguousDbs.title')}</div>
+                  {ambiguousDbs.map((db, i) => (
+                    <div key={i} className="muted small">
+                      {t('settings.ambiguousDbs.entry', { chosen: db.chosen, others: db.others.join(', ') })}
+                    </div>
+                  ))}
                 </div>
               </div>
             )}

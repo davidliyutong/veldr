@@ -124,6 +124,15 @@ export function setResourceTags(
   return call('PUT', `${BASE}/tags`, { kind, resourceId, tags });
 }
 
+export function deleteResourceTags(
+  kind: ResourceKind,
+  resourceId: string,
+  tag?: string,
+): Promise<ApiResult<{ rev: number; deleted: { kind: ResourceKind; resourceId: string; tag?: string } }>> {
+  const q = new URLSearchParams({ kind, resourceId, ...(tag ? { tag } : {}) });
+  return call('DELETE', `${BASE}/tags?${q}`);
+}
+
 export function approvePairRequest(rid: string, user: string): Promise<ApiResult<{ rev: number; approved: ApprovedPairDevice }>> {
   return call('POST', `${BASE}/pair-requests/${encodeURIComponent(rid)}/approve`, { user });
 }

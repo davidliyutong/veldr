@@ -47,6 +47,7 @@ class FakeVscodeWebContents implements VscodeWebContentsLike {
   private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
   windowOpenHandler?: (details: { url: string }) => WindowOpenHandlerResponse;
   destroyed = false;
+  lateDestroyed = false;
   audible = false;
   devtoolsOpen = false;
   url = '';
@@ -76,8 +77,11 @@ class FakeVscodeWebContents implements VscodeWebContentsLike {
   close() {
     if (!this.destroyed) {
       this.destroyed = true;
-      this.emit('destroyed');
+      if (!this.lateDestroyed) this.emit('destroyed');
     }
+  }
+  reportDestroyed() {
+    this.emit('destroyed');
   }
   setZoomFactor(factor: number) {
     this.zoomFactors.push(factor);
@@ -467,4 +471,76 @@ test('VS Code WebContentsView lifecycle, scaled placement, reparenting, permissi
   // Window close immediately removes entry.
   f.host.destroyWindow('detached:gpu-1\nc1');
   assert.equal(f.host.inspect('gpu-1|c1'), undefined);
+});
+
+test('VS Code late-destroyed race after unload, rematerialize, and destroy+reopen', async () => {
+  const f = createFixture();
+  const main = f.windows.get('main')!;
+  const showRect = { x: 0, y: 0, width: 800, height: 600 };
+
+  assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' }), true);
+  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
+  const first = f.views[0]!;
+  first.webContents.lateDestroyed = true;
+
+  // Unload after 15 min hidden; late destroyed arrives afterwards and must NOT remove unloaded entry.
+  f.host.place('main', 'gpu-1|c1', null);
+  await f.advance(UNLOAD_AFTER_MS);
+  assert.equal(f.host.inspect('gpu-1|c1')?.state, 'unloaded');
+  first.webContents.reportDestroyed();
+  assert.equal(f.host.inspect('gpu-1|c1')?.state, 'unloaded');
+
+  // Revisit rematerializes view2.
+  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
+  const second = f.views[1]!;
+  assert.equal(f.host.inspect('gpu-1|c1')?.hasLiveView, true);
+
+  // Unload + revisit BEFORE late destroyed arrives: view3 stays intact.
+  second.webContents.lateDestroyed = true;
+  f.host.place('main', 'gpu-1|c1', null);
+  await f.advance(UNLOAD_AFTER_MS);
+  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
+  const third = f.views[2]!;
+  second.webContents.reportDestroyed();
+  assert.equal(f.host.inspect('gpu-1|c1')?.hasLiveView, true);
+  assert.equal(f.host.inspect('gpu-1|c1')?.visible, true);
+  assert.ok(main.children.includes(third));
+  assert.equal(third.webContents.isDestroyed(), false);
+
+  // Destroy + reopen under same id (e.g. Undo Close) before late destroyed arrives.
+  third.webContents.lateDestroyed = true;
+  assert.equal(f.host.destroy('main', 'gpu-1|c1'), true);
+  assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' }), true);
+  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
+  const fourth = f.views[3]!;
+  third.webContents.reportDestroyed();
+  assert.equal(f.host.inspect('gpu-1|c1')?.hasLiveView, true);
+  assert.ok(main.children.includes(fourth));
+  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
+});
+
+test('VS Code hidden view ignores focus and frozen view awaits unfreeze before becoming visible', async () => {
+  const f = createFixture();
+  const main = f.windows.get('main')!;
+  const showRect = { x: 0, y: 0, width: 800, height: 600 };
+
+  assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' }), true);
+  assert.equal(f.host.place('main', 'gpu-1|c1', showRect), true);
+  const view = f.views[0]!;
+
+  // Hide view -> focus event must not be forwarded.
+  f.host.place('main', 'gpu-1|c1', null);
+  const beforeFocus = main.sent.filter((m) => m.channel === channels.vscodeViewFocus).length;
+  view.webContents.emit('focus');
+  assert.equal(main.sent.filter((m) => m.channel === channels.vscodeViewFocus).length, beforeFocus);
+
+  // Freeze after 2 min hidden.
+  await f.advance(FREEZE_AFTER_MS);
+  assert.equal(f.host.inspect('gpu-1|c1')?.state, 'frozen');
+
+  // Showing a frozen view sets bounds first and waits for unfreeze before setVisible(true).
+  f.host.place('main', 'gpu-1|c1', showRect);
+  assert.equal(view.visible, false, 'stays hidden until unfreeze completes');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(view.visible, true, 'becomes visible after unfreeze resolves');
 });

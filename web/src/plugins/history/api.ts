@@ -172,9 +172,11 @@ export async function adoptHistory(m: string, from: string, to: string, signal?:
   return j?.adopted === true;
 }
 
-/** Removes every snapshot machine m keeps; how many terminals had any. */
-export async function clearHistory(m: string): Promise<number> {
-  const j = await answer<{ removed?: unknown }>(await send(base(m), { method: 'DELETE' }), fail);
+/** Removes snapshots machine m keeps (every terminal, or one terminal when given);
+ * how many terminals had any. */
+export async function clearHistory(m: string, terminal?: string): Promise<number> {
+  const url = terminal ? `${base(m)}?terminal=${encodeURIComponent(terminal)}` : base(m);
+  const j = await answer<{ removed?: unknown }>(await send(url, { method: 'DELETE' }), fail);
   return count(j?.removed) ?? 0;
 }
 

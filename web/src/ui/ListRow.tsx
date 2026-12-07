@@ -82,7 +82,15 @@ export function ListRow({
       role={selectable ? 'option' : 'listitem'}
       aria-selected={selectable ? picked : undefined}
       aria-current={selected || undefined}
-      onClick={!onOpen && onPick ? (ev) => void onPick(ev) : undefined}
+      onClick={
+        onPick
+          ? (ev) => {
+              if (ev.target !== ev.currentTarget && (ev.target as Element).closest?.('button, a, input, select, textarea, [role="button"]'))
+                return;
+              void onPick(ev);
+            }
+          : undefined
+      }
       {...data}
     >
       {editor ??

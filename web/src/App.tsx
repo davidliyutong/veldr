@@ -502,7 +502,19 @@ export const StatusBar = memo(function StatusBar({ connected, chord }: { connect
     >
       <span className={`conn ${connected ? 'on' : 'off'}`}>{connected ? t('app.connected') : t('app.reconnecting')}</span>
       {viewOnly && <span className="prefix-badge ro">{t('app.viewOnly')}</span>}
-      {!hidden.has('app.machines') && <span data-status-widget="app.machines">{t('app.machines', { n: counts })}</span>}
+      {!hidden.has('app.machines') && (
+        <button
+          type="button"
+          className="status-command"
+          data-status-widget="app.machines"
+          onClick={() => {
+            const s = useStore.getState();
+            if (!s.sidebarOpen) s.toggleSidebar();
+          }}
+        >
+          {t('app.machines', { n: counts })}
+        </button>
+      )}
       {!hidden.has('app.pane') && about && machine && (
         <span className="ellipsis" data-status-widget="app.pane">
           {machine.label} · {about.title} · {shortPath(about.path, machine.info?.home) || '~'}

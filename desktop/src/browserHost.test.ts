@@ -1016,3 +1016,48 @@ test('findInPage and stopFindInPage enforce window ownership, validate bounds, a
   assert.equal(f.host.stopFindInPage('main', { viewId: 'v1', action: 'keepSelection' }), true);
   assert.deepEqual(wc.stopFindActions, ['clearSelection', 'keepSelection']);
 });
+
+test('hidden browser view ignores focus, frozen view awaits unfreeze before visible, and clearPartitionData unloads hidden / reloads visible views', async () => {
+  const f = await createFixture(['work']);
+  const main = f.windows.get('main')!;
+  const showRect = { x: 0, y: 0, width: 600, height: 400 };
+
+  f.host.create('main', { viewId: 'vis', url: 'https://a.example.com/', profile: 'work' });
+  f.host.place('main', 'vis', showRect);
+  f.host.create('main', { viewId: 'hid', url: 'https://b.example.com/', profile: 'work' });
+  f.host.place('main', 'hid', showRect);
+  f.host.place('main', 'hid', null);
+  f.host.create('main', { viewId: 'def', url: 'https://c.example.com/' });
+  f.host.place('main', 'def', showRect);
+
+  const [visView, hidView, defView] = f.createdViews;
+
+  // Hidden view emitting focus must not forward browserViewFocus.
+  const beforeFocus = main.sent.filter((m) => m.channel === channels.browserViewFocus).length;
+  hidView!.webContents.emit('focus');
+  assert.equal(main.sent.filter((m) => m.channel === channels.browserViewFocus).length, beforeFocus);
+
+  // Visible view emitting focus forwards browserViewFocus.
+  visView!.webContents.emit('focus');
+  assert.equal(main.sent.filter((m) => m.channel === channels.browserViewFocus).length, beforeFocus + 1);
+
+  // Freeze hidView after 2 min hidden; showing it waits for unfreeze before setVisible(true).
+  await f.advance(FREEZE_AFTER_MS);
+  assert.equal(f.host.inspect('hid')?.state, 'frozen');
+  f.host.place('main', 'hid', showRect);
+  assert.equal(hidView!.visible, false, 'stays hidden until CDP thaw completes');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(hidView!.visible, true, 'becomes visible after thaw');
+
+  // Hide hidView again, then clear 'work' partition data.
+  f.host.place('main', 'hid', null);
+  const workSes = f.sessions.get('persist:profile-work')!;
+  const reloadsBefore = visView!.webContents.reloadCount;
+  const defReloadsBefore = defView!.webContents.reloadCount;
+  await f.host.clearPartitionData('work');
+  assert.equal(workSes.storageCleared, 1);
+  assert.equal(workSes.cacheCleared, 1);
+  assert.equal(f.host.inspect('hid')?.state, 'unloaded', 'hidden view in cleared profile is unloaded');
+  assert.equal(visView!.webContents.reloadCount, reloadsBefore + 1, 'visible view in cleared profile is reloaded');
+  assert.equal(defView!.webContents.reloadCount, defReloadsBefore, 'other partition view is untouched');
+});

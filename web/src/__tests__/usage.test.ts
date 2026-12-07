@@ -653,6 +653,20 @@ describe('usage panel and status item', () => {
       const options = [...document.querySelectorAll<HTMLElement>('.picker-row .picker-label')].map((o) => o.textContent);
       expect(options).toEqual(['This Mac', 'box']);
       expect(errors).not.toHaveBeenCalled();
+
+      // DeepSeek key status badge & Remove button disabled state when not saved.
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url === '/api/m/local/p/usage/deepseek-key') return new Response(JSON.stringify({ saved: false }), { status: 200 });
+          return new Response('{}', { status: 200 });
+        }),
+      );
+      await act(async () => root.render(createElement('div')));
+      await act(async () => root.render(inPanel(UsagePanel)));
+      await act(async () => {});
+      expect(host.querySelector('[data-deepseek-status]')?.getAttribute('data-deepseek-status')).toBe('none');
+      expect(host.querySelector<HTMLButtonElement>('[data-deepseek-remove]')?.disabled).toBe(true);
     } finally {
       errors.mockRestore();
       useStore.getState().setMachines([]);

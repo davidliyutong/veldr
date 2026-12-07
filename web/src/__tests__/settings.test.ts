@@ -1,12 +1,18 @@
 // @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}) } }));
 
 import registry from '../../../spec/generated/registry.json';
+import { AiPage } from '../ai/AiPage';
+import { providersApi, useProviders } from '../ai/providers';
+import type { ProviderView } from '../ai/types';
+import { useAccess } from '../access';
 import { resolveTheme } from '../appearance';
 import { dropZone } from '../paneDrag';
-import { matchesSearch, matchesText, problemText, valueLabel } from '../components/SettingsPage';
+import { matchesSearch, matchesText, problemText, SettingsPage, valueLabel } from '../components/SettingsPage';
 import {
   groupSettingsPages,
   pluginSettingsPage,
@@ -363,5 +369,130 @@ describe('6-domain settings IA helpers', () => {
     expect(pluginSettingsPage({ id: 'transfers' }, sections, defs)).toBeUndefined();
     expect(matchesText(['Browser', 'Web Apps & Profiles'], 'web apps')).toBe(true);
     expect(matchesText(['Browser', 'Web Apps & Profiles'], 'terminal')).toBe(false);
+  });
+
+  it('offers undoToast when removing a manual model in AiPage', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const provider: ProviderView = {
+      id: 'custom-1',
+      name: 'Custom API',
+      type: 'openai-compatible',
+      enabled: true,
+      baseUrl: 'https://api.example.com/v1',
+      caps: ['text'],
+      manualModels: ['custom/model-a', 'custom/model-b'],
+      visibleModels: ['custom/model-a'],
+      key: { set: true },
+      status: { available: true },
+    };
+    const modelInfos = [
+      { id: 'custom/model-a', caps: ['text' as const] },
+      { id: 'custom/model-b', caps: ['text' as const] },
+    ];
+    useProviders.setState({
+      loaded: true,
+      providers: [provider],
+      models: { 'custom-1': { models: modelInfos, loading: false, refreshing: false } },
+      purposes: [],
+      addable: [],
+      error: undefined,
+    });
+    const updateSpy = vi.spyOn(providersApi, 'update').mockImplementation(async (_id, body) => ({
+      ...provider,
+      manualModels: body.manualModels ?? provider.manualModels,
+      visibleModels: body.visibleModels ?? provider.visibleModels,
+    }));
+    const listSpy = vi.spyOn(providersApi, 'list').mockResolvedValue({ rev: 1, providers: [provider], purposes: [], addable: [] });
+    const modelsSpy = vi.spyOn(providersApi, 'models').mockResolvedValue({ models: modelInfos, fetchedAt: new Date().toISOString() });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:custom-1' });
+    try {
+      await act(async () => {
+        root.render(createElement(AiPage, { viewOnly: false, visit: 1, section: () => null }));
+      });
+      await act(async () => {});
+      await act(async () => {});
+      const removeBtn = host.querySelector<HTMLButtonElement>('[data-model="custom/model-a"] button');
+      expect(removeBtn).not.toBeNull();
+      await act(async () => removeBtn!.click());
+      expect(updateSpy).toHaveBeenCalledWith('custom-1', {
+        manualModels: ['custom/model-b'],
+        visibleModels: [],
+      });
+      const toast = useStore.getState().toasts.at(-1);
+      expect(toast?.msg).toContain('custom/model-a');
+      expect(toast?.action?.label).toBeTruthy();
+      await act(async () => {
+        await toast!.action!.run();
+      });
+      expect(updateSpy).toHaveBeenLastCalledWith('custom-1', {
+        manualModels: ['custom/model-a', 'custom/model-b'],
+        visibleModels: ['custom/model-a'],
+      });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      updateSpy.mockRestore();
+      listSpy.mockRestore();
+      modelsSpy.mockRestore();
+      useStore.setState({ toasts: [], settingsTab: undefined });
+    }
+  });
+
+  it('renders an admin notice in SettingsPage when /api/backend/config reports ambiguous_dbs', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/backend/config') {
+          return new Response(JSON.stringify({ ambiguous_dbs: [{ chosen: 'hub-a.db', others: ['hub-b.db', 'hub-c.db'] }] }), {
+            status: 200,
+          });
+        }
+        return new Response('{}', { status: 200 });
+      }),
+    );
+    useAccess.setState({
+      capabilities: {
+        rev: 1,
+        user: null,
+        client: 'desktop',
+        deviceClass: 'desktop',
+        level: 'admin',
+        canAdmin: true,
+        operations: {},
+        machines: {},
+        workspaces: {},
+        plugins: {},
+      },
+    });
+    useSettings.setState({
+      loaded: true,
+      defs: [{ key: 'general.lang', type: 'string', default: 'en', scope: 'app', section: 'general', order: 1 }],
+      sections: [{ id: 'general', order: 1 }],
+      values: {},
+      problems: [],
+    });
+    useStore.getState().openSettings({ page: 'general' });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(createElement(SettingsPage));
+      });
+      await act(async () => {});
+      const notice = host.querySelector('[data-ambiguous-dbs]');
+      expect(notice).not.toBeNull();
+      expect(notice?.textContent).toContain('hub-a.db');
+      expect(notice?.textContent).toContain('hub-b.db, hub-c.db');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      useStore.setState({ settingsTab: undefined });
+      vi.unstubAllGlobals();
+    }
   });
 });

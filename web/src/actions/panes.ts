@@ -4,7 +4,7 @@ import * as L from '../term/layout';
 import { workspaceCreated } from '../plugins/registry';
 import { confirmDetachedTabs, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from '../detachedWindow';
 import { isLive } from '../term/protocol';
-import { terms } from '../state/terms';
+import { GPU_LABEL, terms } from '../state/terms';
 import { useStore } from '../state/store';
 import { saveWorkspacePresets } from '../state/workspacePresets';
 import { adoptClosed, takeClosed, type ClosedRecord } from '../closedPanes';
@@ -396,9 +396,11 @@ export function createPaneActions(self: PaneActionDeps) {
       const argv = Array.isArray(r.argv) && r.argv.length && r.argv.every((x) => typeof x === 'string') ? (r.argv as string[]) : undefined;
       const cwd = (typeof r.cwd === 'string' && r.cwd) || terms.directory(m, terminal);
       const name = paneName(r);
+      const labels = r.labels as Record<string, unknown> | undefined;
+      const gpu = typeof labels?.[GPU_LABEL] === 'string' && labels[GPU_LABEL] ? labels[GPU_LABEL] : undefined;
       let address: string | undefined;
       try {
-        address = await terms.run(m, { workspace, argv, cwd }, (l, a) => {
+        address = await terms.run(m, { workspace, argv, cwd, ...(gpu ? { gpu } : {}) }, (l, a) => {
           // The new terminal in the old one's leaf; beside the others when
           // that pane closed meanwhile.
           const next = L.mapTerminals(l, (leaf) => (leaf.terminal === terminal ? { terminal: a } : leaf));

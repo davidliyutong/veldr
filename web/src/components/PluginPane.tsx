@@ -2,8 +2,9 @@
 // plugin that made it (web/src/plugins); while that plugin is off or
 // unknown to this version the pane says so and keeps its place.
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Eye, Puzzle } from 'lucide-react';
+import { Eye, Power, Puzzle } from 'lucide-react';
 import { registerPane } from '../state/panes';
+import { useStore } from '../state/store';
 import * as L from '../term/layout';
 import {
   allPlugins,
@@ -12,6 +13,7 @@ import {
   isPluginPending,
   paneView,
   PANEL_VIEW,
+  setPluginSwitch,
   useActivePlugins,
   usePluginList,
   useViewsOf,
@@ -48,6 +50,7 @@ export const PluginPane = memo(function PluginPane({
   const ref = useRef<HTMLDivElement>(null);
   // Re-rendered when a plugin is turned on or off, or finishes lazy-loading.
   useActivePlugins();
+  const viewOnly = useStore((s) => s.viewOnly);
   const { def, on } = paneView(view.plugin, view.kind);
   useEffect(
     () =>
@@ -95,7 +98,14 @@ export const PluginPane = memo(function PluginPane({
           <LoadingState />
         )
       ) : (
-        <div className="plugin-pane-off muted">{t(def ? 'plugins.paneOff' : 'plugins.paneUnknown', { plugin: view.plugin })}</div>
+        <div className="plugin-pane-off muted">
+          <span>{t(def ? 'plugins.paneOff' : 'plugins.paneUnknown', { plugin: pluginName(view.plugin) })}</span>
+          {def && !viewOnly && (
+            <button onClick={() => void setPluginSwitch(view.plugin, true)}>
+              <Power /> {t('plugins.paneTurnOn')}
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

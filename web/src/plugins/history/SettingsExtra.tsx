@@ -8,9 +8,12 @@ import { Trash2 } from 'lucide-react';
 import { t } from '../../i18n';
 import { confirmDialog } from '../../dialog';
 import { formatSize } from '../../lib/files';
+import { terminalTitle } from '../../lib/machine';
 import { useStore } from '../../state/store';
+import { terms } from '../../state/terms';
+import { List, ListRow } from '../../ui';
 import type { PluginSettingsProps } from '../api';
-import { clearHistory, historyErrorText, listHistory, type HistoryList } from './api';
+import { clearHistory, historyErrorText, listHistory, type HistoryEntry, type HistoryList } from './api';
 import { historyCleared } from './follow';
 
 /** The generations a list holds and the bytes they take. */
@@ -76,6 +79,28 @@ export function HistorySettingsExtra({ viewOnly, machine: scope }: PluginSetting
     }
   };
 
+  const clearOne = async (entry: HistoryEntry) => {
+    if (!m) return;
+    const name = terminalTitle(terms.terminal(m, entry.terminal), entry.terminal);
+    const ok = await confirmDialog({
+      title: t('history.settings.clearOneTitle'),
+      message: t('history.settings.clearOneMessage', { terminal: name, machine }),
+      confirm: t('history.settings.clearConfirm'),
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      setRemoved(await clearHistory(m, entry.terminal));
+      historyCleared(m);
+      setReads((n) => n + 1);
+    } catch (e) {
+      setError(historyErrorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const totals = list && listTotals(list);
   const summary = !m
     ? t('history.settings.noMachine')
@@ -102,6 +127,33 @@ export function HistorySettingsExtra({ viewOnly, machine: scope }: PluginSetting
           <Trash2 /> {t('history.settings.clear')}
         </button>
       </div>
+      {m && list && list.terminals.length > 0 && (
+        <List label={t('history.settings.saved')} flush>
+          {list.terminals.map((entry) => {
+            const bytes = (entry.at > 0 ? entry.bytes : 0) + (entry.previous?.bytes ?? 0);
+            const name = terminalTitle(terms.terminal(m, entry.terminal), entry.terminal);
+            return (
+              <ListRow
+                key={entry.terminal}
+                data-history-terminal={entry.terminal}
+                title={name}
+                meta={formatSize(bytes)}
+                actions={
+                  <button
+                    type="button"
+                    className="sm"
+                    data-action="clear-one"
+                    disabled={viewOnly || busy}
+                    onClick={() => void clearOne(entry)}
+                  >
+                    <Trash2 /> {t('history.settings.clearOne')}
+                  </button>
+                }
+              />
+            );
+          })}
+        </List>
+      )}
       {removed !== undefined && (
         <p className="settings-note" data-removed>
           {t('history.settings.removed', { count: removed })}

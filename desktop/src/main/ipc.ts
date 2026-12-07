@@ -197,6 +197,10 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
   ipc.handle('profiles.clearData', async (_ctx, profileId) =>
     state.profileWhitelist
       ? await state.profileWhitelist.clearData(profileId, async (part) => {
+          if (state.browserHost) {
+            await state.browserHost.clearPartitionData(profileId);
+            return;
+          }
           const ses = session.fromPartition(part);
           await ses.clearStorageData();
           await ses.clearCache();

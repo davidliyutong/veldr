@@ -16,6 +16,7 @@ import {
 } from '../../perf';
 import { t, type MessageKey } from '../../i18n';
 import type { ProcessUsage } from '../../host';
+import { LoadingState } from '../../ui';
 
 const EVERY_MS = 2000;
 const FIRST_FRAME_READ_MS = 500;
@@ -58,7 +59,7 @@ export function Performance() {
     resetPerfMetrics();
     setUsage((prev) => (prev ? { ...prev, render: renderMetrics() } : prev));
   }, []);
-  if (!usage) return null;
+  if (!usage) return <LoadingState />;
   const { page, hub, hubCpu, processes, render } = usage;
   const { longTasks, frames } = render;
   const gpu = gpuName();

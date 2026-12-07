@@ -14,11 +14,26 @@ import { useSettings } from '../../settings';
 import { enableSetting, pluginSwitch, setPluginSwitch, usePluginList } from '../../plugins/registry';
 import type { PluginDef } from '../../plugins/api';
 import { useStore } from '../../state/store';
+import { useTerms } from '../../state/terms';
+import * as L from '../../term/layout';
+import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { EmptyState, Switch } from '../../ui';
 import { matchesText } from './helpers';
 import { anyString, useSettingsMemory } from './memory';
 import { DOMAIN_LABEL_KEYS, pluginSettingsPage, sectionDomain, SETTINGS_DOMAINS } from './pages';
+
+function openPanesForPlugin(pluginId: string): number {
+  const machines = useTerms.getState().machines;
+  let count = 0;
+  for (const mt of Object.values(machines)) {
+    if (!mt.layout) continue;
+    for (const ws of mt.layout.workspaces) {
+      count += pluginId === 'vscode' ? L.codeViews(ws).length : L.pluginViews(ws, pluginId).length;
+    }
+  }
+  return count;
+}
 
 /** A plugin's switch (its enable setting), or "Always on". */
 export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly: boolean; onError(e: string | undefined): void }) {
@@ -30,6 +45,22 @@ export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly:
       disabled={viewOnly}
       aria-label={t(p.title)}
       onChange={async (on) => {
+        if (!on) {
+          const openCount = openPanesForPlugin(p.id);
+          if (openCount > 0) {
+            const liveViews = p.id === 'browser' || p.id === 'vscode';
+            const ok = await confirmDialog({
+              title: t('plugins.page.disableTitle', { plugin: t(p.title) }),
+              message: t(liveViews ? 'plugins.page.disableLiveBody' : 'plugins.page.disableBody', {
+                plugin: t(p.title),
+                n: openCount,
+              }),
+              confirm: t('plugins.page.disableConfirm'),
+              danger: liveViews,
+            });
+            if (!ok) return;
+          }
+        }
         onError(undefined);
         onError(await setPluginSwitch(p.id, on));
       }}

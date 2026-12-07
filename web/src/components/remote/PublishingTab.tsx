@@ -236,7 +236,21 @@ function SshCard({ status, onChanged }: { status: RemoteStatus; onChanged(): voi
               value={setting.value as SshSetting}
               disabled={setting.locked}
               aria-label={t('remote.ssh.setting')}
-              onChange={(o) => setting.value !== o && void save(RemoteSetting.Ssh, o)}
+              onChange={async (o) => {
+                if (setting.value === o) return;
+                const turnsOff = o === 'off' || (o === 'auto' && !status.headless);
+                const active = ssh.activeSessions ?? 0;
+                if (turnsOff && active > 0) {
+                  const ok = await confirmDialog({
+                    title: t('remote.ssh.disableTitle'),
+                    message: t('remote.ssh.disableConfirm', { n: active }),
+                    confirm: t('remote.ssh.disableYes'),
+                    danger: true,
+                  });
+                  if (!ok) return;
+                }
+                void save(RemoteSetting.Ssh, o);
+              }}
             />
           </div>
           <p className="setting-desc">{t(status.headless ? 'remote.ssh.autoHeadless' : 'remote.ssh.autoDesktop')}</p>
@@ -388,7 +402,19 @@ function WssCard({ status, onChanged }: { status: RemoteStatus; onChanged(): voi
           checked={on}
           aria-label={t('remote.wss.enable')}
           disabled={locked || !!nextProblem}
-          onChange={() => void save(RemoteSetting.WssListen, on ? '' : next)}
+          onChange={async () => {
+            const active = wss.activeSessions ?? 0;
+            if (on && active > 0) {
+              const ok = await confirmDialog({
+                title: t('remote.wss.disableTitle'),
+                message: t('remote.wss.disableConfirm', { n: active }),
+                confirm: t('remote.wss.disableYes'),
+                danger: true,
+              });
+              if (!ok) return;
+            }
+            void save(RemoteSetting.WssListen, on ? '' : next);
+          }}
         />
       </div>
       {locked && <Locked />}

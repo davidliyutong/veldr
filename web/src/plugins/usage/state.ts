@@ -266,6 +266,18 @@ export async function fetchCost(): Promise<void> {
   }
 }
 
+/** Whether machine m has a saved DeepSeek key file; undefined on error or older hub. */
+export async function getDeepseekKeyStatus(m: string, signal?: AbortSignal): Promise<boolean | undefined> {
+  try {
+    const r = await fetch(`/api/m/${encodeURIComponent(m)}/p/usage/deepseek-key`, { cache: 'no-store', signal });
+    if (!r.ok) return undefined;
+    const body = (await jsonBody(r)) as { saved?: unknown } | undefined;
+    return typeof body?.saved === 'boolean' ? body.saved : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Writes the DeepSeek key file on machine m ("" removes it); an error
  * code when it fails. */
 export async function setDeepseekKey(m: string, key: string): Promise<string | undefined> {

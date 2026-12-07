@@ -17,6 +17,7 @@ import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
 import { useWorkspacePresets, workspacePresetNames } from '../state/workspacePresets';
 import { conn } from '../lib/conn';
+import { copyWithFeedback } from '../ui/toast';
 import {
   actions,
   attentionList,
@@ -884,7 +885,11 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
               {m.status === 'error' && m.retrying && <div className="small">{t('machine.retrying')}</div>}
               {m.code && <div className="small">{machineCodeText(m.code)}</div>}
               {m.failure && <div className="small">{failureText(m.failure)}</div>}
-              {m.error && <div className="small ellipsis2">{m.error}</div>}
+              {m.error && (
+                <div className="small ellipsis2" title={m.error}>
+                  {m.error}
+                </div>
+              )}
               {m.status === 'disabled' && !viewOnly && (
                 <div className="row">
                   <button onClick={() => void actions.setMachineEnabled(m.id, true)}>{t('menu.enableMachine')}</button>
@@ -907,6 +912,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
                       <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('sidebar.disable')}</button>
                     </>
                   )}
+                  {m.error && <button onClick={() => void copyWithFeedback(m.error!)}>{t('sidebar.copyError')}</button>}
                 </div>
               )}
             </div>

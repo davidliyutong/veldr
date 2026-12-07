@@ -350,8 +350,9 @@ describe('Sidebar machines', () => {
       ]),
     );
     expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
+    expect(host.querySelector('.machine-status .ellipsis2')?.getAttribute('title')).toBe('ssh: connection refused');
     const btns = Array.from(host.querySelectorAll<HTMLButtonElement>('.machine-status button'));
-    expect(btns.map((b) => b.textContent)).toEqual(['Retry', 'Disable']);
+    expect(btns.map((b) => b.textContent)).toEqual(['Retry', 'Disable', 'Copy Error']);
     // Quick Disable beside Retry disables an offline machine directly without confirmation.
     const { useDialog } = await import('../dialog');
     useDialog.setState({ current: undefined });
@@ -361,9 +362,9 @@ describe('Sidebar machines', () => {
       '/api/m/gpu/enabled',
       expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false }) }),
     );
-    // Neither Retry nor Disable is offered read-only.
+    // Neither Retry nor Disable is offered read-only (Copy Error stays available).
     await act(async () => useStore.getState().setViewOnly(true));
-    expect(host.querySelectorAll('.machine-status button')).toHaveLength(0);
+    expect(Array.from(host.querySelectorAll('.machine-status button')).map((b) => b.textContent)).toEqual(['Copy Error']);
     await act(async () => useStore.getState().setViewOnly(false));
   });
 
@@ -434,11 +435,11 @@ describe('Sidebar machines', () => {
     expect(buttons()).toEqual([]);
     await act(async () => useStore.getState().setViewOnly(false));
 
-    // Once interrupted (stopped: true): shows Stopped + Retry and Disable choices.
+    // Once interrupted (stopped: true): shows Stopped + Retry, Disable, and Copy Error choices.
     await set({ status: 'error', stopped: true, error: 'ssh: connection refused' });
     expect(host.querySelector('.machine-status')?.textContent).toContain('Stopped');
     expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
-    expect(buttons()).toEqual(['Retry', 'Disable']);
+    expect(buttons()).toEqual(['Retry', 'Disable', 'Copy Error']);
     await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status button')[0].click());
     expect(connMock.retry).toHaveBeenCalledWith('gpu');
   });

@@ -81,6 +81,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'aiProviders.models.loading': '正在加载模型…',
   'aiProviders.models.none': '暂无模型。',
   'aiProviders.models.noneApi': '暂无模型。点击刷新加载列表，或在下方手动添加。',
+  'aiProviders.models.removedManual': '已移除模型 {model}',
   'aiProviders.models.noneAgent': '暂无模型。点击刷新向智能体获取列表，或在下方手动添加。',
   'aiProviders.models.noMatch': '没有匹配“{query}”的模型。',
   'aiProviders.models.keepOne': '请至少保留一个模型。',

@@ -45,6 +45,7 @@ import {
   SelectionBar,
   Spinner,
   StatusBadge,
+  undoToast,
   useAsyncAction,
   useSelection,
   type RowSelection,
@@ -66,7 +67,7 @@ import {
   type Unrestored,
 } from './api';
 import { ForwardDialog } from './ForwardDialog';
-import { markForwardStopped, unloadForward } from './frames';
+import { clearForwardStopped, markForwardStopped, unloadForward } from './frames';
 import { useDelayed } from './useDelayed';
 import {
   localAddress,
@@ -177,12 +178,17 @@ export function ForwardsPanel() {
     };
   }, [caps.hubs]);
 
+  const localMachine = Boolean(machineId && !isRemote(machineId));
+  const isCollapsed = (g: PortGroupId) => collapsed[g] ?? (g === 'detected' && localMachine);
+  const localDetectedHidden = localMachine && isCollapsed('detected');
+  const groupOrder: readonly PortGroupId[] = localMachine ? ['forwarded', 'other', 'detected'] : PORT_GROUPS;
+
   /** Reads a machine's listening ports; why not, when it fails (the ports
-   * read before stay). */
+   * read before stay). Local machines are never actively probed. */
   const scan = useCallback(
     async (m: string, signal?: AbortSignal): Promise<string | undefined> => {
       try {
-        const ports = await browserApi.listening(m, signal, true);
+        const ports = await browserApi.listening(m, signal, isRemote(m));
         if (!signal?.aborted) noteScan(m, ports, Date.now());
         return undefined;
       } catch (e) {
@@ -197,9 +203,10 @@ export function ForwardsPanel() {
 
   // The machine shown: read when the panel opens and the machine changes,
   // then every PORTS_POLL_MS while the window is visible; it ends with the
-  // panel.
+  // panel. On the local machine, listening ports stay folded away by default
+  // and are not read at all until unfolded.
   useEffect(() => {
-    if (!machineId || !machineReady) return;
+    if (!machineId || !machineReady || localDetectedHidden) return;
     const ac = new AbortController();
     void scan(machineId, ac.signal);
     const id = window.setInterval(() => {
@@ -209,7 +216,7 @@ export function ForwardsPanel() {
       ac.abort();
       window.clearInterval(id);
     };
-  }, [machineId, machineReady, scan]);
+  }, [machineId, machineReady, localDetectedHidden, scan]);
 
   // The other machines with forwards, once: what their ports speak, so a
   // forward of a web server offers Open.
@@ -238,7 +245,7 @@ export function ForwardsPanel() {
   const [refresh, refreshing] = useAsyncAction(
     async () => {
       await loadForwards();
-      if (!machineId || !machineReady) return;
+      if (!machineId || !machineReady || localDetectedHidden) return;
       const failed = await scan(machineId);
       if (failed) throw new Error(failed);
     },
@@ -250,7 +257,10 @@ export function ForwardsPanel() {
     // machines and remoteMode: whether a machine needs a forward follows them.
     [machineId, hubs.active, forwards, unrestored, scans, failures, machines, remoteMode],
   );
-  const shownIds = useMemo(() => PORT_GROUPS.flatMap((g) => (collapsed[g] ? [] : groups[g].map((r) => r.id))), [groups, collapsed]);
+  const shownIds = useMemo(
+    () => groupOrder.flatMap((g) => (isCollapsed(g) ? [] : groups[g].map((r) => r.id))),
+    [groupOrder, groups, collapsed, localMachine],
+  );
   const byId = useMemo(() => new Map(PORT_GROUPS.flatMap((g) => groups[g]).map((r) => [r.id, r] as const)), [groups]);
   const selection = useSelection({ ids: shownIds, onRename: (id) => (byId.get(id)?.forward && !readOnly ? setRenaming(id) : undefined) });
   const total = groups.forwarded.length + groups.detected.length + groups.other.length;
@@ -354,6 +364,8 @@ export function ForwardsPanel() {
   const stop = async (rows: PortRow[]) => {
     const targets = rows.filter((r) => canStop(r) && !busy[r.id]);
     if (!targets.length) return;
+    const stoppedItems = targets.map((r) => ({ row: r, forward: r.forward! }));
+    const disappears = stoppedItems.some(({ row }) => !row.listening || row.m !== machineId);
     for (const r of targets) setBusyId(r.id, true);
     await Promise.all(
       targets.map(async (r) => {
@@ -376,6 +388,28 @@ export function ForwardsPanel() {
       setNote(r.id, undefined);
     }
     selection.clear();
+    if (disappears) {
+      const msg =
+        stoppedItems.length === 1
+          ? t('browser.forwardsPanel.stoppedOne', { port: stoppedItems[0]!.forward.port })
+          : t('browser.forwardsPanel.stoppedN', { n: stoppedItems.length });
+      undoToast(msg, async () => {
+        await Promise.all(
+          stoppedItems.map(async ({ row, forward: f }) => {
+            const restored = await browserApi.set(f.m, f.port, {
+              mode: f.mode,
+              ...(f.label ? { label: f.label } : {}),
+              ...(f.local !== f.port && f.local >= 1024 ? { local: f.local } : {}),
+            });
+            grantForward(f.m, f.port);
+            clearForwardStopped(f.m, f.port);
+            noteForward(restored);
+            noteStopped(row.id, undefined);
+          }),
+        );
+        await loadForwards();
+      });
+    }
   };
 
   const forwardAll = async (rows: PortRow[]) => {
@@ -553,10 +587,12 @@ export function ForwardsPanel() {
 
   // ---- Drawing ----
 
-  const firstRead = !!machineId && machineReady && !scans[machineId];
+  const firstRead = !!machineId && machineReady && !localDetectedHidden && !scans[machineId];
   const showLoading = useDelayed(firstRead && total === 0);
   const scanError = machineId ? scans[machineId]?.error : undefined;
   const openMod = isMac ? '⌘' : 'Ctrl';
+  const localDetectedVisible = localMachine && machineReady && (localDetectedHidden || !scans[machineId!]);
+  const visibleGroups = groupOrder.filter((g) => groups[g].length > 0 || (g === 'detected' && localDetectedVisible));
 
   const groupTitle = (g: PortGroupId): string => {
     if (g === 'forwarded') return t('browser.forwardsPanel.group.forwarded');
@@ -621,7 +657,7 @@ export function ForwardsPanel() {
 
         {scanError && total > 0 && <ErrorState onRetry={() => void refresh()}>{scanError}</ErrorState>}
 
-        {total === 0 ? (
+        {visibleGroups.length === 0 ? (
           showLoading ? (
             <LoadingState>{t('browser.portsLoading')}</LoadingState>
           ) : firstRead ? null : scanError ? (
@@ -639,56 +675,60 @@ export function ForwardsPanel() {
           )
         ) : (
           <div className="ports-groups" {...selection.listProps}>
-            {PORT_GROUPS.filter((g) => groups[g].length > 0).map((g) => (
-              <section key={g} className="ports-group" data-group={g}>
-                <button
-                  type="button"
-                  className="ports-group-head"
-                  aria-expanded={!collapsed[g]}
-                  onClick={() => setCollapsed((c) => ({ ...c, [g]: !c[g] }))}
-                >
-                  {collapsed[g] ? <ChevronRight aria-hidden /> : <ChevronDown aria-hidden />}
-                  <span className="ellipsis">{groupTitle(g)}</span>
-                  <span className="ports-group-count">{groups[g].length}</span>
-                </button>
-                {!collapsed[g] && (
-                  <List flush multiselectable label={groupTitle(g)}>
-                    {groups[g].map((row) => (
-                      <PortRowView
-                        key={row.id}
-                        row={row}
-                        busy={!!busy[row.id]}
-                        note={notes[row.id]}
-                        pick={selection.rowProps(row.id)}
-                        renaming={renaming === row.id}
-                        onMenu={(e) => onRowMenu(e, row)}
-                        machineReady={machines[row.m]?.status === 'ready'}
-                        place={
-                          g === 'other'
-                            ? [row.hubId ? hubs.labels[row.hubId] : undefined, labelOf(row.m)].filter(Boolean).join(' · ')
-                            : undefined
-                        }
-                        openMod={openMod}
-                        onPrimary={primary(row)}
-                        onOpen={canPane(row) || canExternal(row) ? (external) => void open(row, external || !canPane(row)) : undefined}
-                        openOutside={!canPane(row)}
-                        onForward={canForward(row) ? () => void forward(row) : undefined}
-                        onStop={canStop(row) ? () => void stop([row]) : undefined}
-                        onRename={canStop(row) ? () => setRenaming(row.id) : undefined}
-                        rename={(label) => rename(row, label)}
-                        onRenameDone={() => setRenaming(undefined)}
-                        savedText={row.saved && !row.forward && row.saved.error ? unrestoredText(row.saved, labelOf(row.m)) : undefined}
-                        onRemove={canRemove(row) ? () => void remove([row]) : undefined}
-                        onDismiss={() => {
-                          noteFailure(row.id, undefined);
-                          setNote(row.id, undefined);
-                        }}
-                      />
-                    ))}
-                  </List>
-                )}
-              </section>
-            ))}
+            {visibleGroups.map((g) => {
+              const folded = isCollapsed(g);
+              const showCount = groups[g].length > 0 || (g === 'detected' && !!machineId && !!scans[machineId]);
+              return (
+                <section key={g} className="ports-group" data-group={g}>
+                  <button
+                    type="button"
+                    className="ports-group-head"
+                    aria-expanded={!folded}
+                    onClick={() => setCollapsed((c) => ({ ...c, [g]: !folded }))}
+                  >
+                    {folded ? <ChevronRight aria-hidden /> : <ChevronDown aria-hidden />}
+                    <span className="ellipsis">{groupTitle(g)}</span>
+                    {showCount && <span className="ports-group-count">{groups[g].length}</span>}
+                  </button>
+                  {!folded && groups[g].length > 0 && (
+                    <List flush multiselectable label={groupTitle(g)}>
+                      {groups[g].map((row) => (
+                        <PortRowView
+                          key={row.id}
+                          row={row}
+                          busy={!!busy[row.id]}
+                          note={notes[row.id]}
+                          pick={selection.rowProps(row.id)}
+                          renaming={renaming === row.id}
+                          onMenu={(e) => onRowMenu(e, row)}
+                          machineReady={machines[row.m]?.status === 'ready'}
+                          place={
+                            g === 'other'
+                              ? [row.hubId ? hubs.labels[row.hubId] : undefined, labelOf(row.m)].filter(Boolean).join(' · ')
+                              : undefined
+                          }
+                          openMod={openMod}
+                          onPrimary={primary(row)}
+                          onOpen={canPane(row) || canExternal(row) ? (external) => void open(row, external || !canPane(row)) : undefined}
+                          openOutside={!canPane(row)}
+                          onForward={canForward(row) ? () => void forward(row) : undefined}
+                          onStop={canStop(row) ? () => void stop([row]) : undefined}
+                          onRename={canStop(row) ? () => setRenaming(row.id) : undefined}
+                          rename={(label) => rename(row, label)}
+                          onRenameDone={() => setRenaming(undefined)}
+                          savedText={row.saved && !row.forward && row.saved.error ? unrestoredText(row.saved, labelOf(row.m)) : undefined}
+                          onRemove={canRemove(row) ? () => void remove([row]) : undefined}
+                          onDismiss={() => {
+                            noteFailure(row.id, undefined);
+                            setNote(row.id, undefined);
+                          }}
+                        />
+                      ))}
+                    </List>
+                  )}
+                </section>
+              );
+            })}
           </div>
         )}
       </div>

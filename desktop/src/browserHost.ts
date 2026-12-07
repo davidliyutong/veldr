@@ -38,7 +38,14 @@ import {
 } from './browser/hostTypes';
 import { BrowserSessionPolicy } from './browser/sessionPolicy';
 import { buildLifecycleItems, pushNavState, wireBrowserWebContents, type BrowserViewWiringContext } from './browser/viewWiring';
-import { browserViewPreferences, popupGate, safeWebUrl, type BrowserUserAgentMode } from './policy';
+import {
+  BROWSER_PARTITION,
+  browserViewPreferences,
+  popupGate,
+  PROFILE_PARTITION_PREFIX,
+  safeWebUrl,
+  type BrowserUserAgentMode,
+} from './policy';
 import { freezeWebContents, LifecycleScheduler, scaleBounds, unfreezeWebContents, type ViewLifecycleState } from './viewLifecycle';
 
 export {
@@ -121,6 +128,46 @@ export class BrowserHost {
     }
     for (const entry of toDestroy) this.destroyEntry(entry);
     await this.sessions.clearProfileSession(profileId);
+  }
+
+  /** Clears site storage & cache for `profileId` (`''` for Default) and unloads
+   * hidden views / reloads visible views in that partition so in-memory state
+   * cannot re-persist cleared data. */
+  async clearPartitionData(profileId: string): Promise<void> {
+    const targetProfile = profileId === '' ? undefined : profileId;
+    const partition = profileId === '' ? BROWSER_PARTITION : `${PROFILE_PARTITION_PREFIX}${profileId}`;
+    const visibleToReload: BrowserViewEntry[] = [];
+    for (const entry of [...this.byViewId.values()]) {
+      if (entry.profile !== targetProfile) continue;
+      if (!entry.view || entry.view.webContents.isDestroyed()) continue;
+      if (!entry.visible) {
+        this.unloadEntry(entry);
+      } else {
+        visibleToReload.push(entry);
+      }
+    }
+    const ses = this.deps.getSession(partition);
+    try {
+      await ses.clearStorageData();
+    } catch {
+      // ignore if session already torn down
+    }
+    try {
+      await ses.clearCache();
+    } catch {
+      // ignore
+    }
+    for (const entry of visibleToReload) {
+      if (!entry.view || entry.view.webContents.isDestroyed()) continue;
+      if (entry.state === 'frozen') await this.unfreezeEntry(entry);
+      if (!entry.view || entry.view.webContents.isDestroyed()) continue;
+      entry.view.webContents.reload();
+    }
+  }
+
+  /** Returns the owning windowId for a live browser WebContents, if tracked. */
+  windowIdOfWebContents(wc: BrowserWebContentsLike): string | undefined {
+    return this.byWebContents.get(wc)?.windowId;
   }
 
   /** Registers a native browser view for `(windowId, viewId)` without instantiating
@@ -219,13 +266,18 @@ export class BrowserHost {
     }
     if (!entry.view) return false;
 
-    if (entry.state === 'frozen') void this.unfreezeEntry(entry);
+    const view = entry.view;
+    const wasFrozen = entry.state === 'frozen';
     entry.visible = true;
     entry.hiddenAt = undefined;
     entry.lastShownAt = this.now();
     const scaled = scaleBounds(rect, win.getScaleFactor());
-    entry.view.setBounds(scaled);
-    entry.view.setVisible(true);
+    view.setBounds(scaled);
+    if (wasFrozen) {
+      void this.showAfterUnfreeze(entry, view);
+    } else {
+      view.setVisible(true);
+    }
     this.scheduler.sweep();
     return true;
   }
@@ -602,6 +654,13 @@ export class BrowserHost {
     if (entry.state !== 'frozen' || !entry.view) return;
     entry.state = 'loaded';
     await unfreezeWebContents(entry.view.webContents);
+  }
+
+  private async showAfterUnfreeze(entry: BrowserViewEntry, view: BrowserWebContentsViewLike): Promise<void> {
+    await this.unfreezeEntry(entry);
+    if (entry.visible && entry.view === view && !view.webContents.isDestroyed()) {
+      view.setVisible(true);
+    }
   }
 
   /** Destroys the underlying WebContentsView to release renderer memory while

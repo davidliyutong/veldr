@@ -66,6 +66,8 @@ export interface PickerOptions<V extends string = string> {
   keepOrder?: boolean;
   /** The list's accessible name. */
   label?: string;
+  /** Context menu on a selectable item row. */
+  onItemContextMenu?(ev: React.MouseEvent, value: V): void;
 }
 
 // ---- rows ----
@@ -292,6 +294,7 @@ function PickerList<V extends string>(p: ListProps<V>) {
   };
   useDismiss(true, box, p.onCancel, p.owner);
 
+  const anchorKey = useRef<V | undefined>(undefined);
   const values = (set: Set<string>): V[] => {
     const inItems = p.items.filter((i) => set.has(i.value)).map((i) => i.value);
     return [...inItems, ...p.selected.filter((v) => !inItems.includes(v) && set.has(v))];
@@ -303,7 +306,7 @@ function PickerList<V extends string>(p: ListProps<V>) {
     p.onSelect(values(next));
   };
   const shown = rows.flatMap((r) => (r.kind === 'item' && !r.item.disabled ? [r.item.value] : []));
-  const run = (i: number) => {
+  const run = (i: number, shift = false) => {
     const r = rows[i];
     if (!selectable(r)) return;
     if (r.kind === 'create') {
@@ -312,8 +315,27 @@ function PickerList<V extends string>(p: ListProps<V>) {
         setQuery('');
       } else finish(() => p.onCreate(r.query));
     } else if (r.kind === 'item') {
-      if (p.multiple) toggle(r.item.value);
-      else finish(() => p.onChoose(r.item.value));
+      if (p.multiple) {
+        if (shift && anchorKey.current !== undefined) {
+          const anchorIdx = rows.findIndex((x) => x.kind === 'item' && !x.item.disabled && x.item.value === anchorKey.current);
+          if (anchorIdx >= 0) {
+            const [lo, hi] = anchorIdx < i ? [anchorIdx, i] : [i, anchorIdx];
+            const turnOn = !selected.has(r.item.value);
+            const next = new Set(selected);
+            for (let idx = lo; idx <= hi; idx++) {
+              const row = rows[idx];
+              if (row?.kind === 'item' && !row.item.disabled) {
+                if (turnOn) next.add(row.item.value);
+                else next.delete(row.item.value);
+              }
+            }
+            p.onSelect(values(next));
+            return;
+          }
+        }
+        anchorKey.current = r.item.value;
+        toggle(r.item.value);
+      } else finish(() => p.onChoose(r.item.value));
     }
   };
 
@@ -462,7 +484,15 @@ function PickerList<V extends string>(p: ListProps<V>) {
                     if (!cut || r.kind !== 'item') return el.removeAttribute('title');
                     el.title = [r.item.label, r.item.description].filter(Boolean).join(' · ') + (r.item.detail ? `\n${r.item.detail}` : '');
                   }}
-                  onClick={() => run(i)}
+                  onClick={(e) => run(i, e.shiftKey)}
+                  onContextMenu={(e) => {
+                    if (!disabled && r.kind === 'item' && p.onItemContextMenu) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      finish(p.onCancel);
+                      p.onItemContextMenu(e, r.item.value);
+                    }
+                  }}
                 >
                   {r.kind === 'create' ? (
                     <>

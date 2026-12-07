@@ -112,6 +112,10 @@ function WindowsButton({
       keepOrder: true,
       label: t('gui.windows'),
       placeholder: t('gui.findWindow'),
+      onItemContextMenu: (ev, k) => {
+        const entry = entries.find((x) => guiKey(x.m, x.w.id) === k);
+        if (entry) openMenu(ev, guiWindowMenu(entry.m, entry.w));
+      },
     });
     setOpen(false);
     if (key?.startsWith('gpu:') && gpus) return void actions.split(gpus.m, gpus.pane, 'right', undefined, key.slice(4));

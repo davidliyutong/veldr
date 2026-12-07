@@ -142,6 +142,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'usage.deepseek.saved': '已保存。',
   'usage.deepseek.removed': '已移除。',
   'usage.deepseek.failed': '无法保存密钥：{error}',
+  'usage.deepseek.statusSaved': '已保存密钥',
+  'usage.deepseek.statusNotSet': '未设置',
   'usage.cost.today': '今天',
   'usage.cost.days': '{n} 天',
   'usage.cost.loading': '正在读取日志…',

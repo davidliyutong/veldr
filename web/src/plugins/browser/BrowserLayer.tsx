@@ -260,12 +260,12 @@ export function BrowserLayer() {
     offs.push(
       b.onViewFocus((ev) => {
         const k = frameKeyOfNativeViewId(ev.viewId);
+        const shown = useFrames.getState().shown[k];
+        if (!shown) return;
         setNativeFocused(k);
-        const fr = useFrames.getState().frames[k] ?? useFrames.getState().shown[k] ?? parseFrameKey(k);
-        if (fr) {
-          setNativeFindTarget(paneFindKey(fr.m, L.viewKey(fr.id)));
-          terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
-        }
+        const fr = useFrames.getState().frames[k] ?? shown;
+        setNativeFindTarget(paneFindKey(fr.m, L.viewKey(fr.id)));
+        terms.mutate(fr.m, (l) => focusPaneInLayout(l, L.viewKey(fr.id)));
       }),
     );
     offs.push(

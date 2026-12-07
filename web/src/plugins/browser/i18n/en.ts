@@ -132,6 +132,8 @@ export const en = {
   'browser.forwardsPanel.copyDetails': 'Copy Details',
   'browser.forwardsPanel.forwardN': 'Forward {n} Ports',
   'browser.forwardsPanel.stopN': 'Stop Forwarding {n} Ports',
+  'browser.forwardsPanel.stoppedOne': 'Stopped forwarding port {port}',
+  'browser.forwardsPanel.stoppedN': 'Stopped forwarding {n} ports',
   'browser.forwardsPanel.copyAddressN': 'Copy {n} Addresses',
   'browser.forwardsPanel.copyDetailsN': 'Copy Details of {n} Ports',
   'browser.forwardsPanel.details.port': 'Port {port} of {machine}',

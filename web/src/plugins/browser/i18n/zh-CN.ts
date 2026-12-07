@@ -126,6 +126,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'browser.forwardsPanel.copyDetails': '复制详情',
   'browser.forwardsPanel.forwardN': '转发 {n} 个端口',
   'browser.forwardsPanel.stopN': '停止转发 {n} 个端口',
+  'browser.forwardsPanel.stoppedOne': '已停止转发端口 {port}',
+  'browser.forwardsPanel.stoppedN': '已停止转发 {n} 个端口',
   'browser.forwardsPanel.copyAddressN': '复制 {n} 个地址',
   'browser.forwardsPanel.copyDetailsN': '复制 {n} 个端口的详情',
   'browser.forwardsPanel.details.port': '{machine} 的端口 {port}',

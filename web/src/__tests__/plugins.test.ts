@@ -174,11 +174,13 @@ describe('plugins', () => {
     expect(host.querySelector('.editor')).not.toBeNull();
     await act(async () => setValue('plugins.files.enabled', false));
     expect(host.querySelector('.editor')).toBeNull();
-    expect(host.textContent).toContain('files');
+    expect(host.textContent).toContain('Program Windows');
+    expect(host.querySelector('.plugin-pane-off button')?.textContent).toContain('Turn On');
     await act(async () =>
       root.render(createElement(PluginPane, { m: 'm', pane: 'view:v2', view: { ...view, plugin: 'gone' }, focused: false })),
     );
     expect(host.textContent).toContain('gone');
+    expect(host.querySelector('.plugin-pane-off button')).toBeNull();
   });
 
   it('customizes right sidebar rail order and icon visibility independently of disabling plugins', async () => {

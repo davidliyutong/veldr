@@ -408,6 +408,40 @@ describe('pickMany()', () => {
     await key('Escape');
     await expect(result!).resolves.toBeUndefined();
   });
+
+  it('supports Shift-range selection and onItemContextMenu on item rows', async () => {
+    const four: PickerItem[] = [
+      { value: 'a', label: 'alpha' },
+      { value: 'b', label: 'beta' },
+      { value: 'c', label: 'gamma' },
+      { value: 'd', label: 'delta' },
+    ];
+    let result: Promise<string[] | undefined>;
+    await act(async () => {
+      result = pickMany({ x: 0, y: 0 }, { items: four });
+    });
+    const rows = () => [...document.body.querySelectorAll<HTMLElement>('.picker-row')];
+    await act(async () => {
+      rows()[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      rows()[2]!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    });
+    await key('Enter');
+    await expect(result!).resolves.toEqual(['a', 'b', 'c']);
+    await flush();
+
+    const menuCalls: string[] = [];
+    let picked: Promise<string | undefined>;
+    await act(async () => {
+      picked = pick({ x: 0, y: 0 }, { items: four, onItemContextMenu: (_ev, v) => menuCalls.push(v) });
+    });
+    await act(async () => {
+      rows()[1]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    expect(menuCalls).toEqual(['b']);
+    await expect(picked!).resolves.toBeUndefined();
+  });
 });
 
 describe('IME composition and scroll self-filter', () => {

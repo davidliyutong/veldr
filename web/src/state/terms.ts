@@ -51,6 +51,10 @@ export const useTerms = create<TermsState>(() => ({ connected: false, machines: 
  * in ms); empty or absent for one that is not closing. */
 export const CLOSING_LABEL = 'closing';
 
+/** The label recording a terminal's chosen NVIDIA GPU UUID so Restart Program
+ * preserves the GPU selection. */
+export const GPU_LABEL = 'gpu';
+
 /** What a live terminal runs (TermModel.programOf). */
 interface RunningProgram {
   pid: number;
@@ -878,7 +882,10 @@ export class TermModel {
     const params: Record<string, unknown> = { keep: true, display: currentDisplay() };
     if (cwd) params.cwd = cwd;
     if (o.argv?.length) params.argv = o.argv;
-    if (o.gpu) params.gpu = o.gpu;
+    if (o.gpu) {
+      params.gpu = o.gpu;
+      params.labels = { [GPU_LABEL]: o.gpu };
+    }
     if (ws) {
       params.workspace = ws.id;
       if (workspacePresetIds(m, ws.id).length > 0 && useWorkspacePresets.getState().locked) {

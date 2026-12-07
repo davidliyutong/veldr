@@ -137,6 +137,8 @@ export interface PaneOptions {
   onRenderer?(kind: 'webgl' | 'canvas'): void;
   /** The terminal is attached: input reaches its program. */
   onAttached?(): void;
+  /** Stream attach failed permanently after exhausting retries. */
+  onAttachFailed?(error: unknown): void;
   /** The terminal's last size reported by the machine's core, if known. */
   remoteSize?(): { cols: number; rows: number } | undefined;
   /** True for modal/overlay terminals (e.g. AuthDialog) that render on their

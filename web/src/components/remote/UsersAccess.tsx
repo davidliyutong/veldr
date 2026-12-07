@@ -12,6 +12,7 @@ import {
   createAccessUser,
   deleteAccessGrant,
   deleteAccessUser,
+  deleteResourceTags,
   setAccessGrant,
   setResourceTags,
   updateAccessUser,
@@ -26,7 +27,18 @@ import { usePluginList } from '../../plugins/registry';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import { workspaceTitle } from '../../term/layout';
-import { copyWithFeedback, EmptyState, InlineRename, Segmented, Select, TabPanel, Tabs, useSelection, type SelectItem } from '../../ui';
+import {
+  copyWithFeedback,
+  EmptyState,
+  InlineRename,
+  Segmented,
+  Select,
+  TabPanel,
+  Tabs,
+  undoToast,
+  useSelection,
+  type SelectItem,
+} from '../../ui';
 import { AccessSummary } from './AccessSummary';
 import { EVERYONE, LEVELS, levelLabel, levelRank, userItems, userName } from './labels';
 import { eachAccess, namesOf, NoMatch, SelectableTable, selectableRow, SortHeader, TableFilter, useTableView } from './table';
@@ -702,6 +714,18 @@ function useResources(): Record<ResourceKind, SelectItem[]> {
   }, [order, machines, plugins]);
 }
 
+function affectedGrantsForTags(grants: readonly AccessGrant[], removedTags: readonly string[]): AccessGrant[] {
+  if (!removedTags.length) return [];
+  const removed = new Set(removedTags);
+  return grants.filter((g) => {
+    if (g.tag === '*') return false;
+    return g.tag
+      .split(',')
+      .map((x) => x.trim())
+      .some((tok) => removed.has(tok));
+  });
+}
+
 function ResourceTagsTab({ snapshot, readOnly, ...changed }: { snapshot: AccessAdminSnapshot; readOnly: boolean } & Changed) {
   const resources = useResources();
   const [kind, setKind] = useState<ResourceKind>('machine');
@@ -753,6 +777,96 @@ function ResourceTagsTab({ snapshot, readOnly, ...changed }: { snapshot: AccessA
     },
   );
 
+  const keyOf = (r: { kind: ResourceKind; resourceId: string }) => `${r.kind}\0${r.resourceId}`;
+  const shownKey = view.shown.map(keyOf).join('\n');
+  const ids = useMemo(() => (shownKey ? shownKey.split('\n') : []), [shownKey]);
+  const rowsOf = (picked: readonly string[]) => view.shown.filter((r) => picked.includes(keyOf(r)));
+
+  const clearRows = async (list: Array<{ kind: ResourceKind; resourceId: string; tags: string[] }>) => {
+    const tagged = list.filter((r) => r.tags.length > 0);
+    if (!tagged.length) return;
+    const removed = [...new Set(tagged.flatMap((r) => r.tags))];
+    const affected = affectedGrantsForTags(snapshot.grants, removed);
+    if (affected.length > 0) {
+      const ok = await confirmDialog({
+        title: t('access.tags.dropConfirmTitle'),
+        message: t('access.tags.dropConfirmMessage', { tags: removed.join(', '), n: affected.length }),
+        confirm: t('access.tags.clear'),
+        danger: true,
+      });
+      if (!ok) return;
+    } else if (tagged.length > 1) {
+      const names = namesOf(
+        tagged.map((r) => resourceName(r.kind, r.resourceId)),
+        4,
+      );
+      const ok = await confirmDialog({
+        title: t('access.tags.clearNTitle', { n: tagged.length }),
+        message: t('access.tags.clearNMessage', { n: tagged.length, names }),
+        confirm: t('access.tags.clearNConfirm', { n: tagged.length }),
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    setBusy(true);
+    try {
+      if (tagged.length === 1) {
+        const r = tagged[0]!;
+        const prev = [...r.tags];
+        const res = await deleteResourceTags(r.kind, r.resourceId);
+        if (done(res, changed) && affected.length === 0) {
+          undoToast(t('access.tags.clearedUndo', { resource: resourceName(r.kind, r.resourceId) }), async () => {
+            done(await setResourceTags(r.kind, r.resourceId, prev), changed);
+          });
+        }
+      } else {
+        await eachAccess(tagged, (r) => deleteResourceTags(r.kind, r.resourceId), changed);
+        sel.clear();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sel = useSelection({ ids, selectOnClick: true, onDelete: readOnly ? undefined : (picked) => void clearRows(rowsOf(picked)) });
+
+  const rowMenu = (r: { kind: ResourceKind; resourceId: string; tags: string[] }): MenuEntry[] => {
+    const picked = sel.menu(keyOf(r));
+    if (picked.length > 1) {
+      const tagged = rowsOf(picked).filter((x) => x.tags.length > 0);
+      return [
+        {
+          label: t('access.tags.clearN', { n: tagged.length }),
+          icon: <Trash2 />,
+          danger: true,
+          disabled: readOnly || tagged.length === 0,
+          run: () => void clearRows(tagged),
+        },
+      ];
+    }
+    return [
+      {
+        label: t('access.tags.edit', { resource: resourceName(r.kind, r.resourceId) }),
+        icon: <Pencil />,
+        disabled: readOnly,
+        run: () => {
+          setKind(r.kind);
+          setChosen(r.resourceId);
+          document.getElementById('access-tag-list')?.focus();
+        },
+      },
+      { label: t('access.tags.copyId'), icon: <Copy />, run: () => void copyWithFeedback(r.resourceId) },
+      'sep',
+      {
+        label: t('access.tags.clear'),
+        icon: <Trash2 />,
+        danger: true,
+        disabled: readOnly || r.tags.length === 0,
+        run: () => void clearRows([r]),
+      },
+    ];
+  };
+
   const chooseKind = (k: ResourceKind) => {
     setKind(k);
     setChosen(undefined);
@@ -761,11 +875,26 @@ function ResourceTagsTab({ snapshot, readOnly, ...changed }: { snapshot: AccessA
   const onSave = async (e: FormEvent) => {
     e.preventDefault();
     if (!resourceId) return;
+    const before = tagsOf(kind, resourceId);
+    const next = chips.all();
+    const removed = before.filter((x) => !next.includes(x));
+    const affected = affectedGrantsForTags(snapshot.grants, removed);
+    if (affected.length > 0) {
+      const ok = await confirmDialog({
+        title: t('access.tags.dropConfirmTitle'),
+        message: t('access.tags.dropConfirmMessage', { tags: removed.join(', '), n: affected.length }),
+        confirm: t('access.tags.save'),
+        danger: true,
+      });
+      if (!ok) return;
+    }
     setBusy(true);
-    const res = await setResourceTags(kind, resourceId, chips.all());
+    const res = await setResourceTags(kind, resourceId, next);
     setBusy(false);
     done(res, changed);
   };
+
+  const selectedTagged = rowsOf(sel.selected).filter((r) => r.tags.length > 0);
 
   return (
     <>
@@ -821,61 +950,91 @@ function ResourceTagsTab({ snapshot, readOnly, ...changed }: { snapshot: AccessA
           {view.shown.length === 0 ? (
             <NoMatch query={view.query} />
           ) : (
-            <table className="access-table" data-table="tags">
-              <thead>
-                <tr>
-                  <SortHeader column="kind" label={t('access.tags.kind')} sort={view.sort} onSort={view.toggle} />
-                  <SortHeader column="resource" label={t('access.tags.resource')} sort={view.sort} onSort={view.toggle} />
-                  <SortHeader column="tags" label={t('access.tags.tags')} sort={view.sort} onSort={view.toggle} />
-                  <th>{t('access.actions')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {view.shown.map((row) => (
-                  <tr key={`${row.kind}\0${row.resourceId}`} data-resource-tag-row={`${row.kind}:${row.resourceId}`}>
-                    <td>{kindLabel(row.kind)}</td>
-                    <td>
-                      <div className="access-who">
-                        <span className="access-who-name">{resourceName(row.kind, row.resourceId)}</span>
-                        {resourceName(row.kind, row.resourceId) !== row.resourceId && (
-                          <span className="muted small remote-mono">{row.resourceId}</span>
-                        )}
-                      </div>
-                    </td>
-                    <td>
-                      <div className="access-tags-list">
-                        {row.tags.length === 0 ? (
-                          <span className="muted">{t('access.tags.none')}</span>
-                        ) : (
-                          row.tags.map((tag) => (
-                            <span key={tag} className="access-badge tag">
-                              {tag}
-                            </span>
-                          ))
-                        )}
-                      </div>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="icon"
-                        data-action="edit"
-                        title={t('access.tags.edit', { resource: resourceName(row.kind, row.resourceId) })}
-                        aria-label={t('access.tags.edit', { resource: resourceName(row.kind, row.resourceId) })}
-                        disabled={readOnly}
-                        onClick={() => {
-                          setKind(row.kind);
-                          setChosen(row.resourceId);
-                          document.getElementById('access-tag-list')?.focus();
-                        }}
-                      >
-                        <Pencil size={14} />
-                      </button>
-                    </td>
+            <SelectableTable
+              sel={sel}
+              actions={
+                !readOnly &&
+                selectedTagged.length > 0 && (
+                  <button type="button" className="sm danger" disabled={busy} onClick={() => void clearRows(selectedTagged)}>
+                    <Trash2 aria-hidden /> {t('access.tags.clearN', { n: selectedTagged.length })}
+                  </button>
+                )
+              }
+            >
+              <table className="access-table" data-table="tags" role="grid" aria-multiselectable>
+                <thead>
+                  <tr>
+                    <SortHeader column="kind" label={t('access.tags.kind')} sort={view.sort} onSort={view.toggle} />
+                    <SortHeader column="resource" label={t('access.tags.resource')} sort={view.sort} onSort={view.toggle} />
+                    <SortHeader column="tags" label={t('access.tags.tags')} sort={view.sort} onSort={view.toggle} />
+                    <th>{t('access.actions')}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {view.shown.map((row) => (
+                    <tr
+                      key={keyOf(row)}
+                      data-resource-tag-row={`${row.kind}:${row.resourceId}`}
+                      {...selectableRow(sel, keyOf(row))}
+                      onContextMenu={(e) => openMenu(e, rowMenu(row))}
+                    >
+                      <td>{kindLabel(row.kind)}</td>
+                      <td>
+                        <div className="access-who">
+                          <span className="access-who-name">{resourceName(row.kind, row.resourceId)}</span>
+                          {resourceName(row.kind, row.resourceId) !== row.resourceId && (
+                            <span className="muted small remote-mono">{row.resourceId}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="access-tags-list">
+                          {row.tags.length === 0 ? (
+                            <span className="muted">{t('access.tags.none')}</span>
+                          ) : (
+                            row.tags.map((tag) => (
+                              <span key={tag} className="access-badge tag">
+                                {tag}
+                              </span>
+                            ))
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <div className="access-row-actions">
+                          <button
+                            type="button"
+                            className="icon"
+                            data-action="edit"
+                            title={t('access.tags.edit', { resource: resourceName(row.kind, row.resourceId) })}
+                            aria-label={t('access.tags.edit', { resource: resourceName(row.kind, row.resourceId) })}
+                            disabled={readOnly}
+                            onClick={() => {
+                              setKind(row.kind);
+                              setChosen(row.resourceId);
+                              document.getElementById('access-tag-list')?.focus();
+                            }}
+                          >
+                            <Pencil size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon danger"
+                            data-action="clear"
+                            title={t('access.tags.clear')}
+                            aria-label={t('access.tags.clear')}
+                            disabled={readOnly || busy || row.tags.length === 0}
+                            onClick={() => void clearRows([row])}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </SelectableTable>
           )}
         </>
       )}

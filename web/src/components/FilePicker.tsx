@@ -14,6 +14,7 @@ import { match, type MatchRange } from '../lib/match';
 import { join as joinPosix, normalizeDir, parentOf, relativePosix } from '../lib/paths';
 import { useStore } from '../state/store';
 import { usePersistentState } from '../lib/persistentState';
+import { rangeOf } from '../ui/selection';
 import { PathBar, folderKey } from './PathBar';
 import { TreeRow } from './tree/TreeRow';
 
@@ -133,10 +134,24 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
     [loadDir],
   );
 
+  const anchorRef = useRef<string | undefined>(undefined);
+  const shiftClickRef = useRef(false);
+  const visibleFilePathsRef = useRef<string[]>([]);
+
   const toggleCheck = useCallback(
-    (path: string) => {
+    (path: string, shift = false) => {
       setChecked((prev) => {
         const next = new Map(prev);
+        if (shift && anchorRef.current) {
+          const range = rangeOf(visibleFilePathsRef.current, anchorRef.current, path);
+          const turnOn = !next.has(path);
+          for (const p of range) {
+            if (turnOn) next.set(p, { path: p, label: relativePosix(baseRoot, p) });
+            else next.delete(p);
+          }
+          return next;
+        }
+        anchorRef.current = path;
         if (next.has(path)) next.delete(path);
         else next.set(path, { path, label: relativePosix(baseRoot, path) });
         return next;
@@ -201,6 +216,7 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
 
   const rootCache = dirs[dir];
   const visibleFiles = useMemo(() => rows.filter((r) => !r.isDir), [rows]);
+  visibleFilePathsRef.current = visibleFiles.map((f) => f.path);
   const allVisibleChecked = visibleFiles.length > 0 && visibleFiles.every((r) => checked.has(r.path));
   const selectAllVisible = () =>
     setChecked((prev) => {
@@ -307,8 +323,15 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
                         checked={isChecked}
                         aria-label={r.name}
                         tabIndex={-1}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={() => toggleCheck(r.path)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          shiftClickRef.current = e.shiftKey;
+                        }}
+                        onChange={() => {
+                          const shift = shiftClickRef.current;
+                          shiftClickRef.current = false;
+                          toggleCheck(r.path, shift);
+                        }}
                       />
                     )}
                     <FileIcon name={r.name} kind={r.isDir ? 'dir' : 'file'} open={r.expanded} />
@@ -318,7 +341,7 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
                 highlight={r.ranges}
                 description={!r.isDir && typeof r.size === 'number' ? formatSize(r.size) : undefined}
                 title={r.path}
-                onClick={() => (r.isDir ? toggleExpand(r.path) : toggleCheck(r.path))}
+                onClick={(e) => (r.isDir ? toggleExpand(r.path) : toggleCheck(r.path, e.shiftKey))}
                 onDoubleClick={() => r.isDir && navigate(r.path)}
               />
               {subError && (

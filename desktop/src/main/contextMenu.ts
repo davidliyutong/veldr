@@ -1,11 +1,11 @@
 // Shows the shell's right-click menus (contextMenu.ts) with Electron: in the
 // browser pane's web pages, and in the app's windows where the page drew
 // no menu of its own.
-import { clipboard, Menu, shell, type ContextMenuParams, type MenuItemConstructorOptions, type WebContents } from 'electron';
+import { BrowserWindow, clipboard, Menu, shell, type ContextMenuParams, type MenuItemConstructorOptions, type WebContents } from 'electron';
 import { appWindowMenu, browserViewMenu, isWebAddress, type ContextAction, type ContextEntry } from '../contextMenu';
 import { isExternal } from '../policy';
 import { translateFor } from './prefs';
-import type { MainState } from './state';
+import { MAIN_WINDOW_ID, type MainState } from './state';
 
 function run(wc: WebContents, p: ContextMenuParams, action: ContextAction): void {
   if (wc.isDestroyed()) return;
@@ -34,6 +34,20 @@ function run(wc: WebContents, p: ContextMenuParams, action: ContextAction): void
   }
 }
 
+function ownerWindow(state: MainState, wc: WebContents): BrowserWindow | undefined {
+  const direct = BrowserWindow.fromWebContents(wc);
+  if (direct && !direct.isDestroyed()) return direct;
+  const adapted = state.adapters.lookupBrowserContents(wc);
+  const windowId = adapted ? state.browserHost?.windowIdOfWebContents(adapted) : undefined;
+  if (!windowId) return undefined;
+  if (windowId === MAIN_WINDOW_ID) {
+    return state.mainWindow && !state.mainWindow.isDestroyed() ? state.mainWindow : undefined;
+  }
+  if (!windowId.startsWith('detached:')) return undefined;
+  const entry = state.detachedWindows.get(windowId.slice('detached:'.length));
+  return entry && !entry.win.isDestroyed() ? entry.win : undefined;
+}
+
 function show(state: MainState, wc: WebContents, p: ContextMenuParams, entries: ContextEntry[]): void {
   if (!entries.length) return;
   const template: MenuItemConstructorOptions[] = entries.map((e) =>
@@ -45,8 +59,9 @@ function show(state: MainState, wc: WebContents, p: ContextMenuParams, entries: 
           ...(e.role ? { role: e.role } : { click: () => run(wc, p, e.action!) }),
         },
   );
-  // At the pointer, over whichever window holds the view.
-  Menu.buildFromTemplate(template).popup({ frame: p.frame ?? undefined });
+  // At the pointer, anchored to the window that owns `wc` even when unfocused.
+  const win = ownerWindow(state, wc);
+  Menu.buildFromTemplate(template).popup({ ...(win ? { window: win } : {}), frame: p.frame ?? undefined });
 }
 
 /** A web page's right-click in the browser pane (a native view). */

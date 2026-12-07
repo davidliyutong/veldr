@@ -39,6 +39,9 @@ export const en = {
   'history.settings.clearMessage':
     'The snapshots of every terminal are removed from the disk of {machine}. Terminals that show saved output above their new shell stop showing it.',
   'history.settings.clearConfirm': 'Clear',
+  'history.settings.clearOne': 'Clear',
+  'history.settings.clearOneTitle': 'Clear this terminal’s saved output?',
+  'history.settings.clearOneMessage': 'The saved output snapshots of {terminal} are removed from the disk of {machine}.',
   'history.settings.removed': 'Removed the snapshots of {count} terminals.',
   'history.error.offline': 'The machine is not connected.',
   'history.error.network': 'The server did not answer.',

@@ -117,6 +117,7 @@ export interface RemoteStatus {
     dialCommand: string;
     authorizedKeysPrefix: string;
     pairExample: string;
+    activeSessions?: number;
     error?: string;
   };
   wss: {
@@ -128,6 +129,7 @@ export interface RemoteStatus {
     spkiPin?: string;
     selfSigned?: boolean;
     cert?: { subject: string; dnsNames: string[]; notAfter: number };
+    activeSessions?: number;
     error?: string;
   };
   pairing: {

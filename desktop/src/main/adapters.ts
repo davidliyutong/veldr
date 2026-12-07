@@ -58,6 +58,10 @@ export class ElectronAdapters {
     return entry && !entry.win.isDestroyed() ? this.adaptHostWindow(windowId, entry.win) : undefined;
   }
 
+  lookupBrowserContents(wc: WebContents): BrowserWebContentsLike | undefined {
+    return this.browserContentsAdapters.get(wc);
+  }
+
   adaptBrowserContents(wc: WebContents): BrowserWebContentsLike {
     let adapted = this.browserContentsAdapters.get(wc);
     if (!adapted) {

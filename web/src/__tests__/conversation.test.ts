@@ -5,6 +5,7 @@
 // the text derived from items (diffs, a patch's lines, display formulas,
 // what is read out), in bounded time.
 import { describe, expect, it } from 'vitest';
+import { extended } from './extended';
 import {
   AGENT_KINDS,
   agentKind,
@@ -485,9 +486,9 @@ describe('the conversation’s events taken twice', () => {
     expect(b.items[0]).toBe(a.items[0]);
   });
 
-  it('reduces thousands of events briskly, one at a time or as a batch', () => {
+  it('reduces events identically one at a time or as a batch', () => {
     const events: ChatEvent[] = [];
-    for (let i = 0; i < 5000; i++) {
+    for (let i = 0; i < 200; i++) {
       const seq = (i + 1) * 256;
       if (i % 5 === 0) events.push(prompt(seq, `prompt ${i}`));
       else if (i % 5 === 1) events.push(say(seq, `answer ${i}`, `m${i}`));
@@ -496,17 +497,40 @@ describe('the conversation’s events taken twice', () => {
         events.push(callUpdate(seq, { toolCallId: `t${i - 1}`, status: 'completed', content: [{ type: 'content', content: text('ok') }] }));
       else events.push(say(seq, ` more`, `m${i - 3}`));
     }
-    let t0 = performance.now();
     const one = run(events);
-    const single = performance.now() - t0;
-    t0 = performance.now();
     const all = reduceAll(emptyConversation(), events);
-    const batch = performance.now() - t0;
-    expect(one.items).toHaveLength(3000);
+    expect(one.items).toHaveLength(120);
     expect(all.items).toEqual(one.items);
-    expect(single).toBeLessThan(1500);
-    expect(batch).toBeLessThan(300);
   });
+
+  extended(
+    'reduces thousands of events briskly, one at a time or as a batch',
+    () => {
+      const events: ChatEvent[] = [];
+      for (let i = 0; i < 5000; i++) {
+        const seq = (i + 1) * 256;
+        if (i % 5 === 0) events.push(prompt(seq, `prompt ${i}`));
+        else if (i % 5 === 1) events.push(say(seq, `answer ${i}`, `m${i}`));
+        else if (i % 5 === 2) events.push(call(seq, { toolCallId: `t${i}`, title: 'Run', kind: 'execute', status: 'pending' }));
+        else if (i % 5 === 3)
+          events.push(
+            callUpdate(seq, { toolCallId: `t${i - 1}`, status: 'completed', content: [{ type: 'content', content: text('ok') }] }),
+          );
+        else events.push(say(seq, ` more`, `m${i - 3}`));
+      }
+      let t0 = performance.now();
+      const one = run(events);
+      const single = performance.now() - t0;
+      t0 = performance.now();
+      const all = reduceAll(emptyConversation(), events);
+      const batch = performance.now() - t0;
+      expect(one.items).toHaveLength(3000);
+      expect(all.items).toEqual(one.items);
+      expect(single).toBeLessThan(1500);
+      expect(batch).toBeLessThan(300);
+    },
+    15_000,
+  );
 });
 
 describe('an earlier page of the conversation', () => {

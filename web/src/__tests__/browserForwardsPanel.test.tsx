@@ -678,26 +678,44 @@ describe('Ports panel', () => {
     expect((await menuOn(rowOf(el, 'a', 8080))).map((i) => i.label)).toEqual([t('browser.forwardsPanel.copyDetails')]);
   });
 
-  it('reaches the local machine’s ports without a forward and hides the hub’s own listeners', async () => {
+  it('hides local listening ports by default without calling /listening, and unfolds them without probing', async () => {
     const s = useStore.getState();
     s.setMachines([
       { id: 'local', label: 'This Mac', kind: 'local', status: 'ready' } as unknown as MachineState,
       { id: 'a', label: 'Box A', kind: 'ssh', status: 'ready' } as unknown as MachineState,
     ]);
     s.selectMachine('local');
+    const localListeningProbes: boolean[] = [];
     fakeBrowserApi({
       forwards: () => json({ forwards: [fwd('a', 3000, { local: 41000 })], available: true, rev: 1 }),
-      listening: (_probe, url) =>
-        url.includes('/m/local/')
-          ? json({
-              ports: [
-                { port: 5173, process: 'vite', pid: 5, protocol: 'http' },
-                { port: 41000, process: 'veldr', pid: 6, protocol: 'http' },
-              ],
-            })
-          : json({ ports: [] }),
+      listening: (probe, url) => {
+        if (url.includes('/m/local/')) {
+          localListeningProbes.push(probe);
+          return json({
+            ports: [
+              { port: 5173, process: 'vite', pid: 5, protocol: 'http' },
+              { port: 41000, process: 'veldr', pid: 6, protocol: 'http' },
+            ],
+          });
+        }
+        return json({ ports: [] });
+      },
     });
     const el = await mountPanel();
+    // Local listening ports start collapsed and make ZERO /listening calls.
+    expect(localListeningProbes).toEqual([]);
+    const groupOrder = [...el.querySelectorAll('[data-group]')].map((g) => g.getAttribute('data-group'));
+    expect(groupOrder).toEqual(['other', 'detected']);
+    const detectedHead = el.querySelector<HTMLButtonElement>('[data-group="detected"] .ports-group-head')!;
+    expect(detectedHead.getAttribute('aria-expanded')).toBe('false');
+    expect(rowOf(el, 'local', 5173)).toBeNull();
+    // Active forwards on other machines remain expanded above the collapsed local section.
+    expect(groupOf(rowOf(el, 'a', 3000))).toBe('other');
+
+    // Expanding reads /listening WITHOUT probe=1 and reveals local ports (excluding the hub's own listener).
+    await click(detectedHead);
+    expect(localListeningProbes).toEqual([false]);
+    expect(detectedHead.getAttribute('aria-expanded')).toBe('true');
     const row = rowOf(el, 'local', 5173)!;
     expect(stateOf(row)).toBe(t('browser.forwardsPanel.state.local'));
     expect(row.getAttribute('data-state')).toBe('ready');
@@ -705,7 +723,27 @@ describe('Ports panel', () => {
     expect(action(row, 'browser.forwardsPanel.forward')).toBeFalsy();
     // The forward of Box A listens on 41000 of this computer: the hub's own.
     expect(rowOf(el, 'local', 41000)).toBeNull();
-    expect(groupOf(rowOf(el, 'a', 3000))).toBe('other');
+  });
+
+  it('keeps the collapsed local listening header reachable even when there are no forwards', async () => {
+    const s = useStore.getState();
+    s.setMachines([{ id: 'local', label: 'This Mac', kind: 'local', status: 'ready' } as unknown as MachineState]);
+    s.selectMachine('local');
+    const localListeningProbes: boolean[] = [];
+    fakeBrowserApi({
+      forwards: () => json({ forwards: [], available: true, rev: 1 }),
+      listening: (probe, url) => {
+        if (url.includes('/m/local/')) localListeningProbes.push(probe);
+        return json({ ports: [{ port: 3000, process: 'node', pid: 9, protocol: 'unknown' }] });
+      },
+    });
+    const el = await mountPanel();
+    expect(localListeningProbes).toEqual([]);
+    const head = el.querySelector<HTMLButtonElement>('[data-group="detected"] .ports-group-head');
+    expect(head?.getAttribute('aria-expanded')).toBe('false');
+    await click(head);
+    expect(localListeningProbes).toEqual([false]);
+    expect(rowOf(el, 'local', 3000)).not.toBeNull();
   });
 
   it('sorts rows into groups and maps their states (ports.ts)', () => {

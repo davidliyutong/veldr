@@ -350,12 +350,24 @@ export class PaneStreamController {
           }
           const busy = e instanceof TermError && e.kind === 'busy';
           const maxRetries = busy ? ATTACH_BUSY_RETRIES : ATTACH_RETRIES;
-          if (this.h.isDisposed() || ++this.attachFailures > maxRetries) return;
+          if (this.h.isDisposed()) return;
+          if (++this.attachFailures > maxRetries) {
+            this.h.o.onAttachFailed?.(e);
+            return;
+          }
           const base = Math.min(ATTACH_RETRY_MAX_MS, ATTACH_RETRY_MIN_MS * 2 ** Math.min(this.attachFailures - 1, 3));
           window.clearTimeout(this.attachTimer);
           this.attachTimer = window.setTimeout(() => this.attach(), retryDelay(base));
         },
       );
+  }
+
+  /** Manually retries attaching after a permanent attach failure. */
+  retryAttach() {
+    if (this.h.isDisposed() || this.closedFor) return;
+    window.clearTimeout(this.attachTimer);
+    this.attachFailures = 0;
+    this.attach();
   }
 
   /** Ends the first paint at a time (performance.now()), unless more of it comes first. */

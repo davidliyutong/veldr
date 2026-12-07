@@ -199,6 +199,7 @@ export function wireBrowserWebContents(ctx: BrowserViewWiringContext, entry: Bro
   });
 
   wc.on('focus', () => {
+    if (!entry.visible) return;
     const win = deps.getWindow(entry.windowId);
     if (win && !win.isDestroyed()) {
       win.send(channels.browserViewFocus, { viewId: entry.viewId });

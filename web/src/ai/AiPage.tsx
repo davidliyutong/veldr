@@ -13,7 +13,7 @@ import { KeyRound, PlugZap, Trash2 } from 'lucide-react';
 import { t, type MessageKey } from '../i18n';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { confirmDialog } from '../dialog';
-import { Select, StatusBadge, Switch, TabPanel, Tabs, type Status } from '../ui';
+import { Select, StatusBadge, Switch, TabPanel, Tabs, undoToast, type Status } from '../ui';
 import { setSetting, useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { pluginSwitch, usePluginList, usePluginOn } from '../plugins/registry';
@@ -665,11 +665,13 @@ function Models({ provider: p, viewOnly }: { provider: ProviderView; viewOnly: b
   useEffect(() => {
     if (!known) useProviders.getState().ensureModels(p.id, m);
   }, [p.id, m, known]);
-  const patch = async (body: Parameters<typeof providersApi.update>[1]) => {
+  const patch = async (body: Parameters<typeof providersApi.update>[1]): Promise<boolean> => {
     try {
       useProviders.getState().put(await providersApi.update(p.id, body));
+      return true;
     } catch (e) {
       useProviders.setState({ error: providerErrorText(e) });
+      return false;
     }
   };
   return (
@@ -690,9 +692,20 @@ function Models({ provider: p, viewOnly }: { provider: ProviderView; viewOnly: b
             ...(p.visibleModels.length ? { visibleModels: [...p.visibleModels, id] } : {}),
           })
         }
-        onRemoveManual={(id) =>
-          void patch({ manualModels: p.manualModels.filter((x) => x !== id), visibleModels: p.visibleModels.filter((x) => x !== id) })
-        }
+        onRemoveManual={(id) => {
+          const prevManual = p.manualModels;
+          const prevVisible = p.visibleModels;
+          void patch({
+            manualModels: prevManual.filter((x) => x !== id),
+            visibleModels: prevVisible.filter((x) => x !== id),
+          }).then((ok) => {
+            if (ok) {
+              undoToast(t('aiProviders.models.removedManual', { model: id }), async () => {
+                await patch({ manualModels: prevManual, visibleModels: prevVisible });
+              });
+            }
+          });
+        }}
         onRefresh={() => void useProviders.getState().refreshModels(p.id, m)}
         empty={t(p.type === 'agent' ? 'aiProviders.models.noneAgent' : 'aiProviders.models.noneApi')}
         tools={
