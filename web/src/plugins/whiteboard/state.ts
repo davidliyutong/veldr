@@ -7,6 +7,7 @@ import { actions } from '../../actions';
 import { quotedNames } from '../../actions/context';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
+import { onReconnect } from '../../lib/reconnect';
 import { useStore } from '../../state/store';
 import { runBatch } from '../../ui/runBatch';
 import {
@@ -48,6 +49,7 @@ export const useWhiteboards = create<WhiteboardsState>(() => ({
 }));
 
 let inflightList: Promise<WhiteboardSummary[]> | undefined;
+let reloadListNeeded = false;
 
 const byUpdated = (a: WhiteboardSummary, b: WhiteboardSummary) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
 
@@ -88,10 +90,15 @@ export function forgetBoardOpened(boardId: string): void {
   useWhiteboards.setState({ opened: openedMap(forgetRecent(new Set([boardId]))) });
 }
 
-export function loadWhiteboards(): Promise<WhiteboardSummary[]> {
-  if (!inflightList) {
+export function loadWhiteboards(opts?: { fresh?: boolean }): Promise<WhiteboardSummary[]> {
+  if (inflightList) {
+    if (!opts?.fresh) return inflightList;
+    reloadListNeeded = true;
+    return inflightList.catch(() => []).then(() => inflightList ?? loadWhiteboards());
+  }
+  const run = (): Promise<WhiteboardSummary[]> => {
     useWhiteboards.setState({ loading: true, listError: undefined });
-    inflightList = whiteboardApi
+    return whiteboardApi
       .list()
       .then((list) => {
         const boards: Record<string, WhiteboardSummary> = {};
@@ -112,9 +119,16 @@ export function loadWhiteboards(): Promise<WhiteboardSummary[]> {
         throw e;
       })
       .finally(() => {
-        inflightList = undefined;
+        if (reloadListNeeded) {
+          reloadListNeeded = false;
+          inflightList = run();
+          void inflightList.catch(() => {});
+        } else {
+          inflightList = undefined;
+        }
       });
-  }
+  };
+  inflightList = run();
   return inflightList;
 }
 
@@ -149,8 +163,7 @@ export function recentBoards(boards: readonly WhiteboardSummary[], opened: Reado
 /** Reads the list again once a read in flight, which may have been
  * answered before the change, is done. */
 function reloadWhiteboards(): void {
-  const before = inflightList;
-  void (before ? before.catch(() => []).then(() => loadWhiteboards()) : loadWhiteboards()).catch(() => {});
+  void loadWhiteboards({ fresh: true }).catch(() => {});
 }
 
 /** Handles /ws plugin broadcasts from backend/features/whiteboard. A
@@ -160,7 +173,11 @@ function reloadWhiteboards(): void {
 export function applyWhiteboardMessage(data: unknown): void {
   if (!data || typeof data !== 'object') return;
   const ev = data as Partial<WhiteboardChangeEvent>;
-  if (ev.t !== 'changed' || typeof ev.boardId !== 'string' || !ev.boardId) return;
+  if (ev.t !== 'changed') return;
+  if (typeof ev.boardId !== 'string' || !ev.boardId) {
+    if (ev.kind === WhiteboardChange.Bindings) reloadWhiteboards();
+    return;
+  }
   const change: WhiteboardChangeEvent = {
     t: 'changed',
     kind: ev.kind ?? WhiteboardChange.Updated,
@@ -175,12 +192,25 @@ export function applyWhiteboardMessage(data: unknown): void {
     noteBoardDeleted(change.boardId);
     return;
   }
-  if (change.kind === WhiteboardChange.Renamed) {
-    reloadWhiteboards();
-    return;
-  }
-  void loadWhiteboards().catch(() => {});
+  reloadWhiteboards();
 }
+
+const reconnectBoardListeners = new Set<() => void>();
+
+/** Subscribes open WhiteboardPanes to /ws reconnects so missed remote edits resync. */
+export function onWhiteboardReconnect(fn: () => void): () => void {
+  reconnectBoardListeners.add(fn);
+  return () => {
+    reconnectBoardListeners.delete(fn);
+  };
+}
+
+onReconnect(() => {
+  if (useWhiteboards.getState().loaded || Object.keys(useWhiteboards.getState().boards).length > 0) {
+    reloadWhiteboards();
+  }
+  for (const fn of [...reconnectBoardListeners]) fn();
+});
 
 /** Opens a new whiteboard tab on its landing (a new board, or a recent one). */
 export function openWhiteboardLanding(machine: string): Promise<string> {

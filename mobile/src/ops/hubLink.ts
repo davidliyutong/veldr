@@ -438,6 +438,10 @@ export class HubOpsLink implements MobileOpLink {
           this.emit('inbox.update', { machineId: m.m, ...(m.data as Record<string, unknown>) });
           return;
         }
+        if (m.t === 'plugin' && m.plugin === 'terminals' && typeof m.m === 'string' && m.data && typeof m.data === 'object') {
+          this.emit('terminal.update', { machineId: m.m, msg: m.data });
+          return;
+        }
         if (m.t === 'agent' && typeof m.m === 'string' && m.data && typeof m.data === 'object') {
           this.emit('agent.update', { machineId: m.m, ...(m.data as Record<string, unknown>) });
         }

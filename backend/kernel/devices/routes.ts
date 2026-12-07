@@ -11,7 +11,7 @@
 // names (docs/features/53-mobile-pwa.md#notifications); the presence, on that
 // session itself (Peer.presence).
 import { z } from 'zod';
-import { atLeast } from '../access/index.ts';
+import { atLeast, type Access } from '../access/index.ts';
 import { Fail, forbidden } from '../fail.ts';
 import { jsonBody, type Http } from '../http/app.ts';
 import type { Ctx } from '../http/env.ts';
@@ -37,6 +37,7 @@ export const DEVICES_ROUTES_META = [
 export interface DeviceRoutesDeps {
   identity: HubIdentity;
   devices: PairedDevices;
+  access?: Access;
   /** The ids of the paired devices with an open hublink session. */
   online?: () => readonly string[];
 }
@@ -69,7 +70,7 @@ function callingPhone(c: Ctx, devices: PairedDevices): PairedDevice {
 /** Registers /api/devices and /api/push/target routes on http. */
 export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
   const { app } = http;
-  const { identity, devices, online } = deps;
+  const { identity, devices, access, online } = deps;
 
   app.get('/api/devices', (c) => {
     requireAdmin(c);
@@ -94,6 +95,7 @@ export function deviceRoutes(http: Http, deps: DeviceRoutesDeps): void {
       disconnected,
       via: 'http',
     });
+    access?.notify('devices');
     return c.json({
       rev: devices.rev,
       revoked: device.id,

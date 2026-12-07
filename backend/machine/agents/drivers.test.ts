@@ -3,14 +3,25 @@
 // OpenCode's read-only SQLite worker isolation.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  watch as fsWatch,
+  writeFileSync,
+  type FSWatcher,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SessionFrom, TranscriptCode } from '#shared/proto/agentproto/index.ts';
 import { openCodeDbPaths } from './opencode.ts';
 import type { ProcEntry, ProcSource } from './procs.ts';
 import { Resolver, type Found } from './sessions.ts';
-import { tailOneTranscript } from './transcript.ts';
+import { tailOneTranscript, tailTranscripts } from './transcript.ts';
 
 const dirs: string[] = [];
 const resolvers: Resolver[] = [];
@@ -524,5 +535,157 @@ describe('Antigravity (agy) main transcript & strict ambiguity across Claude/Cod
     chmodSync(recPath, 0o600);
     const claudePid = await e.r.resolveStatus('claude', { pid: 400, argv: ['claude'], cwd: e.work });
     expect(claudePid).toEqual({ status: 'resolved', found: { id: s1, source: SessionFrom.PID } as Found });
+  });
+});
+
+describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
+  test('wakes immediately on JSONL growth via fs.watch, ignores unrelated sibling files, and closes watchers on wakeup and abort', async () => {
+    const e = makeTempEnv();
+    const s1 = sid(81);
+    const encCwd = encodeURIComponent(e.work);
+    const sessDir = join(e.home, '.grok', 'sessions', encCwd, s1);
+    mkdirSync(sessDir, { recursive: true });
+    const file = join(sessDir, 'updates.jsonl');
+    const mkChunk = (text: string, ts: number) =>
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: s1,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+          _meta: { agentTimestampMs: ts },
+        },
+      }) + '\n';
+    writeFileSync(file, mkChunk('First line', e.now - 1000));
+
+    const init = await tailOneTranscript(e.r, { kind: 'grok', session: s1, from: 0, back: true });
+    expect(init.events).toHaveLength(1);
+
+    let openWatchers = 0;
+    let totalWatchers = 0;
+    const trackedWatch = ((dir: string, opts: { persistent?: boolean }, cb: (ev: string, fn: string | null) => void) => {
+      const real = fsWatch(dir, opts, cb);
+      openWatchers++;
+      totalWatchers++;
+      let closed = false;
+      const origClose = real.close.bind(real);
+      real.close = () => {
+        if (!closed) {
+          closed = true;
+          openWatchers--;
+        }
+        origClose();
+      };
+      return real;
+    }) as unknown as typeof fsWatch;
+
+    // 1. Appending a line wakes fs.watch well before the 5000ms waitMs deadline and closes all watchers.
+    const startedAt = Date.now();
+    const pending = tailTranscripts(e.r, [{ kind: 'grok', session: s1, from: init.next }], 5000, { watchDir: trackedWatch });
+    await Bun.sleep(40);
+    // Writing an unrelated sibling file in the same directory must not leak watchers or cause false completion.
+    writeFileSync(join(sessDir, 'other-unrelated.tmp'), 'noise\n');
+    await Bun.sleep(20);
+    appendFileSync(file, mkChunk('Second line', e.now));
+
+    const grown = await pending;
+    const elapsed = Date.now() - startedAt;
+    expect(grown[0]?.events).toHaveLength(1);
+    expect(JSON.stringify(grown[0]?.events)).toContain('Second line');
+    expect(elapsed).toBeLessThan(1500);
+    expect(totalWatchers).toBeGreaterThanOrEqual(1);
+    expect(openWatchers).toBe(0);
+
+    // 2. Aborting signal while waiting wakes immediately and closes all active watchers.
+    const ac = new AbortController();
+    const abortStart = Date.now();
+    const waiting = tailTranscripts(e.r, [{ kind: 'grok', session: s1, from: grown[0]!.next }], 8000, {
+      signal: ac.signal,
+      watchDir: trackedWatch,
+    });
+    await Bun.sleep(40);
+    expect(openWatchers).toBe(1);
+    ac.abort();
+    const abortedOut = await waiting;
+    expect(Date.now() - abortStart).toBeLessThan(500);
+    expect(abortedOut[0]?.events ?? []).toEqual([]);
+    expect(openWatchers).toBe(0);
+
+    // 3. Fallback when fs.watch throws: falls back cleanly without throwing or leaking.
+    const throwingWatch = (() => {
+      throw new Error('ENOSYS');
+    }) as unknown as typeof fsWatch;
+    const fbStart = Date.now();
+    const fbOut = await tailTranscripts(e.r, [{ kind: 'grok', session: s1, from: grown[0]!.next }], 120, {
+      watchDir: throwingWatch,
+    });
+    expect(Date.now() - fbStart).toBeGreaterThanOrEqual(80);
+    expect(fbOut[0]?.events).toEqual([]);
+  });
+
+  test('wakes immediately on OpenCode SQLite DB updates via parent directory fs.watch', async () => {
+    const e = makeTempEnv();
+    const dbDir = join(e.home, '.local', 'share', 'opencode');
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = join(dbDir, 'opencode.db');
+    const s1 = 'ses_watch12345';
+
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER, time_updated INTEGER, data TEXT NOT NULL);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER, time_updated INTEGER, data TEXT NOT NULL);
+    `);
+    db.prepare('INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?)').run(s1, e.work, 'Watch OC', e.now - 2000, e.now - 1000);
+    db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)').run(
+      'msg_1',
+      s1,
+      e.now - 1000,
+      e.now - 1000,
+      JSON.stringify({ role: 'user', time: { created: e.now - 1000 } }),
+    );
+    db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)').run(
+      'prt_1',
+      'msg_1',
+      s1,
+      e.now - 1000,
+      e.now - 1000,
+      JSON.stringify({ type: 'text', text: 'Initial OC prompt' }),
+    );
+    db.close();
+
+    const init = await tailOneTranscript(e.r, { kind: 'opencode', session: s1, from: 0, back: true });
+    expect(init.next).toBe(1);
+
+    let openWatchers = 0;
+    const trackedWatch = ((dir: string, opts: { persistent?: boolean }, cb: (ev: string, fn: string | null) => void) => {
+      const real: FSWatcher = fsWatch(dir, opts, cb);
+      openWatchers++;
+      let closed = false;
+      const origClose = real.close.bind(real);
+      real.close = () => {
+        if (!closed) {
+          closed = true;
+          openWatchers--;
+        }
+        origClose();
+      };
+      return real;
+    }) as unknown as typeof fsWatch;
+
+    const pending = tailTranscripts(e.r, [{ kind: 'opencode', session: s1, from: init.next }], 5000, { watchDir: trackedWatch });
+    await Bun.sleep(40);
+    const db2 = new Database(dbPath);
+    db2
+      .prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)')
+      .run('msg_2', s1, e.now, e.now, JSON.stringify({ role: 'assistant', finish: 'stop', time: { created: e.now, completed: e.now } }));
+    db2
+      .prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)')
+      .run('prt_2', 'msg_2', s1, e.now, e.now, JSON.stringify({ type: 'text', text: 'Live SQLite reply' }));
+    db2.close();
+
+    const grown = await pending;
+    expect(JSON.stringify(grown[0]?.events)).toContain('Live SQLite reply');
+    expect(openWatchers).toBe(0);
   });
 });

@@ -15,6 +15,7 @@ import { accessErrorText, createAccessUser, type AccessGrant, type AccessUser } 
 import { confirmDialog } from '../../dialog';
 import { useClosable } from '../../dialogClose';
 import { t, type MessageKey } from '../../i18n';
+import { startVisiblePolling } from '../../lib/scheduler';
 import { setSetting } from '../../settings';
 import { CopyButton } from './CopyButton';
 import { deviceClassLabel, formatCountdown, levelLabel } from './labels';
@@ -680,10 +681,16 @@ function CloudPairStep({
         inFlight = false;
       }
     };
-    const id = window.setInterval(() => void poll(), CLOUD_PAIR_POLL_MS);
+    // The session was just created (status Open); wait CLOUD_PAIR_POLL_MS for
+    // the first poll while visible, and poll at once when returning from hidden.
+    const stop = startVisiblePolling(CLOUD_PAIR_POLL_MS, poll, {
+      maxBackoffMs: CLOUD_PAIR_POLL_MS,
+      immediate: false,
+      runOnShow: true,
+    });
     return () => {
       active = false;
-      window.clearInterval(id);
+      stop();
     };
   }, [live, created.sessionId, onUpdate, notifyConfirmed]);
 

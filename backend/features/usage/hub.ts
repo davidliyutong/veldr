@@ -174,7 +174,8 @@ export const usageFeature = (o: UsageOptions = {}) =>
       ctx.machineApi.put('/deepseek-key', ctx.mutating('deepseek_key'), async (c) => {
         const body = await readJSON(c, 4096, keyBody);
         await ctx.call(c.var.machine, usageProtocol, 'setDeepseekKey', { key: body.key }, { signal: c.req.raw.signal });
-        usage.refresh();
+        const at = usage.refresh();
+        if (at > usage.now()) usage.broadcast();
         return c.json({ ok: true });
       });
 

@@ -21,8 +21,7 @@ import type { DeviceClass } from '../access/types.ts';
 import type { Machines } from '../machines/manager.ts';
 import type { PairedDevices } from './index.ts';
 
-/** How often what the hub observes is decided again besides the changes it
- * is told of (the Cloud's sign-in, which it is not told of). */
+/** Optional fallback recheck interval (ms) when explicitly requested by tests. */
 export const AGENT_WATCH_RECHECK_MS = 30_000;
 
 export interface AgentWatchOptions {
@@ -49,7 +48,7 @@ export class AgentWatch {
   private readonly o: AgentWatchOptions;
   private readonly held = new Map<string, () => void>();
   private readonly stops: Array<() => void> = [];
-  private readonly timer: ReturnType<typeof setInterval>;
+  private readonly timer?: ReturnType<typeof setInterval>;
   private closed = false;
   private updating = false;
   private again = false;
@@ -63,8 +62,10 @@ export class AgentWatch {
       o.machines.subscribe({ state: update }),
       o.onSessions?.(update) ?? (() => {}),
     );
-    this.timer = setInterval(update, o.recheckMs ?? AGENT_WATCH_RECHECK_MS);
-    this.timer.unref?.();
+    if (o.recheckMs !== undefined && o.recheckMs > 0) {
+      this.timer = setInterval(update, o.recheckMs);
+      this.timer.unref?.();
+    }
     this.update();
   }
 
@@ -112,7 +113,7 @@ export class AgentWatch {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    clearInterval(this.timer);
+    if (this.timer !== undefined) clearInterval(this.timer);
     for (const stop of this.stops.splice(0)) stop();
     for (const release of this.held.values()) release();
     this.held.clear();

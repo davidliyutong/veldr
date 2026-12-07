@@ -4,6 +4,7 @@
 // removing the pairing, which asks first.
 import { useEffect, useState } from 'react';
 import { KeyRound, Pencil, Trash2 } from 'lucide-react';
+import { useMinuteClock } from '../../../../web/src/lib/scheduler.ts';
 import { StatusDot } from '../../../../web/src/ui/Badge.tsx';
 import { Dialog } from '../../../../web/src/ui/Dialog.tsx';
 import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
@@ -118,12 +119,7 @@ export function PushSwitch({ pairing }: { readonly pairing: HubPairingRecord }) 
 /** A Countdown-free time left on the active Hub's Cloud lease, in minutes. */
 function useLeaseMinutes(active: boolean): number | null {
   const lease = useMobileStore((s) => s.leaseExpiresAt);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active || !lease) return;
-    const timer = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(timer);
-  }, [active, lease]);
+  const now = useMinuteClock(active && Boolean(lease), 30_000);
   return active && lease && lease > now ? Math.max(1, Math.ceil((lease - now) / 60_000)) : null;
 }
 

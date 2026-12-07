@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, posix } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +11,7 @@ import { Fail } from '#kernel/fail.ts';
 import { refusal } from '#machine/dispatch.ts';
 import type { ActionContext, MachineEnv } from '#machine/feature.ts';
 import { databasesFeature, type DriverOpener } from './hub.ts';
+import { ConnectionStore } from './store.ts';
 import { databasesMachine } from './machine.ts';
 import { SqliteDriver } from './drivers/sqlite.ts';
 import { databasesProtocol } from './protocol.ts';
@@ -493,6 +494,73 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
       await stopHub();
       await served.close?.();
       ac.abort();
+    }
+  });
+
+  test('broadcasts /ws changes on connection, session and row mutations and reloads external databases.json edits', async () => {
+    const dir = tempDir();
+    const dbPath = join(dir, 'live.db');
+    const d = new DatabaseSync(dbPath);
+    d.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);');
+    d.close();
+
+    const opener = sqliteBackedOpener(dbPath);
+    const store = new ConnectionStore({
+      metaFile: join(dir, 'databases.json'),
+      credentialsFile: join(dir, 'databases-credentials.json'),
+      keyFile: join(dir, 'databases.key'),
+      logger: discard,
+    });
+    const feature = databasesFeature({ store, openDriver: opener.openDriver });
+    const h = testHub({ features: [feature], settings: { [SWITCH]: true } });
+    const stop = running(h.hub);
+    const sent: Array<Record<string, unknown>> = [];
+    const handlers = h.hub.pages.connect(
+      { send: (d) => void sent.push(JSON.parse(d as string) as Record<string, unknown>), buffered: 0, close() {} },
+      { client: 'remote', level: 'admin', who: {} },
+    );
+    try {
+      const createRes = await h.request('POST', '/api/p/databases/connections', {
+        origin: ORIGIN,
+        body: JSON.stringify({
+          name: 'Primary',
+          engine: 'postgres',
+          host: '127.0.0.1',
+          port: 5432,
+          database: 'app',
+          username: 'app',
+          readOnly: false,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { id } = (await body<{ connection: { id: string } }>(createRes)).connection;
+
+      const insRes = await h.request('POST', `/api/p/databases/connections/${id}/rows`, {
+        origin: ORIGIN,
+        body: JSON.stringify({ table: 'items', values: { id: 1, label: 'alpha' } }),
+      });
+      expect(insRes.status).toBe(201);
+
+      const events = sent.filter((m) => m.t === 'plugin' && m.plugin === 'databases');
+      expect(events.some((m) => (m.data as { kind?: string }).kind === 'connections')).toBe(true);
+      expect(events.some((m) => (m.data as { kind?: string }).kind === 'table')).toBe(true);
+
+      // External edit on disk reloads connections and pushes `{ kind: 'connections' }`.
+      const beforeCount = sent.filter(
+        (m) => m.t === 'plugin' && m.plugin === 'databases' && (m.data as { kind?: string }).kind === 'connections',
+      ).length;
+      writeFileSync(join(dir, 'databases.json'), JSON.stringify({ version: 1, connections: [] }), 'utf8');
+      await waitFor(
+        'external databases.json reload broadcast',
+        () =>
+          sent.filter((m) => m.t === 'plugin' && m.plugin === 'databases' && (m.data as { kind?: string }).kind === 'connections').length >
+          beforeCount,
+      );
+      const listed = await body<{ connections: unknown[] }>(await h.request('GET', '/api/p/databases/connections'));
+      expect(listed.connections).toHaveLength(0);
+    } finally {
+      handlers.close?.(1000, '');
+      await stop();
     }
   });
 });

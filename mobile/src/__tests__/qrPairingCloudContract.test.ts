@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { verifyPopSignature, utf8Encode as cloudUtf8Encode } from '../../../cloud/src/core/crypto.ts';
 import { buildPairingPopMessage as cloudBuildPairingPopMessage } from '../../../cloud/src/core/pairing.ts';
 import { base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
@@ -361,5 +361,78 @@ describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud C
         signal: ac.signal,
       }),
     ).rejects.toMatchObject({ code: 'pairing_aborted' });
+  });
+
+  it('pauses Step 3 Cloud pairing polling while document is hidden and wakes immediately on visibilitychange', async () => {
+    vi.useFakeTimers();
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let vis: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis });
+    try {
+      const now = 1_700_000_000_000;
+      const hubPubkey = base64UrlEncode(new Uint8Array(32).fill(0x44));
+      let polls = 0;
+      let status: 'claimed' | 'confirmed' = 'claimed';
+
+      const cloud = new MobileCloudClient({
+        baseUrl: 'https://cloud.example.test',
+        fetchImpl: async () => {
+          polls++;
+          return new Response(
+            JSON.stringify({
+              session: {
+                id: 'pair_vis_1',
+                hubId: 'hub_vis',
+                accountId: ALICE_USER.id,
+                hubPubkey,
+                challenge: 'ch',
+                status,
+                claimedDeviceId: null,
+                claimedDevicePubkey: 'devpub',
+                claimedPushPubkey: 'pushpub',
+                claimedPopVerified: true,
+                confirmedDeviceId: status === 'confirmed' ? 'dev_vis_1' : null,
+                confirmedBy: status === 'confirmed' ? 'alice@example.com' : null,
+                confirmedAt: status === 'confirmed' ? now + 500 : null,
+                expiresAt: now + 60_000,
+              },
+            }),
+            { status: 200 },
+          );
+        },
+      });
+
+      const promise = waitForPairingConfirmation({
+        cloud,
+        sessionId: 'pair_vis_1',
+        expiresAt: now + 60_000,
+        pollIntervalMs: 1500,
+        now: () => now,
+      });
+
+      // Let first poll run while visible -> enters 1500ms sleep.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(polls).toBe(1);
+
+      // Hide the PWA mid-sleep: pending timer is cleared and zero polls run even across 20s!
+      vis = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(polls).toBe(1);
+
+      // Operator confirms while PWA is hidden; returning to visible wakes immediately without waiting 1500ms.
+      status = 'confirmed';
+      vis = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(0);
+
+      const res = await promise;
+      expect(polls).toBe(2);
+      expect(res.confirmedDeviceId).toBe('dev_vis_1');
+    } finally {
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      else delete (document as { visibilityState?: unknown }).visibilityState;
+      vi.useRealTimers();
+    }
   });
 });

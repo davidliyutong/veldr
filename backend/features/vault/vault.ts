@@ -227,6 +227,24 @@ export class Vault {
     this.ctx.broadcast({ type: 'changed' });
   }
 
+  /** Reconciles external disk edits to `vault.json` while locked and notifies
+   * open pages so backup restores or external replacements reflect immediately. */
+  async onExternalFileChange(): Promise<void> {
+    if (this.#stopped) return;
+    if (!this.#store) {
+      this.changed();
+      return;
+    }
+    try {
+      if (await this.#store.reloadIfLocked()) this.changed();
+    } catch {
+      // File became unreadable on disk while locked: drop the cached Store so
+      // open() reports the OpenError code, and notify pages.
+      this.#store = undefined;
+      this.changed();
+    }
+  }
+
   audit(c: Ctx | null, event: string, fields: Record<string, unknown>): void {
     this.ctx.audit.log(c ? c.var.who : null, event, fields);
   }

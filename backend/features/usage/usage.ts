@@ -331,8 +331,10 @@ export class Usage {
   }
 
   /** Notifies the scheduler that usage or plugin settings changed so it
-   * recomputes its sleep deadline immediately. */
+   * recomputes its sleep deadline and pushes updated visibility/cadence to open pages. */
   settingsChanged(): void {
+    this.spend.invalidate();
+    if (this.updatedAt > 0) this.broadcast();
     this.wake();
   }
 
@@ -444,10 +446,26 @@ export class Usage {
   /** Drops what is kept of a removed machine (its last spend too). */
   forget(m: string): void {
     this.spend.forget(m);
-    this.machines.delete(m);
+    let touched = this.machines.delete(m);
     this.readyNow.delete(m);
     this.joined.delete(m);
     this.dropAgents(m);
+    for (const [k, a] of this.accounts) {
+      const next = a.machines.filter((id) => id !== m);
+      if (next.length !== a.machines.length) {
+        touched = true;
+        if (next.length === 0) {
+          this.accounts.delete(k);
+          continue;
+        }
+        a.machines = next;
+        if (a.issues) {
+          const left = a.issues.filter((i) => i.machine !== m);
+          a.issues = left.length ? left : undefined;
+        }
+      }
+    }
+    if (touched && this.updatedAt > 0) this.broadcast();
   }
 
   /** Runs the scheduler until signal ends. */

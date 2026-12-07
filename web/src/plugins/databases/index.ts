@@ -3,11 +3,21 @@
 // MongoDB and machine-side SQLite files opened from the File Explorer.
 import { Database } from 'lucide-react';
 import { actions } from '../../actions';
+import { t } from '../../i18n';
+import type { PluginView } from '../../term/layout';
 import type { PluginDef } from '../api';
-import { DatabasesService } from '../platform';
+import { DatabasesService, FileExplorerService, useService } from '../platform';
 import { databasesServiceApi, openDatabaseTab } from './api';
 import { DatabasePane } from './DatabasePane';
+import { databasesMessage } from './state';
 import { DATABASES_OPEN_COMMAND, DATABASES_PLUGIN, DATABASES_VIEW, databaseViewTitle, sqlitePathOf } from './view';
+
+function useDatabaseSqliteGone(m: string, v: PluginView): string | undefined {
+  const explorer = useService(FileExplorerService);
+  const p = sqlitePathOf(v) ?? '';
+  const gone = explorer?.useFileGone ? explorer.useFileGone(m, p) : false;
+  return p && gone ? t('files.gone') : undefined;
+}
 
 export const databasesPlugin: PluginDef = {
   id: DATABASES_PLUGIN,
@@ -19,11 +29,15 @@ export const databasesPlugin: PluginDef = {
   activate(ctx) {
     ctx.services.provide(DatabasesService, databasesServiceApi);
   },
+  onMessage(m, data) {
+    databasesMessage(m, data);
+  },
   paneViews: {
     [DATABASES_VIEW]: {
       icon: Database,
       title: (_m, v) => databaseViewTitle(v),
       path: (_m, v) => sqlitePathOf(v),
+      useGone: useDatabaseSqliteGone,
       component: DatabasePane,
     },
   },

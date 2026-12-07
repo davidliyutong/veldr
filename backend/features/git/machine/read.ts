@@ -1228,6 +1228,16 @@ export async function watch(root: string, maxWatched = MAX_WATCHED): Promise<Obj
   const configHash = createHash('sha256');
   await add(configHash, posix.join(common, 'config'));
   await add(configHash, posix.join(gitDir, 'config.worktree'));
+  await add(configHash, posix.join(root, '.gitmodules'));
+  const worktreesDir = posix.join(common, 'worktrees');
+  await add(configHash, worktreesDir);
+  try {
+    const wtEntries = await folders.list(worktreesDir, 64);
+    wtEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of wtEntries) await add(configHash, posix.join(worktreesDir, e.name));
+  } catch {
+    // no linked worktrees directory
+  }
   const configSum = configHash.digest();
   const all = createHash('sha256').update(refsSum).update(configSum);
   for (const name of [

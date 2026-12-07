@@ -45,6 +45,8 @@ import './search.css';
 
 /** How long typing pauses before the search runs. */
 export const DEBOUNCE_MS = 300;
+/** Debounce window before auto-refreshing active search results after external file activity. */
+export const FILE_ACTIVITY_DEBOUNCE_MS = 500;
 
 /** The workspace shown (its id), of the machine shown. */
 const placeOf = (): string => {
@@ -147,6 +149,13 @@ export function SearchPanel() {
     const timer = setTimeout(() => void runSearch(m, dir), s.query && typing ? DEBOUNCE_MS : 0);
     return () => clearTimeout(timer);
   }, [m, dir, s.query, s.regex, s.caseSensitive, s.wholeWord, s.noIgnore, s.include, s.exclude]);
+
+  // Refresh shown results silently when files inside the searched folder change on disk.
+  useEffect(() => {
+    if (!s.stale || s.busy || !s.query || !m || !dir) return;
+    const timer = setTimeout(() => void runSearch(m, dir, true), FILE_ACTIVITY_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [s.stale, s.busy, s.query, m, dir]);
 
   const result = s.result && s.result.m === m ? s.result.data : undefined;
   const resultNoIgnore = s.result && s.result.m === m ? !!s.result.noIgnore : s.noIgnore;

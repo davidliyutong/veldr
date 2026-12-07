@@ -5,6 +5,7 @@
 import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react';
 import { Camera, X } from 'lucide-react';
 import { PAIRING_OFFER_SCHEME } from '../../../../backend/shared/proto/pairing/offer.ts';
+import { useSecondTick } from '../../../../web/src/lib/scheduler.ts';
 import { Spinner } from '../../../../web/src/ui/Spinner.tsx';
 import { APP_SLUG } from '../../brand.ts';
 import { useApp } from '../../app/context.ts';
@@ -24,13 +25,9 @@ const QrScanner = lazy(() => import('../QrScanner.tsx').then((m) => ({ default: 
  * the direct flow's (a pairing offer, by code over WSS). */
 export type PairingProgress = { readonly stage: CloudPairingStage } | DirectPairingProgress;
 
-/** `m:ss` until a moment, updated every second. */
+/** `m:ss` until a moment, updated every second while visible. */
 function Countdown({ until }: { readonly until: number }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+  const now = useSecondTick(true);
   const left = Math.max(0, Math.ceil((until - now) / 1000));
   const time = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
   return <span className="pair-countdown">{t('pair.timeLeft', { time })}</span>;

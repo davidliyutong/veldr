@@ -6,7 +6,10 @@ import type { AgentStatusEvent, MachineState } from './machine';
 import type { GuiState } from '../gui/state';
 import type { DownloadEvent } from '../download';
 import { RETRY_RESET_MS, retryDelay } from './retry';
+import { emitReconnect, onReconnect } from './reconnect';
 import { openChannel } from './transport';
+
+export { emitReconnect, onReconnect };
 
 type Listener = {
   onMachines(list: MachineState[]): void;
@@ -62,6 +65,7 @@ class Conn {
   // was last told; the hub lets the most recently used page play sounds.
   private lastInput = Date.now();
   private lastActiveSent = 0;
+  private connectedOnce = false;
   connected = false;
 
   start(listener: Listener) {
@@ -76,9 +80,12 @@ class Conn {
     let openedAt: number | undefined;
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      const isReconnect = this.connectedOnce;
+      this.connectedOnce = true;
       this.connected = true;
       openedAt = performance.now();
       this.listener?.onConnection(true);
+      if (isReconnect) emitReconnect();
       this.rawSend({ t: 'active', idle: Date.now() - this.lastInput });
       if (this.theme) this.rawSend({ t: 'theme', kind: this.theme });
       this.queuedLength = 0;

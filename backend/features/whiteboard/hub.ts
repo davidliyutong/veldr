@@ -199,7 +199,12 @@ export function whiteboardFeature(o: WhiteboardOptions = {}): FeatureDef {
       });
 
       ctx.onForget((machine) => {
-        void store.forgetMachine(machine).catch((e) => ctx.logger(`whiteboard forget ${machine}: ${(e as Error).message}`));
+        void store
+          .forgetMachine(machine)
+          .then((removed) => {
+            if (removed > 0) ctx.broadcast({ t: 'changed', kind: 'bindings', boardId: '' });
+          })
+          .catch((e) => ctx.logger(`whiteboard forget ${machine}: ${(e as Error).message}`));
       });
 
       ctx.service('store', async (signal) => {

@@ -253,19 +253,75 @@ export interface WaitForPairingConfirmationOptions {
   readonly signal?: AbortSignal;
 }
 
-function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
+function waitUntilVisible(signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
   }
+  if (!isDocumentHidden()) {
+    return Promise.resolve();
+  }
   return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+      signal?.removeEventListener('abort', onAbort);
+    };
     const onAbort = () => {
-      clearTimeout(timer);
+      cleanup();
       reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
     };
-    const timer = setTimeout(() => {
+    const onVis = () => {
+      if (!isDocumentHidden()) {
+        cleanup();
+        resolve();
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function sleepVisible(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
+  }
+  if (isDocumentHidden()) {
+    return waitUntilVisible(signal);
+  }
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const cleanup = () => {
+      clearTimer();
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
       signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted'));
+    };
+    const onVis = () => {
+      if (isDocumentHidden()) {
+        clearTimer();
+      } else {
+        cleanup();
+        resolve();
+      }
+    };
+    timer = setTimeout(() => {
+      timer = undefined;
+      cleanup();
       resolve();
     }, ms);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -273,6 +329,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 /**
  * Step 3 (mobile side): bounded poll of `GET /v1/pairing/sessions/:id` until the
  * Hub operator confirms the claimed device, or until expiry / cancellation / abort.
+ * Pauses polling while the document is hidden and wakes immediately on visibilitychange.
  */
 export async function waitForPairingConfirmation(opts: WaitForPairingConfirmationOptions): Promise<CloudPairingSession> {
   const nowFn = opts.now ?? (() => Date.now());
@@ -280,6 +337,12 @@ export async function waitForPairingConfirmation(opts: WaitForPairingConfirmatio
   const maxPolls = Math.max(1, Math.min(300, opts.maxPolls ?? 200));
 
   for (let attempt = 0; attempt < maxPolls; attempt++) {
+    if (opts.signal?.aborted) {
+      throw new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted');
+    }
+    if (isDocumentHidden()) {
+      await waitUntilVisible(opts.signal);
+    }
     if (opts.signal?.aborted) {
       throw new QrPairingError('pairing_aborted', 'Pairing confirmation wait was aborted');
     }
@@ -299,11 +362,15 @@ export async function waitForPairingConfirmation(opts: WaitForPairingConfirmatio
     }
 
     if (attempt + 1 >= maxPolls) break;
+    if (isDocumentHidden()) {
+      await waitUntilVisible(opts.signal);
+      continue;
+    }
     const remainingMs = opts.expiresAt - nowFn();
     if (remainingMs <= 0) {
       throw new QrPairingError('pairing_expired', 'QR pairing session expired before Hub confirmation');
     }
-    await sleepAbortable(Math.min(intervalMs, remainingMs), opts.signal);
+    await sleepVisible(Math.min(intervalMs, remainingMs), opts.signal);
   }
 
   throw new QrPairingError('pairing_timeout', 'Timed out waiting for Hub operator confirmation');

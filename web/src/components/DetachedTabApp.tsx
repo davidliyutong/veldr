@@ -24,14 +24,16 @@ import { frameKey as codeFrameKey, windowFocused } from '../codeFrames';
 import { frameKey as browserFrameKey, nativeViewId as browserNativeViewId } from '../plugins/browser/frames';
 import { loadWebApps } from '../plugins/browser/webApps';
 import { BROWSER_PLUGIN, isBrowserView } from '../plugins/browser/view';
-import { applySettings, loadSettings } from '../settings';
+import { applySettings, loadSettings, useSettings } from '../settings';
+import { canOperate, loadCapabilities, notifyAccessChanged } from '../access';
 import { applyKeybindings, loadKeybindings, useKeys, type Binding } from '../keybindings';
 import { t } from '../i18n';
 import * as L from '../term/layout';
 import { useGui } from '../gui/state';
 import { bridgeDownload, downloadEvent, resyncDownloads } from '../download';
 import { sendTarget } from '../lib/bridge';
-import { pluginMessage, usePluginOn, useViewsOf } from '../plugins/registry';
+import { activateByEvent } from '../plugins/platform';
+import { pluginMessage, PluginOverlays, usePluginOn, useViewsOf } from '../plugins/registry';
 import { actions, closeCount, lostText, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from '../bootstrap';
 import {
@@ -268,7 +270,14 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
             void loadSettings();
             void loadKeybindings();
             void loadConfig();
-            if (hostCaps().webApps) void loadWebApps();
+            if (hostCaps().webApps) void loadWebApps({ fresh: true });
+            notifyAccessChanged({});
+            void loadCapabilities().then((caps) => {
+              if (!caps) return;
+              const viewOnly = !canOperate(caps.level);
+              useStore.setState({ viewOnly });
+              useSettings.setState({ viewOnly, level: caps.level ?? 'view' });
+            });
           } else {
             void retryFailedBootstrap(boot);
           }
@@ -290,6 +299,15 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       onDownload: (ev) => downloadEvent(ev),
       onGui: (st) => useGui.getState().setState(st),
       onSettings: (msg) => applySettings(msg, 'backend'),
+      onAccess: (msg) => {
+        notifyAccessChanged(msg);
+        void loadCapabilities().then((caps) => {
+          if (!caps) return;
+          const viewOnly = !canOperate(caps.level);
+          useStore.setState({ viewOnly });
+          useSettings.setState({ viewOnly, level: caps.level ?? 'view' });
+        });
+      },
       onPlugin: (plugin, pm, data) => pluginMessage(plugin, pm, data),
     });
     let uiWs: WebSocket | undefined;
@@ -305,7 +323,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
             const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
             if (msg.t === 'ui.settings') applySettings(msg, 'ui');
             else if (msg.t === 'keybindings') applyKeybindings(msg);
-            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps();
+            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps({ fresh: true });
           } catch {
             // Ignore malformed UI channel frames.
           }
@@ -319,6 +337,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       }
     };
     connectUiWs();
+    void activateByEvent('onStartupFinished');
     terms.start();
     terms.subscribe(m);
 
@@ -505,6 +524,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
         </div>
       </main>
       <CodeLayer />
+      <PluginOverlays />
       {browserOn && (
         <Suspense fallback={null}>
           <BrowserLayer />

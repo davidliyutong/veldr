@@ -89,7 +89,9 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
   let machines: Machines | undefined;
   let dialMs = DEFAULT_TIMING.dialMs;
   const docListeners = new Set<(machine: string, name?: string) => void>();
+  let passiveDocNotify: ((machine: string, name?: string) => void) | undefined;
   const docChanged = (machine: string, name?: string) => {
+    passiveDocNotify?.(machine, name);
     for (const fn of [...docListeners]) {
       try {
         fn(machine, name);
@@ -227,8 +229,31 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
       const opens = new Opens(h);
       ctx.agentStream(Op.TermOpen, (m, conn, hdr) => void opens.serve(m.id, conn, hdr));
 
+      const docTimers = new Map<string, ReturnType<typeof setTimeout>>();
+      let docClosed = false;
+      const clearDocTimers = (machine?: string) => {
+        for (const [k, t] of docTimers) {
+          if (machine === undefined || k.startsWith(`${machine}\0`)) {
+            clearTimeout(t);
+            docTimers.delete(k);
+          }
+        }
+      };
+      passiveDocNotify = (machine, name) => {
+        if (docClosed) return;
+        const key = `${machine}\0${name ?? ''}`;
+        if (docTimers.has(key)) return;
+        const t = setTimeout(() => {
+          docTimers.delete(key);
+          if (!docClosed) ctx.broadcast(name ? { t: 'doc', name } : { t: 'doc' }, machine);
+        }, 500);
+        t.unref?.();
+        docTimers.set(key, t);
+      };
+
       // A removed machine's backend goes; one added again starts afresh.
       ctx.onForget((id) => {
+        clearDocTimers(id);
         h.forget(id);
         opens.forget(id);
       });
@@ -248,6 +273,8 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
           },
         });
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
+        docClosed = true;
+        clearDocTimers();
         unsubscribe();
         h.close();
       });

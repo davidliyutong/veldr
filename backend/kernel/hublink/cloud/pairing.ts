@@ -266,6 +266,7 @@ export class CloudQrPairing {
         session_id: sid,
         via: 'cloud_qr',
       });
+      this.d.access.notify('devices');
       this.d.onStateChange();
 
       return {

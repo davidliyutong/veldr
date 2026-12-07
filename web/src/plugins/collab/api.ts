@@ -4,6 +4,7 @@
 // message (lib/api.ts); the external text it carries (detail) follows it.
 import { create } from 'zustand';
 import { answer, ApiError, failureCode, jsonInit, makeErrorText, request, type AnswerBody } from '../../lib/api';
+import { onReconnect } from '../../lib/reconnect';
 import {
   COLLAB_API,
   COLLAB_ERRORS,
@@ -894,3 +895,12 @@ export function collabMessage(_m: string, raw: unknown): void {
     }
   }
 }
+
+onReconnect(() => {
+  const st = useCollab.getState();
+  if (!st.hubId && !st.workspaces.length && !st.sessions.length) return;
+  void loadCollab();
+  for (const sid of Object.keys(st.messagesBySession)) {
+    void loadMessages(sid).catch(() => {});
+  }
+});

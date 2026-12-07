@@ -17,6 +17,7 @@ import { useKeys, type Binding } from '../../keybindings';
 import { applies, handleForwardedShortcut } from '../../keymap';
 import { gestureOf } from '../../keys';
 import { nativeViewsFor, nudgeNativeViews } from '../../lib/nativeViews';
+import { startVisiblePolling } from '../../lib/scheduler';
 import {
   forgetFrames,
   forwardKey,
@@ -421,33 +422,76 @@ function NativeBrowserFrame({ k, page }: { k: string; page: Page }) {
   return null;
 }
 
-/** Uses a frame's forward every few minutes while the frame is mounted: a
- * forward that nothing uses ends idle. When the forward was explicitly stopped
- * (or its grant was revoked), it is NEVER auto-rebuilt by keepalive. */
+interface SharedKeepAlive {
+  m: string;
+  port: number;
+  frames: Set<string>;
+  stop?: () => void;
+}
+
+const keepAlives = new Map<string, SharedKeepAlive>();
+
+function retainKeepAlive(k: string, m: string, port: number): () => void {
+  const fk = forwardKey(m, port);
+  let entry = keepAlives.get(fk);
+  if (!entry) {
+    const next: SharedKeepAlive = { m, port, frames: new Set() };
+    next.stop = startVisiblePolling(
+      KEEPALIVE_MS,
+      () => {
+        const targets = [...next.frames];
+        if (targets.length === 0) return;
+        if (useFrames.getState().stoppedForwards[fk]) {
+          for (const frameK of targets) unloadPage(frameK);
+          return;
+        }
+        return attachForward(m, port).then(
+          (f) => {
+            const liveTargets = [...next.frames];
+            if (!f) {
+              for (const frameK of liveTargets) unloadPage(frameK);
+              return;
+            }
+            for (const frameK of liveTargets) {
+              const cur = useFrames.getState().pages[frameK];
+              if (cur?.forward && cur.forward.m === m && cur.forward.port === port && cur.forward.local !== f.local) {
+                const src = cur.src.replace(/:\d+(?=\/|$)/, `:${f.local}`);
+                showPage(frameK, { ...cur, src, forward: { ...cur.forward, local: f.local } });
+              }
+            }
+          },
+          (e) => console.warn(errorText(e, m)),
+        );
+      },
+      { maxBackoffMs: KEEPALIVE_MS, immediate: false, runOnShow: true },
+    );
+    entry = next;
+    keepAlives.set(fk, entry);
+  }
+  const curEntry = entry;
+  curEntry.frames.add(k);
+  return () => {
+    curEntry.frames.delete(k);
+    if (curEntry.frames.size === 0) {
+      curEntry.stop?.();
+      curEntry.stop = undefined;
+      if (keepAlives.get(fk) === curEntry) keepAlives.delete(fk);
+    }
+  };
+}
+
+/** Uses a frame's forward every few minutes while at least one frame on that
+ * `(m, port)` is mounted and the window is visible: a forward that nothing uses
+ * ends idle. Deduplicated across tabs/frames on the same `(m, port)`. When the
+ * forward was explicitly stopped (or its grant was revoked), it is NEVER
+ * auto-rebuilt by keepalive. */
 function useKeepAlive(k: string, page: Page) {
   const fw = page.forward;
   const m = fw?.m;
   const port = fw?.port;
   useEffect(() => {
     if (m === undefined || port === undefined) return;
-    const timer = window.setInterval(() => {
-      if (useFrames.getState().stoppedForwards[forwardKey(m, port)]) {
-        unloadPage(k);
-        return;
-      }
-      attachForward(m, port).then(
-        (f) => {
-          if (!f) return unloadPage(k);
-          const cur = useFrames.getState().pages[k];
-          if (cur?.forward && cur.forward.local !== f.local) {
-            const src = cur.src.replace(/:\d+(?=\/|$)/, `:${f.local}`);
-            showPage(k, { ...cur, src, forward: { ...cur.forward, local: f.local } });
-          }
-        },
-        (e) => console.warn(errorText(e, m)),
-      );
-    }, KEEPALIVE_MS);
-    return () => window.clearInterval(timer);
+    return retainKeepAlive(k, m, port);
   }, [k, m, port]);
 }
 

@@ -186,10 +186,12 @@ export class Watcher {
 
   /** Counts a page's subscription to machine m (n is 1 or -1). */
   inUse(m: string, n: number): void {
-    const c = (this.inUseCount.get(m) ?? 0) + n;
+    const prev = this.inUseCount.get(m) ?? 0;
+    const c = prev + n;
     if (c <= 0) this.inUseCount.delete(m);
     else this.inUseCount.set(m, c);
     this.record(m).lastUse = this.o.now();
+    if ((prev === 0) !== c <= 0) this.poke();
   }
 
   /** How many chats of machine m the hub knows (0 before it read them). */
@@ -242,19 +244,50 @@ export class Watcher {
     }
   }
 
+  /** Earliest timestamp (ms) when a pending retry or idle-host linger deadline
+   * expires, or null when no timer wakeup is needed. */
+  nextDeadline(): number | null {
+    if (!this.on) return null;
+    const ready = this.ready();
+    const linger = this.o.timing.lingerMs;
+    let earliest: number | null = null;
+    const consider = (at: number) => {
+      if (!Number.isFinite(at)) return;
+      if (earliest === null || at < earliest) earliest = at;
+    };
+    for (const [m, w] of this.records) {
+      if (!ready.has(m)) continue;
+      if (w.running) {
+        if (w.up && !w.dropping && ![...w.states.values()].some(live) && (this.inUseCount.get(w.id) ?? 0) === 0) {
+          consider(Math.max(w.lastUse, w.since) + linger);
+        }
+        continue;
+      }
+      if (w.due && !w.noChat) {
+        consider(w.retryAt);
+      }
+    }
+    return earliest;
+  }
+
   private wait(signal: AbortSignal): Promise<void> {
     if (this.woken || signal.aborted) {
       this.woken = false;
       return Promise.resolve();
     }
+    const deadline = this.nextDeadline();
     return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const done = () => {
-        clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
         signal.removeEventListener('abort', done);
         this.wakeUp = null;
         resolve();
       };
-      const timer = setTimeout(done, this.o.timing.tickMs);
+      if (deadline !== null) {
+        const delayMs = Math.min(Math.max(0, deadline - this.o.now()), 0x7fffffff);
+        timer = setTimeout(done, delayMs);
+      }
       signal.addEventListener('abort', done, { once: true });
       this.wakeUp = done;
     });
@@ -463,6 +496,7 @@ export class Watcher {
     Object.assign(w, { known: true, stale: false, up: true, since: this.o.now(), hostVersion: host.version });
     w.rev++;
     this.tell(w.id, this.data(w, sorted(w.states.values()), true), notes);
+    if (w.running) this.poke();
     return true;
   }
 
@@ -470,6 +504,7 @@ export class Watcher {
    * is not taken. */
   change(signal: AbortSignal, w: Watched, st: chat.ChatState): boolean {
     if (signal.aborted) return false;
+    const hadLive = [...w.states.values()].some(live);
     const old = w.states.get(st.id);
     const notes: chat.ChatState[] = [];
     if (st.state === chat.State.Deleted) {
@@ -481,6 +516,7 @@ export class Watcher {
     }
     w.rev++;
     this.tell(w.id, this.data(w, [st], false), notes);
+    if (w.running && hadLive !== [...w.states.values()].some(live)) this.poke();
     return true;
   }
 
@@ -508,5 +544,6 @@ export class Watcher {
     w?.abort?.abort();
     this.records.delete(m);
     this.inUseCount.delete(m);
+    if (this.wakeUp) this.poke();
   }
 }

@@ -12,6 +12,10 @@ import { Op } from '#shared/proto/agentproto/index.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { machineOf, rig, type Rig } from '#machine/testing.ts';
 import { monitorMachine, type MonitorOptions } from './machine.ts';
+import { darwinMetrics } from './machine/darwin.ts';
+import { Bounded } from './machine/io.ts';
+import { Rates } from './machine/rates.ts';
+import { MONITOR_DEFAULTS, type Sampling } from './machine/sample.ts';
 import { monitorProtocol } from './protocol.ts';
 import { extended } from '#shared/testdata/extended.ts';
 
@@ -27,7 +31,8 @@ async function start(o: Partial<MonitorOptions> = {}) {
   r = await rig({ features: [monitorMachine(o)] });
   const m = machineOf(r.session);
   return {
-    metrics: (timeoutMs?: number) => call(m, monitorProtocol, 'metrics', {}, { timeoutMs }),
+    metrics: (timeoutMs?: number, summary?: boolean) =>
+      call(m, monitorProtocol, 'metrics', summary ? { summary: true } : {}, { timeoutMs }),
     processes: (timeoutMs?: number) => call(m, monitorProtocol, 'processes', {}, { timeoutMs }),
     signal: (pid: number, signal: string) => call(m, monitorProtocol, 'signal', { pid, signal }),
     /** The machine's own answer to any pid (the hub's schema bounds it
@@ -187,6 +192,13 @@ describe('Linux', () => {
       expect(m2.network.rxBytesPerSec).toBeGreaterThan(0);
       expect(m2.diskIO.readBytes).toBe(100 * 512);
       expect(m2.diskIO.readBytesPerSec).toBeGreaterThan(0);
+
+      // Summary mode skips /sys sensor/fan walks and statfs disk table walks while keeping CPU, RAM, and GPUs.
+      const mSummary = await a.metrics(undefined, true);
+      expect(mSummary.disks).toEqual([]);
+      expect(mSummary.sensors).toBeUndefined();
+      expect(mSummary.memory.totalBytes).toBe(1024e6);
+      expect(mSummary.gpus).toHaveLength(2);
     } finally {
       process.env.PATH = path;
     }
@@ -225,6 +237,90 @@ describe('Linux', () => {
     } finally {
       process.env.PATH = path;
     }
+  });
+});
+
+describe('macOS (darwinMetrics)', () => {
+  test('computes CPU from os.cpus() deltas without spawning top, uses os loadavg/totalmem/uptime, skips heavy commands in summary mode, and falls back to top only when cpus() is empty', async () => {
+    const spawned: string[] = [];
+    const io = new Bounded();
+    io.cmd = async (file: string, args: string[]) => {
+      const cmd = `${file} ${args.join(' ')}`.trim();
+      spawned.push(cmd);
+      if (file === 'vm_stat') {
+        return 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages wired down: 100000.\nPages purgeable: 0.\nAnonymous pages: 300000.\nPages occupied by compressor: 100000.\n';
+      }
+      if (file === 'sysctl') return 'total = 4096.00M  used = 1024.00M  free = 3072.00M\n';
+      if (file === 'ioreg' && args.includes('IOAccelerator')) {
+        return '+-o AGX\n  {\n    "model" = "Apple M4"\n    "PerformanceStatistics" = {"Device Utilization %"=35,"In use system memory"=1073741824}\n  }\n';
+      }
+      if (file === 'ioreg' && args.includes('IOBlockStorageDriver')) {
+        return '    "Statistics" = {"Bytes (Read)"=2048,"Bytes (Write)"=1024}\n';
+      }
+      if (file === 'ioreg' && args.includes('AppleSmartBattery')) {
+        return '    "Temperature" = 3050\n';
+      }
+      if (file === 'netstat') {
+        return 'Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\nen0 1500 <Link#1> aa:bb 10 0 5000 10 0 2500 0\n';
+      }
+      if (file === 'df') {
+        return 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 1000000 400000 600000 40% /System/Volumes/Data\n';
+      }
+      if (file === 'top') {
+        return 'CPU usage: 12.0% user, 8.0% sys, 80.0% idle\n';
+      }
+      return null;
+    };
+
+    let tickStage = 0;
+    const cpuStages = [
+      [{ model: 'Apple M4', speed: 2400, times: { user: 150, nice: 10, sys: 30, irq: 10, idle: 800 } }], // 200 busy / 1000 total -> 20% baseline
+      [{ model: 'Apple M4', speed: 2400, times: { user: 250, nice: 10, sys: 80, irq: 10, idle: 850 } }], // delta: +150 busy / +200 total -> 75%
+    ];
+    const rates = new Rates();
+    const ac = new AbortController();
+    const baseOpts = {
+      ...MONITOR_DEFAULTS,
+      platform: 'darwin',
+      cpuGapMs: 0,
+      cpus: () => cpuStages[tickStage] ?? [],
+      loadavg: () => [1.24, 2.51, 3.76],
+      totalmem: () => 16 * 1024 ** 3,
+      uptime: () => 7200.9,
+    };
+    const mkSample = (summary: boolean): Sampling => ({ io, rates, o: baseOpts, env: {}, signal: ac.signal, summary });
+
+    // 1. Summary poll: ONLY spawns vm_stat and ioreg IOAccelerator (zero top, sysctl, netstat, df, block, battery).
+    const sum1 = await darwinMetrics(mkSample(true));
+    expect(spawned.sort()).toEqual(['ioreg -r -d 1 -w 0 -c IOAccelerator', 'vm_stat']);
+    expect(sum1.cpu).toMatchObject({ usagePct: 20, cores: 1, load1: 1.2, load5: 2.5, load15: 3.8, perCore: [20] });
+    expect(sum1.uptimeSec).toBe(7200);
+    expect(sum1.memory.totalBytes).toBe(16 * 1024 ** 3);
+    expect(sum1.memory.usedBytes).toBe(500_000 * 16_384);
+    expect(sum1.memory.swapTotalBytes).toBe(0);
+    expect(sum1.gpus[0]?.utilPct).toBe(35);
+    expect(sum1.disks).toEqual([]);
+    expect(sum1.sensors).toBeUndefined();
+
+    // 2. Full poll on advanced ticks: computes exact 75% tick delta, runs sysctl ONLY for vm.swapusage, NEVER runs top!
+    spawned.length = 0;
+    tickStage = 1;
+    const full = await darwinMetrics(mkSample(false));
+    expect(spawned.some((c) => c.startsWith('top'))).toBe(false);
+    expect(spawned).toContain('sysctl -n vm.swapusage');
+    expect(full.cpu.usagePct).toBe(75);
+    expect(full.cpu.perCore).toEqual([75]);
+    expect(full.memory.swapTotalBytes).toBe(4096 * 1024 ** 2);
+    expect(full.memory.swapUsedBytes).toBe(1024 * 1024 ** 2);
+    expect(full.disks).toHaveLength(1);
+    expect(full.network.rxBytes).toBe(5000);
+
+    // 3. Fallback when os.cpus() is empty/mocked: falls back to `top -l 1`.
+    spawned.length = 0;
+    tickStage = 99; // empty cpus()
+    const fallback = await darwinMetrics({ ...mkSample(false), rates: new Rates() });
+    expect(spawned.some((c) => c.startsWith('top '))).toBe(true);
+    expect(fallback.cpu.usagePct).toBe(20);
   });
 });
 

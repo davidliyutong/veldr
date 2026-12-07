@@ -7,9 +7,10 @@
 // - Counts blocked agents (terminals, plugin panes, and unopened chats) on the
 //   app's icon (the Badging API) and in the window title.
 
-import type { AgentStatusEvent } from './lib/machine';
+import { agentStatus, emitAgentActivity, onAgentActivity, type AgentStatusEvent } from './lib/machine';
+
+export { onAgentActivity };
 import { useTerms } from './state/terms';
-import { agentStatus } from './lib/machine';
 import { useStore, type ToastKind } from './state/store';
 import { actions, terminalPlace } from './actions';
 import { t } from './i18n';
@@ -269,6 +270,7 @@ export function lookedAt(key: string) {
 
 /** sound: the hub chose this page to play sounds (see soundClient). */
 export function notifyAgent(m: string, ev: AgentStatusEvent, sound: boolean) {
+  emitAgentActivity(m, ev);
   if (ev.agent_status !== 'blocked' && ev.agent_status !== 'done') return;
   const s = useStore.getState();
   const pane = notifiedPane(m, ev);

@@ -5,9 +5,10 @@
 // Hub, its connection a dot beside it (the Hub switcher), and the menu.
 // The workspaces' rows are selected together (a row's sheet's Select): the
 // bar then counts them, and the actions on them are at the foot.
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, CircleHelp, QrCode, Server, UserRound } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { ChevronDown, CircleHelp, QrCode, RefreshCw, Server, UserRound } from 'lucide-react';
 import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
+import { useMinuteClock } from '../../../web/src/lib/scheduler.ts';
 import { StatusDot } from '../../../web/src/ui/Badge.tsx';
 import { Dialog } from '../../../web/src/ui/Dialog.tsx';
 import { HoldButton } from '../../../web/src/ui/HoldButton.tsx';
@@ -39,14 +40,9 @@ import './home.css';
 /** How often the rows' times are told again. */
 const CLOCK_MS = 30_000;
 
-/** The time now, told again every CLOCK_MS. */
+/** The time now, told again every CLOCK_MS while the page is visible. */
 export function useNow(every = CLOCK_MS): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), every);
-    return () => clearInterval(timer);
-  }, [every]);
-  return now;
+  return useMinuteClock(true, every);
 }
 
 const STATUS_RANK = { blocked: 0, working: 1, done: 2, idle: 3 } as const;
@@ -243,7 +239,24 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
           <ChevronDown aria-hidden />
         </button>
       }
-      actions={<MoreButton label={t('menu.title')} onOpen={() => navigate({ page: 'menu', menu: 'root' })} />}
+      actions={
+        <>
+          {(connected || pairing) && (
+            <button
+              type="button"
+              className="icon"
+              title={t('hubs.refresh')}
+              aria-label={t('hubs.refresh')}
+              aria-busy={syncing}
+              disabled={!connected || syncing}
+              onClick={() => void hub.syncAllHubData(true)}
+            >
+              <RefreshCw className={syncing ? 'spin' : undefined} />
+            </button>
+          )}
+          <MoreButton label={t('menu.title')} onOpen={() => navigate({ page: 'menu', menu: 'root' })} />
+        </>
+      }
       below={<Notices />}
     />
   );

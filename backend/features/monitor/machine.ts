@@ -12,7 +12,7 @@ import { darwinMetrics, darwinProcesses } from './machine/darwin.ts';
 import { Bounded } from './machine/io.ts';
 import { linuxMetrics, linuxProcesses } from './machine/linux.ts';
 import { Rates } from './machine/rates.ts';
-import { MONITOR_DEFAULTS, baseMetrics, type MonitorOptions, type Sampling } from './machine/sample.ts';
+import { MONITOR_DEFAULTS, baseMetrics, osCpuTicks, type MonitorOptions, type Sampling } from './machine/sample.ts';
 import { sendSignal } from './machine/signal.ts';
 
 export type { MonitorOptions } from './machine/sample.ts';
@@ -47,10 +47,18 @@ export const monitorMachine = (opts: Partial<MonitorOptions> = {}) =>
     const o: MonitorOptions = { ...MONITOR_DEFAULTS, ...opts };
     const io = new Bounded();
     const rates = new Rates();
-    const sampling = (): Sampling => ({ io, rates, o, env: env.environ(), signal: env.signal });
-    const metrics = sampler(o.sampleTtlMs, () => {
-      if (o.platform === 'linux') return linuxMetrics(sampling());
-      if (o.platform === 'darwin') return darwinMetrics(sampling());
+    if (o.platform === 'darwin') {
+      rates.cpu = osCpuTicks(o.cpus());
+    }
+    const sampling = (summary = false): Sampling => ({ io, rates, o, env: env.environ(), signal: env.signal, summary });
+    const fullMetrics = sampler(o.sampleTtlMs, () => {
+      if (o.platform === 'linux') return linuxMetrics(sampling(false));
+      if (o.platform === 'darwin') return darwinMetrics(sampling(false));
+      return baseMetrics(Date.now(), o.platform);
+    });
+    const summaryMetrics = sampler(o.sampleTtlMs, () => {
+      if (o.platform === 'linux') return linuxMetrics(sampling(true));
+      if (o.platform === 'darwin') return darwinMetrics(sampling(true));
       return baseMetrics(Date.now(), o.platform);
     });
     const processes = sampler(o.sampleTtlMs, () => {
@@ -60,7 +68,7 @@ export const monitorMachine = (opts: Partial<MonitorOptions> = {}) =>
     });
     return {
       actions: {
-        metrics: (_, ctx) => metrics(ctx.signal),
+        metrics: (p, ctx) => (p.summary ? summaryMetrics(ctx.signal) : fullMetrics(ctx.signal)),
         processes: (_, ctx) => processes(ctx.signal),
         signal: (p) => sendSignal(p.pid, p.signal),
       },

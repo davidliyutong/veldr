@@ -2,7 +2,9 @@
 // Explain / Translate result overlay (with the anchor it is placed by: a
 // selection's end in an editor, a chat message).
 import { create } from 'zustand';
+import { invalidateProviderModels } from '../../ai/providers';
 import { locale } from '../../i18n';
+import { onReconnect } from '../../lib/reconnect';
 import { useSettings } from '../../settings';
 import type { AnchorRect, FloatAlign } from '../../components/anchoredFloat';
 import {
@@ -63,6 +65,8 @@ interface AiStore {
   status?: AiStatusResponse;
   statusLoading: boolean;
   statusError?: string;
+  cacheRev: number;
+  habitsRev: number;
   overlay?: OverlayState;
   refreshStatus(): Promise<void>;
   handleHubMessage(data: unknown): void;
@@ -144,6 +148,8 @@ function runOverlay(next: OverlayState): void {
 
 export const useAi = create<AiStore>((set, get) => ({
   statusLoading: false,
+  cacheRev: 0,
+  habitsRev: 0,
 
   async refreshStatus() {
     set({ statusLoading: true });
@@ -157,8 +163,25 @@ export const useAi = create<AiStore>((set, get) => ({
 
   handleHubMessage(data: unknown) {
     if (!data || typeof data !== 'object') return;
-    const ev = data as { type?: unknown; id?: unknown; state?: unknown; received?: unknown; total?: unknown; error?: unknown };
-    if (ev.type === 'model_download' && typeof ev.id === 'string' && typeof ev.state === 'string') {
+    const ev = data as {
+      type?: unknown;
+      t?: unknown;
+      id?: unknown;
+      state?: unknown;
+      received?: unknown;
+      total?: unknown;
+      error?: unknown;
+    };
+    const kind = typeof ev.type === 'string' ? ev.type : typeof ev.t === 'string' ? ev.t : undefined;
+    if (kind === 'cache_changed') {
+      set((s) => ({ cacheRev: s.cacheRev + 1 }));
+      return;
+    }
+    if (kind === 'habits_changed') {
+      set((s) => ({ habitsRev: s.habitsRev + 1 }));
+      return;
+    }
+    if (kind === 'model_download' && typeof ev.id === 'string' && typeof ev.state === 'string') {
       const state = ev.state as ModelInstallState;
       const cur = get().status;
       if (cur) {
@@ -176,11 +199,12 @@ export const useAi = create<AiStore>((set, get) => ({
         set({ status: { ...cur, models } });
       }
       if (state === 'installed' || state === 'not_installed') {
+        invalidateProviderModels('local');
         void get().refreshStatus();
       }
       return;
     }
-    if (ev.type === 'runtime_download' && typeof ev.state === 'string') {
+    if (kind === 'runtime_download' && typeof ev.state === 'string') {
       const state = ev.state as RuntimeInstallState;
       const cur = get().status;
       if (cur?.runtime) {
@@ -194,6 +218,7 @@ export const useAi = create<AiStore>((set, get) => ({
         set({ status: { ...cur, runtime } });
       }
       if (state === 'installed' || state === 'not_installed' || state === 'bundled') {
+        invalidateProviderModels('local');
         void get().refreshStatus();
       }
     }
@@ -248,3 +273,9 @@ export const useAi = create<AiStore>((set, get) => ({
     set({ overlay: undefined });
   },
 }));
+
+onReconnect(() => {
+  const st = useAi.getState();
+  if (st.status) void st.refreshStatus();
+  useAi.setState((s) => ({ cacheRev: s.cacheRev + 1, habitsRev: s.habitsRev + 1 }));
+});

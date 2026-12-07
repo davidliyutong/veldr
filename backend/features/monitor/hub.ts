@@ -69,10 +69,13 @@ export const monitorFeature = (o: MonitorOptions = {}) =>
 
       api.get('/metrics', async (c) => {
         const m = c.var.machine;
+        const q = c.req.query('summary');
+        const summary = q === '1' || q === 'true';
+        const key = summary ? `${m.id}\0metrics\0summary` : `${m.id}\0metrics`;
         return answer(
           c,
-          await cache.get(`${m.id}\0metrics`, { signal: c.req.raw.signal }, (signal) =>
-            ctx.call(m, monitorProtocol, 'metrics', {}, { signal }),
+          await cache.get(key, { signal: c.req.raw.signal }, (signal) =>
+            ctx.call(m, monitorProtocol, 'metrics', summary ? { summary: true } : {}, { signal }),
           ),
         );
       });

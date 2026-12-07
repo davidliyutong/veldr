@@ -32,7 +32,7 @@ import {
 } from './linux.ts';
 import { clampPct, parseNum, round1, truncateBytes } from './num.ts';
 import { cpuDeltaPct, Rates } from './rates.ts';
-import { normalizeState } from './sample.ts';
+import { normalizeState, osCpuTicks } from './sample.ts';
 
 describe('numbers', () => {
   test('one decimal, halves away from zero; percentages within 0–100; strict parsing', () => {
@@ -212,6 +212,18 @@ Pages occupied by compressor:                 100000.
     expect(parseLoadAvg('{ 1.25 2.50 3.75 }')).toEqual([1.3, 2.5, 3.8]);
     expect(parseBoottime('{ sec = 1000, usec = 156604 } Thu Jan  1 00:16:40 1970', 4_000_000)).toBe(3000);
     expect(parseBoottime('garbage', 4_000_000)).toBe(0);
+    expect(osCpuTicks([])).toBeNull();
+    const t0 = osCpuTicks([
+      { model: 'M4', speed: 2400, times: { user: 100, nice: 10, sys: 80, irq: 10, idle: 800 } },
+      { model: 'M4', speed: 2400, times: { user: 50, nice: 0, sys: 50, irq: 0, idle: 900 } },
+    ])!;
+    const t1 = osCpuTicks([
+      { model: 'M4', speed: 2400, times: { user: 200, nice: 10, sys: 130, irq: 10, idle: 950 } },
+      { model: 'M4', speed: 2400, times: { user: 100, nice: 0, sys: 50, irq: 0, idle: 950 } },
+    ])!;
+    // Core 0: busy +150, idle +150 -> 50%; Core 1: busy +50, idle +50 -> 50%
+    expect(cpuDeltaPct(t0.total, t1.total)).toBe(50);
+    expect(t1.cores.map((c, i) => cpuDeltaPct(t0.cores[i], c))).toEqual([50, 50]);
   });
 
   test("the GPUs of the IOAccelerator registry, the drives' bytes, netstat's interfaces", () => {

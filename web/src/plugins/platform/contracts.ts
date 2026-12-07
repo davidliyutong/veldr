@@ -55,6 +55,8 @@ export interface FileDecorationsApi {
   getTreeOptions?(): FileTreeOptions;
   onTreeOptionsChange?(fn: (next: FileTreeOptions, prev: FileTreeOptions) => void): () => void;
   listedNames?(m: string, dir: string): readonly string[];
+  /** Settled file/directory change notifications observed on any machine. */
+  onFileActivity?(fn: (m: string, path: string, exists: boolean) => void): () => void;
 }
 
 export const FileDecorationsService = createServiceToken<FileDecorationsApi>('files.decorations');
@@ -136,6 +138,14 @@ export interface FileExplorerApi {
   errorText?(err: unknown): string;
   isConflictError?(err: unknown): err is Error & { current: FileStatEntry };
   isPartialWriteError?(err: unknown): boolean;
+  /** Follows external changes of a path on machine m (watches + fallback stat). */
+  followFile?(
+    m: string,
+    path: string,
+    listener?: (s: { exists: boolean; size: number; mtime: number; rev?: number }) => void,
+    opts?: { notifyGone?: boolean; dir?: boolean; immediateOnPoll?: boolean },
+  ): () => void;
+  useFileGone?(m: string, path: string): boolean;
 }
 
 export const FileExplorerService = createServiceToken<FileExplorerApi>('files.explorer');

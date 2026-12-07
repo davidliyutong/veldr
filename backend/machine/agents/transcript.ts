@@ -5,6 +5,8 @@
 // Reads are strictly read-only, bounded in bytes and time, and never expose
 // host filesystem paths or prose errors (error codes only).
 import { createHash } from 'node:crypto';
+import { watch as fsWatch, type FSWatcher } from 'node:fs';
+import { posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { byId, validSessionIdFor } from '#shared/agents/kinds.ts';
 import {
@@ -18,7 +20,12 @@ import { TranscriptCode, TranscriptLimits, type TranscriptRef, type TranscriptTa
 import { readOpenCodeSessionRows } from './opencode.ts';
 import { Format, SessionError, formatOf, type Resolver } from './sessions.ts';
 
-const POLL_WAIT_MS = 250;
+/** Safety timeout cap while watching parent directories for transcript growth. */
+const WATCH_TIMEOUT_CAP_MS = 2000;
+/** Fallback poll interval when `fs.watch` cannot be established. */
+const WATCH_FALLBACK_MS = 1000;
+/** Minimum floor between consecutive no-op rechecks after a wakeup burst. */
+const MIN_RECHECK_GAP_MS = 25;
 
 function opaqueFileId(dev: number | bigint, ino: number | bigint, extra = ''): string {
   return createHash('sha256').update(`${dev}:${ino}:${extra}`).digest('hex').slice(0, 16);
@@ -53,13 +60,30 @@ export interface TailOptions {
   maxBytes?: number;
   lim?: Limits;
   signal?: AbortSignal;
+  /** Optional `fs.watch` override for deterministic unit tests. */
+  watchDir?: typeof fsWatch;
+}
+
+interface WatchTarget {
+  dir: string;
+  base?: string;
+  session: string;
+}
+
+interface InternalTailResult {
+  tail: TranscriptTail;
+  targetPath?: string;
 }
 
 /** Reads one page (forward or backward) of a single agent session transcript. */
 export async function tailOneTranscript(r: Resolver, ref: TranscriptRef, opts: TailOptions = {}): Promise<TranscriptTail> {
+  return (await tailOneInternal(r, ref, opts)).tail;
+}
+
+async function tailOneInternal(r: Resolver, ref: TranscriptRef, opts: TailOptions = {}): Promise<InternalTailResult> {
   const base = { kind: ref.kind, session: ref.session };
   if (!byId(ref.kind)?.transcript || !validSessionIdFor(ref.kind, ref.session)) {
-    return { ...base, first: 0, next: 0, code: TranscriptCode.BadRequest, events: [] };
+    return { tail: { ...base, first: 0, next: 0, code: TranscriptCode.BadRequest, events: [] } };
   }
   const from = Number.isSafeInteger(ref.from) && ref.from >= 0 ? ref.from : 0;
   const back = ref.back === true;
@@ -71,13 +95,16 @@ export async function tailOneTranscript(r: Resolver, ref: TranscriptRef, opts: T
     try {
       loc = await r.locate(ref.kind, ref.session);
     } catch (e) {
-      return { ...base, first: from, next: from, code: errorCode(e), events: [] };
+      return { tail: { ...base, first: from, next: from, code: errorCode(e), events: [] } };
     }
     const st = await r.files.lstat(loc.path);
     const fileId = st ? opaqueFileId(st.dev, st.ino, ref.session) : '';
     const rows = await readOpenCodeSessionRows(r, loc.path, ref.session, opts.signal);
     if (!rows) {
-      return { ...base, file: fileId || undefined, first: from, next: from, code: TranscriptCode.NotFound, events: [] };
+      return {
+        tail: { ...base, file: fileId || undefined, first: from, next: from, code: TranscriptCode.NotFound, events: [] },
+        targetPath: loc.path,
+      };
     }
     const safeObj = (raw: string): Record<string, unknown> => {
       if (!raw) return {};
@@ -104,27 +131,32 @@ export async function tailOneTranscript(r: Resolver, ref: TranscriptRef, opts: T
     const page = parseOpenCodeSession(decodedMessages, effectiveFrom, back, maxBytes, opts.lim);
     const backEnd = from > 0 && from <= decodedMessages.length ? from : decodedMessages.length;
     return {
-      ...base,
-      ...(fileId ? { file: fileId } : {}),
-      first: back ? page.next : effectiveFrom,
-      next: back ? backEnd : page.next,
-      ...(page.more ? { more: true } : {}),
-      ...(rows.title ? { title: rows.title } : {}),
-      events: page.events,
+      tail: {
+        ...base,
+        ...(fileId ? { file: fileId } : {}),
+        first: back ? page.next : effectiveFrom,
+        next: back ? backEnd : page.next,
+        ...(page.more ? { more: true } : {}),
+        ...(rows.title ? { title: rows.title } : {}),
+        events: page.events,
+      },
+      targetPath: loc.path,
     };
   }
 
   const jsonlFmt = toJsonlFormat(fmt);
   if (!jsonlFmt) {
-    return { ...base, first: 0, next: 0, code: TranscriptCode.BadRequest, events: [] };
+    return { tail: { ...base, first: 0, next: 0, code: TranscriptCode.BadRequest, events: [] } };
   }
 
   let opened;
   try {
     opened = await r.openTranscript(ref.kind, ref.session);
   } catch (e) {
-    return { ...base, first: from, next: from, code: errorCode(e), events: [] };
+    return { tail: { ...base, first: from, next: from, code: errorCode(e), events: [] } };
   }
+  const rawPath = (opened as { path?: unknown; file?: { path?: unknown } }).path ?? (opened as { file?: { path?: unknown } }).file?.path;
+  const targetPath = typeof rawPath === 'string' && rawPath.startsWith('/') ? rawPath : undefined;
   try {
     const st = await opened.fh.stat();
     const size = Number(st.size);
@@ -133,23 +165,173 @@ export async function tailOneTranscript(r: Resolver, ref: TranscriptRef, opts: T
     const effectiveFrom = !back && from > size ? 0 : from;
     const res = await tailJsonlTranscript(jsonlFmt, opened.fh, size, effectiveFrom, back, maxBytes, opts.lim, opts.signal);
     return {
-      ...base,
-      file: fileId,
-      first: res.first,
-      next: res.next,
-      ...(res.more ? { more: true } : {}),
-      ...(res.unknown > 0 ? { unknown: res.unknown } : {}),
-      ...(res.title ? { title: res.title } : {}),
-      events: res.events,
+      tail: {
+        ...base,
+        file: fileId,
+        first: res.first,
+        next: res.next,
+        ...(res.more ? { more: true } : {}),
+        ...(res.unknown > 0 ? { unknown: res.unknown } : {}),
+        ...(res.title ? { title: res.title } : {}),
+        events: res.events,
+      },
+      targetPath,
     };
   } finally {
     await opened.fh.close().catch(() => {});
   }
 }
 
+async function resolveWatchTargets(
+  r: Resolver,
+  refs: readonly TranscriptRef[],
+  results: readonly InternalTailResult[],
+): Promise<WatchTarget[]> {
+  const out: WatchTarget[] = [];
+  for (let i = 0; i < refs.length; i++) {
+    const ref = refs[i];
+    const targetPath = results[i]?.targetPath;
+    if (targetPath) {
+      out.push({ dir: posix.dirname(targetPath), base: posix.basename(targetPath), session: ref.session });
+      continue;
+    }
+    const fmt = formatOf(ref.kind);
+    if (fmt === Format.OpenCode) {
+      for (const dir of r.openCodeDirs()) {
+        if (dir.startsWith('/')) out.push({ dir, base: 'opencode.db', session: ref.session });
+      }
+      continue;
+    }
+    try {
+      const loc = await r.locate(ref.kind, ref.session);
+      if (fmt === Format.Agy) {
+        // agy's locate() points to `<agyDir>/conversations/<id>.db`, while its
+        // transcript lives at `<agyDir>/brain/<id>/.system_generated/logs/transcript.jsonl`.
+        const agyDir = posix.dirname(posix.dirname(loc.path));
+        const candidates = [
+          { dir: posix.join(agyDir, 'brain', ref.session, '.system_generated', 'logs'), base: 'transcript.jsonl' },
+          { dir: posix.join(agyDir, 'brain', ref.session), base: undefined },
+          { dir: posix.join(agyDir, 'brain'), base: undefined },
+          { dir: agyDir, base: undefined },
+        ];
+        for (const c of candidates) {
+          const st = await r.files.lstat(c.dir);
+          if (st?.isDirectory()) {
+            out.push({ dir: c.dir, base: c.base, session: ref.session });
+            break;
+          }
+        }
+      } else {
+        out.push({ dir: posix.dirname(loc.path), base: posix.basename(loc.path), session: ref.session });
+      }
+    } catch {
+      // File not located yet: if Claude config dirs exist, watch their projects root if present.
+      if (fmt === Format.Claude) {
+        for (const cdir of r.claudeDirs()) {
+          const proj = posix.join(cdir, 'projects');
+          const st = await r.files.lstat(proj);
+          if (st?.isDirectory()) out.push({ dir: proj, session: ref.session });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function matchesWatchEvent(filename: string | Buffer | null | undefined, targets: readonly WatchTarget[]): boolean {
+  if (!filename) return true;
+  const name = typeof filename === 'string' ? filename : filename.toString('utf8');
+  if (!name) return true;
+  for (const t of targets) {
+    if (!t.base) return true;
+    if (name === t.base || name.startsWith(`${t.base}-`) || name.startsWith(`${t.base}.`) || name.includes(t.session)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function waitForTranscriptGrowth(
+  targets: readonly WatchTarget[],
+  remainingMs: number,
+  signal?: AbortSignal,
+  watchFn: typeof fsWatch = fsWatch,
+): Promise<void> {
+  if (remainingMs <= 0 || signal?.aborted) return;
+
+  const byDir = new Map<string, WatchTarget[]>();
+  for (const t of targets) {
+    if (!t.dir || !t.dir.startsWith('/')) continue;
+    const list = byDir.get(t.dir) ?? [];
+    list.push(t);
+    byDir.set(t.dir, list);
+  }
+
+  const watchers: FSWatcher[] = [];
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let resolveWait: (() => void) | undefined;
+
+  const cleanup = () => {
+    if (settled) return;
+    settled = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (signal) signal.removeEventListener('abort', cleanup);
+    for (const w of watchers.splice(0)) {
+      try {
+        w.close();
+      } catch {
+        // ignore watcher close errors
+      }
+    }
+    resolveWait?.();
+  };
+
+  try {
+    await new Promise<void>((resolve) => {
+      resolveWait = resolve;
+      if (signal?.aborted) {
+        cleanup();
+        return;
+      }
+      if (signal) signal.addEventListener('abort', cleanup, { once: true });
+
+      for (const [dir, dirTargets] of byDir) {
+        try {
+          const w = watchFn(dir, { persistent: false }, (_event, filename) => {
+            if (matchesWatchEvent(filename, dirTargets)) cleanup();
+          });
+          w.on('error', cleanup);
+          if (settled) {
+            try {
+              w.close();
+            } catch {
+              // ignore
+            }
+            break;
+          }
+          watchers.push(w);
+        } catch {
+          // Directory missing or fs.watch failed: fall back to timer.
+        }
+      }
+
+      if (settled) return;
+      const cap = watchers.length > 0 ? WATCH_TIMEOUT_CAP_MS : WATCH_FALLBACK_MS;
+      timer = setTimeout(cleanup, Math.max(1, Math.min(cap, remainingMs)));
+    });
+  } finally {
+    cleanup();
+  }
+}
+
 /** Reads one or more transcripts; when waitMs > 0 and every ref is a forward
- * tail that currently has no new events, waits (bounded by maxTailWaitMs and
- * signal) until any transcript grows or errors clear. */
+ * tail that currently has no new events, waits via `fs.watch` on the parent
+ * directories (bounded by maxTailWaitMs, 2000ms safety cap, 1000ms fallback,
+ * and signal) until any transcript grows or errors clear. */
 export async function tailTranscripts(
   r: Resolver,
   refs: readonly TranscriptRef[],
@@ -161,13 +343,30 @@ export async function tailTranscripts(
   const clampedWait = Math.min(Math.max(Math.trunc(waitMs || 0), 0), TranscriptLimits.maxTailWaitMs);
   const deadline = clampedWait > 0 ? Date.now() + clampedWait : 0;
   const anyBack = cappedRefs.some((x) => x.back === true);
+  let lastReadAt = 0;
 
   for (;;) {
+    if (lastReadAt > 0 && !opts.signal?.aborted) {
+      const sinceLast = Date.now() - lastReadAt;
+      const remBeforeRead = deadline - Date.now();
+      if (sinceLast < MIN_RECHECK_GAP_MS && remBeforeRead > 0) {
+        try {
+          await delay(Math.min(MIN_RECHECK_GAP_MS - sinceLast, remBeforeRead), undefined, { signal: opts.signal });
+        } catch {
+          // aborted; read loop below will check opts.signal.aborted
+        }
+      }
+    }
+    lastReadAt = Date.now();
+
+    const results: InternalTailResult[] = [];
     const out: TranscriptTail[] = [];
     let hasUpdate = false;
     for (const ref of cappedRefs) {
       if (opts.signal?.aborted) break;
-      const tail = await tailOneTranscript(r, ref, { ...opts, maxBytes: perRefBudget });
+      const res = await tailOneInternal(r, ref, { ...opts, maxBytes: perRefBudget });
+      results.push(res);
+      const tail = res.tail;
       out.push(tail);
       if (tail.events.length > 0 || tail.next !== ref.from || (tail.code && tail.code !== TranscriptCode.NotFound)) {
         hasUpdate = true;
@@ -176,10 +375,9 @@ export async function tailTranscripts(
     if (hasUpdate || anyBack || deadline === 0 || opts.signal?.aborted) return out;
     const remaining = deadline - Date.now();
     if (remaining <= 0) return out;
-    try {
-      await delay(Math.min(POLL_WAIT_MS, remaining), undefined, { signal: opts.signal });
-    } catch {
-      return out;
-    }
+    const targets = await resolveWatchTargets(r, cappedRefs, results);
+    const remAfterResolve = deadline - Date.now();
+    if (remAfterResolve <= 0 || opts.signal?.aborted) return out;
+    await waitForTranscriptGrowth(targets, remAfterResolve, opts.signal, opts.watchDir);
   }
 }

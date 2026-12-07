@@ -13,6 +13,7 @@ import type { Session } from '#kernel/machines/transport/session.ts';
 import { rig, until, type Rig } from '#machine/testing.ts';
 import { STARTUP_TIMEOUT_SEC, TOOL_TIMEOUT_SEC, collabMcpServer } from '#hosts/machine/collabmcp.ts';
 import { collabMachine } from '../machine.ts';
+import { COLLAB_TOOLS } from '../mcp.ts';
 import { MAX_REPLY_WAIT_SECONDS } from '../types.ts';
 import { KNOWN_SESSION } from '../protocol.ts';
 import { LIST_WAIT_MS, SERVER_NAME, SOCKET_NAME, dialSocket, serveCollabMcp, type CollabMcpOptions } from './mcp.ts';
@@ -127,15 +128,20 @@ const toolResult = (m: Msg) => ({ isError: m.result.isError === true, body: JSON
 describe("a chat agent's collaboration MCP server", () => {
   test("speaks MCP, and relays the hub's tools and their calls as its agent session", async () => {
     const sock = await start();
+    // The full catalog can fill the Unix socket's send buffer.
     const h = hub(r!.session, (req) =>
-      req.rpc.method === 'tools/list' ? { jsonrpc: '2.0', id: req.rpc.id, result: { tools: TOOLS } } : ok(req, { sessionId: req.session }),
+      req.rpc.method === 'tools/list'
+        ? { jsonrpc: '2.0', id: req.rpc.id, result: { tools: COLLAB_TOOLS } }
+        : ok(req, { sessionId: req.session }),
     );
     const c = client(sock, 'chat_1');
     const init = await c.init();
     expect(init.result.serverInfo.name).toBe(SERVER_NAME);
     expect(init.result.capabilities.tools).toBeDefined();
 
-    expect((await c.call('tools/list')).result.tools).toEqual(TOOLS);
+    const listed = await c.call('tools/list');
+    expect(listed.error).toBeUndefined();
+    expect(listed.result.tools).toEqual(COLLAB_TOOLS);
     const called = await c.call('tools/call', { name: 'whoami', arguments: {} });
     expect(toolResult(called)).toEqual({ isError: false, body: { sessionId: 'chat_1' } });
     // Every request carries the session; the handshake stays with the server.

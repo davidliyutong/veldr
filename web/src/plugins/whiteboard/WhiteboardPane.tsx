@@ -58,6 +58,7 @@ import {
   noteBoardDeleted,
   noteBoardOpened,
   noteBoardSummary,
+  onWhiteboardReconnect,
   openNewWhiteboard,
   useWhiteboards,
 } from './state';
@@ -187,6 +188,7 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
   const savingRef = useRef<Promise<boolean> | null>(null);
   const queuedRef = useRef(false);
   const conflictRef = useRef(false);
+  const latestRemoteRevRef = useRef(0);
   const mountedRef = useRef(true);
   const apiRef = useRef<ExcalidrawCanvasHandle | null>(null);
   const generationRef = useRef(0);
@@ -218,6 +220,7 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
     savingRef.current = null;
     queuedRef.current = false;
     conflictRef.current = false;
+    latestRemoteRevRef.current = 0;
     if (!boardId) {
       setLoadState({ kind: 'empty' });
       setSaveState(SAVED);
@@ -379,8 +382,20 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
         noteBoardSummary(saved);
       }
 
-      /** Everything asked was saved: saves again what changed meanwhile. */
+      /** Everything asked was saved: saves again what changed meanwhile, or
+       * pulls in a remote version that arrived while our save was in flight. */
       function onSettled(): boolean {
+        if (latestRemoteRevRef.current > versionRef.current) {
+          if (queuedRef.current || isDirty()) {
+            conflictRef.current = true;
+            clearTimer();
+            queuedRef.current = false;
+            setSaveState({ kind: 'conflict', serverVersion: latestRemoteRevRef.current });
+            return true;
+          }
+          void reloadLatestRef.current();
+          return true;
+        }
         if (queuedRef.current || isDirty()) {
           queuedRef.current = false;
           setSaveState(DIRTY);
@@ -481,14 +496,15 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
       return;
     }
     if (lastChange.kind === WhiteboardChange.Updated && typeof lastChange.version === 'number' && lastChange.version > versionRef.current) {
+      latestRemoteRevRef.current = Math.max(latestRemoteRevRef.current, lastChange.version);
       if (savingRef.current) return;
       if (isDirty()) {
         conflictRef.current = true;
         clearTimer();
         setSaveState({ kind: 'conflict', serverVersion: lastChange.version });
       } else {
-        // Clean local pane: reload latest scene seamlessly.
-        setReloadTick((n) => n + 1);
+        // Clean local pane: update scene in place without unmounting canvas.
+        void reloadLatestRef.current();
       }
     }
   }, [boardId, lastChange, loadState.kind, boardsMap, clearTimer, isDirty, takeTitle]);
@@ -572,6 +588,31 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
       setSaveState({ kind: 'error', message: whiteboardErrorText(e) });
     }
   }, [boardId, clearTimer, watcher]);
+
+  const reloadLatestRef = useRef(handleReloadLatest);
+  reloadLatestRef.current = handleReloadLatest;
+
+  // Resync active board after a /ws reconnect in case an update broadcast was missed while offline.
+  useEffect(() => {
+    if (!boardId || loadState.kind !== 'ready') return;
+    return onWhiteboardReconnect(() => {
+      if (!boardId || savingRef.current) return;
+      if (!isDirty()) {
+        void reloadLatestRef.current();
+      } else {
+        void whiteboardApi
+          .get(boardId)
+          .then((fresh) => {
+            if (!mountedRef.current || fresh.version <= versionRef.current) return;
+            latestRemoteRevRef.current = Math.max(latestRemoteRevRef.current, fresh.version);
+            conflictRef.current = true;
+            clearTimer();
+            setSaveState({ kind: 'conflict', serverVersion: fresh.version, updatedAt: fresh.updatedAt });
+          })
+          .catch(() => {});
+      }
+    });
+  }, [boardId, loadState.kind, isDirty, clearTimer]);
 
   const handleOverwriteConflict = useCallback(() => {
     if (saveState.kind !== 'conflict') return;

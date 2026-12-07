@@ -130,6 +130,8 @@ export interface FileTransfersOptions {
   downloads?: Downloads;
   /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
   maxUpload?: number;
+  /** Notified after an upload writes a file on a machine. */
+  onMutate?: (machineId: string, paths: readonly string[]) => void;
 }
 
 export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
@@ -265,6 +267,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
           throw new Fail(rep.code || 'failed', 502, rep.error ?? '');
         }
+        o.onMutate?.(m.id, [rep.stat?.path ?? target.path]);
         noStore(c);
         return c.json(rep.stat ?? null);
       });
@@ -460,10 +463,18 @@ export interface FilesOptions {
   maxWrite?: number;
   /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
   maxUpload?: number;
+  /** Notified after a file or directory mutation succeeds on a machine. */
+  onMutate?: (machineId: string, paths: readonly string[]) => void;
 }
 
-export const filesFeature = (o: FilesOptions = {}) =>
-  defineFeature({
+export interface FilesFeature extends ReturnType<typeof defineFeature> {
+  /** Re-stats unwatched subscribed paths on machineId after external Hub writes. */
+  nudge(machineId: string, paths: readonly string[]): void;
+}
+
+export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
+  let nudgeFn: ((machineId: string, paths: readonly string[]) => void) | undefined;
+  const def = defineFeature({
     id: 'files',
     settings,
     setup(ctx) {
@@ -526,6 +537,20 @@ export const filesFeature = (o: FilesOptions = {}) =>
         await new Promise((r) => signal.addEventListener('abort', r, { once: true }));
         watches.close();
       });
+
+      const nudgeUnwatched = (machineId: string, paths: readonly string[]) => {
+        const m = ctx.machines.get(machineId);
+        if (!m || !paths.length) return;
+        watches.nudgeUnwatched(machineId, paths, (ps) =>
+          ctx.call(m, filesProtocol, 'stat', { paths: ps.slice(0, MAX_STAT) }, { signal: AbortSignal.timeout(STAT_MS) }),
+        );
+      };
+      nudgeFn = nudgeUnwatched;
+      const noteMutated = (machineId: string, paths: readonly string[]) => {
+        if (!paths.length) return;
+        nudgeUnwatched(machineId, paths);
+        o.onMutate?.(machineId, paths);
+      };
 
       // The state of paths (1 to MAX_STAT), which the explorer polls for the
       // directories it shows. A POST for the length of its paths (more than
@@ -667,6 +692,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
               throw new Fail('outdated', 400, `the machine's node does not ${action}`);
             throw e;
           }
+          noteMutated(c.var.machine.id, [...targets, ...(r.paths ?? [])]);
           noStore(c);
           return c.json(r);
         });
@@ -702,6 +728,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
           if (e instanceof Fail && e.code === 'conflict') throw new Conflict(conflictOf(e.message));
           throw e;
         }
+        noteMutated(c.var.machine.id, [p.path, ...(r.paths ?? [])]);
         noStore(c);
         return c.json(r);
       });
@@ -725,6 +752,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
         });
         if (size > maxUpload) throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
         const r = await send(c.var.machine, 'upload', p, c.req.raw, maxUpload, c.req.raw.signal);
+        noteMutated(c.var.machine.id, [p.path, ...(r.paths ?? [])]);
         noStore(c);
         return c.json(r);
       });
@@ -771,3 +799,8 @@ export const filesFeature = (o: FilesOptions = {}) =>
       );
     },
   });
+  return {
+    ...def,
+    nudge: (machineId, paths) => nudgeFn?.(machineId, paths),
+  };
+};

@@ -4,7 +4,7 @@
 import { closeSync, constants, lstatSync, openSync, readdirSync, renameSync } from 'node:fs';
 import { open, readlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
-import { E, SysError, cstr, darwin, errno, libc, linux, sys } from './libc.ts';
+import { E, SysError, cstr, darwin, darwinStatfs, errno, libc, linux, sys } from './libc.ts';
 
 const AT_FDCWD = -100;
 /** unlinkat's flag for a directory. */
@@ -229,4 +229,26 @@ export function closeQuietly(fd: number): void {
   } catch {
     // closed
   }
+}
+
+/** Darwin MNT_LOCAL in struct statfs.f_flags (<sys/mount.h>). */
+const DARWIN_MNT_LOCAL = 0x00001000;
+/** macOS file systems whose remote changes raise no local FSEvents. */
+const DARWIN_UNWATCHED_FS = new Set(['nfs', 'smbfs', 'afpfs', 'webdav', 'cifs', 'osxfuse', 'macfuse', 'fusefs', 'sshfs']);
+
+/** On macOS, whether path resides on a local non-FUSE file system (called
+ * only after an async statfs probe confirmed the mount answers). Missing
+ * paths return true so DirWatches can wait for their creation. */
+export function darwinIsWatchableFs(path: string): boolean {
+  if (!darwin) return true;
+  const buf = Buffer.alloc(4096);
+  if (darwinStatfs(cstr(path), buf) !== 0) {
+    const e = errno();
+    return e === E('ENOENT') || e === E('ENOTDIR');
+  }
+  const flags = buf.readUInt32LE(64);
+  if ((flags & DARWIN_MNT_LOCAL) === 0) return false;
+  const end = buf.indexOf(0, 72);
+  const fstype = buf.toString('utf8', 72, end >= 72 && end < 88 ? end : 88).toLowerCase();
+  return !DARWIN_UNWATCHED_FS.has(fstype);
 }

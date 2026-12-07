@@ -270,8 +270,9 @@ export interface AccessSnapshot {
 }
 
 /** What changed: pair_code is the pairing codes, remote the hub's remote
- * publishing (its SSH and WSS endpoints and pairing policy). */
-export type AccessChangeKind = 'reload' | 'user' | 'grant' | 'tags' | 'pair_request' | 'pair_code' | 'remote';
+ * publishing (its SSH and WSS endpoints and pairing policy), devices the
+ * paired devices or their open sessions. */
+export type AccessChangeKind = 'reload' | 'user' | 'grant' | 'tags' | 'pair_request' | 'pair_code' | 'remote' | 'devices';
 
 export interface AccessChangeEvent {
   rev: number;

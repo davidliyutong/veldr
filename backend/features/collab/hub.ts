@@ -750,7 +750,9 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const b = await parseJson(c, fileBody);
         const made = await repo.createFile(b.path);
         c.var.audit.path = made.path;
-        return c.json({ ...made, working: await repo.working() });
+        const working = await repo.working();
+        ctx.broadcast({ kind: 'config_working', working });
+        return c.json({ ...made, working });
       });
 
       // The folders a version is made of, made when absent, for a page

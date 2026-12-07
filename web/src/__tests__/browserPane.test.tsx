@@ -242,7 +242,7 @@ describe('a view found in the layout', () => {
   });
 
   it('is kept in use while its forward exists, and asks once the forward ended', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     try {
       let exists = true;
       const calls = fakeBrowserApi({ forwards: () => json({ forwards: exists ? [forwardOf(3000)] : [], available: true }) });
@@ -251,19 +251,19 @@ describe('a view found in the layout', () => {
       expect(loadedSrc()).toBe('http://localhost:3000/');
       const posts = () => calls.filter((c) => c.method === 'POST').length;
       expect(posts()).toBe(1);
-      await act(async () => void vi.advanceTimersByTime(5 * 60_000 + 1));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5 * 60_000 + 1)));
       await flush();
       expect(posts()).toBe(2);
       expect(loadedSrc()).toBe('http://localhost:3000/');
       exists = false;
-      await act(async () => void vi.advanceTimersByTime(5 * 60_000 + 1));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5 * 60_000 + 1)));
       await flush();
       await flush();
       expect(posts()).toBe(2);
       expect(loadedSrc()).toBeUndefined();
       expect(useFrames.getState().pages).toEqual({});
       expect(h.host.querySelector('[data-testid="browser-ask"]')).not.toBeNull();
-      await act(async () => void vi.advanceTimersByTime(15 * 60_000));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(15 * 60_000)));
       await flush();
       expect(posts()).toBe(2);
       await click(button(t('browser.askForward')));
@@ -457,7 +457,7 @@ describe('Ports', () => {
   });
 
   it('revokes grant and shows Re-forward on stopped broadcast without keepalive auto-rebuild', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     try {
       let stopped = false;
       const fw = { m: 'a', port: 3000, local: 3000, created: '', connections: 0 };
@@ -479,7 +479,7 @@ describe('Ports', () => {
       expect(h.host.querySelector('[data-testid="browser-reforward"]')?.textContent).toBe(t('browser.reforward'));
 
       // Keepalive must NOT rebuild a stopped forward.
-      await act(async () => void vi.advanceTimersByTime(15 * 60_000));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(15 * 60_000)));
       await flush();
       expect(calls.filter((c) => c.method === 'POST').length).toBe(posts);
     } finally {
@@ -488,13 +488,13 @@ describe('Ports', () => {
   });
 
   it('keeps the forward in use while the pane is mounted', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     try {
       const calls = fakeBrowserApi();
       h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
       await act(async () => void (await Promise.resolve()));
       const before = calls.filter((c) => c.method === 'POST').length;
-      await act(async () => void vi.advanceTimersByTime(5 * 60_000 + 1));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5 * 60_000 + 1)));
       expect(calls.filter((c) => c.method === 'POST').length).toBe(before + 1);
       expect(calls.filter((c) => c.method === 'GET')).toEqual([]);
       expect(Object.keys(useFrames.getState().pages)).toEqual(['a|p1']);

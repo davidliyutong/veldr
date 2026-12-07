@@ -485,12 +485,18 @@ button.collab-link:focus-visible {
 }
 
 /* ---- a chat's collaboration MCP server, in its pane's header ---- */
+/* Not a button's box: without the control's height and line height the
+   badge is centered in the header like the chat's state beside it. */
 .pane-header button.collab-mcp {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 0;
   margin-left: auto;
   padding: 0 2px;
   border: 0;
   background: none;
+  line-height: 1;
   cursor: pointer;
 }
 .pane-header .collab-mcp + .chat-state,

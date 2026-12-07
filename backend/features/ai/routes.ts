@@ -491,12 +491,14 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
 
   ctx.api.post('/dictation/habits', ctx.writable, jsonBody(habitSchema, { limit: 32 << 10 }), async (c) => {
     await deps.store.addHabit(habitsUser(c.var.who), c.req.valid('json'), deps.now());
+    ctx.broadcast({ type: 'habits_changed' });
     return c.json({ ok: true });
   });
 
   ctx.api.delete('/dictation/habits', ctx.mutating('habits_clear'), async (c) => {
     const removed = await deps.store.clearHabits(habitsUser(c.var.who));
     c.var.audit.removed = removed;
+    ctx.broadcast({ type: 'habits_changed' });
     c.header('Cache-Control', 'no-store');
     return c.json({ removed });
   });
@@ -679,6 +681,9 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
             },
           });
           cacheHits = res.items.filter((i) => i.status === 'cached').length;
+          if (!viewer && !body.cacheOnly && res.items.some((i) => i.status === 'ok' && i.summary)) {
+            ctx.broadcast({ type: 'cache_changed', scope: 'file' });
+          }
           if (res.items.length > 0 && res.items.every((i) => i.status === 'error')) {
             outcome = 'error';
             errorCode = res.items[0]?.reason ?? 'provider_error';
@@ -875,6 +880,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     }
     deps.onCacheCleared?.(req);
     const removed = await deps.store.clearCache(req);
+    ctx.broadcast({ type: 'cache_changed', scope: req.scope });
     c.var.audit.scope = req.scope;
     c.var.audit.removed = removed;
     c.header('Cache-Control', 'no-store');

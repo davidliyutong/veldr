@@ -165,6 +165,40 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
         return;
       }
 
+      // Passive `/ws` plugin notifications for `terminals` layout changes (`t: 'doc' | 'changed'`).
+      const rawEv = ev as {
+        readonly event: string;
+        readonly plugin?: unknown;
+        readonly machineId?: unknown;
+        readonly m?: unknown;
+        readonly data: Readonly<Record<string, unknown>>;
+      };
+      const plugin =
+        typeof ev.data.plugin === 'string'
+          ? ev.data.plugin
+          : typeof rawEv.plugin === 'string'
+            ? rawEv.plugin
+            : rawEv.event === 'terminals'
+              ? 'terminals'
+              : '';
+      if (plugin === 'terminals') {
+        const machineId =
+          typeof ev.data.machineId === 'string'
+            ? ev.data.machineId
+            : typeof ev.data.m === 'string'
+              ? ev.data.m
+              : typeof rawEv.machineId === 'string'
+                ? rawEv.machineId
+                : typeof rawEv.m === 'string'
+                  ? rawEv.m
+                  : '';
+        const payload = ev.data.data && typeof ev.data.data === 'object' ? (ev.data.data as Record<string, unknown>) : ev.data;
+        if (machineId && (payload.t === 'doc' || payload.t === 'changed')) {
+          deps.layoutStaleRef.current(machineId);
+        }
+        return;
+      }
+
       if (ev.event === 'machines.update') {
         // A machine with no terminal core whose core the Hub is connected to
         // now (someone started one): its layout is read again.
@@ -285,6 +319,9 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
         // layout): its agents' statuses, a change the phone missed told.
         if (msg.t === 'snapshot' && Array.isArray(msg.terminals)) {
           noteTerminalAgents(deps, machineId, msg.terminals as HubTerminalRecord[]);
+        }
+        if (msg.t === 'doc' || msg.t === 'changed') {
+          deps.layoutStaleRef.current(machineId);
         }
         // Re-fetch layout document whenever desktop edits workspaces or tabs.
         if (msg.t === 'event' && msg.type === 'doc') {

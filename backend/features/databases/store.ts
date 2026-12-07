@@ -8,7 +8,7 @@
 // Both databases-credentials.json and databases.key are blocked from generic
 // local-machine file routes at all authorization levels (files/guard.ts).
 import { randomBytes } from 'node:crypto';
-import { read as readUserFile, write as writeUserFile } from '#shared/host/userfile.ts';
+import { read as readUserFile, sameSig, stat, write as writeUserFile, type Sig } from '#shared/host/userfile.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Fail } from '#kernel/fail.ts';
 import { loadOrCreateHubKey, openCredentials, sealCredentials, type CredentialAad, type SealedCredential } from './crypto.ts';
@@ -83,6 +83,8 @@ export class ConnectionStore {
   readonly #now: () => Date;
   #key?: Buffer;
   #loaded = false;
+  #metaSig: Sig;
+  #credsSig: Sig;
   #meta = new Map<string, StoredMeta>();
   #sealed = new Map<string, SealedCredential>();
 
@@ -93,6 +95,8 @@ export class ConnectionStore {
     if (o.key) this.#key = Buffer.from(o.key);
     this.#log = o.logger;
     this.#now = o.now ?? (() => new Date());
+    this.#metaSig = this.metaFile ? stat(this.metaFile) : { exists: false, mtimeNs: 0n, size: 0 };
+    this.#credsSig = this.credentialsFile ? stat(this.credentialsFile) : { exists: false, mtimeNs: 0n, size: 0 };
   }
 
   #ensureKey(): Buffer {
@@ -107,13 +111,19 @@ export class ConnectionStore {
     this.#loadSealed();
   }
 
-  #loadMeta(): void {
-    if (!this.metaFile) return;
+  #loadMeta(): boolean {
+    if (!this.metaFile) return false;
     try {
       const r = readUserFile(this.metaFile);
-      if (r.data === null) return;
+      this.#metaSig = r.sig;
+      if (r.data === null) {
+        const changed = this.#meta.size > 0;
+        this.#meta = new Map();
+        return changed;
+      }
       const parsed = JSON.parse(r.data.toString('utf8')) as { connections?: unknown[] };
-      if (!parsed || !Array.isArray(parsed.connections)) return;
+      if (!parsed || !Array.isArray(parsed.connections)) return false;
+      const next = new Map<string, StoredMeta>();
       for (const raw of parsed.connections) {
         const m = raw as Partial<StoredMeta>;
         if (
@@ -131,7 +141,7 @@ export class ConnectionStore {
         ) {
           continue;
         }
-        this.#meta.set(m.id, {
+        next.set(m.id, {
           id: m.id,
           name: m.name,
           engine: m.engine,
@@ -145,18 +155,27 @@ export class ConnectionStore {
           updatedAt: typeof m.updatedAt === 'string' ? m.updatedAt : '',
         });
       }
+      this.#meta = next;
+      return true;
     } catch (e) {
       this.#log(`databases: could not read ${this.metaFile}: ${(e as Error).message}`);
+      return false;
     }
   }
 
-  #loadSealed(): void {
-    if (!this.credentialsFile) return;
+  #loadSealed(): boolean {
+    if (!this.credentialsFile) return false;
     try {
       const r = readUserFile(this.credentialsFile);
-      if (r.data === null) return;
+      this.#credsSig = r.sig;
+      if (r.data === null) {
+        const changed = this.#sealed.size > 0;
+        this.#sealed = new Map();
+        return changed;
+      }
       const parsed = JSON.parse(r.data.toString('utf8')) as { entries?: Record<string, unknown> };
-      if (!parsed || !parsed.entries || typeof parsed.entries !== 'object') return;
+      if (!parsed || !parsed.entries || typeof parsed.entries !== 'object') return false;
+      const next = new Map<string, SealedCredential>();
       for (const [id, raw] of Object.entries(parsed.entries)) {
         const s = raw as Partial<SealedCredential>;
         if (
@@ -168,22 +187,44 @@ export class ConnectionStore {
         ) {
           continue;
         }
-        this.#sealed.set(id, { v: 1, salt: s.salt, nonce: s.nonce, ciphertext: s.ciphertext });
+        next.set(id, { v: 1, salt: s.salt, nonce: s.nonce, ciphertext: s.ciphertext });
       }
+      this.#sealed = next;
+      return true;
     } catch (e) {
       this.#log(`databases: could not read ${this.credentialsFile}: ${(e as Error).message}`);
+      return false;
     }
   }
 
   #persist(): void {
     if (this.metaFile) {
       const connections = [...this.#meta.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-      writeUserFile(this.metaFile, JSON.stringify({ version: 1, connections }, null, 2) + '\n');
+      this.#metaSig = writeUserFile(this.metaFile, JSON.stringify({ version: 1, connections }, null, 2) + '\n');
     }
     if (this.credentialsFile) {
       const entries = Object.fromEntries([...this.#sealed.entries()].sort(([a], [b]) => a.localeCompare(b)));
-      writeUserFile(this.credentialsFile, JSON.stringify({ version: 1, entries }, null, 2) + '\n');
+      this.#credsSig = writeUserFile(this.credentialsFile, JSON.stringify({ version: 1, entries }, null, 2) + '\n');
     }
+  }
+
+  /** Reloads databases.json and/or databases-credentials.json when modified externally on disk. */
+  reload(): boolean {
+    const metaDrifted = Boolean(this.metaFile) && !sameSig(stat(this.metaFile), this.#metaSig);
+    const credsDrifted = Boolean(this.credentialsFile) && !sameSig(stat(this.credentialsFile), this.#credsSig);
+    if (!metaDrifted && !credsDrifted) return false;
+    if (!this.#loaded) {
+      const hadMeta = this.#metaSig.exists;
+      const hadCreds = this.#credsSig.exists;
+      this.#loaded = true;
+      const m = this.#loadMeta();
+      const c = this.#loadSealed();
+      return (metaDrifted && (m || hadMeta)) || (credsDrifted && (c || hadCreds));
+    }
+    let changed = false;
+    if (metaDrifted && this.#loadMeta()) changed = true;
+    if (credsDrifted && this.#loadSealed()) changed = true;
+    return changed;
   }
 
   #summaryOf(m: StoredMeta): DbConnectionSummary {

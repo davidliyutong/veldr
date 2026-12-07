@@ -128,6 +128,7 @@ export class HublinkServer {
   private readonly presenceFns = new Set<(deviceId: string) => void>();
   /** The devices whose presence changed since the listeners were last told. */
   private readonly presenceChanged = new Set<string>();
+  private devicesNotifyTimer?: ReturnType<typeof setTimeout>;
 
   constructor(opts: HublinkServerOptions) {
     this.opts = opts;
@@ -224,6 +225,18 @@ export class HublinkServer {
           }
         }
     });
+  }
+
+  /** Coalesces live session-count / online-device notifications so a phone
+   * replacing its own session or several sessions closing together emit one
+   * `{ t: 'access', kind: 'devices' }` update. */
+  private scheduleDevicesNotify(): void {
+    if (this.closed || this.devicesNotifyTimer !== undefined) return;
+    this.devicesNotifyTimer = setTimeout(() => {
+      this.devicesNotifyTimer = undefined;
+      if (!this.closed) this.opts.access.notify('devices');
+    }, 500);
+    (this.devicesNotifyTimer as { unref?: () => void }).unref?.();
   }
 
   /** Sets whether the client of active shows its app (Peer.presence). */
@@ -510,6 +523,7 @@ export class HublinkServer {
     activeRef = active;
     this.sessions.add(active);
     if (device) this.presenceChange(device.id);
+    this.scheduleDevicesNotify();
 
     if (this.probeIntervalMs > 0) {
       active.stopProbe = keepAlive(session.mux, {
@@ -569,6 +583,7 @@ export class HublinkServer {
 
     const { device, session, remote } = active;
     if (device) this.presenceChange(device.id);
+    this.scheduleDevicesNotify();
     this.opts.audit.log(
       device ? { user: device.user, ...(remote ? { remote } : {}) } : remote ? { remote } : null,
       'hublink.session_close',
@@ -650,6 +665,10 @@ export class HublinkServer {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    if (this.devicesNotifyTimer !== undefined) {
+      clearTimeout(this.devicesNotifyTimer);
+      this.devicesNotifyTimer = undefined;
+    }
     for (const fn of this.unsubs.splice(0)) fn();
     for (const active of [...this.sessions]) {
       active.session.close(HublinkCloseReason.ServerShutdown);

@@ -283,7 +283,7 @@ describe('monitor UI components', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {
-        if (url.endsWith('/metrics')) return new Response(JSON.stringify(sampleMetrics), { status: 200 });
+        if (url.includes('/metrics')) return new Response(JSON.stringify(sampleMetrics), { status: 200 });
         if (url.endsWith('/processes')) return new Response(JSON.stringify(sampleProcReply), { status: 200 });
         if (url.endsWith('/signal')) return new Response(JSON.stringify({ ok: true, pid: 201, signal: 'TERM' }), { status: 200 });
         return new Response('{}', { status: 404 });
@@ -683,7 +683,7 @@ describe('monitor UI components', () => {
       vi.stubGlobal(
         'fetch',
         vi.fn(async (url: string) => {
-          if (url.endsWith('/metrics')) return new Response(JSON.stringify(sampleMetrics), { status: 200 });
+          if (url.includes('/metrics')) return new Response(JSON.stringify(sampleMetrics), { status: 200 });
           if (url.endsWith('/processes')) return new Response(JSON.stringify(reply), { status: 200 });
           if (url.endsWith('/signal')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
           return new Response('{}', { status: 404 });
@@ -765,15 +765,15 @@ describe('monitor UI components', () => {
     });
   });
 
-  it('does not abort or restart polling when opening or closing the status bar popover, and does not fetch when pausing Task Manager', async () => {
+  it('polls summary metrics while closed, upgrades to full metrics on open without aborting, and does not fetch when closing or pausing Task Manager', async () => {
     const signals: Array<AbortSignal | undefined> = [];
-    let metricsCalls = 0;
+    const metricUrls: string[] = [];
     let procCalls = 0;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string, init?: RequestInit) => {
-        if (url.endsWith('/metrics')) {
-          metricsCalls++;
+        if (url.includes('/metrics')) {
+          metricUrls.push(url);
           signals.push(init?.signal ?? undefined);
           return new Response(JSON.stringify(sampleMetrics), { status: 200 });
         }
@@ -786,12 +786,14 @@ describe('monitor UI components', () => {
     );
 
     await act(async () => root.render(createElement(MonitorStatusItem)));
-    expect(metricsCalls).toBe(1);
+    expect(metricUrls).toEqual(['/api/m/gpu/p/monitor/metrics?summary=1']);
     const btn = host.querySelector<HTMLButtonElement>('.monitor-status-item')!;
+    // Opening popover upgrades to full /metrics; closing downgrades back to summary without another immediate fetch or abort.
     await act(async () => btn.click());
+    expect(metricUrls).toEqual(['/api/m/gpu/p/monitor/metrics?summary=1', '/api/m/gpu/p/monitor/metrics']);
     await act(async () => btn.click());
-    expect(metricsCalls).toBe(1);
-    expect(signals[0]?.aborted).toBe(false);
+    expect(metricUrls).toHaveLength(2);
+    expect(signals.every((s) => s?.aborted === false)).toBe(true);
 
     // TaskManagerPanel: clicking Pause must not trigger another /processes fetch.
     await act(async () => root.render(inPanel(TaskManagerPanel)));
@@ -801,15 +803,100 @@ describe('monitor UI components', () => {
     expect(procCalls).toBe(1);
   });
 
-  it('dedupes metrics polling across StatusItem + TaskManagerPanel and clears all timers while hidden', async () => {
+  it('polls status bar summary at >=10s, pauses after 30s unfocused, and resumes immediately on window focus or pointer hover', async () => {
+    vi.useFakeTimers();
+    const metricUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.includes('/metrics')) {
+          metricUrls.push(url);
+          return new Response(JSON.stringify(sampleMetrics), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+    const focusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+
+    try {
+      await act(async () => {
+        root.render(createElement(MonitorStatusItem));
+      });
+      expect(metricUrls).toEqual(['/api/m/gpu/p/monitor/metrics?summary=1']);
+
+      // Closed status bar polls at 10s (even though refreshSeconds defaults to 2s), never at 2s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9000);
+      });
+      expect(metricUrls).toHaveLength(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(metricUrls).toHaveLength(2);
+
+      // Blur window: continues polling until 30s unfocused has elapsed, then pauses completely.
+      focusSpy.mockReturnValue(false);
+      await act(async () => {
+        window.dispatchEvent(new Event('blur'));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(metricUrls).toHaveLength(4); // polls at +10s and +20s after blur (<30s)
+
+      // Cross 30s unfocused threshold: pauses subscription and clears polling timers.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      const countAtPause = metricUrls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(metricUrls).toHaveLength(countAtPause);
+
+      // Pointer hover while window is still unfocused resumes polling immediately!
+      const anchor = host.querySelector<HTMLElement>('[data-monitor-anchor]')!;
+      await act(async () => {
+        anchor.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(metricUrls).toHaveLength(countAtPause + 1);
+
+      // Pointer leaves while still unfocused -> pauses again after another 30s.
+      await act(async () => {
+        anchor.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      const countAfterSecondPause = metricUrls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(40_000);
+      });
+      expect(metricUrls).toHaveLength(countAfterSecondPause);
+
+      // Regaining window focus resumes immediately!
+      focusSpy.mockReturnValue(true);
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(metricUrls).toHaveLength(countAfterSecondPause + 1);
+    } finally {
+      focusSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('dedupes metrics polling across StatusItem + TaskManagerPanel onto full metrics and clears all timers while hidden', async () => {
     vi.useFakeTimers();
     let metricsCalls = 0;
+    let summaryCalls = 0;
     let procCalls = 0;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {
-        if (url.endsWith('/metrics')) {
+        if (url.includes('/metrics')) {
           metricsCalls++;
+          if (url.includes('summary=1')) summaryCalls++;
           return new Response(JSON.stringify(sampleMetrics), { status: 200 });
         }
         if (url.endsWith('/processes')) {
@@ -832,13 +919,15 @@ describe('monitor UI components', () => {
         root.render(createElement('div', null, createElement(MonitorStatusItem), inPanel(TaskManagerPanel)));
       });
       expect(metricsCalls).toBe(1);
+      expect(summaryCalls).toBe(0);
       expect(procCalls).toBe(1);
 
-      // Advance one refresh cycle (2s): only ONE /metrics fetch (shared!) and ONE /processes fetch.
+      // Advance one refresh cycle (2s): only ONE full /metrics fetch (shared!) and ONE /processes fetch.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2000);
       });
       expect(metricsCalls).toBe(2);
+      expect(summaryCalls).toBe(0);
       expect(procCalls).toBe(2);
 
       // Hide page: ZERO timers remain and ZERO fetches occur over 30s.

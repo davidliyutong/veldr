@@ -5,7 +5,7 @@
 // The fake watch below stands for inotify/FSEvents; the test with the
 // system's own watch is extended (it waits on the kernel's events).
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempHome, until } from '#machine/testing.ts';
@@ -192,6 +192,44 @@ describe('watch session', () => {
     expect(s.size).toBe(1);
   });
 
+  test('a directory whose own watch hits a limit or unsupported FS degrades instead of claiming watching', async () => {
+    const h = home();
+    const d = join(h, 'sub');
+    mkdirSync(d);
+    const fake = fakeWatch();
+    const dirs = new DirWatches({ watch: fake.watch, platform: 'darwin', maxDirs: 1 });
+    const { s, sent } = session({ dirs });
+    // Parent h takes slot 1; inside watch of d exceeds maxDirs=1 and must degrade cleanly.
+    await s.add(d);
+    expect(sent).toEqual([{ path: d, exists: false, size: 0, mtime: 0, error: WatchError.Limit }]);
+    expect(s.size).toBe(0);
+    expect(dirs.size).toBe(0);
+  });
+
+  test('a symbolic link follows edits to its resolved target too', async () => {
+    const h = home();
+    const srcDir = join(h, 'src');
+    const linkDir = join(h, 'links');
+    mkdirSync(srcDir);
+    mkdirSync(linkDir);
+    const target = join(srcDir, 'real.txt');
+    const link = join(linkDir, 'alias.txt');
+    writeFileSync(target, 'v1');
+    symlinkSync(target, link);
+    const { s, sent, fake } = session();
+    await s.add(link);
+    expect(sent).toEqual([entry(link)]);
+    expect(fake.watching(linkDir)).toBe(1);
+    expect(fake.watching(srcDir)).toBe(1);
+    writeFileSync(target, 'version-2');
+    fake.fire(srcDir, 'real.txt');
+    await until(() => sent.length === 2, 'symlink target change');
+    expect(sent[1]).toEqual(entry(link));
+    s.close();
+    expect(fake.watching(linkDir)).toBe(0);
+    expect(fake.watching(srcDir)).toBe(0);
+  });
+
   test('a stat that fails is no change', async () => {
     const d = home();
     const p = join(d, 'a.png');
@@ -254,6 +292,10 @@ describe('directory watches', () => {
     await local.subscribe(join(d, 'sub'), () => {}).catch((e: { code: string }) => (code = e.code));
     expect(code).toBe(WatchError.Limit);
     local.close();
+    const macRemote = new DirWatches({ watch: fakeWatch().watch, platform: 'darwin', isWatchableFs: async () => false });
+    let macCode = '';
+    await macRemote.subscribe(d, () => {}).catch((e: { code: string }) => (macCode = e.code));
+    expect(macCode).toBe(WatchError.Unsupported);
   });
 
   test('a watch the system refuses is unsupported', async () => {
@@ -275,25 +317,29 @@ describe('directory watches', () => {
 describe('the system’s watch', () => {
   // inotify or FSEvents: in-place writes, an atomic replace and a removal
   // and rewrite are each told.
-  extended('in place, replaced, removed and written again', async () => {
-    const d = home();
-    const p = join(d, 'paper.pdf');
-    writeFileSync(p, 'one');
-    const sent: WatchEvent[] = [];
-    const dirs = new DirWatches();
-    const s = new WatchSession({ dirs, expand: (x) => x, stat: async (x) => entry(x), send: (ev) => void sent.push(ev) });
-    await s.add(p);
-    const told = (pred: (e: Entry) => boolean, what: string) => until(() => pred(sent.at(-1)!), what, 5000);
-    writeFileSync(p, 'two, longer');
-    await told((e) => e.size === 11, 'an in-place write');
-    writeFileSync(join(d, '.tmp'), 'three!');
-    renameSync(join(d, '.tmp'), p);
-    await told((e) => e.size === 6, 'an atomic replace');
-    unlinkSync(p);
-    await told((e) => !e.exists, 'a removal');
-    writeFileSync(p, 'four');
-    await told((e) => e.exists && e.size === 4, 'the file written again');
-    s.close();
-    expect(dirs.size).toBe(0);
-  });
+  extended(
+    'in place, replaced, removed and written again',
+    async () => {
+      const d = home();
+      const p = join(d, 'paper.pdf');
+      writeFileSync(p, 'one');
+      const sent: WatchEvent[] = [];
+      const dirs = new DirWatches();
+      const s = new WatchSession({ dirs, expand: (x) => x, stat: async (x) => entry(x), send: (ev) => void sent.push(ev) });
+      await s.add(p);
+      const told = (pred: (e: Entry) => boolean, what: string) => until(() => pred(sent.at(-1)!), what, 5000);
+      writeFileSync(p, 'two, longer');
+      await told((e) => e.size === 11, 'an in-place write');
+      writeFileSync(join(d, '.tmp'), 'three!');
+      renameSync(join(d, '.tmp'), p);
+      await told((e) => e.size === 6, 'an atomic replace');
+      unlinkSync(p);
+      await told((e) => !e.exists, 'a removal');
+      writeFileSync(p, 'four');
+      await told((e) => e.exists && e.size === 4, 'the file written again');
+      s.close();
+      expect(dirs.size).toBe(0);
+    },
+    15_000,
+  );
 });

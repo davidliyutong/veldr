@@ -12,15 +12,13 @@ import { setLanguage, type TextModel } from '../../monaco';
 import { saveHandlers } from '../../saveKey';
 import { ConflictError, errorText, FilesError, filesApi } from '../api';
 import { dropCachedFile, dropInflightFile, getCachedFile, putCachedFile, REVALIDATE_MS, touchCachedFile } from '../fileCache';
-import { followFile, isPushed, noteFile, onPushChange } from '../gone';
+import { followFile, noteFile, notifyFileActivity } from '../gone';
 import { sameFile } from '../moved';
 import { keepEditor } from '../ops';
-import { startPolling } from '../poller';
 import {
   acquireLoad,
   applyText,
   BOM,
-  CHECK_MS,
   diskKey,
   loadText,
   noteLoaded,
@@ -216,6 +214,7 @@ export function useFileSync({
       try {
         const r = await filesApi.write(m, path, text, force ? 'force' : (versionRef.current ?? 'new'));
         noteFile(m, path, true);
+        notifyFileActivity(m, path, true);
         const nextVersion = r.entry ? { size: r.entry.size, mtime: r.entry.mtime, bom: wroteBom } : undefined;
         const now = Date.now();
         if (nextVersion) putCachedFile(m, path, body, nextVersion, now);
@@ -435,36 +434,25 @@ export function useFileSync({
 
   // A change on disk, followed only while this pane is visible on screen
   // (hidden kept tabs revalidate once when shown again): told by the hub's
-  // watch of the file once it settled (gone.ts followFile), which then
-  // takes the place of the pane's own polling; polled where the hub does
-  // not watch it (a node of an earlier release, a network file system).
+  // watch of the file once it settled (gone.ts followFile), and where the hub
+  // does not watch it (an older node, a network file system, or over limit),
+  // checked by gone.ts's single shared batched fallback poller without a
+  // duplicate per-pane stat timer.
   useEffect(() => {
     if (!paneShown || !isTextReady) return;
     let live = true;
-    let stopPoll: (() => void) | undefined;
-    const syncFallback = () => {
-      const pushed = isPushed(m, path);
-      if (pushed && stopPoll) {
-        stopPoll();
-        stopPoll = undefined;
-      } else if (!pushed && !stopPoll && live) {
-        stopPoll = startPolling(CHECK_MS, async () => {
-          if (live && !isPushed(m, path)) await checkDisk();
-        });
-      }
-    };
-    const unfollow = followFile(m, path, (s) => {
-      const v = versionRef.current;
-      const same = v ? s.exists && s.size === v.size && s.mtime === v.mtime : !s.exists;
-      if (live && !same) void checkDisk().catch(() => {});
-    });
-    const unsubPush = onPushChange(syncFallback);
-    syncFallback();
+    const unfollow = followFile(
+      m,
+      path,
+      (s) => {
+        const v = versionRef.current;
+        const same = v ? s.exists && s.size === v.size && s.mtime === v.mtime : !s.exists;
+        if (live && (!same || statusRef.current.kind === 'conflict')) void checkDisk().catch(() => {});
+      },
+      { immediateOnPoll: true, notifyGone: true },
+    );
     return () => {
       live = false;
-      unsubPush();
-      stopPoll?.();
-      stopPoll = undefined;
       unfollow();
     };
   }, [paneShown, isTextReady, checkDisk, m, path]);

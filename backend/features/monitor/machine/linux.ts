@@ -282,8 +282,12 @@ export async function linuxMetrics(s: Sampling): Promise<Metrics> {
   const { io, rates, o } = s;
   const proc = (p: string) => io.text(join(o.procRoot, p), o.readMs);
   const m = baseMetrics(Date.now(), 'linux');
-  const sensorSignal = AbortSignal.any([s.signal, AbortSignal.timeout(o.sensorsBudgetMs)]);
-  const sensors = io.run('sensors', o.sensorsBudgetMs, () => sysfsSensors(io, o.sysRoot, o.readMs, sensorSignal));
+  const sensors = s.summary
+    ? Promise.resolve(null)
+    : io.run('sensors', o.sensorsBudgetMs, () => {
+        const sensorSignal = AbortSignal.any([s.signal, AbortSignal.timeout(o.sensorsBudgetMs)]);
+        return sysfsSensors(io, o.sysRoot, o.readMs, sensorSignal);
+      });
   const stamped = (path: string) => proc(path).then((data) => ({ data, at: Date.now() }));
   const [load, up, mem, net, disk, disks, gpus, sensed] = await Promise.all([
     proc('loadavg'),
@@ -291,7 +295,7 @@ export async function linuxMetrics(s: Sampling): Promise<Metrics> {
     proc('meminfo'),
     stamped('net/dev'),
     stamped('diskstats'),
-    linuxDisks(s),
+    s.summary ? Promise.resolve([]) : linuxDisks(s),
     linuxGPUs(s),
     sensors,
     linuxCPU(s, m),

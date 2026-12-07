@@ -135,6 +135,7 @@ export const useWebApps = create<StoreState>(() => ({
 }));
 
 let inflight: Promise<boolean> | undefined;
+let reloadWebAppsNeeded = false;
 
 function pruneDeletedProfiles(prev: Record<string, true>, profiles: readonly WebProfile[]): Record<string, true> {
   if (!profiles.length) return prev;
@@ -153,33 +154,45 @@ const WEBAPPS_URL = '/api/web-apps';
 
 /** Loads Web Apps & Profiles from the built-in Hub (/api/web-apps).
  * No-ops cleanly in browser clients where `hostCaps().webApps` is false. */
-export function loadWebApps(): Promise<boolean> {
+export function loadWebApps(opts?: { fresh?: boolean }): Promise<boolean> {
   if (!hostCaps().webApps) {
     useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: true });
     return Promise.resolve(false);
   }
   followAppIcons();
-  inflight ??= fetch(WEBAPPS_URL, { cache: 'no-store' })
-    .then(async (r) => {
-      if (r.status === 404) {
-        useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: true });
-        return false;
-      }
-      const data = await answer<WebAppsState>(r, failure);
-      const nextProfiles = Array.isArray(data.profiles) ? data.profiles : [];
-      useWebApps.setState((s) => ({
-        apps: Array.isArray(data.apps) ? data.apps : [],
-        profiles: nextProfiles,
-        rev: typeof data.rev === 'number' ? data.rev : 0,
-        loaded: true,
-        deletedProfiles: pruneDeletedProfiles(s.deletedProfiles, nextProfiles),
-      }));
-      return true;
-    })
-    .catch(() => false)
-    .finally(() => {
-      inflight = undefined;
-    });
+  if (inflight) {
+    if (!opts?.fresh) return inflight;
+    reloadWebAppsNeeded = true;
+    return inflight.then(() => inflight ?? Promise.resolve(useWebApps.getState().loaded));
+  }
+  const run = (): Promise<boolean> =>
+    fetch(WEBAPPS_URL, { cache: 'no-store' })
+      .then(async (r) => {
+        if (r.status === 404) {
+          useWebApps.setState({ apps: [], profiles: [], rev: 0, loaded: true });
+          return false;
+        }
+        const data = await answer<WebAppsState>(r, failure);
+        const nextProfiles = Array.isArray(data.profiles) ? data.profiles : [];
+        useWebApps.setState((s) => ({
+          apps: Array.isArray(data.apps) ? data.apps : [],
+          profiles: nextProfiles,
+          rev: typeof data.rev === 'number' ? data.rev : 0,
+          loaded: true,
+          deletedProfiles: pruneDeletedProfiles(s.deletedProfiles, nextProfiles),
+        }));
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => {
+        if (reloadWebAppsNeeded) {
+          reloadWebAppsNeeded = false;
+          inflight = run();
+        } else {
+          inflight = undefined;
+        }
+      });
+  inflight = run();
   return inflight;
 }
 

@@ -88,6 +88,10 @@ export interface TerminalPreviewHost {
    * phone's title bar) leaves the terminal's first row uncovered; a drag of
    * the open curtain's handle still shows it where a release would fold. */
   pullPill?: boolean;
+  /** Whether continuous transcript long-polling suspends while the terminal's
+   * agent is quiet (`idle` / `done` / absent); absent: true for HTTP tailing
+   * (`!tail`), false when a client supplies its own multiplexed `tail` stream. */
+  suspendIdlePoll?: boolean;
 }
 
 /** The client's answers; none until it sets them (setTerminalPreviewHost):

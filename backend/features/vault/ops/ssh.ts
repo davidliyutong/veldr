@@ -77,6 +77,7 @@ export function sshSecrets(host: VaultHost): SSHSecrets {
       if (!store) throw new Fail('unavailable', 503, 'the vault does not open');
       await store.setSSH(machine, target, s);
       host.touch();
+      host.changed();
     },
     use: async (machine, target) => {
       const { state, store } = stateOf(host);
@@ -88,6 +89,7 @@ export function sshSecrets(host: VaultHost): SSHSecrets {
         if (isCode(e, 'corrupt')) {
           await store.deleteSSH(machine).catch(() => {});
           host.audit(null, 'vault.ssh_forgotten', { machine, reason: 'corrupt' });
+          host.changed();
         }
         return undefined;
       }
@@ -114,7 +116,9 @@ export function sshSecrets(host: VaultHost): SSHSecrets {
       } catch {
         return false;
       }
-      return s.deleteSSH(machine);
+      const removed = await s.deleteSSH(machine);
+      if (removed) host.changed();
+      return removed;
     },
   };
 }

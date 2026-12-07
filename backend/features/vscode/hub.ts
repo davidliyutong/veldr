@@ -62,6 +62,7 @@ interface Shared {
   cs: CodeServers;
   timing: Timing;
   disarmIdle(id: string): void;
+  notifyStopped(id: string): void;
 }
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -157,6 +158,7 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         activity.forget(id);
         idleSince.delete(id);
         ctx.audit.log(null, 'code_server.idle_stop', { machine: id });
+        ctx.broadcast({ t: 'changed', kind: 'code_server', state: 'stopped' }, id);
       };
 
       const armIdle = (id: string) => {
@@ -211,7 +213,12 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         };
       };
 
-      shared = { cs, timing, disarmIdle };
+      shared = {
+        cs,
+        timing,
+        disarmIdle,
+        notifyStopped: (id) => ctx.broadcast({ t: 'changed', kind: 'code_server', state: 'stopped' }, id),
+      };
       const proxies = new Map<string, CodeServerProxy>();
       const proxyOf = (m: Machine) => {
         let p = proxies.get(m.id);
@@ -469,6 +476,7 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         } catch (e) {
           throw new Fail('transport', 502, errorText(e));
         }
+        shared.notifyStopped(m.id);
         return c.json({ ok: true });
       });
     },

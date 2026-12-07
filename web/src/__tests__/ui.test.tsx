@@ -142,6 +142,65 @@ describe('the UI kit', () => {
     expect(status()).toBe('no route');
   });
 
+  it('shares one visibility-aware 30s clock across RefreshButtons only when updatedAt/doneAt is present', () => {
+    vi.useFakeTimers();
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+    try {
+      const idle = { busy: false };
+      // No timestamp -> zero interval timers allocated.
+      render(
+        createElement(
+          'div',
+          null,
+          createElement(RefreshButton, { state: idle, onRefresh: () => {} }),
+          createElement(RefreshButton, { state: idle, onRefresh: () => {} }),
+        ),
+      );
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+
+      // Multiple buttons with timestamps share a single 30s interval.
+      const t0 = Date.now();
+      render(
+        createElement(
+          'div',
+          null,
+          createElement(RefreshButton, { state: idle, updatedAt: t0, onRefresh: () => {} }),
+          createElement(RefreshButton, { state: idle, updatedAt: t0, onRefresh: () => {} }),
+        ),
+      );
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+
+      // Hiding the document clears the shared interval so zero timers run while hidden.
+      hidden = true;
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+
+      // Advancing 2 minutes while hidden, then showing again updates text and restarts one shared interval.
+      act(() => {
+        vi.advanceTimersByTime(2 * 60_000);
+        hidden = false;
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(setIntervalSpy).toHaveBeenCalledTimes(2);
+      expect(host.querySelector('.ui-refresh-status')?.textContent).toMatch(/2/);
+    } finally {
+      if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
+      else delete (document as { hidden?: unknown }).hidden;
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      else delete (document as { visibilityState?: unknown }).visibilityState;
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
   it('tells times relative to now', () => {
     const now = Date.parse('2026-01-01T00:00:00Z');
     expect(ago(now - 2000, now)).toBe(t('ui.justNow'));

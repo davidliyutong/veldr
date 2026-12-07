@@ -9,9 +9,12 @@
 // as before.
 
 import { create } from 'zustand';
+import { onAgentActivity } from '../../lib/machine';
+import { useTerms } from '../../state/terms';
+import { directoryOf, type TerminalRecord } from '../../term/protocol';
 import { FileDecorationsService, serviceRegistry } from '../platform';
 import { gitApi, isAbortError, limitGitRead, unknownAction, type Summary } from './api';
-import { onForgetRepos, repoKey, watching } from './state';
+import { NUDGE_MS, onForgetRepos, onGitExternalActivity, repoKey, watching } from './state';
 
 /** How often a collapsed repository's changes are counted again. */
 export const SUMMARY_MS = 30_000;
@@ -71,6 +74,28 @@ export function followSummaries(m: string | undefined, repos: readonly string[])
 export function refreshSummaries() {
   asked.clear();
   schedule(0);
+}
+
+const withinPath = (p: string, dir: string) => p === dir || p.startsWith(dir === '/' ? '/' : dir + '/');
+
+/** Nudges collapsed repository summaries on machine m overlapping path. */
+export function nudgeSummariesPath(m: string, path: string) {
+  if (want.m !== m || !want.repos.length) return;
+  let hit = false;
+  for (const r of want.repos) {
+    if (withinPath(path, r) || withinPath(r, path)) {
+      asked.delete(repoKey(m, r));
+      hit = true;
+    }
+  }
+  if (hit) schedule(NUDGE_MS);
+}
+
+/** Nudges all collapsed repository summaries on machine m. */
+export function nudgeSummariesMachine(m: string) {
+  if (want.m !== m || !want.repos.length) return;
+  for (const r of want.repos) asked.delete(repoKey(m, r));
+  schedule(NUDGE_MS);
 }
 
 /** The repositories counted (tests). */
@@ -179,7 +204,60 @@ export function forgetSummaries() {
 }
 onForgetRepos(forgetSummaries);
 
+onGitExternalActivity((m, path) => {
+  if (path) nudgeSummariesPath(m, path);
+  else nudgeSummariesMachine(m);
+});
+
+onAgentActivity((m, ev) => {
+  if (ev.agent_status !== 'done' && ev.agent_status !== 'blocked') return;
+  const r = ev.terminal ? useTerms.getState().machines[m]?.terminals?.[ev.terminal] : undefined;
+  const dir = r ? directoryOf(r) : undefined;
+  if (dir) nudgeSummariesPath(m, dir);
+  else nudgeSummariesMachine(m);
+});
+
+function summaryMoment(r: TerminalRecord): string {
+  const fg = r.foreground as { pid?: unknown; name?: unknown } | null | undefined;
+  const st = r.status as { state?: unknown } | null | undefined;
+  return JSON.stringify([fg?.pid, fg?.name, r.state, r.agent_status, r.turn, st?.state]);
+}
+
+let summaryMoments = new Map<string, string>();
+useTerms.subscribe((s, prev) => {
+  if (s.machines === prev.machines) return;
+  const next = new Map<string, string>();
+  for (const [m, mt] of Object.entries(s.machines)) {
+    for (const r of Object.values(mt.terminals ?? {})) {
+      const key = `${m}\u0000${r.address}`;
+      const now = summaryMoment(r);
+      next.set(key, now);
+      const was = summaryMoments.get(key);
+      if (was === undefined || was === now) continue;
+      const dir = directoryOf(r);
+      if (dir) nudgeSummariesPath(m, dir);
+    }
+  }
+  summaryMoments = next;
+});
+
 if (typeof document !== 'undefined')
   document.addEventListener('visibilitychange', () => {
     if (visible()) scheduleNext();
+  });
+
+if (typeof window !== 'undefined')
+  window.addEventListener('focus', () => {
+    if (!visible() || !want.m || !want.repos.length) return;
+    const now = Date.now();
+    let hit = false;
+    for (const r of want.repos) {
+      const k = repoKey(want.m, r);
+      const at = asked.get(k);
+      if (at !== undefined && now - at >= 5_000) {
+        asked.delete(k);
+        hit = true;
+      }
+    }
+    if (hit) schedule(NUDGE_MS);
   });

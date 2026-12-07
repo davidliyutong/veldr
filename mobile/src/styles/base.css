@@ -62,15 +62,19 @@ body {
   background: var(--bg);
 }
 
-/* A side chat's pill in its page's bar (`/btw`): back to the chat it is of. */
+/* A side chat's pill in its page's bar (`/btw`): back to the chat it is of,
+   without a button's height and line height, so its badge is centered. */
 .m-side-pill {
   flex: none;
   display: inline-flex;
+  align-items: center;
+  min-height: 0;
   margin-left: 6px;
   padding: 0;
   border: 0;
   background: none;
   font: inherit;
+  line-height: 1;
 }
 .m-side-pill > .ui-badge {
   display: inline-flex;

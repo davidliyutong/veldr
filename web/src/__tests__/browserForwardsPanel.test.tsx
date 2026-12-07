@@ -32,9 +32,11 @@ import { isItem, useMenu, type MenuItem } from '../contextMenu';
 import { createDesktopHost, setHostForTest, type RemoteForward, type RemoteForwardsChangedEvent } from '../host';
 import type { MachineState } from '../lib/machine';
 import { useStore } from '../state/store';
+import { useTerms } from '../state/terms';
 import { useDialog } from '../dialog';
 import { inPanel } from './inPanel';
-import { ForwardsPanel } from '../plugins/browser/ForwardsPanel';
+import { ForwardsPanel, PORTS_POLL_MS, PORTS_TERM_DEBOUNCE_MS } from '../plugins/browser/ForwardsPanel';
+import { FakeHub } from './fakeTerms';
 import { forwardGranted, resetGrants, useForwards, type Forward, type ListeningPort, type Unrestored } from '../plugins/browser/api';
 import { resetFrames } from '../plugins/browser/frames';
 import { portRows, portStatus, remapOf, resetPorts, rowId } from '../plugins/browser/ports';
@@ -1169,5 +1171,137 @@ describe('Ports panel', () => {
     await flush();
     expect(stopCalls).toEqual([{ m: 'a', port: 8888 }]);
     expect(rowOf(el, 'a', 8888)).toBeNull();
+  });
+
+  it('polls both active and otherReady machines only while visible, refreshes on show, and wires the listening section Refresh button', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+    try {
+      useStore
+        .getState()
+        .setMachines([
+          { id: 'a', label: 'Box A', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+          { id: 'b', label: 'Box B', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+        ]);
+      useStore.getState().selectMachine('a');
+      const scanned: string[] = [];
+      fakeBrowserApi({
+        forwards: () => json({ forwards: [fwd('b', 8080, { local: 18080 })], available: true, rev: 1 }),
+        listening: (_probe, url) => {
+          const m = /\/api\/m\/([^/]+)\//.exec(url)?.[1] ?? '?';
+          scanned.push(m);
+          return json({ ports: [{ port: m === 'a' ? 3000 : 8080, process: 'vite', protocol: 'http' }] });
+        },
+      });
+      const el = await mountPanel();
+      // Initial mount scanned active machine 'a' and otherReady machine 'b'.
+      expect(scanned.sort()).toEqual(['a', 'b']);
+      scanned.length = 0;
+
+      // Visible poll tick refreshes BOTH 'a' and 'b'.
+      await act(async () => void (await vi.advanceTimersByTimeAsync(PORTS_POLL_MS + 10)));
+      expect(scanned.sort()).toEqual(['a', 'b']);
+      scanned.length = 0;
+
+      // Hidden window runs zero /listening polls across multiple intervals.
+      hidden = true;
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(PORTS_POLL_MS * 3)));
+      expect(scanned).toEqual([]);
+
+      // Returning to visible immediately refreshes both 'a' and 'b'.
+      hidden = false;
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(scanned.sort()).toEqual(['a', 'b']);
+      scanned.length = 0;
+
+      // Clicking the manual Refresh button in the Listening section refreshes forwards + both machines.
+      const detectedRefresh = el.querySelector<HTMLButtonElement>('[data-group="detected"] [data-testid="ports-refresh-detected"]');
+      expect(detectedRefresh).not.toBeNull();
+      expect(detectedRefresh?.getAttribute('aria-label')).toBe(t('ui.refresh'));
+      await click(detectedRefresh);
+      await flush();
+      expect(scanned.sort()).toEqual(['a', 'b']);
+    } finally {
+      if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
+      else delete (document as { hidden?: unknown }).hidden;
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      else delete (document as { visibilityState?: unknown }).visibilityState;
+      vi.useRealTimers();
+    }
+  });
+
+  it('debounces useTerms foreground/status transitions (~250ms) to refresh listening ports only while visible', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+    try {
+      const hub = new FakeHub();
+      hub.machine('a', [FakeHub.term('t1', { title: 'zsh', state: 'live' })]);
+      hub.install();
+      hub.model.subscribe('a');
+      await flush();
+
+      let ports: ListeningPort[] = [];
+      const scanned: string[] = [];
+      fakeBrowserApi({
+        forwards: () => json({ forwards: [], available: true, rev: 1 }),
+        listening: (_probe, url) => {
+          const m = /\/api\/m\/([^/]+)\//.exec(url)?.[1] ?? '?';
+          scanned.push(m);
+          return json({ ports });
+        },
+      });
+      const el = await mountPanel();
+      expect(scanned).toEqual(['a']);
+      scanned.length = 0;
+
+      // Rapid burst of terminal status/foreground changes coalesces into a single scan after ~250ms.
+      ports = [{ port: 5173, process: 'vite', pid: 88, protocol: 'http' }];
+      act(() => {
+        hub.event(
+          'a',
+          'updated',
+          't1',
+          FakeHub.term('t1', { title: 'npm run dev', state: 'live', agent: 'codex', agent_status: 'working' }),
+        );
+        hub.event('a', 'created', 't2', FakeHub.term('t2', { title: 'vite', state: 'live' }));
+      });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(PORTS_TERM_DEBOUNCE_MS - 60)));
+      expect(scanned).toEqual([]);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(80)));
+      await flush();
+      expect(scanned).toEqual(['a']);
+      expect(rowOf(el, 'a', 5173)).not.toBeNull();
+      scanned.length = 0;
+
+      // Terminal changes while hidden schedule zero timers.
+      hidden = true;
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        hub.event('a', 'removed', 't2');
+      });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(PORTS_TERM_DEBOUNCE_MS * 4)));
+      expect(scanned).toEqual([]);
+    } finally {
+      useTerms.setState({ connected: false, machines: {} });
+      if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
+      else delete (document as { hidden?: unknown }).hidden;
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      else delete (document as { visibilityState?: unknown }).visibilityState;
+      vi.useRealTimers();
+    }
   });
 });

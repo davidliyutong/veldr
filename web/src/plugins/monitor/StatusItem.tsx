@@ -17,6 +17,10 @@ const IS_MAC = typeof navigator !== 'undefined' && /mac/i.test(navigator.platfor
 const CMD_HOVER_OPEN_MS = 80;
 const CMD_HOVER_SWITCH_MS = 180;
 const CARD_LEAVE_CLOSE_MS = 220;
+/** Closed status-bar polling floor (summary mode). */
+export const STATUS_BAR_SUMMARY_MIN_MS = 10_000;
+/** Unfocused window grace duration before background status-bar polling pauses. */
+export const STATUS_BAR_UNFOCUSED_PAUSE_MS = 30_000;
 
 function refreshMs(val: unknown): number {
   const sec = typeof val === 'number' && Number.isFinite(val) ? val : 2;
@@ -51,13 +55,83 @@ export function MonitorStatusItem() {
 
   useDismiss(open, card, close, btn);
 
-  const active = shown || open;
+  // Track window focus/blur so background status-bar summary polling pauses
+  // once the window has been unfocused for >= 30s, resuming immediately on
+  // window focus or pointer hover over the status-bar indicator.
+  const [blurPaused, setBlurPaused] = useState(false);
+  const blurPausedRef = useRef(false);
+  blurPausedRef.current = blurPaused;
+  const focusedRef = useRef(typeof document !== 'undefined' ? document.hasFocus() : true);
+  const pointerOverRef = useRef(false);
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  // Poll the active machine while the status bar item or its popup is visible.
+  const clearBlurTimer = useCallback(() => {
+    if (blurTimerRef.current !== undefined) {
+      clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = undefined;
+    }
+  }, []);
+
+  const armBlurTimer = useCallback(() => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      clearBlurTimer();
+      return;
+    }
+    if (focusedRef.current || pointerOverRef.current || blurPausedRef.current || blurTimerRef.current !== undefined) return;
+    blurTimerRef.current = setTimeout(() => {
+      blurTimerRef.current = undefined;
+      if (!focusedRef.current && !pointerOverRef.current) {
+        setBlurPaused(true);
+      }
+    }, STATUS_BAR_UNFOCUSED_PAUSE_MS);
+  }, [clearBlurTimer]);
+
   useEffect(() => {
-    if (!machineId || machine?.status !== 'ready' || !active) return;
-    return subscribeMetrics(machineId, intervalMs);
-  }, [machineId, machine?.status, active, intervalMs]);
+    if (!shown) {
+      clearBlurTimer();
+      setBlurPaused(false);
+      return;
+    }
+    focusedRef.current = typeof document !== 'undefined' ? document.hasFocus() : true;
+    if (!focusedRef.current) armBlurTimer();
+
+    const onFocus = () => {
+      focusedRef.current = true;
+      clearBlurTimer();
+      setBlurPaused(false);
+    };
+    const onBlur = () => {
+      focusedRef.current = false;
+      armBlurTimer();
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        clearBlurTimer();
+      } else if (!focusedRef.current || !document.hasFocus()) {
+        focusedRef.current = false;
+        armBlurTimer();
+      }
+    };
+
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearBlurTimer();
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [shown, armBlurTimer, clearBlurTimer]);
+
+  // Poll full metrics at intervalMs while the popup is open; while closed and
+  // shown, poll summary metrics at >= 10s unless paused after 30s unfocused.
+  useEffect(() => {
+    if (!machineId || machine?.status !== 'ready') return;
+    if (open) return subscribeMetrics(machineId, intervalMs);
+    if (!shown || blurPaused) return;
+    return subscribeMetrics(machineId, Math.max(intervalMs, STATUS_BAR_SUMMARY_MIN_MS), { summary: true });
+  }, [machineId, machine?.status, open, shown, blurPaused, intervalMs]);
 
   // Keep the upward-floating menu within the viewport's left edge.
   useLayoutEffect(() => {
@@ -74,8 +148,47 @@ export function MonitorStatusItem() {
 
   if (!shown || !machineId || !machine) return null;
 
+  const anchorHandlers = hover.anchor as {
+    onPointerEnter?: (e: React.PointerEvent<HTMLSpanElement>) => void;
+    onPointerLeave?: (e: React.PointerEvent<HTMLSpanElement>) => void;
+    onMouseEnter?: (e: React.MouseEvent<HTMLSpanElement>) => void;
+    onMouseLeave?: (e: React.MouseEvent<HTMLSpanElement>) => void;
+  };
+
   return (
-    <span className="gui-menu-anchor" data-monitor-anchor="" {...hover.anchor}>
+    <span
+      className="gui-menu-anchor"
+      data-monitor-anchor=""
+      {...hover.anchor}
+      onPointerEnter={(e) => {
+        pointerOverRef.current = true;
+        clearBlurTimer();
+        setBlurPaused(false);
+        anchorHandlers.onPointerEnter?.(e);
+      }}
+      onPointerLeave={(e) => {
+        pointerOverRef.current = false;
+        if (!focusedRef.current || (typeof document !== 'undefined' && !document.hasFocus())) {
+          focusedRef.current = false;
+          armBlurTimer();
+        }
+        anchorHandlers.onPointerLeave?.(e);
+      }}
+      onMouseEnter={(e) => {
+        pointerOverRef.current = true;
+        clearBlurTimer();
+        setBlurPaused(false);
+        anchorHandlers.onMouseEnter?.(e);
+      }}
+      onMouseLeave={(e) => {
+        pointerOverRef.current = false;
+        if (!focusedRef.current || (typeof document !== 'undefined' && !document.hasFocus())) {
+          focusedRef.current = false;
+          armBlurTimer();
+        }
+        anchorHandlers.onMouseLeave?.(e);
+      }}
+    >
       <button
         ref={btn}
         className={`monitor-status-item level-${level}`}

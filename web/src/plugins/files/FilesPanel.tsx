@@ -42,8 +42,6 @@ import {
   getScrollMemory,
   navRows,
   parentOf,
-  poll,
-  polledDirs,
   followDirs,
   refresh,
   revealVisiblePath,
@@ -92,8 +90,6 @@ import {
 import { hasClipboardFiles } from './upload';
 import { canDownload } from '../../download';
 import { downloadUrl } from '../../lib/files';
-import { isPushed, onPushChange } from './gone';
-import { startPolling } from './poller';
 import { selectionCounts, selectionText, showProperties } from './properties';
 import { EDITOR_VIEW, FILES_PLUGIN } from './view';
 import './files.css';
@@ -247,33 +243,10 @@ export function FilesPanel() {
     revealVisiblePath(activeEditor.path);
   }, [m, s.m, s.root, activeEditor]);
 
-  // While the panel is shown and the page visible, check only directories not
-  // yet push-watched by the hub (or awaiting their first mtime), one poll at a
-  // time. Stop the 2s timer completely once every shown directory is pushed.
-  useEffect(() => {
-    let stopPoll: (() => void) | undefined;
-    const sync = () => {
-      const st = useTree.getState();
-      const tm = st.m;
-      const need = !!tm && polledDirs(st).some((p) => !(p in st.mtimes) || !isPushed(tm, p));
-      if (need && !stopPoll) stopPoll = startPolling(POLL_MS, poll);
-      else if (!need && stopPoll) {
-        stopPoll();
-        stopPoll = undefined;
-      }
-    };
-    const offTree = useTree.subscribe(sync);
-    const offPush = onPushChange(sync);
-    sync();
-    return () => {
-      offTree();
-      offPush();
-      stopPoll?.();
-      stopPoll = undefined;
-    };
-  }, []);
   // The hub's watches of the shown directories tell their changes sooner,
-  // and spare their polls (tree.ts followDirs).
+  // and gone.ts's unified batched fallback poller covers any unpushed
+  // directories (older nodes, network file systems, or past MAX_PUSHED)
+  // without running a second overlapping stat timer here.
   useEffect(() => followDirs(), []);
   const prevMachine = useRef({ m, status: machineStatus });
   useEffect(() => {

@@ -14,6 +14,7 @@ import { isMac } from '../keys';
 import { errorText } from '../lib/api';
 import { listDir, type RemoteStat } from '../lib/files';
 import { crumbs, normalizeDir, parentOf } from '../lib/paths';
+import { useFollowFile } from './PluginPane';
 
 export interface PathBarProps {
   /** The folder shown (absolute). */
@@ -114,13 +115,25 @@ export interface Folder {
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
-/** Lists dir on machine m whenever it changes (again when reload changes). */
+/** Lists dir on machine m whenever it changes (again when reload changes or
+ * when a live file watch reports directory changes). */
 export function useFolder(m: string, dir: string, reload = 0): Folder {
   const [folder, setFolder] = useState<Folder>({ path: dir });
+  const [watchTick, setWatchTick] = useState(0);
+  const follow = useFollowFile();
+  useEffect(() => {
+    if (!m || !dir || !follow) return;
+    let seen: string | undefined;
+    return follow(m, dir, (s) => {
+      const v = s.exists ? `${s.size}:${s.mtime}:${s.rev ?? ''}` : 'gone';
+      if (seen !== undefined && seen !== v) setWatchTick((n) => n + 1);
+      seen = v;
+    });
+  }, [m, dir, follow]);
   useEffect(() => {
     if (!dir) return setFolder({ path: dir, entries: [] });
     const ac = new AbortController();
-    setFolder({ path: dir });
+    setFolder((prev) => (prev.path === dir && prev.entries ? prev : { path: dir }));
     listDir(m, dir, ac.signal)
       .then((d) => {
         if (ac.signal.aborted) return;
@@ -129,6 +142,6 @@ export function useFolder(m: string, dir: string, reload = 0): Folder {
       })
       .catch((e: unknown) => !ac.signal.aborted && setFolder({ path: dir, error: errorText(e) }));
     return () => ac.abort();
-  }, [m, dir, reload]);
+  }, [m, dir, reload, watchTick]);
   return folder;
 }

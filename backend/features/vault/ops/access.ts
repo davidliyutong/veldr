@@ -31,7 +31,7 @@ export class AccessRecorder {
     const { kept, ok } = await this.#host.accessLog().add(rec, quiet, released(rec.result));
     const fields = accessFields(kept);
     if (!quiet || this.#auditNoisy(`${kept.m}\x00${kept.result}`, fields)) this.#host.audit(c, event, fields);
-    if (!quiet) this.#changedThrottled();
+    this.#changedThrottled();
     return ok;
   }
 

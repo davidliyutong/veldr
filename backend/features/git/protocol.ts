@@ -318,6 +318,33 @@ export type Read = (typeof READS)[number];
 export type BodyRead = (typeof BODY_READS)[number];
 export type Write = (typeof WRITES)[number];
 
+/** Bounds the repositories one git watch stream follows on a machine. */
+export const MAX_GIT_WATCH = 64;
+export const MAX_GIT_WATCH_PATH = 4096;
+
+export const GitWatchError = {
+  Unsupported: 'unsupported',
+  Limit: 'limit',
+  NotRepo: 'not_a_repo',
+} as const;
+
+export const gitWatchCommand = z.object({
+  add: z.array(z.string().min(1).max(MAX_GIT_WATCH_PATH)).max(MAX_GIT_WATCH).optional(),
+  remove: z.array(z.string().max(MAX_GIT_WATCH_PATH)).max(MAX_GIT_WATCH).optional(),
+});
+export type GitWatchCommand = z.infer<typeof gitWatchCommand>;
+
+export const gitWatchEvent = z.object({
+  repo: z.string(),
+  token: z.string().optional(),
+  refs: z.string().optional(),
+  config: z.string().optional(),
+  worktreeRev: z.number().optional(),
+  degraded: z.boolean().optional(),
+  error: z.string().optional(),
+});
+export type GitWatchEvent = z.infer<typeof gitWatchEvent>;
+
 const read = <R extends z.ZodType>(result: R) => ({ params, result, timeoutMs: READ_MS }) satisfies Action;
 const write = { params, result: done, timeoutMs: WRITE_MS } satisfies Action;
 
@@ -348,5 +375,9 @@ export const gitProtocol = defineProtocol('git', {
    * bytes, as git prints them. A node of an earlier release refuses it
    * (bad_params "unknown action"). Streams. */
   raw: { params, result: rawResult, stream: true, timeoutMs: READ_MS },
+  /** Follows repositories' .git metadata and working-tree changes on a stream
+   * owned by the hub (machine/watchStream.ts). Nodes of earlier releases refuse
+   * with bad_params ("unknown action") and clients fall back to polling. */
+  watchStream: { params: z.object({}), result: z.object({}), stream: true },
   ...(Object.fromEntries(WRITES.map((w) => [w, write])) as Record<Write, typeof write>),
 });

@@ -239,4 +239,24 @@ describe('polls', () => {
     await vi.advanceTimersByTimeAsync(SETTLE_MS);
     expect(heard.at(-1)).toEqual({ exists: true, size: 3, mtime: 2 });
   });
+
+  it('does not swallow directory rev updates after an earlier stat settled without rev, and delivers notifyGone for directories', async () => {
+    disk['/dir'] = { size: 64, mtime: 100 };
+    const heard: FileState[] = [];
+    const off = followFile('m', '/dir', (s) => heard.push(s), { dir: true, notifyGone: true, immediateOnPoll: true });
+    offs.push(off);
+    // Fallback stat poll settles /dir first with rev=undefined.
+    await vi.advanceTimersByTimeAsync(GONE_CHECK_MS);
+    expect(heard).toEqual([{ exists: true, size: 64, mtime: 100 }]);
+    // Now push watch attaches and an in-place file edit increments rev without changing dir mtime/size.
+    watching('/dir');
+    told('/dir', { exists: true, size: 64, mtime: 100, rev: 1 });
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    expect(heard.at(-1)).toEqual({ exists: true, size: 64, mtime: 100, rev: 1 });
+    // Directory removed externally: notifyGone listener hears exists=false after GONE_GRACE_MS.
+    delete disk['/dir'];
+    told('/dir', { exists: false });
+    await vi.advanceTimersByTimeAsync(GONE_GRACE_MS);
+    expect(heard.at(-1)).toEqual({ exists: false, size: 0, mtime: 0 });
+  });
 });

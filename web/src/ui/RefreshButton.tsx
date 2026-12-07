@@ -2,9 +2,10 @@
 // the content was updated or why it could not be, beside the button. When
 // refreshing cannot change what is shown (its source is not there), say
 // so with note and offer the real remedy instead.
-import { useEffect, useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { t } from '../i18n';
+import { useMinuteClock } from '../lib/scheduler';
 import { ago } from './time';
 import type { ActionState } from './useAsyncAction';
 
@@ -25,13 +26,9 @@ export function RefreshButton({
   disabled?: boolean;
   label?: string;
 }) {
-  // The "updated" line follows the clock.
-  const [, tick] = useState(0);
-  useEffect(() => {
-    const id = setInterval(() => tick((n) => n + 1), 30_000);
-    return () => clearInterval(id);
-  }, []);
   const when = state.doneAt ?? updatedAt;
+  // The "updated" line follows the shared clock only while shown and visible.
+  useMinuteClock(when !== undefined, 30_000);
   const text = label ?? t('ui.refresh');
   return (
     <span className="ui-refresh">

@@ -13,7 +13,8 @@ import { useSettings } from '../../settings';
 import { togglePanel } from '../../components/RightBar';
 import { useHoverOpen } from '../../components/useHoverOpen';
 import { t } from '../../i18n';
-import { fetchSnapshot, useUsage } from './state';
+import { useMinuteClock } from '../../lib/scheduler';
+import { costStale, fetchCost, fetchSnapshot, useUsage } from './state';
 import {
   SUMMARY_WINDOW_ID,
   accountUsedPct,
@@ -183,6 +184,10 @@ export function UsageStatusItem() {
   useEffect(() => {
     if (!useUsage.getState().snapshot) void fetchSnapshot();
   }, []);
+  useEffect(() => {
+    if (open && costStale()) void fetchCost();
+  }, [open]);
+  useMinuteClock(shown && !!snapshot);
   useCardOnScreen(card);
   const close = useCallback(() => {
     hover.cancel();

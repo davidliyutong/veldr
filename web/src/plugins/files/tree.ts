@@ -604,6 +604,7 @@ export const FILTER_SEARCH_MS = 150;
 export const FILTER_FIND_LIMIT = 500;
 
 let filterTimer: ReturnType<typeof setTimeout> | undefined;
+let externalFilterTimer: ReturnType<typeof setTimeout> | undefined;
 let filterAbort: AbortController | undefined;
 
 function cancelFilterSearch() {
@@ -611,10 +612,26 @@ function cancelFilterSearch() {
     clearTimeout(filterTimer);
     filterTimer = undefined;
   }
+  if (externalFilterTimer !== undefined) {
+    clearTimeout(externalFilterTimer);
+    externalFilterTimer = undefined;
+  }
   if (filterAbort) {
     filterAbort.abort();
     filterAbort = undefined;
   }
+}
+
+/** Re-queries active recursive filter matches after external filesystem mutations settle. */
+function noteExternalTreeChange() {
+  const s = useTree.getState();
+  if (!s.m || !s.root || !compileFilter(s.filter, s.filterRegex).active) return;
+  if (externalFilterTimer !== undefined) clearTimeout(externalFilterTimer);
+  externalFilterTimer = setTimeout(() => {
+    externalFilterTimer = undefined;
+    const cur = useTree.getState();
+    if (cur.m && cur.root && compileFilter(cur.filter, cur.filterRegex).active) scheduleFilterSearch(false);
+  }, 300);
 }
 
 /** Queries the machine recursively for files and directories matching the
@@ -839,14 +856,15 @@ export async function loadDir(path: string, mtime?: number) {
   set((s) => ({ dirs: { ...s.dirs, [path]: { ...s.dirs[path], loading: true } } }));
   const wanted = (s: TreeState) => gen === generation && !!s.root && within(path, s.root);
   try {
-    const { entries } = await listDir(m, path);
+    const { dir, entries } = await listDir(m, path);
+    const recordedMtime = mtime ?? (typeof dir?.mtime === 'number' ? dir.mtime : undefined);
     set((s) => {
       if (!wanted(s)) return {};
       const dirs = { ...s.dirs, [path]: { entries } };
       const folders = new Set(entries.filter((e) => e.is_dir || (e as { is_link?: boolean }).is_link).map((e) => e.name));
       const gone = Object.keys(s.expanded).filter((p) => p !== path && parentOf(p) === path && !folders.has(baseName(p)));
       const expanded = gone.length ? forget(s.expanded, gone) : s.expanded;
-      return mtime === undefined ? { dirs, expanded } : { dirs, expanded, mtimes: { ...s.mtimes, [path]: mtime } };
+      return recordedMtime === undefined ? { dirs, expanded } : { dirs, expanded, mtimes: { ...s.mtimes, [path]: recordedMtime } };
     });
   } catch (e) {
     const error = errorText(e);
@@ -871,9 +889,33 @@ function forget(expanded: Record<string, true>, gone: readonly string[]): Record
   return Object.fromEntries(Object.entries(expanded).filter(([p]) => !gone.some((g) => within(p, g))));
 }
 
+/** Drops gone directories from the tree state (and sets not_found if root disappeared). */
+function dropGoneDirs(gone: readonly string[]) {
+  if (!gone.length) return;
+  set((st) => {
+    const dirs = { ...st.dirs };
+    const mtimes = { ...st.mtimes };
+    for (const p of gone) {
+      delete mtimes[p];
+      if (p === st.root) dirs[p] = { error: errorText(new FilesError('not_found', 'not found')) };
+      else delete dirs[p];
+    }
+    return {
+      mtimes,
+      dirs,
+      expanded: forget(
+        st.expanded,
+        gone.filter((p) => p !== st.root),
+      ),
+    };
+  });
+}
+
 /** Follows the shown directories (gone.ts followFile): what changes in one
  * the hub watches lists it again once it settled, and poll leaves it out.
- * Returns what stops following them all. */
+ * Also catches changes that happened while the panel was closed (by comparing
+ * the initial watch mtime against st.mtimes[p]), external directory deletions,
+ * and active recursive filter invalidations. Returns what stops following them all. */
 export function followDirs(): () => void {
   const following = new Map<string, () => void>();
   let m: string | undefined;
@@ -897,16 +939,42 @@ export function followDirs(): () => void {
       let seen: string | undefined;
       following.set(
         p,
-        followFile(tm, p, (st) => {
-          const v = st.exists ? `${st.size}:${st.mtime}:${st.rev ?? ''}` : 'gone';
-          if (seen !== undefined && seen !== v && st.exists && useTree.getState().m === tm) void loadDir(p, st.mtime);
-          seen = v;
-        }),
+        followFile(
+          tm,
+          p,
+          (st) => {
+            const cur = useTree.getState();
+            if (cur.m !== tm) return;
+            const v = st.exists ? `${st.size}:${st.mtime}:${st.rev ?? ''}` : 'gone';
+            if (!st.exists) {
+              if (seen !== 'gone' && (cur.dirs[p]?.entries !== undefined || (p !== cur.root && cur.expanded[p]))) {
+                dropGoneDirs([p]);
+                noteExternalTreeChange();
+              }
+              seen = v;
+              return;
+            }
+            const driftedWhileClosed = seen === undefined && (!!cur.dirs[p]?.error || (p in cur.mtimes && cur.mtimes[p] !== st.mtime));
+            if (driftedWhileClosed || (seen !== undefined && seen !== v)) {
+              void loadDir(p, st.mtime);
+              noteExternalTreeChange();
+            } else if (seen === undefined && !(p in cur.mtimes)) {
+              set((prev) => (prev.m === tm && !(p in prev.mtimes) ? { mtimes: { ...prev.mtimes, [p]: st.mtime } } : {}));
+            }
+            seen = v;
+          },
+          { dir: true, notifyGone: true, immediateOnPoll: true },
+        ),
       );
     }
   };
   sync();
   const unsubscribe = useTree.subscribe(sync);
+  // If the panel was reopened with an active recursive filter, revalidate matches quietly.
+  const init = useTree.getState();
+  if (init.m && init.root && init.filterSearch && compileFilter(init.filter, init.filterRegex).active) {
+    scheduleFilterSearch(false);
+  }
   return () => {
     unsubscribe();
     for (const off of following.values()) off();
@@ -1042,19 +1110,10 @@ export async function poll() {
     else if (mtimes[e.path] !== e.mtime) changed.push([e.path, e.mtime]);
   }
   if (gone.length) {
-    set((st) => {
-      const dirs = { ...st.dirs };
-      const expanded = { ...st.expanded };
-      const mtimes = { ...st.mtimes };
-      for (const p of gone) {
-        delete expanded[p];
-        delete mtimes[p];
-        if (p === st.root) dirs[p] = { error: 'not_found' };
-        else delete dirs[p];
-      }
-      return { mtimes, dirs, expanded };
-    });
+    dropGoneDirs(gone);
+    noteExternalTreeChange();
   }
+  if (changed.length) noteExternalTreeChange();
   await Promise.all(changed.map(([p, mtime]) => loadDir(p, mtime)));
 }
 

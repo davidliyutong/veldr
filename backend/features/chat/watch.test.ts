@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { sleep, waitFor } from '#kernel/testing.ts';
 import { backoff, MAX_FAILURES } from './watch.ts';
@@ -298,4 +298,40 @@ describe('watch', () => {
       expect(last(r)).not.toHaveProperty('outdated');
       expect(last(r).states).toBeArray();
     });
+
+  test('sleeps with no periodic timer when no retry or linger deadline is pending, wakes immediately on poke, and computes exact deadlines', async () => {
+    const working = chatState(chat.Status.Working, chat.State.Working, 2);
+    const r = await start({ host: (h) => (h.states = [working]) });
+    r.start();
+    await waitFor('initial states', () => states(r) === 1);
+    await sleep(20);
+
+    // Active working chat -> no retryAt and not quiet -> nextDeadline() is null (zero idle wakeup timers!).
+    expect(r.board.watch.nextDeadline()).toBeNull();
+    const stepSpy = spyOn(r.board.watch, 'step');
+    try {
+      await sleep(80);
+      expect(stepSpy).toHaveBeenCalledTimes(0);
+
+      // poke() wakes the sleeping watcher immediately.
+      r.board.watch.poke();
+      await waitFor('poke wakes step immediately', () => stepSpy.mock.calls.length >= 1);
+    } finally {
+      stepSpy.mockRestore();
+    }
+
+    // Transitioning the chat to Sleeping arms an exact lingerMs deadline; page subscription clears it; unsubscribing re-arms it.
+    r.host.change({ ...working, state: chat.State.Sleeping, status: chat.Status.Idle });
+    await waitFor('sleeping state received', () => states(r) === 2);
+    await waitFor('linger deadline armed', () => r.board.watch.nextDeadline() !== null);
+    const d1 = r.board.watch.nextDeadline()!;
+    expect(Number.isFinite(d1)).toBe(true);
+
+    r.board.watch.inUse('gpu', 1);
+    await waitFor('subscription suspends linger deadline', () => r.board.watch.nextDeadline() === null);
+
+    r.board.watch.inUse('gpu', -1);
+    await waitFor('unsubscribe re-arms linger deadline', () => r.board.watch.nextDeadline() !== null);
+    expect(r.board.watch.nextDeadline()!).toBeGreaterThanOrEqual(d1);
+  });
 });

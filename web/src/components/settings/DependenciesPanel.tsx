@@ -19,6 +19,7 @@ import {
   checkDepsUpdates,
   getDepsDoctor,
   getDepsStatus,
+  onDepsChanged,
   rollbackDepOverride,
   setDepOverride,
   type DepHealthStatus,
@@ -35,6 +36,7 @@ import {
 } from '../../lib/depsApi';
 import { hasMessage, locale, t } from '../../i18n';
 import { coreVersion } from '../../lib/machine';
+import { useStore } from '../../state/store';
 import { Dialog, since, StatusBadge, type Status } from '../../ui';
 import { depsEn, type DepsMessageKey } from '../../i18n/deps.en';
 import { registerPageItems } from './pages';
@@ -448,10 +450,13 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
   const [rollingBackId, setRollingBackId] = useState<ManagedDepId | null>(null);
   const [editing, setEditing] = useState<ManagedDepDoctorItem | null>(null);
   const [checkResult, setCheckResult] = useState<DepsCheckResponse | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // The registry's entries name the hub's providers (read, not loaded, here:
   // the AI providers' page and the model pickers load them).
   const providers = useProviders((s) => s.providers);
+  const providersRev = useProviders((s) => s.rev);
+  const machinesSig = useStore((s) => s.order.map((id) => `${id}:${s.machines[id]?.status ?? ''}`).join(','));
   const providerNames = new Map(providers.map((p) => [p.id, providerName(p, (kind) => agentKind(kind)?.title)]));
 
   const canMutate = !viewOnly && isAdmin;
@@ -475,7 +480,30 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
     const ac = new AbortController();
     void loadAll(ac.signal);
     return () => ac.abort();
+  }, [loadAll, providersRev, machinesSig]);
+
+  useEffect(() => {
+    let ac: AbortController | undefined;
+    const off = onDepsChanged(() => {
+      ac?.abort();
+      ac = new AbortController();
+      void loadAll(ac.signal);
+    });
+    return () => {
+      off();
+      ac?.abort();
+    };
   }, [loadAll]);
+
+  const onRefresh = useCallback(async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await loadAll();
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refreshing, loadAll]);
 
   const onCheckUpdates = useCallback(async () => {
     if (!canMutate || checking) return;
@@ -573,6 +601,9 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
             {dt('deps.channel.title')}
           </h4>
           <div style={actionsRowStyle}>
+            <button type="button" className="sm" disabled={refreshing} data-deps-refresh-btn onClick={() => void onRefresh()}>
+              <RefreshCw /> {dt('deps.doctor.refresh')}
+            </button>
             <button type="button" className="sm" disabled={checkDisabled} data-deps-check-btn onClick={() => void onCheckUpdates()}>
               <RefreshCw /> {checking ? dt('deps.channel.checking') : dt('deps.channel.checkButton')}
             </button>

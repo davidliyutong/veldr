@@ -9,6 +9,7 @@ import { dispatchNotification } from '../../notify';
 import { settingValue } from '../../settings';
 import { storage } from '../../brand';
 import { ApiError, ClientCode, apiFailure, codeText, failureCode, jsonBody, jsonInit } from '../../lib/api';
+import { onReconnect } from '../../lib/reconnect';
 import { alertText, type CostReport, type SessionUsage, type UsageAlert, type UsageSnapshot } from './model';
 
 /** The panel shows the overview or one service (its id). */
@@ -289,3 +290,9 @@ export async function setDeepseekKey(m: string, key: string): Promise<string | u
     return ClientCode.Network;
   }
 }
+
+onReconnect(() => {
+  const st = useUsage.getState();
+  if (st.snapshot) void fetchSnapshot();
+  if (st.cost && costStale()) void fetchCost();
+});

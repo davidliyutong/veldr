@@ -8,15 +8,17 @@
 //   - Paginated data grid with parameterized filters, column sorting, and
 //     single-row insert/edit/delete with 409 optimistic conflict warnings
 //     (FilterBar.tsx, RowsGrid.tsx, RowEditorDialog.tsx).
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Database, Lock, LockOpen, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Table2, TriangleAlert, Unplug } from 'lucide-react';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
+import { parentOf } from '../../lib/paths';
 import { loadPref, savePref, useStore } from '../../state/store';
 import { readPersistent, writePersistent } from '../../lib/persistentState';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import type { PaneViewProps } from '../api';
+import { FileExplorerService, useService } from '../platform';
 import {
   CONFLICT,
   DatabaseError,
@@ -59,6 +61,7 @@ import { ErrorNote, KindIcon, ToolLabel } from './parts';
 import { Badge, EmptyState, ErrorState, LoadingState, usePersistentState } from '../../ui';
 import { RowEditorDialog } from './RowEditorDialog';
 import { RowsGrid, StatusRow } from './RowsGrid';
+import { loadDatabaseConnections, useDatabases } from './state';
 import { connIdOf, sqlitePathOf } from './view';
 import './databases.css';
 
@@ -104,8 +107,11 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
   const initialConnId = connIdOf(view);
 
   const [sideOpen, setSideOpen] = useState(() => loadPref<boolean>(SIDEBAR_PREF, true));
-  const [connections, setConnections] = useState<DbConnectionSummary[]>([]);
-  const [connectionsError, setConnectionsError] = useState<string | null>(null);
+  const connections = useDatabases((s) => s.connections);
+  const connectionsError = useDatabases((s) => s.connectionsError);
+  const lastDbEvent = useDatabases((s) => s.lastEvent);
+  const explorer = useService(FileExplorerService);
+  const machineStatus = useStore((s) => s.machines[m]?.status);
   const [selectedConnId, setSelectedConnId] = useState<string>(initialConnId);
   const [sqliteAllowWrite, setSqliteAllowWrite] = useState(false);
 
@@ -153,7 +159,10 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
     viewOnly || (isSqlite ? !sqliteAllowWrite : Boolean(selectedConn?.readOnly || schema?.readOnly || rowsResult?.readOnly));
   const hasSource = isSqlite || selectedConnId !== '';
 
-  const reload = () => setReloadTick((n) => n + 1);
+  const reload = useCallback(() => {
+    if (!isSqlite) void loadDatabaseConnections({ fresh: true }).catch(() => {});
+    setReloadTick((n) => n + 1);
+  }, [isSqlite]);
   /** Says a failed action. */
   const failed = (e: unknown) => toast(dbErrorText(e), undefined, undefined, 'error');
   /** Says a failed change of a row: a conflict above the row's dialog or
@@ -193,27 +202,82 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
     setRowEditor(null);
   };
 
-  const loadConnections = useCallback(
-    async (signal?: AbortSignal) => {
-      if (isSqlite) return;
-      try {
-        const res = await databasesApi.listConnections(signal);
-        setConnections(res.connections);
-        setConnectionsError(null);
-      } catch (e) {
-        if (signal?.aborted) return;
-        setConnectionsError(dbErrorText(e));
-      }
-    },
-    [isSqlite],
-  );
+  const loadConnections = useCallback(async () => {
+    if (isSqlite) return;
+    await loadDatabaseConnections({ fresh: true }).catch(() => {});
+  }, [isSqlite]);
 
   useEffect(() => {
     if (isSqlite) return;
-    const ac = new AbortController();
-    void loadConnections(ac.signal);
-    return () => ac.abort();
-  }, [isSqlite, loadConnections]);
+    void loadDatabaseConnections().catch(() => {});
+  }, [isSqlite]);
+
+  // React to external SQLite file or WAL directory writes while open.
+  useEffect(() => {
+    if (!isSqlite || !sqlitePath || !explorer?.followFile) return;
+    let firstFile = true;
+    let firstDir = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        setReloadTick((n) => n + 1);
+      }, 300);
+    };
+    const offFile = explorer.followFile(m, sqlitePath, () => {
+      if (firstFile) {
+        firstFile = false;
+        return;
+      }
+      schedule();
+    });
+    const dir = parentOf(sqlitePath);
+    const offDir = explorer.followFile(
+      m,
+      dir,
+      () => {
+        if (firstDir) {
+          firstDir = false;
+          return;
+        }
+        schedule();
+      },
+      { dir: true },
+    );
+    return () => {
+      clearTimeout(timer);
+      offFile();
+      offDir();
+    };
+  }, [isSqlite, m, sqlitePath, explorer]);
+
+  // Refresh SQLite schema/rows when machine transitions back to ready.
+  const prevMachineStatusRef = useRef(machineStatus);
+  useEffect(() => {
+    const prev = prevMachineStatusRef.current;
+    prevMachineStatusRef.current = machineStatus;
+    if (isSqlite && prev !== undefined && prev !== 'ready' && machineStatus === 'ready') {
+      setReloadTick((n) => n + 1);
+    }
+  }, [isSqlite, machineStatus]);
+
+  // React to /ws table/session/reconnect broadcasts from other tabs or hub.
+  const prevEventSeqRef = useRef(lastDbEvent?.seq ?? 0);
+  useEffect(() => {
+    if (!lastDbEvent || lastDbEvent.seq === prevEventSeqRef.current) return;
+    prevEventSeqRef.current = lastDbEvent.seq;
+    if (mutatingRow) return;
+    if (lastDbEvent.kind === 'reconnect') {
+      if (hasSource) setReloadTick((n) => n + 1);
+      return;
+    }
+    if (lastDbEvent.kind === 'table' || lastDbEvent.kind === 'sessions') {
+      if (isSqlite ? !lastDbEvent.m || lastDbEvent.m === m : !lastDbEvent.sessionId || lastDbEvent.sessionId === selectedConnId) {
+        if (hasSource) setReloadTick((n) => n + 1);
+      }
+    }
+  }, [lastDbEvent, mutatingRow, hasSource, isSqlite, m, selectedConnId]);
 
   // Load schema whenever the active source (SQLite path or connId) changes.
   useEffect(() => {

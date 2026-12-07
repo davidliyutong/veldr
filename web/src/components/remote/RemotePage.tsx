@@ -91,7 +91,8 @@ const LOADERS: { [P in Part]: () => Promise<ApiResult<Loaded[P]>> } = {
 const CHANGED: Partial<Record<string, readonly Part[]>> = {
   pair_code: ['codes', 'status', 'devices'],
   pair_request: ['access', 'status', 'devices'],
-  remote: ['status'],
+  remote: ['status', 'devices'],
+  devices: ['status', 'devices'],
   user: ['access'],
   grant: ['access'],
   tags: ['access'],

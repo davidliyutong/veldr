@@ -83,7 +83,12 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
           seedDirs: o.seedDirs,
           offline: o.offline,
           fetch: o.fetch,
-          onBroadcast: (ev) => ctx.broadcast(ev),
+          onBroadcast: (ev) => {
+            ctx.broadcast(ev);
+            if (ev.state === 'installed' || ev.state === 'not_installed' || ev.state === 'bundled') {
+              registry.notifyChanged('local');
+            }
+          },
           onBeforeRemove: async () => {
             await Promise.all([llama.stopWorker(), speech.stopWorker()]);
           },
@@ -111,7 +116,12 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
         seedDirs: o.seedDirs,
         offline: o.offline,
         fetch: o.fetch,
-        onBroadcast: (ev) => ctx.broadcast(ev),
+        onBroadcast: (ev) => {
+          ctx.broadcast(ev);
+          if (ev.state === 'installed' || ev.state === 'not_installed') {
+            registry.notifyChanged('local');
+          }
+        },
         onBeforeRemove: async (model) => {
           if (model.role === 'fim' || model.role === 'text') {
             await llama.unloadModel(model.role);
@@ -217,6 +227,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
 
       ctx.onForget((machine) => {
         onCacheCleared({ scope: 'machine', machine });
+        ctx.broadcast({ type: 'cache_changed', scope: 'machine', machine });
         void Promise.resolve(store.forgetMachine(machine)).catch(() => {});
       });
     },

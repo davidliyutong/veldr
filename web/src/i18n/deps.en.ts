@@ -117,6 +117,7 @@ export const depsEn = {
   'deps.doctor.isolation.other': 'Other isolation',
   'deps.doctor.hubProviders': 'Hub Providers',
   'deps.doctor.loading': 'Loading dependency diagnostics…',
+  'deps.doctor.refresh': 'Refresh',
 
   'deps.error.channel_pinned': 'Update channel is set to Pinned. Switch to Stable/Beta or configure a custom HTTPS manifest mirror first.',
   'deps.error.manifest_untrusted': 'Manifest signature did not match any compiled-in release signing key.',

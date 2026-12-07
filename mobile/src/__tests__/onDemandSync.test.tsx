@@ -570,6 +570,25 @@ describe('the app reading a Hub', () => {
           .map((s) => s.params.machineId)
           .sort(),
       ).toEqual(['m1', 'm1', 'm2']);
+
+      // Passive /ws plugin events for `terminals` (`t: 'doc'` or `t: 'changed'`) mark layout stale.
+      await act(async () => vi.advanceTimersByTimeAsync(STALE_LAYOUT_MS));
+      emit('plugin.event' as MobileOpEventName, { plugin: 'terminals', machineId: 'm1', data: { t: 'doc', name: 'layout' } });
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      expect(layoutReads()).toEqual(['m1', 'm2', 'm1', 'm1']);
+      fake.sent
+        .filter((s) => s.op === 'terminal.layout')
+        .at(-1)!
+        .resolve({ version: 0, value: null });
+      await act(async () => vi.advanceTimersByTimeAsync(STALE_LAYOUT_MS));
+      emit('plugin.event' as MobileOpEventName, { plugin: 'terminals', m: 'm2', data: { t: 'changed' } });
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      expect(layoutReads()).toEqual(['m1', 'm2', 'm1', 'm1', 'm2']);
+      fake.sent
+        .filter((s) => s.op === 'terminal.layout')
+        .at(-1)!
+        .resolve({ version: 0, value: null });
+      await act(async () => vi.advanceTimersByTimeAsync(0));
     } finally {
       vi.useRealTimers();
     }

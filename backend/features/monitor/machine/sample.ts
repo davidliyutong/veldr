@@ -1,9 +1,9 @@
 // What a sample of the monitor works with: the agent's bounded reads and
 // the counters it keeps between samples, its options, and what every
 // system's metrics start from.
-import { availableParallelism, hostname } from 'node:os';
+import { availableParallelism, cpus, hostname, loadavg, totalmem, uptime, type CpuInfo } from 'node:os';
 import type { Bounded } from './io.ts';
-import type { Rates } from './rates.ts';
+import type { Rates, Ticks } from './rates.ts';
 import { emptyMemory, type Metrics } from './types.ts';
 
 /** Bounds a process's command line in the answers, in bytes. */
@@ -30,6 +30,11 @@ export interface MonitorOptions {
   /** The system sampled ('linux' or 'darwin'; others answer what is known
    * everywhere). */
   platform: string;
+  /** In-process OS queries (overridable in unit tests). */
+  cpus: () => CpuInfo[];
+  loadavg: () => number[];
+  totalmem: () => number;
+  uptime: () => number;
 }
 
 export const MONITOR_DEFAULTS: MonitorOptions = {
@@ -43,6 +48,10 @@ export const MONITOR_DEFAULTS: MonitorOptions = {
   readMs: 2000,
   sampleTtlMs: 750,
   platform: process.platform,
+  cpus,
+  loadavg,
+  totalmem,
+  uptime,
 };
 
 export interface Sampling {
@@ -53,6 +62,26 @@ export interface Sampling {
   env: Record<string, string>;
   /** Ends when the node shuts down. */
   signal: AbortSignal;
+  /** Lightweight status-bar poll: skips disk/sensor/network-table walks. */
+  summary?: boolean;
+}
+
+/** Cumulative busy + idle vs idle CPU ticks from `node:os` `cpus()`. */
+export function osCpuTicks(list: readonly CpuInfo[]): { total: Ticks; cores: Ticks[] } | null {
+  if (list.length === 0) return null;
+  let allTotal = 0;
+  let allIdle = 0;
+  const cores: Ticks[] = [];
+  for (const c of list) {
+    const t = c.times;
+    const busy = Math.max(0, t.user) + Math.max(0, t.nice) + Math.max(0, t.sys) + Math.max(0, t.irq);
+    const idle = Math.max(0, t.idle);
+    const total = busy + idle;
+    allTotal += total;
+    allIdle += idle;
+    cores.push({ total, idle });
+  }
+  return allTotal > 0 ? { total: { total: allTotal, idle: allIdle }, cores } : null;
 }
 
 /** This system's architecture as the release archives name it (amd64,

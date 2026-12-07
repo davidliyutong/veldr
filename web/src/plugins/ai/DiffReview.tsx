@@ -613,6 +613,8 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
   // show in every pane of the diff.
   const rkey = reviewKey(ctx);
   const state = useDiffReview(rkey);
+  const cacheRev = useAi((s) => s.cacheRev);
+  const prevCacheRevRef = useRef(cacheRev);
   const expanded = state.expanded;
   const lang = locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
 
@@ -726,19 +728,37 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
           allItems.push(...res.items);
         }
         if (ac.signal.aborted || keyRef.current !== reqKey) return;
+        const cacheChanged = prevCacheRevRef.current !== cacheRev;
+        prevCacheRevRef.current = cacheRev;
         const valid = new Set(hunksRef.current.map((h) => hunkKey(h.hunkId, h.contentHash)));
         const have = diffReview(rkey).items;
         const hits: Record<string, ReviewItemResult> = {};
+        const stillCached = new Set<string>();
         for (const it of allItems) {
           const hk = hunkKey(it.hunkId, it.contentHash);
-          if (it.status === 'cached' && it.summary && valid.has(hk) && !have[hk]?.summary) hits[hk] = it;
+          if (it.status === 'cached' && it.summary && valid.has(hk)) {
+            stillCached.add(hk);
+            if (!have[hk]?.summary) hits[hk] = it;
+          }
         }
-        if (Object.keys(hits).length > 0) {
-          updateDiffReview(rkey, (prev) => ({
-            ...prev,
-            items: { ...prev.items, ...hits },
-            expanded: new Set([...prev.expanded, ...Object.keys(hits)]),
-          }));
+        const evicted = cacheChanged
+          ? Object.entries(have)
+              .filter(([hk, it]) => it.status === 'cached' && !stillCached.has(hk))
+              .map(([hk]) => hk)
+          : [];
+        if (Object.keys(hits).length > 0 || evicted.length > 0) {
+          const evictedSet = new Set(evicted);
+          updateDiffReview(rkey, (prev) => {
+            const nextItems = { ...prev.items, ...hits };
+            for (const hk of evictedSet) {
+              if (nextItems[hk]?.status === 'cached') delete nextItems[hk];
+            }
+            const nextExpanded = new Set([...prev.expanded, ...Object.keys(hits)]);
+            for (const hk of evictedSet) {
+              if (!nextItems[hk]) nextExpanded.delete(hk);
+            }
+            return { ...prev, items: nextItems, expanded: nextExpanded };
+          });
         }
       } catch (e) {
         if (ac.signal.aborted || keyRef.current !== reqKey) return;
@@ -762,6 +782,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     reviewTask?.provider,
     reviewTask?.model,
     reviewTask?.reason,
+    cacheRev,
   ]);
 
   // The hub's count of this file's cached explanations (every language, model
@@ -781,7 +802,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
         if (!ac.signal.aborted && keyRef.current === reqKey) setCacheCount(undefined);
       });
     return () => ac.abort();
-  }, [key, ctx.ready, ctx.binary, ctx.tooLarge, unavailable, ctx.machine, ctx.repo, ctx.path, cacheTick, state.wrote]);
+  }, [key, ctx.ready, ctx.binary, ctx.tooLarge, unavailable, ctx.machine, ctx.repo, ctx.path, cacheTick, cacheRev, state.wrote]);
 
   // Jump to a clicked hunk opened from BatchReview and expand it if cached.
   useEffect(() => {

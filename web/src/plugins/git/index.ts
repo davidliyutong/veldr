@@ -18,6 +18,7 @@ import { GitPanel, gitFollowedDir, gitRecentDir } from './GitPanel';
 import { GraphPane } from './GraphPane';
 import { baseName, join, openGraph } from './ops';
 import { GitPrompt } from './prompt';
+import { gitWatchMessage } from './state';
 
 let offDecorationsBinding: (() => void) | undefined;
 
@@ -70,6 +71,9 @@ export const gitPlugin: PluginDef = {
   activate(ctx) {
     ctx.services.provide(GitRepoService, gitRepoApi);
     ctx.onDeactivate(bindGitDecorations());
+  },
+  onMessage(m, data) {
+    gitWatchMessage(m, data);
   },
   panels: [{ id: 'git', title: 'git.title', icon: GitBranch, component: GitPanel, command: 'view.panel.git' }],
   paneViews: {

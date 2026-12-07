@@ -23,14 +23,16 @@
 // every list (ui/useSelection.ts), and stopped or forwarded together from
 // the bar above the list or the menu of one of them.
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
-import { ChevronDown, ChevronRight, ExternalLink, Globe, Lock, Network, Play, Plus, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, ExternalLink, Globe, Lock, Network, Play, Plus, RefreshCw, Square, X } from 'lucide-react';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
 import { host, hostCaps } from '../../host';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { isMac } from '../../keys';
 import { apiErrorText } from '../../lib/api';
+import { isPageVisible, onVisibilityChange, startVisiblePolling } from '../../lib/scheduler';
 import { useStore } from '../../state/store';
+import { useTerms } from '../../state/terms';
 import {
   CopyButton,
   EmptyState,
@@ -59,6 +61,7 @@ import {
   isRemote,
   loadForwards,
   noteForward,
+  onListeningChanged,
   openBrowserTab,
   revokeForward,
   useForwards,
@@ -91,6 +94,47 @@ import './browser.css';
 
 /** How often the machine's listening ports are read while the panel shows. */
 export const PORTS_POLL_MS = 10_000;
+/** Debounce delay after a terminal foreground/status transition before re-scanning listening ports. */
+export const PORTS_TERM_DEBOUNCE_MS = 250;
+
+type MachineTermsState = ReturnType<typeof useTerms.getState>['machines'][string];
+
+/** Compact signature of a machine's terminals' foreground/command/status fields so
+ * starting or ending a command triggers a debounced port scan without waking on layout edits. */
+function termActivitySignature(mt: MachineTermsState | undefined): string {
+  if (!mt) return '';
+  const raw = (mt as unknown as { terminals?: unknown; terms?: unknown }).terminals ?? (mt as unknown as { terms?: unknown }).terms;
+  if (!raw) return '';
+  const list: Array<Record<string, unknown>> = Array.isArray(raw)
+    ? (raw as Array<Record<string, unknown>>)
+    : raw instanceof Map
+      ? [...(raw as Map<string, Record<string, unknown>>).values()]
+      : Object.values(raw as Record<string, Record<string, unknown>>);
+  if (list.length === 0) return '';
+  const parts: string[] = [];
+  for (const rec of list) {
+    if (!rec || typeof rec !== 'object') continue;
+    const addr = typeof rec.address === 'string' ? rec.address : typeof rec.id === 'string' ? rec.id : '';
+    const state = typeof rec.state === 'string' ? rec.state : typeof rec.status === 'string' ? rec.status : '';
+    const fg =
+      typeof rec.foreground === 'string'
+        ? rec.foreground
+        : rec.foreground && typeof rec.foreground === 'object'
+          ? JSON.stringify(rec.foreground)
+          : typeof rec.fg === 'string'
+            ? rec.fg
+            : '';
+    const agent = typeof rec.agent === 'string' ? rec.agent : '';
+    const agentStatus =
+      typeof rec.agent_status === 'string' ? rec.agent_status : typeof rec.agentStatus === 'string' ? rec.agentStatus : '';
+    const exit = typeof rec.exit_code === 'number' ? String(rec.exit_code) : typeof rec.exitCode === 'number' ? String(rec.exitCode) : '';
+    const pid = typeof rec.pid === 'number' ? String(rec.pid) : '';
+    const title = typeof rec.title === 'string' ? rec.title : '';
+    parts.push(`${addr}\t${state}\t${fg}\t${agent}\t${agentStatus}\t${exit}\t${pid}\t${title}`);
+  }
+  parts.sort();
+  return parts.join('\n');
+}
 
 const copy = (text: string) => void navigator.clipboard?.writeText(text).catch(() => {});
 
@@ -201,25 +245,9 @@ export function ForwardsPanel() {
     [labelOf],
   );
 
-  // The machine shown: read when the panel opens and the machine changes,
-  // then every PORTS_POLL_MS while the window is visible; it ends with the
-  // panel. On the local machine, listening ports stay folded away by default
-  // and are not read at all until unfolded.
-  useEffect(() => {
-    if (!machineId || !machineReady || localDetectedHidden) return;
-    const ac = new AbortController();
-    void scan(machineId, ac.signal);
-    const id = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void scan(machineId, ac.signal);
-    }, PORTS_POLL_MS);
-    return () => {
-      ac.abort();
-      window.clearInterval(id);
-    };
-  }, [machineId, machineReady, localDetectedHidden, scan]);
-
-  // The other machines with forwards, once: what their ports speak, so a
-  // forward of a web server offers Open.
+  // Active machine target (when ready and its listening section is not hidden
+  // on the local machine) and other ready machines that hold active forwards.
+  const activeTarget = machineId && machineReady && !localDetectedHidden ? machineId : undefined;
   const others = useMemo(() => {
     const ids = new Set<string>();
     for (const f of forwards) {
@@ -228,12 +256,94 @@ export function ForwardsPanel() {
     }
     return [...ids].sort().join('\n');
   }, [forwards, machines, machineId, hubs.active]);
+  const otherReady = useMemo(() => (others ? others.split('\n') : []), [others]);
+  const pollTargetsKey = [activeTarget, others].filter(Boolean).join('\n');
+
+  // Initial read when the active machine opens/changes while visible.
   useEffect(() => {
-    if (!others) return;
+    if (!activeTarget || !isPageVisible()) return;
+    const ac = new AbortController();
+    void scan(activeTarget, ac.signal);
+    return () => ac.abort();
+  }, [activeTarget, scan]);
+
+  // Initial read of other ready machines with forwards while visible, so a
+  // forward of a web server offers Open.
+  useEffect(() => {
+    if (!others || !isPageVisible()) return;
     const ac = new AbortController();
     for (const m of others.split('\n')) void scan(m, ac.signal);
     return () => ac.abort();
   }, [others, scan]);
+
+  // Periodic visibility-aware polling (and immediate refresh when returning
+  // from hidden -> visible) for both active machine and otherReady machines.
+  useEffect(() => {
+    if (!pollTargetsKey) return;
+    const targets = [...new Set(pollTargetsKey.split('\n').filter(Boolean))];
+    const ac = new AbortController();
+    const stopPoll = startVisiblePolling(PORTS_POLL_MS, () => Promise.all(targets.map((m) => scan(m, ac.signal))), {
+      maxBackoffMs: PORTS_POLL_MS,
+      immediate: false,
+      runOnShow: true,
+    });
+    return () => {
+      ac.abort();
+      stopPoll();
+    };
+  }, [pollTargetsKey, scan]);
+
+  // Re-scan listening ports on a machine ~250ms after a terminal starts or
+  // ends a foreground command / changes status while mounted and visible.
+  useEffect(() => {
+    if (!pollTargetsKey) return;
+    const targets = [...new Set(pollTargetsKey.split('\n').filter(Boolean))];
+    const ac = new AbortController();
+    const prevSigs = new Map<string, string>();
+    const initMachines = useTerms.getState().machines;
+    for (const m of targets) prevSigs.set(m, termActivitySignature(initMachines[m]));
+    const debounceTimers = new Map<string, number>();
+    const clearAllDebounce = () => {
+      for (const tid of debounceTimers.values()) window.clearTimeout(tid);
+      debounceTimers.clear();
+    };
+    const unsubTerms = useTerms.subscribe((s) => {
+      const vis = isPageVisible();
+      for (const m of targets) {
+        const nextSig = termActivitySignature(s.machines[m]);
+        if (nextSig === prevSigs.get(m)) continue;
+        prevSigs.set(m, nextSig);
+        if (!vis) continue;
+        const prevTimer = debounceTimers.get(m);
+        if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+        const tid = window.setTimeout(() => {
+          debounceTimers.delete(m);
+          if (!ac.signal.aborted && isPageVisible()) void scan(m, ac.signal);
+        }, PORTS_TERM_DEBOUNCE_MS);
+        debounceTimers.set(m, tid);
+      }
+    });
+    const unsubVis = onVisibilityChange((vis) => {
+      if (!vis) clearAllDebounce();
+    });
+    const unsubListening = onListeningChanged((changedMachine) => {
+      if (!targets.includes(changedMachine) || !isPageVisible()) return;
+      const prevTimer = debounceTimers.get(changedMachine);
+      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      const tid = window.setTimeout(() => {
+        debounceTimers.delete(changedMachine);
+        if (!ac.signal.aborted && isPageVisible()) void scan(changedMachine, ac.signal);
+      }, PORTS_TERM_DEBOUNCE_MS);
+      debounceTimers.set(changedMachine, tid);
+    });
+    return () => {
+      unsubTerms();
+      unsubVis();
+      unsubListening();
+      ac.abort();
+      clearAllDebounce();
+    };
+  }, [pollTargetsKey, scan]);
 
   useEffect(() => {
     const pending = timers.current;
@@ -244,9 +354,13 @@ export function ForwardsPanel() {
 
   const [refresh, refreshing] = useAsyncAction(
     async () => {
-      await loadForwards();
-      if (!machineId || !machineReady || localDetectedHidden) return;
-      const failed = await scan(machineId);
+      await loadForwards({ fresh: true });
+      const otherScans = otherReady.map((m) => scan(m));
+      if (!activeTarget) {
+        await Promise.all(otherScans);
+        return;
+      }
+      const [failed] = await Promise.all([scan(activeTarget), ...otherScans]);
       if (failed) throw new Error(failed);
     },
     (e) => (e instanceof Error ? e.message : String(e)),
@@ -678,18 +792,35 @@ export function ForwardsPanel() {
             {visibleGroups.map((g) => {
               const folded = isCollapsed(g);
               const showCount = groups[g].length > 0 || (g === 'detected' && !!machineId && !!scans[machineId]);
+              const showDetectedRefresh = g === 'detected' && !folded && !!machineId && machineReady;
               return (
                 <section key={g} className="ports-group" data-group={g}>
-                  <button
-                    type="button"
-                    className="ports-group-head"
-                    aria-expanded={!folded}
-                    onClick={() => setCollapsed((c) => ({ ...c, [g]: !folded }))}
-                  >
-                    {folded ? <ChevronRight aria-hidden /> : <ChevronDown aria-hidden />}
-                    <span className="ellipsis">{groupTitle(g)}</span>
-                    {showCount && <span className="ports-group-count">{groups[g].length}</span>}
-                  </button>
+                  <div style={showDetectedRefresh ? { display: 'flex', alignItems: 'center' } : undefined}>
+                    <button
+                      type="button"
+                      className="ports-group-head"
+                      style={showDetectedRefresh ? { flex: 1, minWidth: 0, width: 'auto' } : undefined}
+                      aria-expanded={!folded}
+                      onClick={() => setCollapsed((c) => ({ ...c, [g]: !folded }))}
+                    >
+                      {folded ? <ChevronRight aria-hidden /> : <ChevronDown aria-hidden />}
+                      <span className="ellipsis">{groupTitle(g)}</span>
+                      {showCount && <span className="ports-group-count">{groups[g].length}</span>}
+                    </button>
+                    {showDetectedRefresh && (
+                      <button
+                        type="button"
+                        className="icon sm"
+                        data-testid="ports-refresh-detected"
+                        title={t('ui.refresh')}
+                        aria-label={t('ui.refresh')}
+                        disabled={refreshing.busy}
+                        onClick={() => void refresh()}
+                      >
+                        {refreshing.busy ? <Spinner /> : <RefreshCw />}
+                      </button>
+                    )}
+                  </div>
                   {!folded && groups[g].length > 0 && (
                     <List flush multiselectable label={groupTitle(g)}>
                       {groups[g].map((row) => (

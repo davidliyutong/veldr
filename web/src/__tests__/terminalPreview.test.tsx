@@ -478,7 +478,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
 
     expect(host.querySelector('.tp-curtain')?.getAttribute('data-curtain-mode')).toBe(CurtainMode.Split);
     expect(focusMock).toHaveBeenCalled();
-    expect(fetchTail).toHaveBeenCalledTimes(2); // initial ~0~b + live poll
+    expect(fetchTail).toHaveBeenCalledTimes(1); // initial ~0~b only; suspends live long-poll while agent is idle
     expect(host.textContent).toContain('Inspect screenshot');
     expect(host.textContent).toContain('Looks sharp!');
     // Image renders as clean placeholder block, NEVER as <img>!
@@ -1328,6 +1328,99 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(focusMock).not.toHaveBeenCalled();
   });
 
+  it('wakes suspended curtain tailing immediately when terminal agent_status transitions to working and suspends again when done', async () => {
+    const urls: string[] = [];
+    const fetchTail = vi.fn((url: string, signal: AbortSignal) => {
+      urls.push(url);
+      if (url.includes('~0~b')) {
+        return Promise.resolve({
+          tails: [
+            {
+              kind: 'opencode',
+              session: 'ses_live1234',
+              file: 'f1',
+              first: 0,
+              next: 5,
+              events: [{ seq: 0, t: 'user', content: [{ type: 'text', text: 'Quiet start' }] }],
+            },
+          ],
+        });
+      }
+      if (!url.includes('wait=')) {
+        return Promise.resolve({
+          tails: [
+            {
+              kind: 'opencode',
+              session: 'ses_live1234',
+              file: 'f1',
+              first: 5,
+              next: 6,
+              events: [
+                {
+                  seq: 1,
+                  t: 'update',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Final answer' } },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return new Promise<never>((_res, rej) => {
+        signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+
+    useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split);
+    await act(async () => {
+      root.render(
+        createElement(TerminalPreviewCurtain, {
+          m: 'm',
+          terminal: 't1',
+          focused: true,
+          shown: true,
+          sourceOptions: { fetchTail, waitMs: 5000 },
+        }),
+      );
+    });
+    for (let i = 0; i < 4; i++) await act(settle);
+
+    // Initially idle: only ~0~b ran, no long-poll started.
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain('~0~b');
+
+    // Transition to working -> immediately starts wait=5000 live long-poll.
+    await act(async () => {
+      hub.event('m', 'agent', 't1', {
+        agent: 'opencode',
+        agent_status: 'working',
+        agent_session: 'ses_live1234',
+        agent_session_source: 'start',
+      });
+      await settle();
+    });
+    expect(urls).toHaveLength(2);
+    expect(urls[1]).toContain('~5&wait=5000');
+
+    // Transition to done -> aborts wait=5000 long-poll, runs one wait=0 catch-up, renders final text, and suspends!
+    await act(async () => {
+      hub.event('m', 'agent', 't1', {
+        agent: 'opencode',
+        agent_status: 'done',
+        agent_session: 'ses_live1234',
+        agent_session_source: 'start',
+      });
+      await settle();
+    });
+    for (let i = 0; i < 4; i++) await act(settle);
+    expect(urls).toHaveLength(3);
+    expect(urls[2]).not.toContain('wait=');
+    await vi.waitFor(async () => {
+      await act(async () => void (await new Promise((r) => requestAnimationFrame(r))));
+      expect(host.textContent).toContain('Final answer');
+    });
+  });
+
   // Switch Agent Preview Layout (agents.preview.cycle; Cmd+Shift+V in the
   // desktop app on macOS): CLI, Split, Full and back, the keyboard going
   // with it, its key working from the Send to Terminal bar too.
@@ -1516,6 +1609,100 @@ describe('createTranscriptSource polling, backoff, terminal error stop, and disp
       expect(calls[2].signal.aborted).toBe(false);
     } finally {
       setVis(false);
+      unsub();
+      src.dispose();
+    }
+  });
+
+  it('suspends continuous 10s long-polling while quiet (idle/done/absent) and wakes immediately when agent activity changes', async () => {
+    vi.useFakeTimers();
+    const calls: Array<{ url: string; signal: AbortSignal }> = [];
+    let nextSeq = 1;
+    const fetchTail = vi.fn((url: string, signal: AbortSignal) => {
+      calls.push({ url, signal });
+      if (url.includes('~0~b')) {
+        return Promise.resolve({
+          tails: [
+            {
+              kind: 'claude',
+              session: S1,
+              file: 'f1',
+              first: 0,
+              next: 10,
+              more: false,
+              events: [{ seq: 0, t: 'user', content: [{ type: 'text', text: 'Initial prompt' }] }],
+            },
+          ],
+        });
+      }
+      if (!url.includes('wait=')) {
+        // Immediate incremental catch-up (`wait=0`) returns final items at EOF.
+        const s = nextSeq++;
+        return Promise.resolve({
+          tails: [
+            {
+              kind: 'claude',
+              session: S1,
+              file: 'f1',
+              first: 10,
+              next: 10 + s,
+              more: false,
+              events: [
+                {
+                  seq: s,
+                  t: 'update',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Catchup ${s}` } },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      // Long-poll (`wait=10000`) stays pending until aborted.
+      return new Promise<never>((_res, rej) => {
+        signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+
+    const received: unknown[] = [];
+    const src = createTranscriptSource('m', 'claude', S1, { fetchTail, waitMs: 10_000, active: false });
+    const unsub = src.subscribe((ev) => received.push(ev));
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      // Quiet at startup: ONLY initial ~0~b runs; NO continuous wait=10000 long-poll!
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toContain('~0~b');
+      expect(calls[0].url).not.toContain('wait=');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls).toHaveLength(1);
+
+      // Agent becomes active (working): wakes immediately and starts wait=10000 long-poll from cursor 10.
+      src.setActive(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toHaveLength(2);
+      expect(calls[1].url).toContain('~10&wait=10000');
+      expect(calls[1].signal.aborted).toBe(false);
+
+      // Agent finishes turn and goes quiet (done/idle): aborts wait=10000 long-poll, performs wait=0 catch-up to EOF, then suspends!
+      src.setActive(false);
+      expect(calls[1].signal.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toHaveLength(3);
+      expect(calls[2].url).toContain('~10');
+      expect(calls[2].url).not.toContain('wait=');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls).toHaveLength(3);
+
+      // Fast activity change while quiet (`wake()`): performs one wait=0 incremental catch-up and suspends again.
+      src.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toHaveLength(4);
+      expect(calls[3].url).toContain('~11');
+      expect(calls[3].url).not.toContain('wait=');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls).toHaveLength(4);
+      expect(received).toHaveLength(3); // initial + 2 catch-ups
+    } finally {
       unsub();
       src.dispose();
     }

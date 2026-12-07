@@ -42,7 +42,7 @@ import { copyWithFeedback, undoToast } from '../../ui';
 import { EDITOR_VIEW, FILES_PLUGIN } from './view';
 import { ConflictError, errorText, filesApi, FilesError, type Result } from './api';
 import { decorationsOf } from './decorations';
-import { recheckGone } from './gone';
+import { followFile, recheckGone, useFileGone } from './gone';
 import { noteMoved } from './moved';
 import { showProperties } from './properties';
 import { quickDiff } from './quickDiff';
@@ -372,6 +372,10 @@ export function followMove(m: string, pairs: ReadonlyArray<readonly [string, str
             const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
             const to = path && afterMoves(pairs, path);
             if (to && to !== path) next = L.setViewFields(next, L.viewKey(leaf.view.id), { path: to });
+          } else if (L.isPluginLeaf(leaf) && leaf.view.plugin === 'databases' && typeof leaf.view.sqlitePath === 'string') {
+            const path = leaf.view.sqlitePath;
+            const to = path && afterMoves(pairs, path);
+            if (to && to !== path) next = L.setViewFields(next, L.viewKey(leaf.view.id), { sqlitePath: to });
           } else if (L.isPreviewLeaf(leaf)) {
             const to = afterMoves(pairs, leaf.preview.path);
             if (to !== leaf.preview.path) next = L.setPreviewPath(next, L.previewKey(leaf.preview.id), to);
@@ -966,6 +970,8 @@ export const fileExplorerApi: FileExplorerApi = {
   errorText,
   isConflictError: (err): err is ConflictError => err instanceof ConflictError,
   isPartialWriteError: (err) => err instanceof FilesError && err.code === 'partial_write',
+  followFile: (m, path, listener, opts) => followFile(m, path, listener, opts),
+  useFileGone,
 };
 
 serviceRegistry.provide(FileExplorerService, fileExplorerApi);

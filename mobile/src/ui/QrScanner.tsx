@@ -98,11 +98,37 @@ export function QrScanner({ onResult }: QrScannerProps) {
 
   useEffect(() => {
     let stopped = false;
+    let inFlight = false;
     let stream: MediaStream | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let tickFn: (() => Promise<void>) | undefined;
+    const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const onVis = () => {
+      if (stopped) return;
+      if (isHidden()) {
+        clearTimer();
+      } else if (tickFn) {
+        void videoRef.current?.play().catch(() => {});
+        if (!inFlight && timer === undefined) {
+          void tickFn();
+        }
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVis);
+    }
     const stop = () => {
       stopped = true;
-      if (timer !== undefined) clearTimeout(timer);
+      clearTimer();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVis);
+      }
       for (const track of stream?.getTracks() ?? []) track.stop();
       stream = null;
       const video = videoRef.current;
@@ -128,7 +154,12 @@ export function QrScanner({ onResult }: QrScannerProps) {
 
         const canvas = document.createElement('canvas');
         const tick = async () => {
-          if (stopped) return;
+          if (stopped || inFlight || isHidden()) {
+            if (isHidden()) clearTimer();
+            return;
+          }
+          inFlight = true;
+          clearTimer();
           try {
             let value: string | null = null;
             if (nativeDetector) {
@@ -139,7 +170,7 @@ export function QrScanner({ onResult }: QrScannerProps) {
                 // Fall back to canvas decoding below on transient native detector errors.
               }
             }
-            if (!value) {
+            if (!value && !stopped && !isHidden()) {
               value = decodeQrFromCanvas(video, canvas);
             }
             if (value && !stopped) {
@@ -149,12 +180,20 @@ export function QrScanner({ onResult }: QrScannerProps) {
             }
           } catch {
             // A frame that cannot be read yet; the next one may.
+          } finally {
+            inFlight = false;
           }
-          if (!stopped) {
-            timer = setTimeout(() => void tick(), SCAN_INTERVAL_MS);
+          if (!stopped && !isHidden()) {
+            timer = setTimeout(() => {
+              timer = undefined;
+              void tick();
+            }, SCAN_INTERVAL_MS);
           }
         };
-        void tick();
+        tickFn = tick;
+        if (!isHidden()) {
+          void tick();
+        }
       } catch {
         stop();
         setError(t('pair.scanUnavailable'));

@@ -18,6 +18,7 @@ import {
   badgeSummary,
   newPaging,
   refOverflowEntries,
+  RETRY_MORE_MS,
   splitBadges,
   useGitLog,
   type GitLogModel,
@@ -196,5 +197,43 @@ describe('useGitLog', () => {
     expect(latest?.loaded).toBe(true);
     expect(latest?.commits).toEqual([]);
     expect(latest?.error).toBeUndefined();
+  });
+
+  it('recovers loadMore pagination after RETRY_MORE_MS cooldown following a transient failure', async () => {
+    let now = 10_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      await render({ m: 'm', repo: '/r', version: 1, pageSize: 1, scopeKey: 'all' });
+      expect(latest?.commits.map((c) => c.hash)).toEqual(['c2']);
+
+      let failMore = true;
+      const orig = handler;
+      handler = async (q, sig) => {
+        if (Number(q.get('skip') ?? 0) > 0 && failMore) {
+          return new Response(JSON.stringify({ error: 'busy', message: 'busy' }), { status: 503 });
+        }
+        return orig(q, sig);
+      };
+
+      await act(async () => latest!.loadMore());
+      await flush();
+      expect(latest?.error).toBeDefined();
+      expect(latest?.commits.map((c) => c.hash)).toEqual(['c2']);
+
+      // Immediate retry within cooldown is suppressed.
+      const beforeCooldown = requests.length;
+      await act(async () => latest!.loadMore());
+      expect(requests.length).toBe(beforeCooldown);
+
+      // After cooldown, retry succeeds and clears error.
+      failMore = false;
+      now += RETRY_MORE_MS + 10;
+      await act(async () => latest!.loadMore());
+      await flush();
+      expect(latest?.error).toBeUndefined();
+      expect(latest?.commits.map((c) => c.hash)).toEqual(['c2', 'c1']);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

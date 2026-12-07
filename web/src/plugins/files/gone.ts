@@ -47,7 +47,18 @@ export const GONE_GRACE_MS = 1000;
 const MAX_PATHS = 200;
 /** The paths of one machine the page asks the hub to watch (the hub's
  * MAX_PAGE_WATCHES); the rest are polled. */
-export const MAX_PUSHED = 64;
+export const MAX_PUSHED = 256;
+
+/** Options controlling how followFile delivers state changes. */
+export interface FollowOptions {
+  /** Also invoke listener when a previously-existing path disappears (for directories). */
+  notifyGone?: boolean;
+  /** Directory watch: lower priority than open panes, higher than passive tab titles,
+   * and skips redundant initial 500ms stat confirmation on rev=0 snapshot. */
+  dir?: boolean;
+  /** Deliver unpushed fallback poll stat changes without an extra SETTLE_MS delay (for text editors). */
+  immediateOnPoll?: boolean;
+}
 
 /** A file's state on its machine: there or not, its size and modification
  * time (Unix ms), which make its version (the hub's ETag). */
@@ -67,15 +78,22 @@ const split = (k: string): [string, string] => {
 };
 const same = (a: FileState, b: FileState) =>
   a.exists === b.exists &&
-  (!a.exists || (a.size === b.size && a.mtime === b.mtime && (a.rev === undefined || b.rev === undefined || a.rev === b.rev)));
+  (!a.exists || (a.size === b.size && a.mtime === b.mtime && (a.rev === undefined || (b.rev !== undefined && a.rev === b.rev))));
 
 /** The paths gone, by machine and path (key). */
 export const useGoneFiles = create<{ gone: Record<string, true> }>(() => ({ gone: {} }));
 
+interface ListenerEntry {
+  fn: (s: FileState) => void;
+  notifyGone: boolean;
+  dir: boolean;
+  immediateOnPoll: boolean;
+}
+
 interface Followed {
   /** Titles and panes that follow it. */
   count: number;
-  listeners: Set<(s: FileState) => void>;
+  listeners: Map<(s: FileState) => void, ListenerEntry>;
   /** The hub watches it for the page. */
   pushed: boolean;
   /** The settled state its listeners heard last. */
@@ -87,6 +105,20 @@ interface Followed {
 
 const followed = new Map<string, Followed>();
 const pushListeners = new Set<() => void>();
+const activityListeners = new Set<(m: string, path: string, exists: boolean) => void>();
+
+/** Broadcasts a settled file or directory activity event to cross-plugin subscribers (Git, Search). */
+export function notifyFileActivity(m: string, path: string, exists: boolean) {
+  for (const fn of [...activityListeners]) fn(m, path, exists);
+}
+
+/** Subscribes to settled file or directory changes observed on any machine. */
+export function onFileActivity(fn: (m: string, path: string, exists: boolean) => void): () => void {
+  activityListeners.add(fn);
+  return () => {
+    activityListeners.delete(fn);
+  };
+}
 let stopPolling: (() => void) | undefined;
 let pollingMs = 0;
 let unwatchStore: (() => void) | undefined;
@@ -167,7 +199,10 @@ function seen(m: string, path: string, s: FileState, pushed: boolean) {
   else if (!f.goneTimer && !useGoneFiles.getState().gone[k]) {
     f.goneTimer = setTimeout(() => {
       f.goneTimer = undefined;
-      if (followed.get(k) === f) noteFile(m, path, false);
+      if (followed.get(k) === f) {
+        noteFile(m, path, false);
+        deliverGone(m, path, f);
+      }
     }, GONE_GRACE_MS);
   }
   if (!f.listeners.size) return;
@@ -176,6 +211,22 @@ function seen(m: string, path: string, s: FileState, pushed: boolean) {
   if (f.settled && same(s, f.settled)) {
     if (f.pending) clearTimeout(f.pending.timer);
     f.pending = undefined;
+    return;
+  }
+  // Initial rev=0 snapshot for a directory watch needs no extra 500ms stat round-trip.
+  if (pushed && !f.settled && s.exists && s.rev === 0 && [...f.listeners.values()].every((l) => l.dir)) {
+    if (f.pending) clearTimeout(f.pending.timer);
+    f.pending = undefined;
+    settle(m, path, f, s, false);
+    return;
+  }
+  // Unpushed fallback poll for text editors / directories with immediateOnPoll:
+  // deliver immediately without an extra SETTLE_MS round-trip when every listener opts in.
+  if (!pushed && [...f.listeners.values()].every((l) => l.immediateOnPoll)) {
+    if (f.pending) clearTimeout(f.pending.timer);
+    f.pending = undefined;
+    if (s.exists || !f.settled?.exists) settle(m, path, f, s, f.settled !== undefined);
+    else deliverGone(m, path, f);
     return;
   }
   if (f.pending && same(f.pending.want, s)) return;
@@ -195,10 +246,24 @@ function wait(m: string, path: string, f: Followed, want: FileState, delay: numb
   }, delay);
 }
 
-function settle(f: Followed, s: FileState) {
+function settle(m: string, path: string, f: Followed, s: FileState, emitActivity = true) {
+  const hadSettled = f.settled !== undefined;
   f.settled = s;
   f.pending = undefined;
-  for (const l of [...f.listeners]) l(s);
+  for (const entry of [...f.listeners.values()]) entry.fn(s);
+  if (emitActivity && hadSettled) notifyFileActivity(m, path, s.exists);
+}
+
+function deliverGone(m: string, path: string, f: Followed) {
+  if (f.settled && !f.settled.exists) return;
+  const s: FileState = { exists: false, size: 0, mtime: 0 };
+  const wasExisting = !!f.settled?.exists;
+  f.settled = s;
+  f.pending = undefined;
+  for (const entry of [...f.listeners.values()]) {
+    if (entry.notifyGone || !wasExisting) entry.fn(s);
+  }
+  if (wasExisting) notifyFileActivity(m, path, false);
 }
 
 /** Checks a pending change again: told when it held, else waited for. */
@@ -221,16 +286,13 @@ async function confirm(m: string, path: string, f: Followed, pending: NonNullabl
   if (same(s, pending.want)) {
     noteFile(m, path, s.exists);
     // What the watch counted of a directory stays with its state.
-    if (s.exists || !f.settled?.exists) settle(f, pending.want);
-    else {
-      // Gone for good: listeners keep what they show; the mark says it.
-      f.settled = s;
-      f.pending = undefined;
-    }
+    if (s.exists || !f.settled?.exists) settle(m, path, f, pending.want);
+    else deliverGone(m, path, f);
   } else {
-    // Still changing: waited for longer.
+    // Still changing: waited for longer, preserving any watched directory rev.
     noteFile(m, path, s.exists);
-    wait(m, path, f, s, Math.min(pending.delay * 2, GONE_CHECK_MS));
+    const nextWant: FileState = s.exists && pending.want.rev !== undefined ? { ...s, rev: pending.want.rev } : s;
+    wait(m, path, f, nextWant, Math.min(pending.delay * 2, GONE_CHECK_MS));
   }
 }
 
@@ -345,38 +407,49 @@ function syncPush(m: string) {
   }, 0);
 }
 
+function listenerPriority(f: Followed): number {
+  if (f.listeners.size === 0) return 0; // passive title mark (useFileGone)
+  for (const l of f.listeners.values()) if (!l.dir) return 2; // open editor/preview pane
+  return 1; // expanded directory in explorer / folder browser
+}
+
 function sendSet(m: string) {
-  // The paths panes show first, then the titles'.
+  // Active panes first (priority 2), then watched directories (priority 1), then passive tab titles (priority 0).
   const mine = [...followed]
     .filter(([k, f]) => f.count > 0 && split(k)[0] === m)
-    .sort(([, a], [, b]) => b.listeners.size - a.listeners.size);
+    .sort(([, a], [, b]) => listenerPriority(b) - listenerPriority(a) || b.listeners.size - a.listeners.size);
   const paths = mine.slice(0, MAX_PUSHED).map(([k]) => split(k)[1]);
   const text = JSON.stringify(paths);
   if (told.get(m) === text) return;
   if (paths.length) told.set(m, text);
   else told.delete(m);
-  conn.send({ t: 'files.watch', m, paths });
+  conn.send?.({ t: 'files.watch', m, paths });
 }
 
 /** Follows path of machine m while the returned function is not called;
  * with listener, it hears each settled state of the file (the first one
  * known too). */
-export function followFile(m: string, path: string, listener?: (s: FileState) => void): () => void {
+export function followFile(m: string, path: string, listener?: (s: FileState) => void, opts?: FollowOptions): () => void {
   const k = key(m, path);
   let f = followed.get(k);
   if (!f) {
-    f = { count: 0, listeners: new Set(), pushed: false };
+    f = { count: 0, listeners: new Map(), pushed: false };
     followed.set(k, f);
     syncPush(m);
   }
   const mine = f;
   mine.count++;
   if (listener) {
-    const wasPushed = mine.listeners.size > 0;
-    mine.listeners.add(listener);
-    if (mine.settled) listener(mine.settled);
+    const prevPrio = listenerPriority(mine);
+    mine.listeners.set(listener, {
+      fn: listener,
+      notifyGone: !!opts?.notifyGone,
+      dir: !!opts?.dir,
+      immediateOnPoll: !!opts?.immediateOnPoll,
+    });
+    if (mine.settled && (mine.settled.exists || opts?.notifyGone)) listener(mine.settled);
     // Panes come first in what the hub watches.
-    if (!wasPushed) syncPush(m);
+    if (listenerPriority(mine) !== prevPrio) syncPush(m);
   }
   syncPolling();
   unwatchStore ??= useStore.subscribe((st, prev) => {

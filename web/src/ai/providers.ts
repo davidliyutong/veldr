@@ -6,6 +6,7 @@
 
 import { create } from 'zustand';
 import { t, type MessageNamespace } from '../i18n';
+import { onReconnect } from '../lib/reconnect';
 import {
   answer,
   apiErrorText,
@@ -129,7 +130,7 @@ interface ProvidersState {
   error?: string;
   /** Each entry's models, by its id (and machine for agents: id\nmachine). */
   models: Record<string, ModelsState>;
-  load(): Promise<void>;
+  load(force?: boolean): Promise<void>;
   /** The entry's models as last read; asks the hub once per entry. */
   ensureModels(id: string, machine?: string): void;
   refreshModels(id: string, machine?: string): Promise<void>;
@@ -138,6 +139,7 @@ interface ProvidersState {
 }
 
 let loading: Promise<void> | undefined;
+let reloadNeeded = false;
 
 const modelKey = (id: string, machine?: string) => (machine ? `${id}\n${machine}` : id);
 
@@ -149,8 +151,13 @@ export const useProviders = create<ProvidersState>((set, get) => ({
   addable: [],
   problems: [],
   models: {},
-  load() {
-    loading ??= (async () => {
+  load(force = false) {
+    if (loading) {
+      if (!force) return loading;
+      reloadNeeded = true;
+      return loading.then(() => loading ?? Promise.resolve());
+    }
+    const run = async (): Promise<void> => {
       try {
         const r = await providersApi.list();
         set({
@@ -165,9 +172,15 @@ export const useProviders = create<ProvidersState>((set, get) => ({
       } catch (e) {
         set({ loaded: true, error: providerErrorText(e) });
       } finally {
-        loading = undefined;
+        if (reloadNeeded) {
+          reloadNeeded = false;
+          loading = run();
+        } else {
+          loading = undefined;
+        }
       }
-    })();
+    };
+    loading = run();
     return loading;
   },
   ensureModels(id, machine) {
@@ -209,26 +222,56 @@ export function useModels(id: string | undefined, machine?: string): ModelsState
  * agent's or the local engine's on nothing the list holds). */
 const sourceOf = (p: ProviderView) => JSON.stringify([p.type, p.baseUrl ?? '', p.fim ?? '', p.key?.set ?? false, p.key?.hint ?? '']);
 
+/** Drops cached model lists for provider id so mounted pickers re-fetch from the hub. */
+export function invalidateProviderModels(id: string): void {
+  useProviders.setState((s) => {
+    const entries = Object.entries(s.models);
+    if (!entries.some(([k]) => k.split('\n')[0] === id)) return s;
+    return {
+      models: Object.fromEntries(entries.filter(([k]) => k.split('\n')[0] !== id)),
+    };
+  });
+}
+
 /** What the providers feature's messages say: read the list again, and
  * forget the models read of the entries removed or pointed elsewhere (a
  * switch or a model shown changes no list). */
 export function providersMessage(data: unknown): void {
-  const d = data as { t?: string; rev?: number } | undefined;
+  const d = data as { t?: string; rev?: number; providerId?: string } | undefined;
   if (d?.t !== 'changed') return;
-  if (typeof d.rev === 'number' && d.rev === useProviders.getState().rev) return;
+  const explicitlyStale = typeof d.providerId === 'string' && d.providerId ? d.providerId : undefined;
+  if (!explicitlyStale && typeof d.rev === 'number' && d.rev === useProviders.getState().rev) return;
   const before = new Map(useProviders.getState().providers.map((p) => [p.id, sourceOf(p)]));
   void useProviders
     .getState()
-    .load()
+    .load(true)
     .then(() => {
       const after = new Map(useProviders.getState().providers.map((p) => [p.id, sourceOf(p)]));
       const stale = new Set([...before].filter(([id, src]) => after.get(id) !== src).map(([id]) => id));
+      if (explicitlyStale) stale.add(explicitlyStale);
       if (stale.size === 0) return;
       useProviders.setState((s) => ({
         models: Object.fromEntries(Object.entries(s.models).filter(([k]) => !stale.has(k.split('\n')[0]!))),
       }));
     });
 }
+
+onReconnect(() => {
+  if (useProviders.getState().loaded) {
+    const before = new Map(useProviders.getState().providers.map((p) => [p.id, sourceOf(p)]));
+    void useProviders
+      .getState()
+      .load(true)
+      .then(() => {
+        const after = new Map(useProviders.getState().providers.map((p) => [p.id, sourceOf(p)]));
+        const stale = new Set([...before].filter(([id, src]) => after.get(id) !== src).map(([id]) => id));
+        stale.add('local');
+        useProviders.setState((s) => ({
+          models: Object.fromEntries(Object.entries(s.models).filter(([k]) => !stale.has(k.split('\n')[0]!))),
+        }));
+      });
+  }
+});
 
 /** The entry's name for people: the user's, else its kind's. */
 export function providerName(

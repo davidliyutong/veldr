@@ -49,7 +49,7 @@ const refreshSchema = z.object({ machine: z.string().max(256).optional() });
 export function routes(ctx: FeatureContext, reg: Registry): void {
   const api = ctx.api;
   const isAdmin = (c: Ctx) => atLeast(c.var.level, 'admin');
-  const changed = () => ctx.broadcast({ t: 'changed', rev: reg.rev });
+  const changed = (providerId?: string) => ctx.broadcast({ t: 'changed', rev: reg.rev, ...(providerId ? { providerId } : {}) });
   reg.onChange(changed);
 
   const entryOf = (c: Ctx) => {
@@ -124,6 +124,7 @@ export function routes(ctx: FeatureContext, reg: Registry): void {
     const e = entryOf(c);
     auditEntry(c, e);
     const list = await reg.models(e, { machine: c.req.valid('json').machine, refresh: true, signal: c.req.raw.signal });
+    reg.notifyChanged(e.id);
     return c.json(list);
   });
 

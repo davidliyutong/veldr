@@ -72,6 +72,7 @@ import { filesPlugin } from '../plugins/files';
 import { MAX_BACKOFF_MS, startPolling } from '../plugins/files/poller';
 import { closeProperties, selectionText } from '../plugins/files/properties';
 import { decorationsOf, registerFileDecorations } from '../plugins/files/decorations';
+import { watchMessage } from '../plugins/files/gone';
 import { FakeHub, settle } from './fakeTerms';
 import type { RemoteStat } from '../lib/files';
 import { inPanel } from './inPanel';
@@ -1570,5 +1571,61 @@ describe('FilesPanel', () => {
     expect(libRow?.expanded).toBe(false);
 
     await act(async () => setFilter(''));
+  });
+
+  it('auto-refreshes after FilesPanel remounts following while-closed disk changes, updates active filterSearch, and clears deleted root ghost rows', async () => {
+    // Seed initial mtime for /home/u/src via initial watch snapshot.
+    act(() => {
+      watchMessage('m', { t: 'watch', path: '/home/u/src', state: 'watching' });
+      watchMessage('m', { t: 'change', path: '/home/u/src', exists: true, size: 64, mtime: 1, rev: 0 });
+    });
+    await flush();
+    expect(useTree.getState().mtimes['/home/u/src']).toBe(1);
+
+    // 1. Close FilesPanel, add a file on disk (mtime advances to 2), and reopen FilesPanel.
+    await act(async () => root.unmount());
+    tree['/home/u/src'] = [...tree['/home/u/src'], f('added_while_closed.go')];
+    mtimes['/home/u/src'] = 2;
+    root = createRoot(host);
+    await act(async () => root.render(inPanel(FilesPanel)));
+    act(() => {
+      watchMessage('m', { t: 'watch', path: '/home/u/src', state: 'watching' });
+      watchMessage('m', { t: 'change', path: '/home/u/src', exists: true, size: 96, mtime: 2, rev: 0 });
+    });
+    await vi.waitFor(() => {
+      expect(rows()).toContain('/home/u/src/added_while_closed.go');
+    });
+
+    // 2. Active recursive filterSearch refreshes automatically when an external file is created via push watch.
+    await act(async () => setFilter('fresh_match'));
+    await vi.waitFor(() => {
+      expect(useTree.getState().filterSearch?.loading).toBe(false);
+    });
+    expect(rows()).toEqual([]);
+    tree['/home/u/src/lib'] = [...tree['/home/u/src/lib'], f('fresh_match.go')];
+    mtimes['/home/u/src'] = 3;
+    act(() => {
+      watchMessage('m', { t: 'change', path: '/home/u/src', exists: true, size: 128, mtime: 3, rev: 1 });
+    });
+    await vi.waitFor(
+      () => {
+        expect(rows()).toContain('/home/u/src/lib/fresh_match.go');
+      },
+      { timeout: 2500 },
+    );
+    await act(async () => setFilter(''));
+
+    // 3. External deletion of root while push-watched removes ghost rows and shows missing error.
+    delete tree['/home/u/src'];
+    act(() => {
+      watchMessage('m', { t: 'change', path: '/home/u/src', exists: false, size: 0, mtime: 0 });
+    });
+    await vi.waitFor(
+      () => {
+        expect(rows()).toEqual([]);
+        expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      },
+      { timeout: 2500 },
+    );
   });
 });

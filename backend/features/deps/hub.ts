@@ -28,6 +28,7 @@ import {
   type SubscriptionGatePin,
 } from '#shared/artifacts/index.ts';
 import { AI_RUNTIME, type AiRuntimeRelease } from '#shared/ai-runtime/manifest.ts';
+import { watchFile } from '#shared/host/userfile.ts';
 import { shownURL } from '#shared/lib/urls.ts';
 import { besideSettings } from '#kernel/config/paths.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -226,6 +227,7 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
   let overrides: OverridesStore | undefined;
 
   const notify = () => {
+    ctxRef?.broadcast({ t: 'changed' });
     for (const fn of listeners) {
       try {
         fn();
@@ -601,6 +603,13 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
 
       store = new ArtifactStore({ rootDir: cacheDir, logger: ctx.logger, now });
       overrides = new OverridesStore({ path: overridesFile, logger: ctx.logger, now });
+      if (overridesFile) {
+        ctx.service('overridesFile', (signal) =>
+          watchFile(signal, overridesFile, () => {
+            if (overrides?.reload()) notify();
+          }),
+        );
+      }
 
       // GET /api/p/deps/status — summary of channel, verified manifest, active overrides, effective pins.
       ctx.api.get('/status', (c) => {

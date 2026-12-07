@@ -369,6 +369,7 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
           throw new Fail('invalid_pid', 400, 'refusing to stop the hub or the program that runs it');
         const r = await ctx.call(m, browserProtocol, 'stop', { port, pid: body.pid }, { signal: c.req.raw.signal });
         listeningCache.invalidate(m.id);
+        ctx.broadcast({ t: 'changed', kind: 'listening', port }, m.id);
         return json(c, { ok: true, pid: r.pid, ...(r.process ? { process: r.process } : {}) });
       });
     },

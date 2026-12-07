@@ -15,11 +15,11 @@
 // is connected again.
 import { readLine } from '#shared/proto/agentproto/index.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { MAX_WATCH, MAX_WATCH_PATH, WatchError, watchEvent, type WatchCommand, type WatchEvent } from './protocol.ts';
+import { MAX_WATCH, MAX_WATCH_PATH, WatchError, watchEvent, type Entry, type WatchCommand, type WatchEvent } from './protocol.ts';
 import { writeLine } from '#shared/lib/streamio.ts';
 
 /** Bounds the paths of a machine one page follows. */
-export const MAX_PAGE_WATCHES = 64;
+export const MAX_PAGE_WATCHES = 256;
 /** The first wait before a watch stream is opened again; it doubles up to
  * MAX_RETRY_MS while it keeps failing. */
 export const RETRY_MS = 1000;
@@ -142,6 +142,15 @@ export class FileWatches {
     this.machines.delete(id);
   }
 
+  /** Re-stats and pushes updates for subscribed paths on machine id that are
+   * not currently live-watched by the node (e.g. network file systems, older
+   * nodes, or over-limit paths) when a Hub route mutates candidatePaths. */
+  nudgeUnwatched(id: string, candidatePaths: readonly string[], stat: (paths: string[]) => Promise<readonly Entry[]>): void {
+    const mw = this.machines.get(id);
+    if (!mw) return;
+    mw.nudgeUnwatched(candidatePaths, stat);
+  }
+
   /** Stops every watch (the hub ends). */
   close(): void {
     for (const mw of this.machines.values()) mw.close();
@@ -252,6 +261,34 @@ class MachineWatch {
     this.closed = true;
     this.paths.clear();
     this.stop();
+  }
+
+  nudgeUnwatched(candidatePaths: readonly string[], stat: (paths: string[]) => Promise<readonly Entry[]>): void {
+    if (this.closed || !this.paths.size) return;
+    const targets = new Set<string>();
+    for (const raw of candidatePaths) {
+      if (!raw) continue;
+      const clean = raw.replace(/\/+$/, '') || '/';
+      if (this.paths.get(clean)?.watching === false) targets.add(clean);
+      const slash = clean.lastIndexOf('/');
+      const parent = slash > 0 ? clean.slice(0, slash) : '/';
+      if (this.paths.get(parent)?.watching === false) targets.add(parent);
+    }
+    if (!targets.size) return;
+    void stat([...targets])
+      .then((entries) => {
+        if (this.closed) return;
+        for (const e of entries) {
+          if (e.error) continue;
+          const f = this.paths.get(e.path);
+          if (!f || f.watching) continue;
+          const nextRev = e.is_dir ? (f.last?.rev ?? 0) + 1 : undefined;
+          const ev: WatchEvent = { ...e, ...(nextRev !== undefined ? { rev: nextRev } : {}) };
+          f.last = ev;
+          this.tell(f, e.path, change(ev));
+        }
+      })
+      .catch(() => {});
   }
 
   private stop(): void {

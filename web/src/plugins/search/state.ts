@@ -8,6 +8,7 @@ import { actions } from '../../actions';
 import { localOverridesChanged, registerLocalOverride } from '../../localOverrides';
 import { readPersistent, writePersistent } from '../../lib/persistentState';
 import { settingValue, useSettings } from '../../settings';
+import { FileDecorationsService, serviceRegistry, type FileDecorationsApi } from '../platform';
 import { errorText, search, type SearchParams, type SearchResult } from './api';
 import { paramsKey } from './model';
 
@@ -30,7 +31,9 @@ export interface SearchState {
    * searches the folder it follows. */
   scope?: { m: string; dir: string };
   /** The last search's result, of machine m with the key of its params. */
-  result?: { m: string; key: string; noIgnore?: boolean; data: SearchResult };
+  result?: { m: string; dir?: string; key: string; noIgnore?: boolean; data: SearchResult };
+  /** Set when files under the last searched directory changed on disk since `result` was read. */
+  stale?: boolean;
   error?: string;
   /** A search is in flight. */
   busy: boolean;
@@ -137,23 +140,24 @@ export async function runSearch(m: string, dir: string, force = false): Promise<
   if (!s.query) {
     inflight?.ctl.abort();
     inflight = undefined;
-    setSearch({ result: undefined, error: undefined, busy: false, cursor: undefined });
+    setSearch({ result: undefined, stale: false, error: undefined, busy: false, cursor: undefined });
     return;
   }
   const p = paramsFor(dir, s);
   const key = paramsKey(m, p);
-  if (!force && (inflight?.key === key || (!inflight && s.result?.key === key && !s.error))) return;
+  if (!force && !s.stale && (inflight?.key === key || (!inflight && s.result?.key === key && !s.error))) return;
   inflight?.ctl.abort();
   const ctl = new AbortController();
   inflight = { key, ctl };
-  setSearch({ busy: true });
+  setSearch({ busy: true, stale: false });
   try {
     const data = await search(m, p, ctl.signal);
     if (inflight?.ctl !== ctl) return;
     const same = useSearch.getState().result?.key === key;
     pushHistory(s.query);
     setSearch({
-      result: { m, key, noIgnore: !!p.noIgnore, data },
+      result: { m, dir, key, noIgnore: !!p.noIgnore, data },
+      stale: false,
       error: undefined,
       busy: false,
       ...(same ? {} : { collapsed: {}, cursor: undefined }),
@@ -196,3 +200,20 @@ export function cancelSearch() {
 export function openMatch(m: string, path: string, line?: number, col?: number) {
   return actions.openPath(m, path, { line, col });
 }
+
+const withinSearchDir = (p: string, dir: string) => p === dir || p.startsWith(dir === '/' ? '/' : dir + '/');
+
+let offSearchActivity: (() => void) | undefined;
+function bindSearchActivity(dec: FileDecorationsApi | undefined) {
+  offSearchActivity?.();
+  offSearchActivity = dec?.onFileActivity?.((m, path) => {
+    const s = useSearch.getState();
+    const searchedDir = s.result?.dir ?? s.result?.data.dir;
+    if (!s.query || !s.result || !searchedDir || s.result.m !== m || s.stale) return;
+    if (withinSearchDir(path, searchedDir) || withinSearchDir(searchedDir, path)) {
+      setSearch({ stale: true });
+    }
+  });
+}
+serviceRegistry.subscribe(FileDecorationsService, bindSearchActivity);
+bindSearchActivity(serviceRegistry.peek(FileDecorationsService));

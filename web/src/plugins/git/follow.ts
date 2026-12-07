@@ -23,7 +23,14 @@ import { isPluginOn, usePluginList } from '../registry';
 import { gitApi, isAbortError, limitGitRead, noRepo, unknownAction } from './api';
 import { openDiff } from './ops';
 import { onForgetRepos, repoKey, RETRY_MS, seedRepoInfo, useGit, watchRepo } from './state';
-import { followSummaries, onSummariesUnsupported, refreshSummaries, summariesSupported, UNSUPPORTED_MS } from './summaries';
+import {
+  followSummaries,
+  nudgeSummariesPath,
+  onSummariesUnsupported,
+  refreshSummaries,
+  summariesSupported,
+  UNSUPPORTED_MS,
+} from './summaries';
 
 /** How long a directory known not to be in a repository is not asked again. */
 export const NOT_REPO_MS = 60_000;
@@ -387,6 +394,38 @@ function attachDecorationsService(dec: FileDecorationsApi | undefined) {
       refreshSummaries();
     }),
   );
+  if (dec.onFileActivity) {
+    offDecorationsService.push(
+      dec.onFileActivity((m, path) => {
+        const prefix = `${m}\u0000`;
+        for (const [k, c] of known) {
+          if (!k.startsWith(prefix) || c.root || c.pending) continue;
+          const dir = k.slice(prefix.length);
+          if (inside(path, dir) || inside(dir, path)) known.delete(k);
+        }
+        for (const k of [...belowCache.keys()]) {
+          if (!k.startsWith(prefix)) continue;
+          const rest = k.slice(prefix.length);
+          const sep = rest.lastIndexOf('\u0000');
+          const dir = sep >= 0 ? rest.slice(0, sep) : rest;
+          if (inside(path, dir) || inside(dir, path)) belowCache.delete(k);
+        }
+        if (on) {
+          for (const l of leases) {
+            if (l.m !== m || l.found?.root) continue;
+            if (inside(path, l.dir) || inside(l.dir, path)) {
+              clearTimeout(l.timer);
+              const gen = l.gen;
+              l.timer = setTimeout(() => {
+                if (l.gen === gen && on) begin(l);
+              }, 250);
+            }
+          }
+        }
+        nudgeSummariesPath(m, path);
+      }),
+    );
+  }
   if (dec.onTreeOptionsChange) {
     offDecorationsService.push(
       dec.onTreeOptionsChange((next, prev) => {

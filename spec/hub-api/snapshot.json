@@ -1524,6 +1524,7 @@
       "download.cancel",
       "download.watch",
       "files.watch",
+      "git.watch",
       "ping",
       "retry",
       "stop",

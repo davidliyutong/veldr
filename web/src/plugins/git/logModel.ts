@@ -20,11 +20,15 @@ export const GRAPH_MAX_BADGES = 3;
  * the first page arrived, one is being read, or one failed (no more are
  * asked until the list is read again). A list read again gets a new one;
  * an answer for an older one is dropped. */
+/** Cooldown before retrying a failed log pagination request on scroll. */
+export const RETRY_MORE_MS = 2000;
+
 export interface Paging {
   next: number;
   ready: boolean;
   loading: boolean;
   failed: boolean;
+  failedAt?: number;
 }
 
 export const newPaging = (): Paging => ({ next: 0, ready: false, loading: false, failed: false });
@@ -253,7 +257,10 @@ export function useGitLog(opts: UseGitLogOptions): GitLogModel {
 
   const loadMore = useCallback(async () => {
     const pg = page.current;
-    if (!moreRef.current || !pg.ready || pg.loading || pg.failed) return;
+    if (!moreRef.current || !pg.ready || pg.loading) return;
+    if (pg.failed && pg.failedAt !== undefined && Date.now() - pg.failedAt < RETRY_MORE_MS) return;
+    pg.failed = false;
+    pg.failedAt = undefined;
     pg.loading = true;
     setLoadingMore(true);
     const signal = abortRef.current?.signal;
@@ -268,6 +275,7 @@ export function useGitLog(opts: UseGitLogOptions): GitLogModel {
       });
       if (page.current !== pg || signal?.aborted) return;
       pg.next += l.commits.length;
+      setError(undefined);
       setData((d) => ({
         ...d,
         commits: appendCommits(d.commits, l.commits),
@@ -275,8 +283,8 @@ export function useGitLog(opts: UseGitLogOptions): GitLogModel {
       }));
     } catch (e) {
       if (page.current !== pg || signal?.aborted) return;
-      // Not asked again until the list is read again.
       pg.failed = true;
+      pg.failedAt = Date.now();
       setError(errorText(e));
     } finally {
       pg.loading = false;

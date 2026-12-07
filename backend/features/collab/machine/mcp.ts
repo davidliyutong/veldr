@@ -22,7 +22,7 @@ import { ProtocolError, ProtocolErrorCode, Server, type CallToolResult, type Lis
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import { Reader, writeLine as writeSocketLine } from '#shared/lib/streamio.ts';
+import { Reader, end as endSocket, writeLine as writeSocketLine } from '#shared/lib/streamio.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import type { MachineSession } from '#machine/feature.ts';
 import { serveSocket } from '#machine/sockets.ts';
@@ -73,17 +73,20 @@ async function serveConnection(c: Socket, sessions: () => readonly Pick<MachineS
     } finally {
       clearTimeout(timer);
     }
-    let req: SocketRequest;
+    let req: SocketRequest | undefined;
     try {
       const raw: unknown = JSON.parse(line);
       if (!isObject(raw) || typeof raw.session !== 'string' || !isObject(raw.rpc) || raw.rpc.jsonrpc !== '2.0') throw new Error();
       req = { session: raw.session, rpc: raw.rpc as unknown as Rpc };
     } catch {
-      await writeSocketLine(c, { jsonrpc: '2.0', id: null, error: { code: ProtocolErrorCode.InvalidRequest, message: 'Invalid Request' } });
-      return;
+      // A malformed request gets a JSON-RPC error below.
     }
-    const res = await relayToHubs(sessions(), req, gone.signal);
+    const res: Rpc = req
+      ? await relayToHubs(sessions(), req, gone.signal)
+      : { jsonrpc: '2.0', id: null, error: { code: ProtocolErrorCode.InvalidRequest, message: 'Invalid Request' } };
     await writeSocketLine(c, res);
+    // writeSocketLine may return while part of the reply is still buffered.
+    await endSocket(c);
   } catch {
     // the connection went away, or the relay with it
   } finally {

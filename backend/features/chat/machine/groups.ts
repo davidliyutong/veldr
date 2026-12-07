@@ -130,25 +130,193 @@ function witness(pgid: number, known: ReadonlyMap<number, string>): boolean {
   return false;
 }
 
+export interface GroupMembersOptions {
+  /** Previously recorded PIDs (pid → startToken) per pgid; when any recorded
+   * PID has exited (or switched startToken), its children may have been
+   * reparented, triggering the full /proc PID scan. */
+  known?: ReadonlyMap<number, ReadonlyMap<number, string>>;
+  /** Override for Linux `/proc` root in unit tests. */
+  procRoot?: string;
+  /** Override for platform ('linux' | 'darwin') in unit tests. */
+  platform?: 'linux' | 'darwin';
+  /** Override for `startToken` in unit tests. */
+  startTokenOf?: (pid: number) => string | null;
+  /** Override for `pgidOf` in unit tests. */
+  pgidOfPid?: (pid: number) => number | null;
+}
+
+/** Parses `pgrp` from Linux `/proc/<pid>/stat` ("pid (comm) state ppid pgrp …"). */
+function parseStatPgid(s: string): number | null {
+  const close = s.lastIndexOf(')');
+  if (close < 0 || close + 2 >= s.length) return null;
+  const pgid = Number(
+    s
+      .slice(close + 1)
+      .trim()
+      .split(/\s+/)[2],
+  );
+  return Number.isInteger(pgid) && pgid > 0 ? pgid : null;
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await fsp.lstat(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Traverses `/proc/<known_pid>/task/<tid>/children` starting from each group's
+ * leader and known member PIDs, verifying `pgid` from `/proc/<pid>/stat`.
+ * Returns `'fallback'` when any previously recorded PID has exited (potential
+ * reparenting to init/subreaper) or when `children` is unavailable. */
+async function linuxChildrenMembers(
+  procRoot: string,
+  want: ReadonlySet<number>,
+  knownByGroup: ReadonlyMap<number, ReadonlyMap<number, string>> | undefined,
+  startOf: (pid: number) => string | null,
+  add: (pgid: number, pid: number) => void,
+): Promise<'ok' | 'fallback'> {
+  const seeds = new Map<number, string | undefined>();
+  for (const pgid of want) {
+    const kmap = knownByGroup?.get(pgid);
+    if (!seeds.has(pgid)) seeds.set(pgid, kmap?.get(pgid));
+    if (kmap) {
+      for (const [kpid, kstart] of kmap) {
+        if (kpid > 1) seeds.set(kpid, kstart);
+      }
+    }
+  }
+
+  const statPgid = new Map<number, number>();
+  // Verify every seed PID (leader + recorded members) is still the same running process.
+  for (const [spid, expectedStart] of seeds) {
+    let s: string;
+    try {
+      s = await fsp.readFile(posix.join(procRoot, String(spid), 'stat'), 'latin1');
+    } catch {
+      return 'fallback';
+    }
+    if (expectedStart !== undefined && startOf(spid) !== expectedStart) {
+      return 'fallback';
+    }
+    const pgid = parseStatPgid(s);
+    if (pgid === null) return 'fallback';
+    statPgid.set(spid, pgid);
+    if (want.has(pgid)) add(pgid, spid);
+  }
+
+  const visited = new Set<number>(seeds.keys());
+  const queue: number[] = [...seeds.keys()];
+
+  while (queue.length > 0 && visited.size < MAX_PROCS) {
+    const batch = queue.splice(0, STAT_BATCH);
+    let fallback = false;
+    await Promise.all(
+      batch.map(async (pid) => {
+        if (fallback) return;
+        let pgid = statPgid.get(pid);
+        if (pgid === undefined) {
+          let s: string;
+          try {
+            s = await fsp.readFile(posix.join(procRoot, String(pid), 'stat'), 'latin1');
+          } catch {
+            // Transient child vanished mid-traversal: may have reparented grandchildren.
+            fallback = true;
+            return;
+          }
+          const parsed = parseStatPgid(s);
+          if (parsed === null) return;
+          pgid = parsed;
+          statPgid.set(pid, pgid);
+          if (want.has(pgid)) add(pgid, pid);
+        }
+        if (!want.has(pgid) && !seeds.has(pid)) return;
+
+        const pidDir = posix.join(procRoot, String(pid));
+        const taskDir = posix.join(pidDir, 'task');
+        let tids: string[];
+        try {
+          tids = (await fsp.readdir(taskDir)).filter((t) => /^\d+$/.test(t));
+        } catch {
+          fallback = true;
+          return;
+        }
+        if (tids.length === 0) {
+          fallback = true;
+          return;
+        }
+        for (const tid of tids) {
+          if (fallback) return;
+          const tidDir = posix.join(taskDir, tid);
+          let raw: string;
+          try {
+            raw = await fsp.readFile(posix.join(tidDir, 'children'), 'latin1');
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            if (code !== 'ENOENT') {
+              fallback = true;
+              return;
+            }
+            // If task/<tid> still exists while `children` gave ENOENT, kernel lacks CONFIG_PROC_CHILDREN.
+            if (await pathExists(tidDir)) {
+              fallback = true;
+              return;
+            }
+            // If the whole process exited mid-scan, fall back in case its children reparented.
+            if (!(await pathExists(pidDir))) {
+              fallback = true;
+              return;
+            }
+            continue;
+          }
+          const parts = raw.trim();
+          if (!parts) continue;
+          for (const tok of parts.split(/\s+/)) {
+            const child = Number(tok);
+            if (Number.isInteger(child) && child > 1 && !visited.has(child) && visited.size < MAX_PROCS) {
+              visited.add(child);
+              queue.push(child);
+            }
+          }
+        }
+      }),
+    );
+    if (fallback) return 'fallback';
+  }
+  return 'ok';
+}
+
 /** The processes of the process groups pgids, by group, each with its
- * startToken (Linux: every process's /proc/<pid>/stat, at most MAX_PROCS
- * processes, read without holding the thread; macOS: sysctl kern.proc.pgrp
- * per group). A group without processes has no entry; null when the
- * process table cannot be read. */
-export async function groupMembers(pgids: readonly number[]): Promise<Map<number, Member[]> | null> {
+ * startToken (Linux: `/proc/<known_pid>/task/<tid>/children` BFS first, falling
+ * back to every process's `/proc/<pid>/stat`, at most MAX_PROCS processes,
+ * only when a recorded member PID has exited or `children` is unavailable;
+ * macOS: sysctl kern.proc.pgrp per group). A group without processes has no
+ * entry; null when the process table cannot be read. */
+export async function groupMembers(pgids: readonly number[], opts: GroupMembersOptions = {}): Promise<Map<number, Member[]> | null> {
   const out = new Map<number, Member[]>();
   const want = new Set(pgids.filter((g) => g > 1));
   if (want.size === 0) return out;
+  const plat = opts.platform ?? (darwin ? 'darwin' : linux ? 'linux' : undefined);
+  const procRoot = opts.procRoot ?? '/proc';
+  const startOf = opts.startTokenOf ?? startToken;
+  const pgidFn = opts.pgidOfPid ?? pgidOf;
+  const seen = new Map<number, Set<number>>();
   const add = (pgid: number, pid: number) => {
-    const start = startToken(pid);
+    let set = seen.get(pgid);
+    if (set?.has(pid)) return;
+    const start = startOf(pid);
     // Its group read again with its start: the number may have gone to
     // another process since the table was read.
-    if (start === null || pgidOf(pid) !== pgid) return;
+    if (start === null || pgidFn(pid) !== pgid) return;
+    if (!set) seen.set(pgid, (set = new Set()));
+    set.add(pid);
     const list = out.get(pgid) ?? [];
     if (list.length < MAX_KNOWN) list.push({ pid, start });
     out.set(pgid, list);
   };
-  if (darwin) {
+  if (plat === 'darwin') {
     for (const pgid of want) {
       const procs = processGroup(pgid, MAX_KNOWN);
       if (procs === null) return null;
@@ -156,10 +324,21 @@ export async function groupMembers(pgids: readonly number[]): Promise<Map<number
     }
     return out;
   }
-  if (!linux) return null;
+  if (plat !== 'linux') return null;
+
+  // On the real /proc, skip groups that the kernel already reports empty (`kill(-pgid, 0)` -> ESRCH).
+  const liveWant = procRoot === '/proc' ? new Set([...want].filter(groupThere)) : want;
+  if (liveWant.size === 0) return out;
+
+  const fast = await linuxChildrenMembers(procRoot, liveWant, opts.known, startOf, add);
+  if (fast === 'ok') return out;
+
+  // Fallback: full /proc PID scan when a recorded member exited or `children` is unavailable.
+  out.clear();
+  seen.clear();
   let names: string[];
   try {
-    names = (await folders.list('/proc', MAX_PROCS)).map((e) => e.name).filter((n) => /^\d+$/.test(n));
+    names = (await folders.list(procRoot, MAX_PROCS)).map((e) => e.name).filter((n) => /^\d+$/.test(n));
   } catch {
     return null;
   }
@@ -168,19 +347,12 @@ export async function groupMembers(pgids: readonly number[]): Promise<Map<number
       names.slice(i, i + STAT_BATCH).map(async (n) => {
         let s: string;
         try {
-          s = await fsp.readFile(`/proc/${n}/stat`, 'latin1');
+          s = await fsp.readFile(posix.join(procRoot, n, 'stat'), 'latin1');
         } catch {
           return; // gone
         }
-        // "pid (comm) state ppid pgrp …": the name may hold spaces and
-        // parentheses.
-        const pgid = Number(
-          s
-            .slice(s.lastIndexOf(')') + 1)
-            .trim()
-            .split(/\s+/)[2],
-        );
-        if (want.has(pgid)) add(pgid, Number(n));
+        const pgid = parseStatPgid(s);
+        if (pgid !== null && liveWant.has(pgid)) add(pgid, Number(n));
       }),
     );
   }
@@ -315,7 +487,11 @@ export class GroupLedger {
       for (const e of [...this.entries.values()]) if (e.leader.gone && !groupThere(e.rec.pgid)) this.remove(e.leader);
       const live = [...this.entries.values()];
       if (live.length === 0) return;
-      const found = await groupMembers(live.map((e) => e.rec.pgid));
+      const knownByGroup = new Map<number, ReadonlyMap<number, string>>(live.map((e) => [e.rec.pgid, known(e.rec)]));
+      const found = await groupMembers(
+        live.map((e) => e.rec.pgid),
+        { known: knownByGroup },
+      );
       if (!found) return;
       for (const e of live) {
         if (e.removed || this.closed || !witness(e.rec.pgid, known(e.rec))) continue;
@@ -458,7 +634,10 @@ async function endStale(stale: Stale[], t: SweepTiming, logger: Logger): Promise
       `process group ${s.rec.pgid}, left by a chat host that ended (pid ${s.rec.host}), left alone: none of its processes is provably one the host started`,
     );
   const ending: Stale[] = [];
-  const found = await groupMembers(stale.map((s) => s.rec.pgid));
+  const found = await groupMembers(
+    stale.map((s) => s.rec.pgid),
+    { known: new Map(stale.map((s) => [s.rec.pgid, s.known])) },
+  );
   for (const s of stale) {
     const g = s.rec.pgid;
     if (g === process.pid || g === ownGroup) {
@@ -482,7 +661,10 @@ async function endStale(stale: Stale[], t: SweepTiming, logger: Logger): Promise
       await drop(s);
     }
     if (ending.length === 0) break;
-    const f = await groupMembers(ending.map((s) => s.rec.pgid));
+    const f = await groupMembers(
+      ending.map((s) => s.rec.pgid),
+      { known: new Map(ending.map((s) => [s.rec.pgid, s.known])) },
+    );
     for (const s of ending) learn(s, f);
   }
   for (const s of ending) {

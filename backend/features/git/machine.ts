@@ -12,9 +12,12 @@
 // the changes of several repositories within summariesMs (machine/repos.ts);
 // raw sends a file's bytes of the index or a revision as git prints them,
 // within rawMs.
+import { MAX_HEADER_LINE } from '#shared/proto/agentproto/index.ts';
+import { writeLine } from '#shared/lib/streamio.ts';
 import { untilClosed } from '#machine/dispatch.ts';
 import { defineMachine, type ActionContext, type ActionStream, type Handlers } from '#machine/feature.ts';
-import { READS, WRITES, gitProtocol, rawFollows, type Params, type Read, type Write } from './protocol.ts';
+import { DirWatches, type DirWatchesOptions } from '#features/files/machine/watch.ts';
+import { READS, WRITES, gitProtocol, gitWatchCommand, rawFollows, type Params, type Read, type Write } from './protocol.ts';
 import {
   branches,
   diffStat,
@@ -33,7 +36,10 @@ import {
 import { openRepo, type GitContext, type Repo } from './machine/repo.ts';
 import { reposBelow, summaries } from './machine/repos.ts';
 import { GIT_TIMING, MAX_RUNS, Slots, execGit, findGit, type GitTiming } from './machine/run.ts';
+import { GitWatchSession, MAX_GIT_WATCHED_DIRS, type RecursiveWatcherFactory } from './machine/watchStream.ts';
 import { change } from './machine/write.ts';
+
+const MAX_WATCH_BACKLOG = 1024;
 
 export interface GitMachineOptions {
   timing?: Partial<GitTiming>;
@@ -43,6 +49,9 @@ export interface GitMachineOptions {
   environ?: () => Record<string, string>;
   /** The runs of git at once. */
   maxRuns?: number;
+  /** Directory watch overrides (tests). */
+  watch?: DirWatchesOptions;
+  recursiveWatch?: RecursiveWatcherFactory;
 }
 
 export function gitMachine(o: GitMachineOptions = {}) {
@@ -51,6 +60,7 @@ export function gitMachine(o: GitMachineOptions = {}) {
     const slots = new Slots(o.maxRuns ?? MAX_RUNS);
     const state: GitState = { noIgnoredMode: false };
     const runner = { timing, slots, git: o.git ?? (() => findGit()) };
+    const dirWatches = new DirWatches({ maxDirs: MAX_GIT_WATCHED_DIRS, ...o.watch });
     /** An action's git, its runs ended with signal (the action's). */
     const contextOf = (ctx: ActionContext, signal = ctx.signal): GitContext => {
       const environ = o.environ ?? ctx.environ;
@@ -102,12 +112,50 @@ export function gitMachine(o: GitMachineOptions = {}) {
           ctx.signal.removeEventListener('abort', stop);
         }
       },
+      watchStream: async (_p, ctx, s) => {
+        await s.reply({});
+        let backlog = 0;
+        let chain = Promise.resolve();
+        const stop = () => void s.stream.destroy();
+        const session = new GitWatchSession({
+          dirs: dirWatches,
+          expand: (x) => ctx.expand(x),
+          recursiveWatch: o.recursiveWatch,
+          send: (ev) => {
+            if (++backlog > MAX_WATCH_BACKLOG) return stop();
+            chain = chain
+              .then(() => writeLine(s.stream, ev))
+              .then(
+                () => void backlog--,
+                () => void stop(),
+              );
+          },
+        });
+        ctx.signal.addEventListener('abort', stop, { once: true });
+        try {
+          for (;;) {
+            const raw = JSON.parse(await s.reader.line(MAX_HEADER_LINE)) as unknown;
+            const cmd = gitWatchCommand.safeParse(raw);
+            if (!cmd.success) break;
+            for (const x of cmd.data.remove ?? []) session.remove(x);
+            for (const x of cmd.data.add ?? []) void session.add(x);
+          }
+        } catch {
+          // Stream ended.
+        } finally {
+          ctx.signal.removeEventListener('abort', stop);
+          session.close();
+        }
+      },
     };
     for (const action of READS)
       if (action !== 'repo' && action !== 'repos')
         actions[action] = async (p, ctx) => reads[action](await openRepo(contextOf(ctx), p.repo, true), p);
     for (const action of WRITES)
       actions[action] = async (p, ctx) => change(await openRepo(contextOf(ctx), p.repo, false), action as Write, p, timing.changeMs);
-    return { actions: actions as unknown as Handlers<typeof gitProtocol> };
+    return {
+      actions: actions as unknown as Handlers<typeof gitProtocol>,
+      close: () => dirWatches.close(),
+    };
   });
 }

@@ -4,6 +4,7 @@
 // calls refreshDecorations when its answers change.
 
 import { create } from 'zustand';
+import { onFileActivity } from './gone';
 import {
   FileDecorationsService,
   serviceRegistry,
@@ -124,6 +125,7 @@ export const fileDecorationsApi: FileDecorationsApi = {
     };
   },
   listedNames: (m, dir) => treeBridge?.listedNames(m, dir) ?? [],
+  onFileActivity,
 };
 
 serviceRegistry.provide(FileDecorationsService, fileDecorationsApi);

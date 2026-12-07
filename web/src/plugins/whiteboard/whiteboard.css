@@ -82,13 +82,16 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  /* As high as the title field beside it, not a control's minimum. */
   height: calc(var(--h-toolbar) - 8px);
+  min-height: 0;
   padding: 0 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: transparent;
   color: var(--fg);
   font-size: var(--fs-sm);
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
 }

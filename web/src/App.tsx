@@ -175,7 +175,14 @@ export function App() {
             void loadSettings();
             void loadKeybindings();
             void loadConfig();
-            if (hostCaps().webApps) void loadWebApps();
+            if (hostCaps().webApps) void loadWebApps({ fresh: true });
+            notifyAccessChanged({});
+            void loadCapabilities().then((caps) => {
+              if (!caps) return;
+              const viewOnly = !canOperate(caps.level);
+              useStore.setState({ viewOnly });
+              useSettings.setState({ viewOnly, level: caps.level ?? 'view' });
+            });
           } else {
             // Retry only any initial bootstrap request that failed transiently.
             void retryFailedBootstrap(boot);
@@ -225,7 +232,7 @@ export function App() {
             const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
             if (msg.t === 'ui.settings') applySettings(msg, 'ui');
             else if (msg.t === 'keybindings') applyKeybindings(msg);
-            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps();
+            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps({ fresh: true });
           } catch {
             // Ignore malformed UI channel frames.
           }

@@ -9,7 +9,7 @@
 // Hub reads it) marked, never among what needs the user, never alerted.
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { layoutPlacements, placementOf } from '../../../backend/shared/push/layout.ts';
 import { App } from '../App.tsx';
 import { openSideChat } from '../ui/SessionPages.tsx';
@@ -433,6 +433,65 @@ describe('the home list', () => {
     // The row opens the actions of unknown outcome, each sent again only by hand.
     await openRow(container!, 'uncertain');
     expect(container!.querySelector('.m-layer')!.textContent).toContain(`${t('chat.approve')} · Bash`);
+  });
+
+  it('wires header Refresh icon buttons on HomePage and NotOpenPage and clears shared clocks while hidden', async () => {
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    try {
+      const { fake } = await mountHome();
+
+      // HomePage header Refresh icon button triggers syncAllHubData(true).
+      const homeRefresh = button(container!, t('hubs.refresh'))!;
+      expect(homeRefresh).toBeDefined();
+      await act(async () => {
+        homeRefresh.click();
+        await Promise.resolve();
+      });
+      expect(fake.sent.some((s) => s.op === 'machines.list')).toBe(true);
+      await act(async () => {
+        for (const s of fake.sent) {
+          if (s.op === 'inbox.subscribe') s.resolve({ subscribed: true });
+          else if (s.op === 'inbox.list') s.resolve({ machines: {} });
+          else if (s.op === 'machines.list') s.resolve([{ id: 'm1', label: 'Studio', kind: 'local', status: 'ready' }]);
+        }
+      });
+      await act(async () => {
+        for (const s of fake.sent) if (s.op === 'terminal.layout') s.resolve({ version: 2, workspaces: [] });
+      });
+
+      // NotOpenPage header Refresh icon button triggers loadMachineChats reload.
+      act(() => navigate({ page: 'menu', menu: 'notOpen' }));
+      const chatLists = () => fake.sent.filter((s) => s.op === 'chat.list');
+      expect(chatLists()).toHaveLength(1);
+      await act(async () => chatLists()[0]!.resolve({ chats: [state(CLOSED, 'An old thread', 'closed', 'idle')] }));
+      const notOpenRefresh = button(container!, t('hubs.refresh'))!;
+      expect(notOpenRefresh).toBeDefined();
+      await act(async () => {
+        notOpenRefresh.click();
+        await Promise.resolve();
+      });
+      expect(chatLists()).toHaveLength(2);
+      await act(async () => chatLists()[1]!.resolve({ chats: [state(CLOSED, 'An old thread', 'closed', 'idle')] }));
+
+      // Backgrounding the PWA clears the shared clock interval.
+      const clearedBefore = clearIntervalSpy.mock.calls.length;
+      hidden = true;
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(clearIntervalSpy.mock.calls.length).toBeGreaterThan(clearedBefore);
+    } finally {
+      if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
+      else delete (document as { hidden?: unknown }).hidden;
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      else delete (document as { visibilityState?: unknown }).visibilityState;
+      clearIntervalSpy.mockRestore();
+    }
   });
 });
 

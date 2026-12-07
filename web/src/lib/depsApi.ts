@@ -1,5 +1,7 @@
 // Typed HTTP client for Hub managed external dependency endpoints (/api/p/deps/*).
+import { registerCoreMessages } from '../plugins/registry';
 import { answer, jsonInit, request } from './api';
+import { onReconnect } from './reconnect';
 
 export type DepsChannel = 'pinned' | 'stable' | 'beta';
 export type ManifestChannel = 'stable' | 'beta';
@@ -192,3 +194,25 @@ export async function rollbackDepOverride(
 export async function getDepsDoctor(signal?: AbortSignal): Promise<DependencyDoctorReport> {
   return answer<DependencyDoctorReport>(await request('/api/p/deps/doctor', { signal }));
 }
+
+const depsListeners = new Set<() => void>();
+
+/** Subscribes to /ws `{ plugin: 'deps', data: { t: 'changed' } }` and /ws reconnect events. */
+export function onDepsChanged(fn: () => void): () => void {
+  depsListeners.add(fn);
+  return () => {
+    depsListeners.delete(fn);
+  };
+}
+
+export function notifyDepsChanged(): void {
+  for (const fn of [...depsListeners]) fn();
+}
+
+registerCoreMessages('deps', (_m, data) => {
+  if (data && typeof data === 'object' && (data as { t?: unknown }).t === 'changed') {
+    notifyDepsChanged();
+  }
+});
+
+onReconnect(notifyDepsChanged);

@@ -4,7 +4,7 @@
 // are selected together (a row's sheet's Select): archived, their agents
 // stopped, their terminals ended at once.
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { MessagesSquare } from 'lucide-react';
+import { MessagesSquare, RefreshCw } from 'lucide-react';
 import { EmptyState, ErrorState, LoadingState } from '../../../../web/src/ui/States.tsx';
 import type { SelectedRow } from '../../app/batch.ts';
 import { useApp } from '../../app/context.ts';
@@ -82,6 +82,19 @@ export function NotOpenPage() {
     <MenuFrame
       title={t('menu.notOpen')}
       keepScroll={`notOpen:${activeHubId ?? ''}`}
+      actions={
+        <button
+          type="button"
+          className="icon"
+          title={t('hubs.refresh')}
+          aria-label={t('hubs.refresh')}
+          aria-busy={state.loading}
+          disabled={!connected || state.loading}
+          onClick={load}
+        >
+          <RefreshCw className={state.loading ? 'spin' : undefined} />
+        </button>
+      }
       {...(selecting
         ? {
             bar: <SelectingBar selection={selection} total={rowKeys.length} below={<UndoNotice />} />,

@@ -111,6 +111,7 @@ export const depsZhCN: Record<DepsMessageKey, string> = {
   'deps.doctor.isolation.other': '其他隔离方式',
   'deps.doctor.hubProviders': 'Hub 提供方',
   'deps.doctor.loading': '正在加载依赖诊断…',
+  'deps.doctor.refresh': '刷新',
 
   'deps.error.channel_pinned': '更新通道当前为“固定”。请先切换为稳定版/测试版，或配置自定义 HTTPS 清单镜像。',
   'deps.error.manifest_untrusted': '清单签名与内置发布公钥不匹配。',

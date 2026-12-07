@@ -143,7 +143,7 @@ export class Registry {
   readonly #log: Logger;
   readonly #now: () => number;
   readonly #ext: { agent: Extension[]; local: Extension[] } = { agent: [], local: [] };
-  readonly #listeners = new Set<() => void>();
+  readonly #listeners = new Set<(providerId?: string) => void>();
   #dynamicRev = 0;
   #settings?: Settings;
 
@@ -169,15 +169,15 @@ export class Registry {
   }
 
   /** Calls fn after every change of the entries (an edit or the file's). */
-  onChange(fn: () => void): () => void {
+  onChange(fn: (providerId?: string) => void): () => void {
     this.#listeners.add(fn);
     return () => this.#listeners.delete(fn);
   }
 
-  #changed(): void {
+  #changed(providerId?: string): void {
     for (const fn of this.#listeners) {
       try {
-        fn();
+        fn(providerId);
       } catch (e) {
         this.#log(`ai providers: ${(e as Error).message}`);
       }
@@ -190,18 +190,20 @@ export class Registry {
   }
 
   /** Notifies listeners (e.g. routes broadcast) after dynamic extension state
-   * changes such as toggling `ai.allowOptInSubscriptions`. */
-  notifyChanged(): void {
+   * changes such as toggling `ai.allowOptInSubscriptions` or refreshing models. */
+  notifyChanged(providerId?: string): void {
     this.#dynamicRev++;
-    this.#changed();
+    this.#changed(providerId);
   }
 
-  /** Reads the file again when someone edited it. */
+  /** Reads ai-providers.json and ai-credentials.json again when edited on disk. */
   reload(): boolean {
-    if (!this.file.changedOnDisk()) return false;
-    const changed = this.file.load();
-    if (changed) this.#changed();
-    return changed;
+    const fileChanged = this.file.changedOnDisk() ? this.file.load() : false;
+    const credsChanged = this.credentials.reload();
+    if (!fileChanged && !credsChanged) return false;
+    if (credsChanged && !fileChanged) this.#dynamicRev++;
+    this.#changed();
+    return true;
   }
 
   entries(): readonly Entry[] {

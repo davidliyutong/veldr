@@ -9,6 +9,7 @@ import { useStore } from '../../state/store';
 import { host, hostCaps, type BrowserPopupOpen, type RemoteForwardsChangedEvent } from '../../host';
 import * as L from '../../term/layout';
 import { answer, apiErrorText, ApiError, ClientCode, errorText as appErrorText, failureOf, jsonInit, withDetail } from '../../lib/api';
+import { onReconnect } from '../../lib/reconnect';
 import { isLoopbackName, isOwnAddress } from '../../lib/webUrl';
 import { BROWSER_PLUGIN, BROWSER_VIEW } from './view';
 import {
@@ -166,32 +167,54 @@ export const useForwards = create<{ forwards: Forward[]; unrestored: Unrestored[
 }));
 
 let loading: Promise<boolean> | undefined;
+let reloadForwardsNeeded = false;
+const listeningListeners = new Set<(m: string) => void>();
+
+/** Subscribes to hub notifications that listening ports on machine m changed. */
+export function onListeningChanged(fn: (m: string) => void): () => void {
+  listeningListeners.add(fn);
+  return () => {
+    listeningListeners.delete(fn);
+  };
+}
 
 /** Reads the forwards again. Resolves to whether forwards are available;
  * false when the hub does not answer. */
-export function loadForwards(): Promise<boolean> {
-  loading ??= browserApi
-    .forwards()
-    .then(
-      (r) => {
-        const forwards = r.forwards ?? [];
-        useForwards.setState((s) => ({
-          forwards,
-          unrestored: r.unrestored ?? [],
-          available: !!r.available,
-          rev: typeof r.rev === 'number' ? r.rev : s.rev,
-        }));
-        for (const f of forwards) {
-          clearForwardStopped(f.m, f.port);
-          updateForwardLocal(f.m, f.port, f.local);
+export function loadForwards(opts?: { fresh?: boolean }): Promise<boolean> {
+  if (loading) {
+    if (!opts?.fresh) return loading;
+    reloadForwardsNeeded = true;
+    return loading.then(() => loading ?? Promise.resolve(useForwards.getState().available ?? false));
+  }
+  const run = (): Promise<boolean> =>
+    browserApi
+      .forwards()
+      .then(
+        (r) => {
+          const forwards = r.forwards ?? [];
+          useForwards.setState((s) => ({
+            forwards,
+            unrestored: r.unrestored ?? [],
+            available: !!r.available,
+            rev: typeof r.rev === 'number' ? r.rev : s.rev,
+          }));
+          for (const f of forwards) {
+            clearForwardStopped(f.m, f.port);
+            updateForwardLocal(f.m, f.port, f.local);
+          }
+          return !!r.available;
+        },
+        () => false,
+      )
+      .finally(() => {
+        if (reloadForwardsNeeded) {
+          reloadForwardsNeeded = false;
+          loading = run();
+        } else {
+          loading = undefined;
         }
-        return !!r.available;
-      },
-      () => false,
-    )
-    .finally(() => {
-      loading = undefined;
-    });
+      });
+  loading = run();
   return loading;
 }
 
@@ -217,9 +240,14 @@ export function noteForward(f: Forward) {
  * Revokes client grants for any explicitly `stopped` forward, marks affected tabs
  * stopped so they show "Re-forward" and never auto-rebuild via keepalive, then
  * refreshes the forwards table. */
-export function browserMessage(_m: string, data: unknown): void {
+export function browserMessage(m: string, data: unknown): void {
   if (!data || typeof data !== 'object') return;
-  const msg = data as { t?: unknown; rev?: unknown; stopped?: unknown };
+  const msg = data as { t?: unknown; kind?: unknown; rev?: unknown; stopped?: unknown };
+  if (msg.t === 'changed') {
+    if (m) for (const fn of [...listeningListeners]) fn(m);
+    void loadForwards({ fresh: true });
+    return;
+  }
   if (msg.t !== 'forwards') return;
   if (Array.isArray(msg.stopped)) {
     for (const item of msg.stopped) {
@@ -237,8 +265,12 @@ export function browserMessage(_m: string, data: unknown): void {
     const rev = msg.rev;
     useForwards.setState((s) => (rev > s.rev ? { rev } : s));
   }
-  void loadForwards();
+  void loadForwards({ fresh: true });
 }
+
+onReconnect(() => {
+  if (useForwards.getState().available !== undefined) void loadForwards({ fresh: true });
+});
 
 /** Applies a desktop-host `forwards.onChanged` event in remote Hub mode. */
 export function applyRemoteForwardsEvent(ev: RemoteForwardsChangedEvent): void {

@@ -148,6 +148,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     browserCdp: desktopBrowser,
     desktopControl: (ch, owner) => desktopBrowser.adoptChannel(ch, owner),
   });
+  const git = gitFeature();
   return [
     providers,
     deps,
@@ -156,10 +157,10 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     gui,
     ...vscodeFeatures({ ...o.codeServer, bridgeVSIX: () => payloads.bridgeVSIX() }),
     browserFeature(),
-    fileTransfersFeature(),
-    filesFeature(),
+    fileTransfersFeature({ onMutate: (m, paths) => git.notifyFilesMutated(m, paths) }),
+    filesFeature({ onMutate: (m, paths) => git.notifyFilesMutated(m, paths) }),
     searchFeature(),
-    gitFeature(),
+    git,
     monitorFeature(),
     usageFeature(),
     vault,
@@ -237,7 +238,12 @@ export function hostRoutes(
     ...(o.remote ? { offerEndpoints: () => o.remote!.offerEndpoints() } : {}),
     hubName: () => hubName() ?? '',
   });
-  deviceRoutes(hub.http, { identity, devices, ...(o.online ? { online: o.online } : {}) });
+  deviceRoutes(hub.http, {
+    identity,
+    devices,
+    access: hub.http.options.access,
+    ...(o.online ? { online: o.online } : {}),
+  });
   remoteRoutes(hub.http, o.remote ? { status: () => o.remote!.status(), cloud: o.remote.cloud } : {});
   const stopPairApproval = o.devices ? devices.wireAccessApproval(hub.http.options.access, hub.http.options.audit) : () => {};
   const capabilitiesOf = (c: Ctx) =>

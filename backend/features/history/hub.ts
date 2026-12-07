@@ -175,6 +175,9 @@ export const historyFeature = (o: HistoryOptions = {}) =>
           ctx.call(c.var.machine, historyProtocol, HistoryAction.Clear, terminal ? { terminal } : {}, { signal, timeoutMs }),
         );
         c.var.audit.removed = r.removed;
+        if (r.removed > 0) {
+          ctx.broadcast({ t: 'changed', kind: 'cleared', ...(terminal ? { terminal } : {}) }, c.var.machine.id);
+        }
         return json(c, { removed: r.removed });
       });
 
@@ -187,6 +190,9 @@ export const historyFeature = (o: HistoryOptions = {}) =>
           ctx.call(c.var.machine, historyProtocol, HistoryAction.Adopt, p, { signal, timeoutMs }),
         );
         c.var.audit.adopted = r.adopted;
+        if (r.adopted) {
+          ctx.broadcast({ t: 'changed', kind: 'adopted', ...p }, c.var.machine.id);
+        }
         return json(c, { adopted: r.adopted });
       });
     },

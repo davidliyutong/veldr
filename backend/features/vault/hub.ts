@@ -5,6 +5,7 @@ import type { MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import { defineFeature, type FeatureContext, type FeatureDef } from '#kernel/feature.ts';
 import type { Client, Env } from '#kernel/http/env.ts';
+import { watchFiles } from '#shared/host/userfile.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { Subject } from './crypto.ts';
 import { authRoutes } from './routes/auth.ts';
@@ -112,7 +113,7 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
       ctx.agentStream(Op.Vault, (m, conn, h) => void v.serveAgent(m.id, conn, h));
       ctx.onForget((id) => void v.forgetMachine(id));
       ctx.service('timers', async (signal) => {
-        await new Promise((r) => (signal.aborted ? r(null) : signal.addEventListener('abort', r, { once: true })));
+        await watchFiles(signal, [v.path()], () => void v.onExternalFileChange());
         await v.stop();
       });
     },

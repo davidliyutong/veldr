@@ -82,6 +82,8 @@ export function sys(): Syscalls {
   return syscalls;
 }
 
+const darwinStatfsSym = process.arch === 'x64' ? 'statfs$INODE64' : 'statfs';
+
 const darwinOnly = {
   __error: { args: [], returns: FFIType.ptr },
   renamex_np: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
@@ -91,6 +93,21 @@ const darwinOnly = {
   /** libproc's proc_pidfdinfo(pid, fd, flavor, buffer, size) */
   proc_pidfdinfo: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
 } as const;
+
+type DarwinStatfsLib = { statfs64: (path: Buffer, buf: Buffer) => number };
+let darwinStatfsLib: DarwinStatfsLib | undefined;
+
+/** 64-bit struct statfs binding on macOS (statfs$INODE64 on x64, statfs on arm64). */
+export function darwinStatfs(path: Buffer, buf: Buffer): number {
+  if (!darwin) throw new Error('darwinStatfs is macOS-only');
+  if (!darwinStatfsLib) {
+    const syms = dlopen(libcPath(), {
+      [darwinStatfsSym]: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+    }).symbols as Record<string, (p: Buffer, b: Buffer) => number>;
+    darwinStatfsLib = { statfs64: syms[darwinStatfsSym] };
+  }
+  return darwinStatfsLib.statfs64(path, buf);
+}
 
 type Lib = ReturnType<typeof dlopen<typeof common & typeof linuxOnly & typeof darwinOnly>>['symbols'];
 

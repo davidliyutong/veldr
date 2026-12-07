@@ -433,7 +433,8 @@ export function PreviewPane({
 
   // A text file or directory shown is followed (PluginDef.followFile; media
   // follow their own, MediaView): changed and settled, it is read again
-  // (a directory: what it holds changed).
+  // (a directory: what it holds changed). For media previews, follow the
+  // parent directory so newly generated plots/images enter the ← → carousel.
   const follow = useFollowFile();
   useEffect(() => {
     if (isMedia || !shown || !follow) return;
@@ -444,6 +445,16 @@ export function PreviewPane({
       seen = v;
     });
   }, [m, path, isMedia, shown, follow]);
+  const mediaDir = isMedia ? dirname(path) : undefined;
+  useEffect(() => {
+    if (!mediaDir || !shown || !follow) return;
+    let seen: string | undefined;
+    return follow(m, mediaDir, (s) => {
+      const v = s.exists ? `${s.size}:${s.mtime}:${s.rev ?? ''}` : 'gone';
+      if (seen !== undefined && seen !== v && s.exists) setLoads((n) => n + 1);
+      seen = v;
+    });
+  }, [m, mediaDir, shown, follow]);
 
   useEffect(() => {
     if (!shown) return;

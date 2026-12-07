@@ -133,6 +133,7 @@ export function handleSocketOwnerCommand(rawBytes: Uint8Array, deps: SocketOwner
         device_class: device.deviceClass,
         via: 'socket-owner',
       });
+      deps.access.notify('devices');
       return {
         ok: true,
         hubId: deps.identity.hubId,
@@ -166,6 +167,7 @@ export function handleSocketOwnerCommand(rawBytes: Uint8Array, deps: SocketOwner
       disconnected,
       via: 'socket-owner',
     });
+    deps.access.notify('devices');
     return {
       ok: true,
       hubId: deps.identity.hubId,

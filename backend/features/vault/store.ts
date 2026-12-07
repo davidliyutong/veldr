@@ -459,6 +459,21 @@ export class Store {
     return importVariablesOp(this.#ctx, list);
   }
 
+  /** Reloads external disk edits (e.g. a backup restore) ONLY while the vault
+   * is locked (`#key === null`). While unlocked, external disk mutations are
+   * never silently loaded under an active master key (`#commit` refuses writes
+   * with `vault_changed`). */
+  reloadIfLocked(): Promise<boolean> {
+    return this.#mu.run(async () => {
+      if (this.#key !== null) return false;
+      if (userfile.sameSig(userfile.stat(this.path), this.#sig)) return false;
+      const { f, sig } = readVaultFile(this.path);
+      this.#f = f;
+      this.#sig = sig;
+      return true;
+    });
+  }
+
   /** Applies a change of the file's state and writes it; a write that
    * fails leaves the state as it was and throws. The hub is the one of its
    * namespace on its host (kernel/config/hublock.ts), so the file changes

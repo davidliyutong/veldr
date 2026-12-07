@@ -14,8 +14,9 @@ import { useEffect, useState, type InputHTMLAttributes } from 'react';
 import { Folder, History, X } from 'lucide-react';
 import { t, type MessageKey } from '../i18n';
 import { listDir } from '../lib/files';
-import { completionParts, expandPath, folderProblem, tildePath, type FolderProblem } from '../lib/paths';
+import { completionParts, expandPath, folderProblem, parentOf, tildePath, type FolderProblem } from '../lib/paths';
 import { useStore } from '../state/store';
+import { useFollowFile } from './PluginPane';
 
 /** How long typing pauses before the machine is asked. */
 const COMPLETE_MS = 120;
@@ -40,30 +41,56 @@ export interface FolderCheck {
   problem?: FolderProblem;
 }
 
-/** Asks machine m for the typed folder, while it is typed. */
+/** Asks machine m for the typed folder, while it is typed, and re-checks
+ * automatically when a missing folder's parent directory changes or the window
+ * regains focus (e.g. after running `mkdir -p` in a terminal). */
 export function useFolderCheck(m: string, value: string): FolderCheck | undefined {
   const home = useStore((s) => s.machines[m]?.info?.home ?? '');
   const typed = typedFolder(value);
   const [check, setCheck] = useState<FolderCheck>();
+  const [recheckTick, setRecheckTick] = useState(0);
+  const follow = useFollowFile();
   useEffect(() => {
     setCheck(undefined);
     if (!typed) return;
     const ac = new AbortController();
-    const id = window.setTimeout(async () => {
-      try {
-        const d = await listDir(m, typed, ac.signal);
-        if (ac.signal.aborted) return;
-        setCheck(d.dir.is_dir ? { path: typed, resolved: d.dir.path || expandPath(typed, home) } : { path: typed, problem: 'file' });
-      } catch (err) {
-        const problem = folderProblem(err);
-        if (!ac.signal.aborted && problem) setCheck({ path: typed, problem });
-      }
-    }, CHECK_MS);
+    const id = window.setTimeout(
+      async () => {
+        try {
+          const d = await listDir(m, typed, ac.signal);
+          if (ac.signal.aborted) return;
+          setCheck(d.dir.is_dir ? { path: typed, resolved: d.dir.path || expandPath(typed, home) } : { path: typed, problem: 'file' });
+        } catch (err) {
+          const problem = folderProblem(err);
+          if (!ac.signal.aborted && problem) setCheck({ path: typed, problem });
+        }
+      },
+      recheckTick > 0 ? 0 : CHECK_MS,
+    );
     return () => {
       ac.abort();
       window.clearTimeout(id);
     };
-  }, [typed, m, home]);
+  }, [typed, m, home, recheckTick]);
+
+  const missingTarget = check?.path === typed && check.problem === 'missing' ? expandPath(typed, home) : undefined;
+  useEffect(() => {
+    if (!missingTarget || !m) return;
+    const bump = () => setRecheckTick((n) => n + 1);
+    window.addEventListener('focus', bump);
+    const parent = parentOf(missingTarget);
+    let seen: string | undefined;
+    const off = follow?.(m, parent, (s) => {
+      const v = s.exists ? `${s.size}:${s.mtime}:${s.rev ?? ''}` : 'gone';
+      if (seen !== undefined && seen !== v) bump();
+      seen = v;
+    });
+    return () => {
+      window.removeEventListener('focus', bump);
+      off?.();
+    };
+  }, [m, missingTarget, follow]);
+
   return check?.path === typed ? check : undefined;
 }
 

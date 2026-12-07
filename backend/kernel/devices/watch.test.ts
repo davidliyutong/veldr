@@ -63,12 +63,12 @@ describe('AgentWatch', () => {
     r.machines.setEnabled('m2', false);
     expect(r.observed()).toEqual(['m1']);
     r.machines.setEnabled('m2', true);
-    // The Cloud signs the hub out: told at the next check.
+    // The Cloud signs the hub out: told via access.notify('remote').
     r.state.canNotify = false;
-    r.watch.update();
+    r.access.notify('remote');
     expect(r.observed()).toEqual([]);
     r.state.canNotify = true;
-    r.watch.update();
+    r.access.notify('remote');
     // The Cloud reports the subscription gone.
     r.devices.disablePush(r.phone.id, 'rt_phone');
     expect(r.observed()).toEqual([]);

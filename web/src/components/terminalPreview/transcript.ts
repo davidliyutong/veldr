@@ -45,14 +45,27 @@ export interface TranscriptSource extends ChatSource {
   readonly session: string;
   getError(): string | undefined;
   subscribeError(fn: (code: string | undefined) => void): () => void;
+  /** Updates whether the terminal's agent is active (`working` / `blocked`) vs quiet (`idle` / `done` / absent). */
+  setActive(active: boolean): void;
+  /** Wakes a suspended quiet source for an immediate incremental catch-up check. */
+  wake(): void;
   dispose(): void;
 }
 
 export interface TranscriptSourceOptions {
   /** Long-poll wait duration in ms (default 10_000). */
   waitMs?: number;
+  /** Whether the terminal's agent is currently active (`working` / `blocked`).
+   * Defaults to `true` when omitted; when `false`, suspends continuous
+   * long-polling once initial/incremental catch-up reaches EOF and no turn is running. */
+  active?: boolean;
   /** Optional fetch override for unit tests. */
   fetchTail?: (url: string, signal: AbortSignal) => Promise<TailResponse>;
+}
+
+/** Whether a terminal record's agent status indicates active work (`working` / `blocked`) vs quiet (`idle` / `done` / absent). */
+export function isAgentStatusActive(status: string | undefined): boolean {
+  return status === 'working' || status === 'blocked';
 }
 
 const DEFAULT_WAIT_MS = 10_000;
@@ -126,6 +139,9 @@ export function createTranscriptSource(m: string, kind: string, session: string,
 
   let disposed = false;
   let terminalError = false;
+  let agentActive = opts.active ?? true;
+  let caughtUp = false;
+  let currentPollWait = 0;
   let pollController: AbortController | null = null;
   let earlierController: AbortController | null = null;
   let unsubVis: (() => void) | null = null;
@@ -141,6 +157,38 @@ export function createTranscriptSource(m: string, kind: string, session: string,
   let seenSeqs = new Set<number>();
   let synthSeq = 1;
   let winState: WindowState = { loading: true, hasEarlier: false, hasLater: false };
+
+  /** Whether the ingested transcript events themselves show an unclosed turn or pending user queue entry. */
+  const hasTranscriptTurnActivity = (): boolean => {
+    let turnOpen = false;
+    const queued: Array<{ key?: string; user: boolean }> = [];
+    for (const ev of history) {
+      if (ev.t === 'turn') {
+        const st = 'state' in ev && typeof ev.state === 'string' ? ev.state : '';
+        const stop = 'stopReason' in ev ? ev.stopReason : undefined;
+        turnOpen = (st === 'start' || st === 'working' || st === 'running') && stop === undefined;
+      } else if (ev.t === 'queue') {
+        const st = 'state' in ev && typeof ev.state === 'string' ? ev.state : '';
+        const key = 'key' in ev && typeof ev.key === 'string' ? ev.key : undefined;
+        const hasContent = 'content' in ev && Array.isArray(ev.content) && ev.content.length > 0;
+        if (st === 'enqueue') {
+          queued.push({ key, user: hasContent });
+        } else if (st === 'remove' || st === 'dequeue') {
+          if (key) {
+            const idx = queued.findIndex((q) => q.key === key);
+            if (idx >= 0) queued.splice(idx, 1);
+          } else {
+            queued.shift();
+          }
+        } else if (st === 'clear') {
+          queued.length = 0;
+        }
+      }
+    }
+    return turnOpen || queued.some((q) => q.user);
+  };
+
+  const shouldLongPoll = (): boolean => agentActive || hasTranscriptTurnActivity();
 
   const emit = (ev: SourceEvent) => {
     for (const fn of listeners) fn(ev);
@@ -239,6 +287,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
   const pauseLoop = () => {
     loopGen++;
     running = false;
+    currentPollWait = 0;
     pollController?.abort();
     pollController = null;
   };
@@ -257,6 +306,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
       if (!vis) {
         pauseLoop();
       } else if (!disposed && !terminalError && listeners.size > 0) {
+        caughtUp = false;
         void runLoop();
       }
     });
@@ -264,6 +314,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
 
   const runLoop = async () => {
     if (running || disposed || terminalError || listeners.size === 0 || !isPageVisible()) return;
+    if (initialized && caughtUp && !shouldLongPoll()) return;
     const gen = ++loopGen;
     running = true;
     let retryMs = RETRY_BASE_MS;
@@ -280,6 +331,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
         pollController = ac;
         try {
           if (!initialized) {
+            currentPollWait = 0;
             setWin({ loading: true, hasEarlier: false, hasLater: false });
             const res = await fetchTail(0, true, 0, ac.signal);
             if (ac.signal.aborted || gen !== loopGen || disposed) break;
@@ -295,14 +347,28 @@ export function createTranscriptSource(m: string, kind: string, session: string,
                 terminalError = true;
                 break;
               }
+              if (!shouldLongPoll()) {
+                caughtUp = true;
+                break;
+              }
               await backoff(ac.signal);
               continue;
             }
             retryMs = RETRY_BASE_MS;
+            // Initial ~0~b reads backward from current EOF; if quiet and no turn is running, suspend long-polling.
+            if (!shouldLongPoll()) {
+              caughtUp = true;
+              break;
+            }
             continue;
           }
 
-          const res = await fetchTail(nextCursor, false, waitMs, ac.signal);
+          const activeNow = shouldLongPoll();
+          if (!activeNow && caughtUp) break;
+          const w = activeNow ? waitMs : 0;
+          currentPollWait = w;
+          const prevNext = nextCursor;
+          const res = await fetchTail(nextCursor, false, w, ac.signal);
           if (ac.signal.aborted || gen !== loopGen || disposed) break;
           const tail = res.tails?.[0];
           if (!tail) {
@@ -315,16 +381,27 @@ export function createTranscriptSource(m: string, kind: string, session: string,
               terminalError = true;
               break;
             }
+            if (!shouldLongPoll()) {
+              caughtUp = true;
+              break;
+            }
             await backoff(ac.signal);
             continue;
           }
           retryMs = RETRY_BASE_MS;
+          if (!shouldLongPoll() && !tail.more && (w === 0 || (tail.events.length === 0 && tail.next === prevNext))) {
+            caughtUp = true;
+            break;
+          }
         } catch {
           if (ac.signal.aborted || gen !== loopGen || disposed) break;
           setWin({ loading: false, hasEarlier, hasLater: false });
           await backoff(ac.signal);
         } finally {
-          if (pollController === ac) pollController = null;
+          if (pollController === ac) {
+            pollController = null;
+            currentPollWait = 0;
+          }
         }
       }
     } finally {
@@ -380,6 +457,26 @@ export function createTranscriptSource(m: string, kind: string, session: string,
       errListeners.add(fn);
       fn(errorCode);
       return () => errListeners.delete(fn);
+    },
+
+    setActive(next: boolean) {
+      if (disposed || agentActive === next) return;
+      agentActive = next;
+      caughtUp = false;
+      if (next) {
+        void runLoop();
+      } else {
+        if (running && currentPollWait > 0) {
+          pauseLoop();
+        }
+        void runLoop();
+      }
+    },
+
+    wake() {
+      if (disposed || terminalError) return;
+      caughtUp = false;
+      if (!running) void runLoop();
     },
 
     dispose() {

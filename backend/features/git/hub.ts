@@ -13,18 +13,22 @@
 // its ETag its object id. A file of the hub's own state on its host is
 // refused to blob and raw as the file routes refuse it (files/guard.ts).
 import { posix } from 'node:path';
+import { atLeast } from '#kernel/access/index.ts';
+import { open } from '#kernel/agent.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { Fail, forbidden } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
 import type { Ctx } from '#kernel/http/env.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
+import type { Page } from '#kernel/pages.ts';
 import { CoalesceCache } from '#shared/lib/cache.ts';
 import { agentBody } from '#features/files/body.ts';
 import { HubFileAction, isLocalHubPathDenied } from '#features/files/guard.ts';
 import { FILE_CSP, contentType } from '#features/files/serve.ts';
 import { BODY_READS, gitProtocol, params, rawFollows, READS, WRITES, type BodyRead, type Params, type Read } from './protocol.ts';
 import { settings } from './settings.ts';
+import { GitWatches, GitWatchUnsupported, type GitWatcher, type GitWatchMessage } from './watch.ts';
 
 /** Bounds a change's JSON (a patch or a commit message with the rest). */
 export const MAX_BODY = 5 << 20;
@@ -198,8 +202,14 @@ export const blobTag = (oid: string): string => `"${oid}"`;
 /** The object id an If-None-Match names (one blobTag). */
 const TAG = /^"([0-9a-f]{40}|[0-9a-f]{64})"$/;
 
-export const gitFeature = (o: GitOptions = {}) =>
-  defineFeature({
+export interface GitFeature extends ReturnType<typeof defineFeature> {
+  /** Invalidates cached working-tree git reads and notifies watchers after Hub file mutations. */
+  notifyFilesMutated(machineId: string, paths: readonly string[]): void;
+}
+
+export const gitFeature = (o: GitOptions = {}): GitFeature => {
+  let onFilesMutated: ((machineId: string, paths: readonly string[]) => void) | undefined;
+  const def = defineFeature({
     id: 'git',
     settings,
     setup(ctx) {
@@ -210,7 +220,67 @@ export const gitFeature = (o: GitOptions = {}) =>
         sizeOf: estimateCacheBytes,
         now: o.now,
       });
-      ctx.onForget((m) => cache.invalidatePrefix(`${m}\0`, { abort: true }));
+      const watches = new GitWatches({
+        ready: (id) => ctx.machines.get(id)?.ready ?? false,
+        open: async (id, signal) => {
+          const m = ctx.machines.get(id);
+          if (!m) throw new Error('unknown machine');
+          try {
+            return (await open(m, gitProtocol, 'watchStream', {}, { signal })).conn;
+          } catch (e) {
+            if (e instanceof Fail && e.code === 'bad_params' && e.message.includes('unknown action'))
+              throw new GitWatchUnsupported(e.message);
+            throw e;
+          }
+        },
+      });
+      const watchers = new WeakMap<Page, GitWatcher>();
+      const watcherOf = (p: Page): GitWatcher => {
+        let w = watchers.get(p);
+        if (!w)
+          watchers.set(
+            p,
+            (w = {
+              send: (m: string, data: GitWatchMessage) => p.send({ t: 'plugin', plugin: 'git', m, data }),
+              may: (m: string, repo?: string) => {
+                const machine = ctx.machines.get(m);
+                if (!machine || !p.caller || !ctx.enabledFor(p.client)) return false;
+                const level = p.caller.machineLevel(m, 'git', 'git');
+                if (!level || !atLeast(level, 'view')) return false;
+                return (
+                  repo === undefined ||
+                  !isLocalHubPathDenied({ machine, level, action: HubFileAction.Read, paths: [repo], settingsPath: ctx.settings.path })
+                );
+              },
+            }),
+          );
+        return w;
+      };
+      ctx.pages.on('git.watch', (p, msg) => {
+        if (typeof msg.m !== 'string' || !Array.isArray(msg.repos)) return;
+        watches.set(watcherOf(p), msg.m, msg.repos);
+      });
+      ctx.pages.onOpen((p) => () => {
+        const w = watchers.get(p);
+        if (w) watches.drop(w);
+      });
+      ctx.machines.subscribe({ state: (st) => watches.machineChanged(st.id) });
+      ctx.onForget((m) => {
+        cache.invalidatePrefix(`${m}\0`, { abort: true });
+        watches.forget(m);
+      });
+      ctx.service('watches', async (signal) => {
+        await new Promise((r) => signal.addEventListener('abort', r, { once: true }));
+        watches.close();
+      });
+      onFilesMutated = (machineId, paths) => {
+        if (!paths.length) return;
+        cache.invalidatePrefix(`${machineId}\0status\0`);
+        cache.invalidatePrefix(`${machineId}\0diffStat\0`);
+        cache.invalidatePrefix(`${machineId}\0summaries\0`);
+        cache.invalidatePrefix(`${machineId}\0blob\0`);
+        ctx.broadcast({ t: 'files_mutated', paths: paths.slice(0, 32) }, machineId);
+      };
 
       /** Refuses a file of the hub's own state on its host (its path from
        * the repository's top level), as the file routes do. */
@@ -297,6 +367,7 @@ export const gitFeature = (o: GitOptions = {}) =>
           try {
             const r = await ctx.call(m, gitProtocol, action, changeParams(body), { signal: c.req.raw.signal });
             cache.invalidatePrefix(`${m.id}\0`);
+            ctx.broadcast({ t: 'mutated', repo: typeof body.repo === 'string' ? body.repo : undefined, action }, m.id);
             done(true);
             return answer(c, r);
           } catch (e) {
@@ -307,3 +378,8 @@ export const gitFeature = (o: GitOptions = {}) =>
         });
     },
   });
+  return {
+    ...def,
+    notifyFilesMutated: (machineId, paths) => onFilesMutated?.(machineId, paths),
+  };
+};

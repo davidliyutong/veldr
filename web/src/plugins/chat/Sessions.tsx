@@ -23,7 +23,8 @@ import { Section } from '../../components/tree';
 import { relativeTime } from '../../conversation/format';
 import { agentKind, resumeCommand } from '../../conversation/kinds';
 import { locale, t } from '../../i18n';
-import { shortPath } from '../../lib/machine';
+import { onAgentActivity, shortPath } from '../../lib/machine';
+import { useMinuteClock } from '../../lib/scheduler';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
@@ -245,11 +246,33 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
     [m, opening, viewOnly],
   );
 
+  // Refresh historical session lists automatically when an agent turn finishes on machine m.
+  useEffect(() => {
+    if (viewOnly) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const off = onAgentActivity((am, ev) => {
+      if (am !== m || (ev.agent_status !== 'done' && ev.agent_status !== 'blocked')) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        forceRefresh.current = true;
+        setVersion((v) => v + 1);
+      }, 500);
+    });
+    return () => {
+      off();
+      clearTimeout(timer);
+    };
+  }, [m, viewOnly]);
+
   // Read again, past the hub's cache.
   const refresh = () => {
     forceRefresh.current = true;
     setVersion((v) => v + 1);
   };
+
+  const hasSessions = (kinds ?? []).some((k) => (lists[k]?.sessions.length ?? 0) > 0);
+  useMinuteClock(hasSessions);
 
   if (!dir || (kinds && !kinds.length)) return null;
   const shown = (kinds ?? []).filter((k) => lists[k] && (lists[k].sessions.length || lists[k].error || lists[k].next));

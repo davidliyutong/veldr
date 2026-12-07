@@ -142,8 +142,9 @@ export const errorText = makeErrorText(MonitorError, 'monitor.error');
 const base = (m: string) => `/api/m/${encodeURIComponent(m)}/p/monitor`;
 
 export const monitorApi = {
-  async metrics(m: string, signal?: AbortSignal): Promise<Metrics> {
-    const r = await request(`${base(m)}/metrics`, { signal });
+  async metrics(m: string, signal?: AbortSignal, opts?: { summary?: boolean }): Promise<Metrics> {
+    const q = opts?.summary ? '?summary=1' : '';
+    const r = await request(`${base(m)}/metrics${q}`, { signal });
     return answer<Metrics>(r, fail);
   },
 

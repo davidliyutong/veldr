@@ -369,6 +369,7 @@ function SpeechStats({ range }: { range: UsageRange }) {
 /** The user's last dictations polishing learns from: how many, each
  * (heard, kept) when shown, and Clear. */
 function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
+  const habitsRev = useAi((s) => s.habitsRev);
   const [data, setData] = useState<DictationHabitsResponse>();
   const [shown, setShown] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -382,7 +383,7 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
   }, []);
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, habitsRev]);
   if (!Array.isArray(data?.habits)) return null;
   const n = data.habits.length;
   return (
@@ -452,6 +453,7 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
  * file, each clearable. */
 function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
   const machines = useStore((s) => s.machines);
+  const cacheRev = useAi((s) => s.cacheRev);
   const [cache, setCache] = useState<AiCacheSummary>();
   const [open, setOpen] = useState<Record<string, AiCacheFile[] | 'loading'>>({});
   const [busy, setBusy] = useState(false);
@@ -465,7 +467,7 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
   }, []);
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, cacheRev]);
   const groups = useMemo(() => {
     const map = new Map<
       string,

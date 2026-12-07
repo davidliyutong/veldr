@@ -252,3 +252,18 @@ export function machineStatusLabel(m: Pick<MachineState, 'status' | 'stopped'>):
 
 /** What to do about a deployment failure (MachineState.failure). */
 export const failureText = (code: string): string => codeText(code, 'machine.failure');
+
+const agentActivityListeners = new Set<(m: string, ev: AgentStatusEvent) => void>();
+
+/** Broadcasts an agent status event (terminal or chat) to in-app subscribers without pulling in notification UI side effects. */
+export function emitAgentActivity(m: string, ev: AgentStatusEvent) {
+  for (const fn of [...agentActivityListeners]) fn(m, ev);
+}
+
+/** Subscribes to agent status events (terminal and chat agents) received from the hub. */
+export function onAgentActivity(fn: (m: string, ev: AgentStatusEvent) => void): () => void {
+  agentActivityListeners.add(fn);
+  return () => {
+    agentActivityListeners.delete(fn);
+  };
+}

@@ -4,7 +4,7 @@
 // never touches the Files sidebar panel's singleton useTree store.
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff, FolderRoot, Search, X } from 'lucide-react';
+import { Eye, EyeOff, FolderRoot, RefreshCw, Search, X } from 'lucide-react';
 import type { FilePickerEntry, FilePickerProps, FileSuggestion } from '../conversation/source';
 import { FileIcon } from '../fileIcons';
 import { t } from '../i18n';
@@ -16,6 +16,7 @@ import { useStore } from '../state/store';
 import { usePersistentState } from '../lib/persistentState';
 import { rangeOf } from '../ui/selection';
 import { PathBar, folderKey } from './PathBar';
+import { useFollowFile } from './PluginPane';
 import { TreeRow } from './tree/TreeRow';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -84,11 +85,11 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
   }, [m]);
 
   const loadDir = useCallback(
-    (target: string) => {
+    (target: string, force = false) => {
       const clean = normalizeDir(target);
-      if (requestedRef.current.has(clean)) return;
+      if (!force && requestedRef.current.has(clean)) return;
       requestedRef.current.add(clean);
-      setDirs((prev) => ({ ...prev, [clean]: { loading: true } }));
+      setDirs((prev) => ({ ...prev, [clean]: prev[clean]?.entries ? prev[clean] : { loading: true } }));
       const ac = abortRef.current;
       const req = listDirRef.current === defaultListDir ? defaultListDir(m, clean, ac?.signal) : listDirRef.current(m, clean);
       req.then(
@@ -106,6 +107,28 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
     },
     [m],
   );
+
+  const follow = useFollowFile();
+  const watchedPickerDirsKey = useMemo(() => [dir, ...Object.keys(expanded).sort()].join('\n'), [dir, expanded]);
+  useEffect(() => {
+    if (!m || !follow || listDirRef.current !== defaultListDir) return;
+    const targets = watchedPickerDirsKey.split('\n').filter(Boolean);
+    const offs = targets.map((d) => {
+      let seen: string | undefined;
+      return follow(m, d, (s) => {
+        const v = s.exists ? `${s.size}:${s.mtime}:${s.rev ?? ''}` : 'gone';
+        if (seen !== undefined && seen !== v && s.exists) loadDir(d, true);
+        seen = v;
+      });
+    });
+    return () => {
+      for (const off of offs) off();
+    };
+  }, [m, follow, watchedPickerDirsKey, loadDir]);
+
+  const refreshPicker = useCallback(() => {
+    for (const d of [dir, ...Object.keys(expandedRef.current)]) loadDir(d, true);
+  }, [dir, loadDir]);
 
   useEffect(() => {
     loadDir(dir);
@@ -260,6 +283,9 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
             <FolderRoot aria-hidden />
           </button>
         )}
+        <button type="button" className="ghost sm icon" aria-label={t('ui.refresh')} title={t('ui.refresh')} onClick={refreshPicker}>
+          <RefreshCw aria-hidden />
+        </button>
         <button
           type="button"
           className={`ghost sm icon${showHidden ? ' active' : ''}`}

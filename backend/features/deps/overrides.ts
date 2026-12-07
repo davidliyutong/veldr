@@ -346,4 +346,11 @@ export class OverridesStore {
     this.save();
     return { rolledBack: true, mode: 'removed', previous: existing };
   }
+
+  /** Reloads deps-overrides.json when modified externally on disk. */
+  reload(): boolean {
+    if (!this.path) return false;
+    if (sameSig(statUserFile(this.path), this.sig)) return false;
+    return this.load();
+  }
 }

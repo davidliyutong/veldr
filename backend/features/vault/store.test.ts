@@ -831,4 +831,32 @@ describe('the file changed on disk', () => {
     await expect(again.set('C', { value: 'c' })).rejects.toMatchObject({ code: 'vault_changed' });
     expect(readFileSync(path, 'utf8')).toBe('{');
   });
+
+  test('reloadIfLocked reloads external disk replacements while locked, never while unlocked', async () => {
+    const dir = temp();
+    const path = join(dir, 'vault.json');
+    const backup = join(dir, 'backup.json');
+
+    const writer = Store.open(backup, { kdf: FAST });
+    await writer.setPassphrase('correct horse', WINDOW);
+    await writer.set('FROM_BACKUP', { value: 'restored' });
+    writer.lock();
+
+    const live = Store.open(path, { kdf: FAST });
+    expect(live.status().setup).toBe(true);
+
+    // Locked / setup: external replacement on disk reloads cleanly.
+    writeFileSync(path, readFileSync(backup));
+    expect(await live.reloadIfLocked()).toBe(true);
+    expect(live.list().map((i) => i.name)).toEqual(['FROM_BACKUP']);
+    expect(await live.reloadIfLocked()).toBe(false);
+
+    // Unlocked: external edit is NEVER loaded over an active master key.
+    await live.unlock('correct horse', WINDOW);
+    const edited = JSON.parse(readFileSync(path, 'utf8'));
+    edited.elsewhere = true;
+    writeFileSync(path, JSON.stringify(edited));
+    expect(await live.reloadIfLocked()).toBe(false);
+    await expect(live.set('NEW_VAR', { value: 'x' })).rejects.toMatchObject({ code: 'vault_changed' });
+  });
 });

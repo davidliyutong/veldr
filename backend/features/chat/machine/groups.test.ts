@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import { join } from 'node:path';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
@@ -10,7 +11,7 @@ import { discard } from '#shared/lib/log.ts';
 import type { MachineEnv } from '#machine/feature.ts';
 import { chatMachine } from '../machine.ts';
 import { AgentProcesses } from './agentproc.ts';
-import { GROUPS_DIR, GroupLedger, parseRecord, sweepGroups, type GroupRecord } from './groups.ts';
+import { GROUPS_DIR, GroupLedger, groupMembers, parseRecord, sweepGroups, type GroupRecord } from './groups.ts';
 import { Client, eventually } from './host/testing.ts';
 
 const SH = '/bin/sh';
@@ -159,6 +160,113 @@ describe('records', () => {
     expect(log).toEqual([]);
     // No directory: nothing to do.
     await sweepGroups({ dir: join(dir, 'none'), logger });
+  });
+
+  test('Linux groupMembers traverses /proc/<pid>/task/*/children without full /proc scan and falls back when a recorded member exits or children is unavailable', async () => {
+    const procRoot = tempDir('fake-proc-');
+    const starts = new Map<number, string>();
+    const pgids = new Map<number, number>();
+
+    const writeProc = (pid: number, ppid: number, pgid: number, start: string, tasks: Record<number, number[]> | null) => {
+      starts.set(pid, start);
+      pgids.set(pid, pgid);
+      const dir = join(procRoot, String(pid));
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'stat'), `${pid} (cmd ${pid}) S ${ppid} ${pgid} ${pgid} 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 100 0 10\n`);
+      if (tasks) {
+        for (const [tid, kids] of Object.entries(tasks)) {
+          const tdir = join(dir, 'task', String(tid));
+          mkdirSync(tdir, { recursive: true });
+          writeFileSync(join(tdir, 'children'), kids.length ? `${kids.join(' ')} \n` : '');
+        }
+      }
+    };
+
+    // Unrelated process 9001 in /proc (must NOT be touched on the children fast-path!).
+    writeProc(1, 0, 1, 's1', { 1: [100, 9001] });
+    writeProc(9001, 1, 9001, 's9001', { 9001: [] });
+    // Group 100: leader 100 has main thread 100 -> child 101 and worker thread 105 -> child 102;
+    // child 101 -> grandchild 103 (in group 100) + detached child 104 (in its own group 104).
+    writeProc(100, 1, 100, 's100', { 100: [101], 105: [102] });
+    writeProc(101, 100, 100, 's101', { 101: [103, 104] });
+    writeProc(102, 100, 100, 's102', { 102: [] });
+    writeProc(103, 101, 100, 's103', { 103: [] });
+    writeProc(104, 101, 104, 's104', { 104: [] });
+
+    const baseOpts = {
+      platform: 'linux' as const,
+      procRoot,
+      startTokenOf: (pid: number) => starts.get(pid) ?? null,
+      pgidOfPid: (pid: number) => pgids.get(pid) ?? null,
+    };
+
+    // 1. Fast-path: traverses task/*/children of group 100 without touching /proc/9001/stat.
+    const readSpy = spyOn(fsp, 'readFile');
+    try {
+      const res1 = await groupMembers([100], {
+        ...baseOpts,
+        known: new Map([
+          [
+            100,
+            new Map([
+              [100, 's100'],
+              [101, 's101'],
+            ]),
+          ],
+        ]),
+      });
+      expect(
+        res1
+          ?.get(100)
+          ?.map((m) => m.pid)
+          .sort((a, b) => a - b),
+      ).toEqual([100, 101, 102, 103]);
+      const readPaths = readSpy.mock.calls.map((c) => String(c[0]));
+      expect(readPaths.some((p) => p.includes('/9001/'))).toBe(false);
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    // 2. Previously recorded member 101 exits, reparenting grandchild 103 to PID 1:
+    // fast-path sees 101 exited and falls back to full /proc scan, still finding 103!
+    rmSync(join(procRoot, '101'), { recursive: true, force: true });
+    starts.delete(101);
+    pgids.delete(101);
+    writeProc(103, 1, 100, 's103', { 103: [] });
+    writeProc(1, 0, 1, 's1', { 1: [100, 103, 9001] });
+    writeProc(100, 1, 100, 's100', { 100: [], 105: [102] });
+
+    const resExited = await groupMembers([100], {
+      ...baseOpts,
+      known: new Map([
+        [
+          100,
+          new Map([
+            [100, 's100'],
+            [101, 's101'],
+          ]),
+        ],
+      ]),
+    });
+    expect(
+      resExited
+        ?.get(100)
+        ?.map((m) => m.pid)
+        .sort((a, b) => a - b),
+    ).toEqual([100, 102, 103]);
+
+    // 3. Kernel without CONFIG_PROC_CHILDREN (`task/<tid>` exists without `children` file): falls back cleanly to full /proc scan.
+    rmSync(join(procRoot, '100', 'task', '100', 'children'), { force: true });
+    const resNoChildren = await groupMembers([100], {
+      ...baseOpts,
+      known: new Map([[100, new Map([[100, 's100']])]]),
+    });
+    expect(
+      resNoChildren
+        ?.get(100)
+        ?.map((m) => m.pid)
+        .sort((a, b) => a - b),
+    ).toEqual([100, 102, 103]);
   });
 });
 

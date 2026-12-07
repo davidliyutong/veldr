@@ -11,11 +11,11 @@ import * as L from '../term/layout';
 import { flushNativeViews, resetNativeViews } from '../lib/nativeViews';
 import { resetFindTargets } from '../findTarget';
 import { useKeys, type Binding } from '../keybindings';
-import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
-import { frameKey, nextFrames, useFrames, type Frame, type ShownView } from '../plugins/browser/frames';
+import { KEEPALIVE_MS, collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
+import { frameKey, nextFrames, showPage, useFrames, type Frame, type ShownView } from '../plugins/browser/frames';
 import registry from '../../../spec/generated/registry.json';
 import '../commands';
-import { createFakeDesktopHost, fakeBrowserApi, flush, mountPane, type FakeDesktopHost, type Harness } from './browserHarness';
+import { createFakeDesktopHost, fakeBrowserApi, flush, json, mountPane, type FakeDesktopHost, type Harness } from './browserHarness';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
@@ -239,5 +239,95 @@ describe('a native browser view lifecycle', () => {
     expect(document.querySelector('.browser-find-strip')).toBeNull();
     expect(desktop!.browserStopFindInPages.at(-1)).toEqual({ viewId: 'a|p1', action: 'clearSelection' });
     expect(desktop!.browserFocuses.at(-1)).toBe('a|p1');
+  });
+
+  it('deduplicates keepalive per (m, port) across multiple frames and pauses completely while hidden', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+    try {
+      let localPort = 3000;
+      const calls = fakeBrowserApi({
+        forward: () => json({ m: 'a', port: 3000, local: localPort, created: '', connections: 0 }),
+      });
+      h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
+      await flush();
+
+      // Add a second browser tab/frame p2 on the exact same (m: 'a', port: 3000).
+      await act(async () => {
+        h!.hub.model.mutate('a', (l) => ({
+          ...l,
+          workspaces: l.workspaces.map((ws) => ({
+            ...ws,
+            tabs: [
+              ...ws.tabs,
+              {
+                root: { view: { id: 'p2', plugin: 'browser', kind: 'page', url: 'http://localhost:3000/two', m: 'a', port: 3000 } },
+                focused: 'view:p2',
+              },
+            ],
+          })),
+        }));
+        useFrames.setState((s) => ({ shown: { ...s.shown, 'a|p2': { m: 'a', id: 'p2' } } }));
+        showPage('a|p2', {
+          url: 'http://localhost:3000/two',
+          src: 'http://localhost:3000/two',
+          forward: { m: 'a', port: 3000, local: 3000 },
+        });
+      });
+      await flush();
+      expect(Object.keys(useFrames.getState().frames).sort()).toEqual(['a|p1', 'a|p2']);
+
+      const posts = () => calls.filter((c) => c.method === 'POST').length;
+      const initialPosts = posts();
+
+      // One KEEPALIVE_MS window fires ONE deduplicated POST (not two), and updates both frames if local port changed.
+      localPort = 41000;
+      await act(async () => void (await vi.advanceTimersByTimeAsync(KEEPALIVE_MS + 50)));
+      await flush();
+      expect(posts()).toBe(initialPosts + 1);
+      expect(useFrames.getState().pages['a|p1']?.src).toBe('http://localhost:41000/');
+      expect(useFrames.getState().pages['a|p2']?.src).toBe('http://localhost:41000/two');
+
+      // While hidden, zero keepalive requests fire across multiple windows.
+      hidden = true;
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(KEEPALIVE_MS * 3)));
+      expect(posts()).toBe(initialPosts + 1);
+
+      // Showing the window again fires one immediate deduplicated keepalive check.
+      hidden = false;
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await flush();
+      expect(posts()).toBe(initialPosts + 2);
+
+      // Closing p2 still keeps keepalive running for p1.
+      await act(async () => {
+        useFrames.setState((s) => {
+          const nextShown = { ...s.shown };
+          delete nextShown['a|p2'];
+          return { shown: nextShown };
+        });
+        h!.hub.model.mutate('a', (l) => L.closePane(l, 'view:p2'));
+      });
+      await flush();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(KEEPALIVE_MS + 50)));
+      await flush();
+      expect(posts()).toBe(initialPosts + 3);
+    } finally {
+      if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
+      else delete (document as { hidden?: unknown }).hidden;
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      else delete (document as { visibilityState?: unknown }).visibilityState;
+      vi.useRealTimers();
+    }
   });
 });

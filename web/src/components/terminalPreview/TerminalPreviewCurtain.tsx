@@ -72,7 +72,13 @@ import { animateSpring, resolveSnapTarget, SNAP_CLOSE_THRESHOLD } from './spring
 import { SessionPicker } from './SessionPicker';
 import { CurtainMode, DEFAULT_SPLIT_RATIO, previewKey, useTerminalPreviewState } from './state';
 import { createTerminalComposerSource } from './terminalComposer';
-import { createTranscriptSource, TranscriptCode, type TranscriptSource, type TranscriptSourceOptions } from './transcript';
+import {
+  createTranscriptSource,
+  isAgentStatusActive,
+  TranscriptCode,
+  type TranscriptSource,
+  type TranscriptSourceOptions,
+} from './transcript';
 import './terminalPreview.css';
 
 export interface TerminalPreviewCurtainProps {
@@ -326,6 +332,10 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
 
   const sourceOptsRef = useRef(sourceOptions);
   sourceOptsRef.current = sourceOptions;
+  const suspendWhenQuiet = host.suspendIdlePoll ?? !host.tail;
+  const agentActive = suspendWhenQuiet ? isAgentStatusActive(status) : true;
+  const agentActiveRef = useRef(agentActive);
+  agentActiveRef.current = agentActive;
 
   // Made and disposed by one effect, before the curtain is painted: a
   // source disposed by an effect's cleanup is never used again (React's
@@ -338,7 +348,10 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
       setSourceErr(undefined);
       return;
     }
-    const made = createTranscriptSource(m, confirmedKind, confirmedSession, sourceOptsRef.current);
+    const made = createTranscriptSource(m, confirmedKind, confirmedSession, {
+      active: agentActiveRef.current,
+      ...sourceOptsRef.current,
+    });
     setSource(made);
     const off = made.subscribeError(setSourceErr);
     return () => {
@@ -346,6 +359,22 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
       made.dispose();
     };
   }, [shouldStream, m, confirmedKind, confirmedSession]);
+
+  // Suspend continuous long-polling while the terminal's agent is quiet, and
+  // wake immediately whenever agent status/turn/activity transitions.
+  const prevSourceStatusRef = useRef<{ source: TranscriptSource | null; status: string | undefined }>({
+    source: null,
+    status,
+  });
+  useEffect(() => {
+    const prev = prevSourceStatusRef.current;
+    prevSourceStatusRef.current = { source, status };
+    if (!source) return;
+    source.setActive(agentActive);
+    if (prev.source === source && prev.status !== status) {
+      source.wake();
+    }
+  }, [source, status, agentActive]);
 
   const selectMode = useCallback(
     (nextMode: CurtainMode) => {
@@ -478,7 +507,10 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
     [m, terminal],
   );
   useEffect(() => () => sendSource.dispose(), [sendSource]);
-  const scrollToEnd = useCallback(() => conversationRef.current?.scrollToEnd(), []);
+  const scrollToEnd = useCallback(() => {
+    conversationRef.current?.scrollToEnd();
+    source?.wake();
+  }, [source]);
   // The page's keys are not a field's: Switch Agent Preview Layout's key is
   // taken in the bar too, before the composer's, to leave the full form.
   const onSendBarKey = useCallback(

@@ -31,10 +31,15 @@ export async function openRow(root: ParentNode, id: string): Promise<void> {
   });
 }
 
-/** A button by its text, or else its accessible name. */
-export const button = (root: ParentNode, text: string): HTMLButtonElement | undefined =>
-  (Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.trim() === text) ??
-    Array.from(root.querySelectorAll('button')).find((b) => b.getAttribute('aria-label') === text)) as HTMLButtonElement | undefined;
+/** A button by its text, or else its accessible name (preferring the topmost open layer). */
+export const button = (root: ParentNode, text: string): HTMLButtonElement | undefined => {
+  const findIn = (scope: ParentNode) =>
+    Array.from(scope.querySelectorAll('button')).find((b) => b.textContent?.trim() === text) ??
+    Array.from(scope.querySelectorAll('button')).find((b) => b.getAttribute('aria-label') === text);
+  const layers = root.querySelectorAll('.m-layer');
+  const topLayer = layers.length > 0 ? layers[layers.length - 1]! : null;
+  return ((topLayer ? findIn(topLayer) : undefined) ?? findIn(root)) as HTMLButtonElement | undefined;
+};
 
 /** Lets React and the timers run until check holds. */
 export async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {

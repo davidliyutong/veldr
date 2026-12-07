@@ -28,6 +28,7 @@
 // and are audited without logging passwords or row contents.
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
+import { watchFiles } from '#shared/host/userfile.ts';
 import { besideSettings } from '#kernel/config/paths.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -296,7 +297,12 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           reapTimer = undefined;
           if (!serviceActive) return;
           const disabled = !(ctx.enabledFor('desktop') || ctx.enabledFor('remote'));
-          void sessions.reap(readIdleMs(), disabled).finally(() => scheduleReap());
+          void sessions
+            .reap(readIdleMs(), disabled)
+            .then((n) => {
+              if (n > 0) ctx.broadcast({ t: 'changed', kind: 'sessions' });
+            })
+            .finally(() => scheduleReap());
         }, delay);
         reapTimer.unref?.();
       };
@@ -323,6 +329,14 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         await sessions.closeAll();
         store.close();
       });
+
+      if (store.metaFile || store.credentialsFile) {
+        ctx.service('files', (signal) =>
+          watchFiles(signal, [store.metaFile, store.credentialsFile].filter(Boolean), () => {
+            if (store.reload()) ctx.broadcast({ t: 'changed', kind: 'connections' });
+          }),
+        );
+      }
 
       const runWithConnection = async <T>(
         connId: string,
@@ -362,6 +376,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           port: created.port,
           readOnly: created.readOnly,
         });
+        ctx.broadcast({ t: 'changed', kind: 'connections' });
         return json(c, { connection: created }, 201);
       });
 
@@ -382,6 +397,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
             port: updated.port,
             readOnly: updated.readOnly,
           });
+          ctx.broadcast({ t: 'changed', kind: 'connections' });
           return json(c, { connection: updated });
         },
       );
@@ -392,6 +408,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         scheduleReap();
         if (!store.delete(connId)) throw new Fail('not_found', 404, 'unknown database connection');
         c.var.audit.connId = connId;
+        ctx.broadcast({ t: 'changed', kind: 'connections' });
         return json(c, { ok: true });
       });
 
@@ -414,6 +431,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         c.var.audit.connId = connId;
         const closed = await sessions.close(connId);
         scheduleReap();
+        if (closed) ctx.broadcast({ t: 'changed', kind: 'sessions', sessionId: connId });
         return json(c, { ok: true, closed });
       });
 
@@ -439,6 +457,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           const body = c.req.valid('json');
           Object.assign(c.var.audit, { connId, table: body.table, ...(body.schema ? { schema: body.schema } : {}) });
           const res = await runWithConnection(connId, (driver) => driver.insertRow(body, c.req.raw.signal));
+          ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
           return json(c, res, 201);
         },
       );
@@ -452,6 +471,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           const body = c.req.valid('json');
           Object.assign(c.var.audit, { connId, table: body.table, ...(body.schema ? { schema: body.schema } : {}) });
           const res = await runWithConnection(connId, (driver) => driver.updateRow(body, c.req.raw.signal));
+          ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
           return json(c, res);
         },
       );
@@ -465,6 +485,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           const body = c.req.valid('json');
           Object.assign(c.var.audit, { connId, table: body.table, ...(body.schema ? { schema: body.schema } : {}) });
           const res = await runWithConnection(connId, (driver) => driver.deleteRow(body, c.req.raw.signal));
+          ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
           return json(c, res);
         },
       );
@@ -485,6 +506,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
             rows: body.rows.length,
           });
           const res = await runWithConnection(connId, (driver) => driver.deleteRows(body, c.req.raw.signal));
+          ctx.broadcast({ t: 'changed', kind: 'table', sessionId: connId, table: body.table });
           return json(c, res);
         },
       );
@@ -561,6 +583,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           }
           try {
             const res = await ctx.call(c.var.machine, databasesProtocol, 'insert', body, { signal: c.req.raw.signal });
+            ctx.broadcast({ t: 'changed', kind: 'table', table: body.table }, c.var.machine.id);
             return json(c, res, 201);
           } catch (e) {
             mapMachineError(e);
@@ -587,6 +610,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           }
           try {
             const res = await ctx.call(c.var.machine, databasesProtocol, 'update', body, { signal: c.req.raw.signal });
+            ctx.broadcast({ t: 'changed', kind: 'table', table: body.table }, c.var.machine.id);
             return json(c, res);
           } catch (e) {
             mapMachineError(e);
@@ -613,6 +637,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           }
           try {
             const res = await ctx.call(c.var.machine, databasesProtocol, 'delete', body, { signal: c.req.raw.signal });
+            ctx.broadcast({ t: 'changed', kind: 'table', table: body.table }, c.var.machine.id);
             return json(c, res);
           } catch (e) {
             mapMachineError(e);
@@ -639,6 +664,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
           }
           try {
             const res = await ctx.call(c.var.machine, databasesProtocol, 'deleteMany', body, { signal: c.req.raw.signal });
+            ctx.broadcast({ t: 'changed', kind: 'table', table: body.table }, c.var.machine.id);
             return json(c, res);
           } catch (e) {
             // A node of an earlier release, until one of this build takes over.
@@ -661,6 +687,7 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         });
         try {
           const res = await ctx.call(c.var.machine, databasesProtocol, 'close', { path }, { signal: c.req.raw.signal });
+          ctx.broadcast({ t: 'changed', kind: 'sessions' }, c.var.machine.id);
           return json(c, { ok: true, ...res });
         } catch (e) {
           mapMachineError(e);

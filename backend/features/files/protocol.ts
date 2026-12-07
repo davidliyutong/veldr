@@ -55,7 +55,7 @@ const paths = z.array(z.string());
 const CHANGE_MS = 10 * 60_000;
 
 /** Bounds the paths one watch stream follows (the agent's limit). */
-export const MAX_WATCH = 256;
+export const MAX_WATCH = 512;
 /** Bounds the length of a watched path. */
 export const MAX_WATCH_PATH = 4096;
 

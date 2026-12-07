@@ -92,6 +92,14 @@ export function closeProperties() {
   if (useProperties.getState().req) useProperties.setState({ req: undefined });
 }
 
+/** Reloads the active Properties dialog in place. */
+export async function refreshProperties(): Promise<void> {
+  const cur = useProperties.getState().req;
+  if (!cur) return;
+  const dirSet = new Set(cur.dirs);
+  await showProperties(cur.m, cur.paths, (p) => dirSet.has(p));
+}
+
 /** Shows the Properties of paths on machine m (a selection, or the tree's
  * root) and asks the machine what they hold. */
 export async function showProperties(m: string, paths: readonly string[], isDir: (p: string) => boolean): Promise<void> {

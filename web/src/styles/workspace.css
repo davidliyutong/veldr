@@ -649,20 +649,27 @@
 }
 .pane-header .chat-state {
   flex: none;
+  display: inline-flex;
+  align-items: center;
   margin-left: auto;
   padding: 0 4px;
   font-size: var(--fs-sm);
   color: var(--fg-dim);
   white-space: nowrap;
 }
-/* A side chat's pill (`/btw`): a button back to the chat it is of. */
+/* A side chat's pill (`/btw`): a button back to the chat it is of, without
+   a button's height and line height, so its badge is centered in the
+   header like the chat's state. */
 .pane-header .chat-side-pill {
   flex: none;
   display: inline-flex;
+  align-items: center;
+  min-height: 0;
   padding: 0;
   border: 0;
   background: none;
   font: inherit;
+  line-height: 1;
 }
 .pane-header button.chat-side-pill {
   cursor: pointer;

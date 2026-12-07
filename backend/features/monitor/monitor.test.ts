@@ -110,6 +110,8 @@ test('through the machine', async () => {
 
   let res = await tc.request('GET', '/api/m/x/p/monitor/metrics');
   expect([res.status, res.headers.get('Cache-Control'), await res.json()]).toEqual([200, 'no-store', metrics]);
+  res = await tc.request('GET', '/api/m/x/p/monitor/metrics?summary=1');
+  expect([res.status, await res.json()]).toEqual([200, metrics]);
   res = await tc.request('GET', '/api/m/x/p/monitor/processes');
   expect(await res.json()).toEqual({ ...processes, processes: [] });
   res = await tc.request('POST', '/api/m/x/p/monitor/signal', { body: '{"pid":4242,"signal":"hup","other":1}' });
@@ -118,6 +120,7 @@ test('through the machine', async () => {
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'denied']);
   expect(calls).toEqual([
     ['metrics', {}],
+    ['metrics', { summary: true }],
     ['processes', {}],
     ['signal', { pid: 4242, signal: 'HUP' }],
     ['signal', { pid: 99, signal: 'TERM' }],
@@ -224,6 +227,12 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
   expect([((await m1.json()) as { uptimeSec: number }).uptimeSec, ((await m2.json()) as { uptimeSec: number }).uptimeSec]).toEqual([1, 1]);
   expect(metricsCalls).toBe(1);
 
+  // Summary metrics use a distinct cache/coalesce key so summary never poisons full metrics.
+  const s1 = await tc.request('GET', '/api/m/x/p/monitor/metrics?summary=1');
+  const s2 = await tc.request('GET', '/api/m/x/p/monitor/metrics?summary=1');
+  expect([((await s1.json()) as { uptimeSec: number }).uptimeSec, ((await s2.json()) as { uptimeSec: number }).uptimeSec]).toEqual([2, 2]);
+  expect(metricsCalls).toBe(2);
+
   // POST /signal invalidates the processes cache immediately while keeping metrics cached.
   const sig = await tc.request('POST', '/api/m/x/p/monitor/signal', { body: '{"pid":4242,"signal":"TERM"}' });
   expect(sig.status).toBe(200);
@@ -232,13 +241,13 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
   expect(procCalls).toBe(2);
   const m3 = await tc.request('GET', '/api/m/x/p/monitor/metrics');
   expect(((await m3.json()) as { uptimeSec: number }).uptimeSec).toBe(1);
-  expect(metricsCalls).toBe(1);
+  expect(metricsCalls).toBe(2);
 
   // Advancing past MONITOR_CACHE_TTL_MS expires the cache; onForget aborts an in-flight call and clears cached entries.
   now += MONITOR_CACHE_TTL_MS;
   holdMetrics = true;
   const inflight = tc.request('GET', '/api/m/x/p/monitor/metrics');
-  await waitFor('metrics call in flight', () => metricsCalls === 2);
+  await waitFor('metrics call in flight', () => metricsCalls === 3);
   forgetMachine('x');
   const aborted = await inflight;
   expect(aborted.status).toBeGreaterThanOrEqual(400);

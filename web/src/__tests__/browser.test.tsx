@@ -309,7 +309,7 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
   });
 
   it('handles stopped broadcast on native views: destroys stale view, revokes grant, and Re-forward recreates on a new local port', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     try {
       let stopped = false;
       let nextLocal = 3000;

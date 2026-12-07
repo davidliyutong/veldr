@@ -22,8 +22,9 @@
 // nor past maxDirs directories: those paths are refused with a WatchError
 // and the clients poll their stat.
 import { watch as fsWatch, type Stats } from 'node:fs';
-import { stat as statAsync, statfs as statfsAsync } from 'node:fs/promises';
+import { realpath as realpathAsync, stat as statAsync, statfs as statfsAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
+import { darwinIsWatchableFs } from '#machine/sys/fs.ts';
 import { MAX_WATCH, WatchError, type Entry, type WatchEvent } from '../protocol.ts';
 import { errCode } from './guard.ts';
 
@@ -34,9 +35,11 @@ export const THROTTLE_MS = 200;
 /** How often a directory not there is looked for again. */
 export const REWATCH_MS = 2000;
 /** Bounds the directories the agent watches at once. */
-export const MAX_WATCHED_DIRS = 512;
+export const MAX_WATCHED_DIRS = 1024;
 /** How long a statfs may take (a dead network mount): no watch after it. */
 export const STATFS_MS = 3000;
+/** One-shot post-attach settle window closing macOS async FSEventStreamStart race. */
+const FSEVENTS_SETTLE_MS = 80;
 
 /** Linux statfs types of file systems whose changes made elsewhere raise
  * no event here: network file systems, and FUSE (sshfs, rclone…). */
@@ -85,6 +88,8 @@ export interface DirWatchesOptions {
   watch?: WatchDir;
   /** A directory's statfs type (Linux). */
   statfsType?: (dir: string) => Promise<number>;
+  /** Whether a directory's file system supports local OS watch events (macOS). */
+  isWatchableFs?: (dir: string) => Promise<boolean>;
   /** A directory's inode, which tells a directory replaced by another. */
   stat?: (dir: string) => Promise<Stats>;
   platform?: string;
@@ -99,6 +104,7 @@ interface Dir {
   ino?: number;
   retry?: ReturnType<typeof setTimeout>;
   verify?: ReturnType<typeof setTimeout>;
+  settle?: ReturnType<typeof setTimeout>;
   lastVerify: number;
 }
 
@@ -106,14 +112,28 @@ interface Dir {
 export class DirWatches {
   private readonly dirs = new Map<string, Dir>();
   private readonly opening = new Map<string, Promise<Dir>>();
-  private readonly o: Required<Omit<DirWatchesOptions, 'statfsType'>> & Pick<DirWatchesOptions, 'statfsType'>;
+  private readonly o: Required<Omit<DirWatchesOptions, 'statfsType' | 'isWatchableFs'>> &
+    Pick<DirWatchesOptions, 'statfsType' | 'isWatchableFs'>;
 
   constructor(o: DirWatchesOptions = {}) {
+    const platform = o.platform ?? process.platform;
+    const defaultDarwinCheck =
+      platform === 'darwin' && !o.watch
+        ? async (d: string) => {
+            try {
+              await statfsAsync(d);
+            } catch (e) {
+              return errCode(e) === 'ENOENT' || errCode(e) === 'ENOTDIR';
+            }
+            return darwinIsWatchableFs(d);
+          }
+        : undefined;
     this.o = {
       watch: o.watch ?? watchDir,
-      statfsType: o.statfsType ?? (async (d) => Number((await statfsAsync(d)).type)),
+      statfsType: o.statfsType ?? (platform === 'linux' && !o.watch ? async (d) => Number((await statfsAsync(d)).type) : undefined),
+      isWatchableFs: o.isWatchableFs ?? defaultDarwinCheck,
       stat: o.stat ?? ((d) => statAsync(d)),
-      platform: o.platform ?? process.platform,
+      platform,
       maxDirs: o.maxDirs ?? MAX_WATCHED_DIRS,
       rewatchMs: o.rewatchMs ?? REWATCH_MS,
       throttleMs: o.throttleMs ?? THROTTLE_MS,
@@ -163,6 +183,14 @@ export class DirWatches {
       clearTimeout(timer);
       if (type === -2 || NETWORK_FS_TYPES.has(type))
         throw new WatchRefused(WatchError.Unsupported, `${dir}: no file watch on this file system`);
+    } else if (this.o.isWatchableFs) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const ok = await Promise.race([
+        this.o.isWatchableFs(dir).catch((e) => errCode(e) === 'ENOENT' || errCode(e) === 'ENOTDIR'),
+        new Promise<boolean>((r) => (timer = setTimeout(() => r(false), STATFS_MS))),
+      ]);
+      clearTimeout(timer);
+      if (!ok) throw new WatchRefused(WatchError.Unsupported, `${dir}: no file watch on this file system`);
     }
     const existing = this.dirs.get(dir);
     if (existing) return existing;
@@ -197,6 +225,14 @@ export class DirWatches {
         () => this.lost(dir, d),
       );
       d.ino = ino;
+      if (this.o.platform === 'darwin' && this.o.watch === watchDir) {
+        clearTimeout(d.settle);
+        d.settle = setTimeout(() => {
+          d.settle = undefined;
+          if (this.dirs.get(dir) === d && d.watcher) for (const fn of d.subs) fn(null);
+        }, FSEVENTS_SETTLE_MS);
+        d.settle.unref?.();
+      }
     } catch (e) {
       const code = errCode(e);
       if (code === 'ENOENT' || code === 'ENOTDIR') return this.later(dir, d);
@@ -220,6 +256,10 @@ export class DirWatches {
 
   private event(dir: string, d: Dir, name: string | null): void {
     if (this.dirs.get(dir) !== d) return;
+    if (d.settle) {
+      clearTimeout(d.settle);
+      d.settle = undefined;
+    }
     for (const fn of d.subs) fn(name);
     // The directory itself may be gone or replaced, which a watch of it
     // does not always say: its inode is checked, at most once per
@@ -239,6 +279,8 @@ export class DirWatches {
   /** The watch of d no longer follows dir: closed, and dir looked for again. */
   private lost(dir: string, d: Dir): void {
     if (this.dirs.get(dir) !== d || !d.watcher) return;
+    clearTimeout(d.settle);
+    d.settle = undefined;
     d.watcher.close();
     d.watcher = undefined;
     d.ino = undefined;
@@ -250,6 +292,7 @@ export class DirWatches {
     this.dirs.delete(dir);
     clearTimeout(d.retry);
     clearTimeout(d.verify);
+    clearTimeout(d.settle);
     d.watcher?.close();
     d.watcher = undefined;
   }
@@ -263,6 +306,8 @@ export interface WatchSessionOptions {
   stat: (p: string) => Promise<Entry>;
   /** Writes an event on the stream. */
   send: (ev: WatchEvent) => void;
+  /** Resolves symbolic links so target edits raise events too. */
+  realpath?: (p: string) => Promise<string>;
   max?: number;
   coalesceMs?: number;
   throttleMs?: number;
@@ -272,6 +317,9 @@ interface Watched {
   path: string;
   base: string;
   unsubscribe?: () => void;
+  /** Extra parent watch when path resolves through a symbolic link. */
+  targetPath?: string;
+  targetUnsub?: () => void;
   /** The state sent last, as a key. */
   last?: string;
   timer?: ReturnType<typeof setTimeout>;
@@ -280,8 +328,8 @@ interface Watched {
   again: boolean;
   closed: boolean;
   /** A directory's own watch, and the changes seen in it. */
+  insideDir?: string;
   inside?: () => void;
-  opening?: boolean;
   rev: number;
   abs: string;
 }
@@ -294,7 +342,13 @@ export class WatchSession {
   private readonly o: Required<WatchSessionOptions>;
 
   constructor(o: WatchSessionOptions) {
-    this.o = { max: MAX_WATCH, coalesceMs: COALESCE_MS, throttleMs: THROTTLE_MS, ...o };
+    this.o = {
+      max: MAX_WATCH,
+      coalesceMs: COALESCE_MS,
+      throttleMs: THROTTLE_MS,
+      realpath: (p) => realpathAsync(p),
+      ...o,
+    };
   }
 
   get size(): number {
@@ -348,33 +402,71 @@ export class WatchSession {
     clearTimeout(w.timer);
     w.timer = undefined;
     w.unsubscribe?.();
+    w.unsubscribe = undefined;
+    w.targetUnsub?.();
+    w.targetUnsub = undefined;
+    w.targetPath = undefined;
     w.inside?.();
     w.inside = undefined;
+    w.insideDir = undefined;
   }
 
-  /** Watches what directory w holds, or stops when it is no directory. */
-  private inside(w: Watched, dir: boolean): void {
+  /** Follows a symbolic link's resolved parent directory so mutations to the
+   * link target also wake w. Returns a WatchError code if the target cannot be watched. */
+  private async syncTarget(w: Watched, real: string | undefined): Promise<string | undefined> {
+    const want = real && real !== w.abs ? real : undefined;
+    if (want === w.targetPath) return undefined;
+    w.targetUnsub?.();
+    w.targetUnsub = undefined;
+    w.targetPath = undefined;
+    if (!want || w.closed) return undefined;
+    const targetBase = posix.basename(want);
+    try {
+      const off = await this.o.dirs.subscribe(posix.dirname(want), (name) => {
+        if (name === null || name === targetBase) this.schedule(w);
+      });
+      if (w.closed) {
+        off();
+        return undefined;
+      }
+      w.targetPath = want;
+      w.targetUnsub = off;
+      return undefined;
+    } catch (e) {
+      return e instanceof WatchRefused ? e.code : WatchError.Unsupported;
+    }
+  }
+
+  /** Watches what directory w holds, or stops when it is no directory.
+   * Returns a WatchError code if the directory itself cannot be watched
+   * (e.g. MAX_WATCHED_DIRS reached or a sub-mount on an unsupported FS),
+   * degrading cleanly to polling instead of silently missing child changes. */
+  private async syncInside(w: Watched, dir: boolean, realDir: string): Promise<string | undefined> {
     if (!dir) {
       w.inside?.();
       w.inside = undefined;
-      return;
+      w.insideDir = undefined;
+      return undefined;
     }
-    if (w.inside || w.opening) return;
-    w.opening = true;
-    void this.o.dirs
-      .subscribe(w.abs, () => {
+    if (w.inside && w.insideDir === realDir) return undefined;
+    w.inside?.();
+    w.inside = undefined;
+    w.insideDir = undefined;
+    try {
+      const off = await this.o.dirs.subscribe(realDir, () => {
         w.rev++;
         this.schedule(w);
-      })
-      .then(
-        (off) => {
-          w.opening = false;
-          if (w.closed) off();
-          else w.inside = off;
-        },
-        // Its own entry is still followed (a limit, no watch there).
-        () => void (w.opening = false),
-      );
+      });
+      if (w.closed) {
+        off();
+        return undefined;
+      }
+      w.inside = off;
+      w.insideDir = realDir;
+      return undefined;
+    } catch (e) {
+      return e instanceof WatchRefused ? e.code : WatchError.Unsupported;
+    }
   }
 
   private schedule(w: Watched): void {
@@ -391,14 +483,23 @@ export class WatchSession {
     }, wait);
   }
 
+  /** Degrades w when a child/symlink target directory cannot be watched. */
+  private degrade(w: Watched, error: string): void {
+    if (w.closed) return;
+    if (this.paths.get(w.path) === w) this.paths.delete(w.path);
+    this.end(w);
+    this.o.send({ path: w.path, exists: false, size: 0, mtime: 0, error });
+  }
+
   /** Stats w and sends its state when it changed (always with first). */
   private async check(w: Watched, first: boolean): Promise<void> {
     if (w.closed) return;
     w.statting = true;
     w.lastStat = Date.now();
     let e: Entry;
+    let real: string | undefined;
     try {
-      e = await this.o.stat(w.path);
+      [e, real] = await Promise.all([this.o.stat(w.path), this.o.realpath(w.abs).catch(() => undefined)]);
     } catch {
       e = { path: w.path, exists: false, size: 0, mtime: 0, error: 'failed' };
     } finally {
@@ -407,7 +508,12 @@ export class WatchSession {
     if (w.closed) return;
     // A state not known (a stat that failed or timed out) is no change.
     if (!e.error) {
-      this.inside(w, e.exists && !!e.is_dir);
+      const targetErr = await this.syncTarget(w, e.exists ? real : undefined);
+      if (w.closed) return;
+      if (targetErr) return this.degrade(w, targetErr);
+      const insideErr = await this.syncInside(w, e.exists && !!e.is_dir, real ?? w.abs);
+      if (w.closed) return;
+      if (insideErr) return this.degrade(w, insideErr);
       const key = stateKey(e, w.rev);
       if (first || key !== w.last) {
         w.last = key;

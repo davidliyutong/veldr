@@ -16,6 +16,7 @@ import {
 } from '../../perf';
 import { t, type MessageKey } from '../../i18n';
 import type { ProcessUsage } from '../../host';
+import { isPageVisible, onVisibilityChange, startVisiblePolling } from '../../lib/scheduler';
 import { LoadingState } from '../../ui';
 
 const EVERY_MS = 2000;
@@ -39,20 +40,54 @@ export function Performance() {
   useEffect(() => {
     let live = true;
     let last: Usage | undefined;
-    const stopFrames = startFrameCollector();
+    let stopFrames: (() => void) | undefined;
+    let firstTick: number | undefined;
+    const clearFirstTick = () => {
+      if (firstTick !== undefined) {
+        window.clearTimeout(firstTick);
+        firstTick = undefined;
+      }
+    };
     const read = () =>
-      void sample(last).then((u) => {
+      sample(last).then((u) => {
         last = u;
         if (live) setUsage(u);
       });
-    read();
-    const firstTick = window.setTimeout(read, FIRST_FRAME_READ_MS);
-    const timer = window.setInterval(read, EVERY_MS);
+    const armVisible = () => {
+      if (!stopFrames) stopFrames = startFrameCollector();
+      if (firstTick === undefined && !last) {
+        firstTick = window.setTimeout(() => {
+          firstTick = undefined;
+          if (live && isPageVisible()) void read();
+        }, FIRST_FRAME_READ_MS);
+      }
+    };
+    if (isPageVisible()) {
+      armVisible();
+      void read();
+    }
+    const unsubVis = onVisibilityChange((vis) => {
+      if (!live) return;
+      if (vis) {
+        armVisible();
+      } else {
+        clearFirstTick();
+        stopFrames?.();
+        stopFrames = undefined;
+      }
+    });
+    const stopPoll = startVisiblePolling(EVERY_MS, read, {
+      maxBackoffMs: EVERY_MS,
+      immediate: false,
+      runOnShow: true,
+    });
     return () => {
       live = false;
-      stopFrames();
-      window.clearTimeout(firstTick);
-      window.clearInterval(timer);
+      stopPoll();
+      unsubVis();
+      clearFirstTick();
+      stopFrames?.();
+      stopFrames = undefined;
     };
   }, []);
   const onReset = useCallback(() => {
