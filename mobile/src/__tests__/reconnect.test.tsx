@@ -310,8 +310,21 @@ describe('connecting again with backoff', () => {
 
   it('keeps retrying an unreachable Hub without end, at most 30 s apart', { timeout: 15_000 }, async () => {
     // Pure in-memory store and rejected connectWss: disable wall-clock drift so
-    // parallel CPU load cannot shift the exact backoff timer schedule.
+    // parallel CPU load cannot shift the exact backoff timer schedule, and flush
+    // real macrotasks (setImmediate) for React/IDB/Promise turns without moving
+    // the fake clock.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    const flushUntil = async (check: () => boolean) => {
+      const deadline = performance.now() + 5_000;
+      const mine = run;
+      while (!check()) {
+        stillRunning(mine);
+        if (performance.now() > deadline) throw new Error('timed out waiting for condition');
+        await act(async () => {
+          await new Promise<void>((r) => setImmediate(r));
+        });
+      }
+    };
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     const keys = await generateMobileDeviceKeyBundle(LOCAL_ACCOUNT_ID);
     await store.saveDeviceKeys(keys);
@@ -333,16 +346,18 @@ describe('connecting again with backoff', () => {
       attempts++;
       return Promise.reject(new Error('tls_or_network_error'));
     });
-    await elapse(0);
-    expect(attempts).toBe(1);
-    expect(state().connectionStatus).toBe('reconnecting');
+    await flushUntil(() => attempts === 1 && state().connectionStatus === 'reconnecting');
     expect(state().statusMessage).toBe(t('status.hubUnreachable'));
     // 1, 2, 4, 8, 16, then 30 s apart.
-    for (const wait of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]) {
+    for (const [i, wait] of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000].entries()) {
       await elapse(wait);
+      await flushUntil(() => attempts === i + 2 && state().connectionStatus === 'reconnecting');
     }
     expect(attempts).toBe(9);
     await elapse(29_000);
+    await act(async () => {
+      await new Promise<void>((r) => setImmediate(r));
+    });
     expect(attempts).toBe(9);
     expect(state().connectionStatus).toBe('reconnecting');
   });
