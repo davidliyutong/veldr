@@ -112,6 +112,8 @@ interface DictationState {
   finish(): Promise<void>;
   /** Esc: it ends now; what was heard and not added yet is dropped. */
   cancel(): void;
+  /** Reopens the paused HUD with previously discarded buffer text on target. */
+  restore(target: DictationTargetInfo, text: string): void;
   /** Ends the session of target (it went away). */
   endIfTarget(target: { kind: DictationTargetKind; id: string }): void;
   setBuffer(text: string): void;
@@ -627,6 +629,12 @@ export const useDictation = create<DictationState>((set, get) => ({
   cancel() {
     if (session) end(session);
     else set(IDLE);
+  },
+
+  restore(target, text) {
+    if (useStore.getState().viewOnly || get().phase !== 'idle' || !text.trim()) return;
+    session = { target, raws: [], steps: [], before: beginning(target) };
+    set({ ...IDLE, phase: 'paused', target, buffer: text });
   },
 
   endIfTarget(target) {

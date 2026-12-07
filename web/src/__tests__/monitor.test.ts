@@ -16,6 +16,7 @@ import { useSettings } from '../settings';
 import {
   buildFlatProcessList,
   buildProcessTree,
+  collectSubtreeProcesses,
   flattenProcessTree,
   formatBytes,
   formatRate,
@@ -975,5 +976,59 @@ describe('monitor state abort and loading-flag races', () => {
     calls[2].reject(new DOMException('aborted', 'AbortError'));
     await flush();
     expect(useMonitor.getState().machines.m2.processesLoading).toBe(false);
+  });
+
+  it('offers Terminate Tree and Force Kill Tree in process menu for processes with children', async () => {
+    const roots = buildProcessTree(sampleProcs, 'cpu', 'desc');
+    const sub = collectSubtreeProcesses(roots, 100);
+    expect(sub.map((p) => p.pid).sort((a, b) => a - b)).toEqual([100, 200, 201]);
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/processes')) return new Response(JSON.stringify(sampleProcReply), { status: 200 });
+      if (url.includes('/signal')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify(sampleMetrics), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    useSettings.setState({
+      values: { 'monitor.statusBar': { value: true, source: 'global' }, 'monitor.confirmKill': { value: false, source: 'global' } },
+    });
+    useStore.setState({
+      order: ['gpu'],
+      machineId: 'gpu',
+      viewOnly: false,
+      machines: {
+        gpu: { id: 'gpu', label: 'GPU Server', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
+      },
+    });
+    useMonitor.setState({
+      machines: {
+        gpu: { processes: sampleProcReply, metrics: sampleMetrics, history: [], metricsLoading: false, processesLoading: false },
+      },
+      targetMachine: 'gpu',
+    });
+    const h = document.createElement('div');
+    document.body.append(h);
+    const r = createRoot(h);
+    try {
+      await act(async () => r.render(inPanel(TaskManagerPanel)));
+      await flush();
+      const parentRow = h.querySelector<HTMLElement>('[data-pid="100"]')!;
+      expect(parentRow).not.toBeNull();
+      await act(async () => parentRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })));
+      const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      expect(items.some((i) => i.label === t('monitor.tm.terminateTree', { n: 3 }))).toBe(true);
+      expect(items.some((i) => i.label === t('monitor.tm.killTree', { n: 3 }))).toBe(true);
+
+      // Leaf process has no Terminate Tree / Kill Tree entries.
+      const leafRow = h.querySelector<HTMLElement>('[data-pid="300"]')!;
+      await act(async () => leafRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })));
+      const leafItems = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      expect(leafItems.some((i) => i.label.includes('Tree'))).toBe(false);
+    } finally {
+      await act(async () => r.unmount());
+      h.remove();
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -9,7 +9,8 @@
 //   - Cache: the cached review explanations.
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, FolderOpen, Trash2 } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { t, type MessageKey } from '../../i18n';
 import { useSettings, type SettingDef } from '../../settings';
 import { useStore } from '../../state/store';
@@ -17,6 +18,7 @@ import { useProviders } from '../../ai/providers';
 import { nameOf } from '../../ai/labels';
 import { parsePurpose } from '../../ai/types';
 import type { PluginSettingsLayoutProps } from '../api';
+import { FileExplorerService, serviceRegistry } from '../platform';
 import { usePluginOn } from '../registry';
 import {
   aiApi,
@@ -39,7 +41,7 @@ import {
 import { PushToTalkSetting } from './PushToTalkSetting';
 import { useAi } from './state';
 import { confirmDialog } from '../../dialog';
-import { Segmented, TabPanel, Tabs } from '../../ui';
+import { copyWithFeedback, Segmented, TabPanel, Tabs } from '../../ui';
 import { AGENT_KINDS, oneShotIsolation } from '../../conversation/kinds';
 
 type Tab = 'settings' | 'stats' | 'cache';
@@ -561,7 +563,36 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
               const files = open[k];
               return (
                 <div key={k} className="ai-cache-repo">
-                  <div className="ai-cache-row">
+                  <div
+                    className="ai-cache-row"
+                    onContextMenu={(e) => {
+                      const explorer = serviceRegistry.peek(FileExplorerService);
+                      const entries: MenuEntry[] = [
+                        { label: t('ai.cache.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(r.repo) },
+                        ...(explorer
+                          ? [
+                              {
+                                label: t('ai.cache.reveal'),
+                                icon: <FolderOpen />,
+                                run: () =>
+                                  explorer.openFolderInExplorer
+                                    ? explorer.openFolderInExplorer(g.machine, r.repo)
+                                    : explorer.revealInExplorer(g.machine, r.repo),
+                              },
+                            ]
+                          : []),
+                        'sep',
+                        {
+                          label: t('ai.cache.clear'),
+                          icon: <Trash2 />,
+                          danger: true,
+                          disabled: viewOnly || busy,
+                          run: () => void clear({ scope: 'repo', machine: g.machine, repo: r.repo }),
+                        },
+                      ];
+                      openMenu(e, entries);
+                    }}
+                  >
                     <button
                       type="button"
                       className="icon sm ghost"
@@ -587,7 +618,35 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
                   {files === 'loading' && <div className="muted small ai-cache-file">{t('ai.running')}</div>}
                   {Array.isArray(files) &&
                     files.map((f) => (
-                      <div key={f.path} className="ai-cache-row ai-cache-file">
+                      <div
+                        key={f.path}
+                        className="ai-cache-row ai-cache-file"
+                        onContextMenu={(e) => {
+                          const full = r.repo.endsWith('/') ? `${r.repo}${f.path}` : `${r.repo}/${f.path}`;
+                          const explorer = serviceRegistry.peek(FileExplorerService);
+                          const entries: MenuEntry[] = [
+                            { label: t('ai.cache.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(full) },
+                            ...(explorer
+                              ? [
+                                  {
+                                    label: t('ai.cache.openFile'),
+                                    icon: <FolderOpen />,
+                                    run: () => void explorer.openEditor(g.machine, full),
+                                  },
+                                ]
+                              : []),
+                            'sep',
+                            {
+                              label: t('ai.cache.clear'),
+                              icon: <Trash2 />,
+                              danger: true,
+                              disabled: viewOnly || busy,
+                              run: () => void clear({ scope: 'file', machine: g.machine, repo: r.repo, path: f.path }),
+                            },
+                          ];
+                          openMenu(e, entries);
+                        }}
+                      >
                         <span className="ellipsis" title={f.path}>
                           {f.path}
                         </span>

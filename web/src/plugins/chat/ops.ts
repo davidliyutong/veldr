@@ -566,7 +566,16 @@ export async function openSideChat(m: string, chat: string, o: { question?: stri
     if (chatAdapter(kind)) view.agent = kind;
     const side = id;
     if (stays()) {
-      await actions.openView(m, view, { from: o.from, reuse: (v) => chatRef(v).chat === side });
+      await actions.openView(m, view, {
+        from: o.from,
+        reuse: (v) => {
+          const c = chatRef(v).chat;
+          if (c === side) return true;
+          if (!c || c === chat) return false;
+          const s = chatState(m, c);
+          return s?.sideOf === chat && s.state !== 'working' && s.state !== 'waiting' && s.state !== 'starting';
+        },
+      });
     } else {
       await actions.openView(m, view, { from: o.from, tab: true, workspace, select: false, reuse: (v) => chatRef(v).chat === side });
       useStore

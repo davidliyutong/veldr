@@ -183,6 +183,7 @@ export const timelineZhCN: Record<keyof typeof timelineEn, string> = {
   'conversation.notice.switchedBudgetedNative':
     '已从 {agent} 切换过来：已将 {kept}/{total} 轮对话写入原生历史（省略 {omitted} 轮，约 {tokens} token）。',
   'conversation.notice.openSourceChat': '查看原对话',
+  'conversation.notice.openSettings': '打开设置',
   'conversation.notice.rewound': '对话已回退到较早的回合。',
   'conversation.notice.rewoundFiles': '对话已回退，文件改动已恢复。',
   'conversation.notice.stopped.cancelled': '本回合已中断。',

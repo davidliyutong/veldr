@@ -16,6 +16,8 @@ export interface ConversationHost {
   useFindTarget?(key: string, containerRef: RefObject<HTMLElement | null>, handlers: FindTargetHandlers, active?: boolean): void;
   /** The find bar shown while finding (components/FindBar.tsx). */
   FindBar?: ComponentType<PaneFindBarProps>;
+  /** Opens a Settings page/row in the desktop app (absent on clients without Settings). */
+  openSettings?(target: { page: string; machine?: string; row?: string }): void;
 }
 
 /** The client's answers; empty until it sets them (setConversationHost). */

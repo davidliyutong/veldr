@@ -10,7 +10,7 @@
 // on each machine (SetupGuide.tsx).
 import { useEffect, useId, useState } from 'react';
 import { History, Layers, Plug, Variable as VariableIcon, type LucideIcon } from 'lucide-react';
-import { EmptyState, ErrorState, PanelActions, TabPanel, Tabs, usePersistentState } from '../../ui';
+import { EmptyState, ErrorState, LoadingState, PanelActions, TabPanel, Tabs, usePersistentState } from '../../ui';
 import { t } from '../../i18n';
 import { loadErrorText, loadRequests, loadVault, useVault } from './api';
 import { RequestCard } from './Approvals';
@@ -59,7 +59,7 @@ export function VaultPanel() {
     void loadRequests();
   }, []);
   if (error === 'unavailable') return <EmptyState>{t('vault.unavailable')}</EmptyState>;
-  if (!status) return error ? <LoadError code={error} /> : null;
+  if (!status) return error ? <LoadError code={error} /> : <LoadingState />;
   const pending = Object.values(requests);
   const count: Partial<Record<Tab, number>> = { variables: variables.length, presets: presets.length };
   const name = (id: Tab) =>

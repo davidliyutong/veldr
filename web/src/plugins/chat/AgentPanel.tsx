@@ -29,11 +29,13 @@ export function ChatAgentPanel({ provider, viewOnly }: ProviderPanelProps) {
   const purposeKey = `purpose.chat.${kind}`;
   const purpose = String(values[purposeKey]?.value ?? builtinDefaults[purposeKey] ?? '');
   // Everything that keeps chats from offering it, in the order to fix.
-  const why = [
-    !chatOn && t('chat.agent.why.plugin'),
-    !provider.enabled && t('chat.agent.why.provider'),
-    parsePurpose(purpose)?.provider !== kind && t('chat.agent.why.purpose'),
-  ].filter((x): x is string => !!x);
+  const why: Array<{ text: string; action?: () => void }> = [
+    ...(!chatOn
+      ? [{ text: t('chat.agent.why.plugin'), action: () => useStore.getState().openSettings({ page: 'plugins', row: 'chat' }) }]
+      : []),
+    ...(!provider.enabled ? [{ text: t('chat.agent.why.provider') }] : []),
+    ...(parsePurpose(purpose)?.provider !== kind ? [{ text: t('chat.agent.why.purpose') }] : []),
+  ];
   const has = machines.filter((m) => agents[m!.id]?.list.some((a) => a.kind === kind && a.available)).map((m) => m!.label);
   const asked = machines.filter((m) => agents[m!.id]).length;
   const rows = [purposeKey, `chat.permissionMode.${kind}`, `chat.newTabMenu.${kind}`]
@@ -46,7 +48,17 @@ export function ChatAgentPanel({ provider, viewOnly }: ProviderPanelProps) {
         {why.length > 0 && (
           <ul className="chat-agent-why small muted">
             {why.map((w) => (
-              <li key={w}>{w}</li>
+              <li key={w.text}>
+                {w.text}
+                {w.action && (
+                  <>
+                    {' '}
+                    <button type="button" className="link" onClick={w.action}>
+                      {t('conversation.notice.openSettings')}
+                    </button>
+                  </>
+                )}
+              </li>
             ))}
           </ul>
         )}

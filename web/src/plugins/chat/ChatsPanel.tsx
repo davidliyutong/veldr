@@ -17,6 +17,7 @@ import {
   ChevronDown,
   ChevronRight,
   CirclePower,
+  CornerUpLeft,
   Download,
   ExternalLink,
   MessagesSquare,
@@ -29,7 +30,19 @@ import { relativeTime } from '../../conversation/format';
 import { locale, t } from '../../i18n';
 import { shortPath, statusRank, type AgentStatus } from '../../lib/machine';
 import { useStore } from '../../state/store';
-import { EmptyState, InlineRename, List, ListRow, SelectionBar, StatusBadge, renameClick, useSelection, type RowSelection } from '../../ui';
+import {
+  Badge,
+  EmptyState,
+  InlineRename,
+  List,
+  ListRow,
+  LoadingState,
+  SelectionBar,
+  StatusBadge,
+  renameClick,
+  useSelection,
+  type RowSelection,
+} from '../../ui';
 import {
   agentName,
   archiveChat,
@@ -121,10 +134,19 @@ export function ChatsPanel() {
           )}
         </div>
       )}
+      {ready && !known && !list.length && !archived.length && <LoadingState />}
       {ready && known && !list.length && !archived.length && <EmptyState icon={<MessagesSquare />}>{t('chat.panel.none')}</EmptyState>}
       {list.length > 0 && (
         <>
-          <ChatList m={m} label={t('chat.panel.chats')} chats={list.slice(0, shown)} home={home} now={now} viewOnly={viewOnly} />
+          <ChatList
+            m={m}
+            label={t('chat.panel.chats')}
+            chats={list.slice(0, shown)}
+            states={states}
+            home={home}
+            now={now}
+            viewOnly={viewOnly}
+          />
           {list.length > shown && (
             <button type="button" className="ghost sm chat-more" onClick={() => setShown((n) => n + SHOWN_CHATS)}>
               {t('chat.panel.more', { n: list.length - shown })}
@@ -149,6 +171,7 @@ export function ChatsPanel() {
                 m={m}
                 label={t('chat.panel.archivedList')}
                 chats={archived.slice(0, shownArchived)}
+                states={states}
                 home={home}
                 now={now}
                 viewOnly={viewOnly}
@@ -174,6 +197,7 @@ function ChatList({
   m,
   label,
   chats,
+  states,
   home,
   now,
   viewOnly,
@@ -182,6 +206,7 @@ function ChatList({
   m: string;
   label: string;
   chats: ChatState[];
+  states: Readonly<Record<string, ChatState>>;
   home?: string;
   now: number;
   viewOnly: boolean;
@@ -272,6 +297,7 @@ function ChatList({
             key={st.id}
             m={m}
             st={st}
+            originTitle={st.sideOf ? states[st.sideOf]?.title : undefined}
             home={home}
             now={now}
             viewOnly={viewOnly}
@@ -290,6 +316,7 @@ function ChatList({
 function ChatRow({
   m,
   st,
+  originTitle,
   home,
   now,
   viewOnly,
@@ -301,6 +328,7 @@ function ChatRow({
 }: {
   m: string;
   st: ChatState;
+  originTitle?: string;
   home?: string;
   now: number;
   viewOnly: boolean;
@@ -318,6 +346,14 @@ function ChatRow({
   const status = (CHAT_STATUSES as readonly string[]).includes(st.status) ? st.status : 'idle';
   const label = stateLabel(st.state);
   const title = st.title || agent;
+  const sideBadge = st.sideOf ? (
+    <Badge tone="accent" title={originTitle ? t('chat.sideOfHint', { title: originTitle }) : t('chat.side')} data-chat-side="">
+      <CornerUpLeft aria-hidden />
+      {t('chat.side')}
+    </Badge>
+  ) : undefined;
+  const stateBadge =
+    label && st.state !== 'idle' && st.state !== 'working' ? <StatusBadge status={stateStatus(st.state)}>{label}</StatusBadge> : undefined;
   const action = (label: string, named: string, icon: ReactNode, run: () => void, danger = false) => (
     <button type="button" className={danger ? 'icon sm danger' : 'icon sm'} aria-label={named} title={label} onClick={run}>
       {icon}
@@ -360,8 +396,11 @@ function ChatRow({
         </>
       }
       badge={
-        label && st.state !== 'idle' && st.state !== 'working' ? (
-          <StatusBadge status={stateStatus(st.state)}>{label}</StatusBadge>
+        sideBadge || stateBadge ? (
+          <>
+            {sideBadge}
+            {stateBadge}
+          </>
         ) : undefined
       }
       onOpen={() => void openChat(m, st.id, st.kind)}

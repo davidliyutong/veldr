@@ -23,6 +23,10 @@ import {
   MAX_SUFFIX_BYTES,
   type EditorCompleteEntry,
 } from '../plugins/ai/inlineComplete';
+import { LocalModelsPanel } from '../plugins/ai/LocalModels';
+import { aiPlugin } from '../plugins/ai';
+import { definePlugins } from '../plugins/registry';
+import { useSettings } from '../settings';
 import { installPushToTalk } from '../plugins/ai/pushToTalk';
 import { ResultOverlay } from '../plugins/ai/ResultOverlay';
 import { useAi } from '../plugins/ai/state';
@@ -974,5 +978,37 @@ describe('inline completion tuning', () => {
       { type: 'complete.shown', id: 'c1' },
       { type: 'complete.accepted', id: 'c1', chars: 7 },
     ]);
+  });
+
+  it('LocalModelsPanel renders LoadingState before status loads', async () => {
+    definePlugins([aiPlugin]);
+    const prevValues = useSettings.getState().values;
+    const prevStatus = useAi.getState().status;
+    const prevRefresh = useAi.getState().refreshStatus;
+    useSettings.setState({ values: { ...prevValues, 'plugins.ai.enabled': { value: true, source: 'global' } } });
+    useAi.setState({ status: undefined, refreshStatus: vi.fn(async () => {}) });
+    try {
+      await act(async () => {
+        root.render(
+          createElement(LocalModelsPanel, {
+            provider: {
+              id: 'local',
+              type: 'local',
+              name: 'Local',
+              enabled: true,
+              visibleModels: [],
+              manualModels: [],
+              caps: [],
+              status: { available: true },
+            },
+            viewOnly: false,
+          }),
+        );
+      });
+      expect(host.querySelector('.ui-loading')).not.toBeNull();
+    } finally {
+      useSettings.setState({ values: prevValues });
+      useAi.setState({ status: prevStatus, refreshStatus: prevRefresh });
+    }
   });
 });

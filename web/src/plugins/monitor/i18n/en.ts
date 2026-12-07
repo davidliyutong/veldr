@@ -83,6 +83,8 @@ export const en = {
   'monitor.tm.andMore': '{list} and {n} more',
   'monitor.tm.terminateN': 'Terminate {n} Processes',
   'monitor.tm.killN': 'Force Kill {n} Processes',
+  'monitor.tm.terminateTree': 'Terminate Tree ({n})',
+  'monitor.tm.killTree': 'Force Kill Tree ({n})',
   'monitor.tm.endsN': 'Ends {n} processes.',
   'monitor.tm.terminateHoldN': 'Hold to terminate {n} processes',
   'monitor.tm.killHoldN': 'Hold to force kill {n} processes',

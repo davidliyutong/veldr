@@ -63,6 +63,7 @@ import { paneHandle } from '../../state/panes';
 import { DragClass } from '../../dragClass';
 import { AgentIcon } from '../AgentIcon';
 import { Badge } from '../../ui/Badge';
+import { Spinner } from '../../ui/Spinner';
 import { Segmented } from '../../ui/Segmented';
 import { cyclePreview, hasCurtain, takeSendFocus } from './cycle';
 import { offeredMode, useCurtainForm } from './form';
@@ -622,7 +623,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                   title={t('agents.switchToChat.title', { agent: agentTitle })}
                   onClick={handleSwitchToChat}
                 >
-                  <MessagesSquare aria-hidden />
+                  {switchingChat ? <Spinner /> : <MessagesSquare aria-hidden />}
                   <span>{t('agents.switchToChat.label')}</span>
                 </button>
               )}

@@ -117,6 +117,7 @@ export const en = {
   'files.busy.move': 'Moving {what}…',
   'files.busy.trash': 'Moving {what} to the Trash…',
   'files.busy.remove': 'Deleting {what}…',
+  'files.busy.cancel': 'Cancel',
   'files.name.empty': 'A name is required.',
   'files.name.slash': 'A name cannot contain “/”.',
   'files.name.dots': '“.” and “..” cannot be names.',

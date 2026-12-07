@@ -85,3 +85,33 @@ test('a Codex chat stops its turn, and resumes its thread after the chat host re
   expect(await chats(instance)).toHaveLength(1);
   expect(existsSync(violations(instance.home))).toBe(false);
 });
+
+test('a Codex chat forks a /btw side chat while a turn runs without interrupting the parent', async ({ app, instance }) => {
+  const origin = await newCodexChat(app);
+  await send(origin, 'first');
+  await expect(log(origin)).toContainText('Echo #1: first');
+  await expect(origin.locator('.chat-state')).toHaveText('Ready');
+
+  // Start a long-running turn on the parent chat, then ask a /btw side question.
+  const parentPane = app.locator('.pane:has(.chat-pane)').first();
+  await send(parentPane, 'hold');
+  await expect(parentPane.locator('.chat-state')).toHaveText('Working');
+
+  await send(parentPane, '/btw side question');
+  const allPanes = app.locator('.pane:has(.chat-pane)');
+  await expect(allPanes).toHaveCount(2);
+
+  // The newly focused side pane echoes the side question while keeping copied history,
+  // and the parent turn remains active.
+  const sidePane = chatPane(app);
+  await expect(log(sidePane)).toContainText('Echo #1: first');
+  await expect(log(sidePane)).toContainText('Echo #2: side question');
+  await expect(sidePane.locator('.chat-state')).toHaveText('Ready');
+  await expect(parentPane.locator('.chat-state')).toHaveText('Working');
+
+  // Stop the parent turn cleanly and check there were no protocol violations.
+  await parentPane.getByRole('button', { name: 'Stop', exact: true }).click();
+  await expect(parentPane.locator('.chat-state')).toHaveText('Ready');
+  expect(await chats(instance)).toHaveLength(2);
+  expect(existsSync(violations(instance.home))).toBe(false);
+});

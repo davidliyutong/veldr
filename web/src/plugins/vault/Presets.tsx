@@ -12,7 +12,7 @@ import { t } from '../../i18n';
 import { Picker, type PickerItem } from '../../components/Picker';
 import { errorText, loadVault, useVault, vaultApi, VaultCode, VaultError, type VaultPreset } from './api';
 import { FreshPassphrase } from './fields';
-import { Badge, Dialog, EmptyState, StatusBadge } from '../../ui';
+import { Badge, Dialog, EmptyState, InlineRename, StatusBadge, renameClick } from '../../ui';
 
 export function Presets({ session }: { session: boolean }) {
   const presets = useVault((s) => s.presets);
@@ -20,9 +20,11 @@ export function Presets({ session }: { session: boolean }) {
   const groups = useVault((s) => s.groups);
   const workspaceLinks = useVault((s) => s.workspaceLinks);
   const machines = useStore((s) => s.machines);
+  const viewOnly = useStore((s) => s.viewOnly);
   const termMachines = useTerms((s) => s.machines);
   const [query, setQuery] = useState('');
   const [editing, setEditing] = useState<VaultPreset | 'new' | undefined>();
+  const [renamingPreset, setRenamingPreset] = useState<string>();
   const [linking, setLinking] = useState<VaultPreset | undefined>();
   const [err, setErr] = useState('');
   const [removing, setRemoving] = useState<string | undefined>();
@@ -120,7 +122,33 @@ export function Presets({ session }: { session: boolean }) {
               <li key={preset.id} className="vault-preset-row" data-preset={preset.id}>
                 <div className="vault-preset-main">
                   <div className="vault-row-head">
-                    <span className="vault-preset-name ellipsis">{preset.name}</span>
+                    {renamingPreset === preset.id && session && !viewOnly ? (
+                      <InlineRename
+                        value={preset.name}
+                        className="vault-name-edit"
+                        label={t('vault.preset.name')}
+                        maxLength={128}
+                        empty="cancel"
+                        unchanged="cancel"
+                        commit={(name) =>
+                          vaultApi
+                            .updatePreset(preset.id, { name })
+                            .then(() => loadVault())
+                            .catch((e: unknown) => Promise.reject(new Error(errorText(e))))
+                        }
+                        onDone={() => setRenamingPreset(undefined)}
+                      />
+                    ) : (
+                      <span
+                        className="vault-preset-name ellipsis"
+                        title={session && !viewOnly ? t('vault.renameHint') : undefined}
+                        onDoubleClick={(e) => {
+                          if (session && !viewOnly && renameClick(e)) setRenamingPreset(preset.id);
+                        }}
+                      >
+                        {preset.name}
+                      </span>
+                    )}
                     <Badge>{t('vault.preset.varCount', { n: summary.resolved.length })}</Badge>
                     {summary.missing.length > 0 && (
                       <StatusBadge

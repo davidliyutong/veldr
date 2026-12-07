@@ -1455,4 +1455,25 @@ describe('GitPanel', () => {
     expect(shownRepo(host)).toBe('repo-side');
     expect(host.querySelector('[data-worktree]')!.textContent).toBe(t('git.worktree.badge'));
   });
+
+  it('discards selected unstaged changes on Delete key after confirming, but ignores staged rows', async () => {
+    const groupsEl = host.querySelector<HTMLElement>('.git-groups')!;
+    const unstagedRow = section(t('git.group.changes')).querySelector<HTMLElement>('.git-row')!;
+    await act(async () => unstagedRow.click());
+    await act(async () => groupsEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })));
+    const req = useDialog.getState().current as { title: string; resolve(ok: boolean): void } | undefined;
+    expect(req?.title).toBe(t('git.discard.title'));
+    await act(async () => req!.resolve(true));
+    useDialog.setState({ current: undefined });
+    await flush();
+    expect(posts.some((p) => p.action === 'discard')).toBe(true);
+
+    // Staged rows are not discarded by Delete key.
+    posts.length = 0;
+    const stagedRow = section(t('git.group.staged')).querySelector<HTMLElement>('.git-row')!;
+    await act(async () => stagedRow.click());
+    await act(async () => groupsEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })));
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(posts).toEqual([]);
+  });
 });

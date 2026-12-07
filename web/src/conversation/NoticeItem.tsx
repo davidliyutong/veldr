@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { SquareSlash } from 'lucide-react';
 import { hasMessage, t } from '../i18n';
 import { plainOutput } from './format';
+import { conversationHost } from './host';
 import { agentKind } from './kinds';
 import { asText, CHAT_NOTICES, NOTICES, STOPPED, type NoticeItem } from './model';
 import { errorText, type ItemContext } from './parts';
@@ -143,6 +144,15 @@ export function Notice({ item, ctx }: { item: NoticeItem; ctx: ItemContext }) {
         {sourceChat && ctx.openChat && (
           <button type="button" className="conv-link" onClick={() => ctx.openChat?.(sourceChat!.id, sourceChat!.kind)}>
             {t('conversation.notice.openSourceChat')}
+          </button>
+        )}
+        {item.method === CHAT_NOTICES.fullAccessOff && conversationHost.openSettings && ctx.base?.m && (
+          <button
+            type="button"
+            className="conv-link"
+            onClick={() => conversationHost.openSettings?.({ page: 'chat', machine: ctx.base!.m, row: 'chat.allowFullAccess' })}
+          >
+            {t('conversation.notice.openSettings')}
           </button>
         )}
         {untrusted && <TrustButton cwd={str(p.cwd) ?? ''} ctx={ctx} trusting={trusting} set={setTrusting} />}

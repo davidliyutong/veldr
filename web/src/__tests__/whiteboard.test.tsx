@@ -117,7 +117,16 @@ describe('whiteboard plugin', () => {
     canvasSpy.updateScene.mockClear();
     canvasSpy.addFiles.mockClear();
     localStorage.clear();
-    useWhiteboards.setState({ boards: {}, order: [], loaded: false, deleted: {}, lastChange: {}, opened: {} });
+    useWhiteboards.setState({
+      boards: {},
+      order: [],
+      loaded: false,
+      loading: false,
+      listError: undefined,
+      deleted: {},
+      lastChange: {},
+      opened: {},
+    });
     useStore.setState({
       viewOnly: false,
       machines: {
@@ -1062,6 +1071,61 @@ describe('whiteboard plugin', () => {
     // A save's answer from before the rename does not bring the old title back.
     noteBoardSummary(toSummary(makeRecord({ version: 2, updatedAt: 2000 })));
     expect(boardTitleOf('board-1')).toBe('Renamed');
+  });
+
+  it('shows loading and error + retry in the Boards switcher instead of empty state on list failure', async () => {
+    const rec = makeRecord();
+    let failList = true;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === '/api/p/whiteboard/boards' && method === 'GET') {
+        if (failList) return jsonResponse({ error: 'failed', message: 'boom' }, 500);
+        return jsonResponse({ boards: [toSummary(rec)] });
+      }
+      if (url === `/api/p/whiteboard/boards/${rec.id}` && method === 'GET') {
+        return jsonResponse(rec);
+      }
+      return jsonResponse({ error: 'not_found' }, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:v1',
+          view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: rec.id },
+          focused: true,
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    // Clear the summary added by get() so allBoards is empty while listError is set
+    useWhiteboards.setState({ boards: {}, order: [], loaded: false, loading: false, listError: 'Could not reach the hub.' });
+
+    const boardsBtn = host.querySelector<HTMLButtonElement>('.whiteboard-btn[aria-haspopup="menu"]')!;
+    await act(async () => {
+      boardsBtn.click();
+    });
+    await flushMicrotasks();
+
+    const pop = host.querySelector('.whiteboard-popover')!;
+    expect(pop.textContent).not.toContain(t('whiteboard.boardsEmpty'));
+    const errEl = pop.querySelector('.whiteboard-popover-error')!;
+    expect(errEl).not.toBeNull();
+
+    // Retry succeeds and populates the switcher list.
+    failList = false;
+    const retryBtn = errEl.querySelector<HTMLButtonElement>('button')!;
+    await act(async () => {
+      retryBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(pop.querySelector('.whiteboard-popover-error')).toBeNull();
+    expect(pop.textContent).toContain('Design Board');
   });
 });
 

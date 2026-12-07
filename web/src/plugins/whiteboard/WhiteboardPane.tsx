@@ -115,6 +115,9 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
   const termMachines = useTerms((s) => s.machines);
   const boardsMap = useWhiteboards((s) => s.boards);
   const boardOrder = useWhiteboards((s) => s.order);
+  const boardsLoaded = useWhiteboards((s) => s.loaded);
+  const boardsLoading = useWhiteboards((s) => s.loading);
+  const boardsError = useWhiteboards((s) => s.listError);
   const lastChange = useWhiteboards((s) => (boardId ? s.lastChange[boardId] : undefined));
 
   const currentWorkspaceId = useMemo(() => {
@@ -773,7 +776,32 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
                     ))}
                   </>
                 )}
-                {allBoards.length === 0 && <div className="whiteboard-popover-hint">{t('whiteboard.boardsEmpty')}</div>}
+                {allBoards.length === 0 ? (
+                  boardsError ? (
+                    <div className="whiteboard-popover-error" role="alert">
+                      <span>{boardsError}</span>
+                      <button type="button" className="whiteboard-btn" onClick={() => void loadWhiteboards().catch(() => {})}>
+                        {t('whiteboard.retry')}
+                      </button>
+                    </div>
+                  ) : !boardsLoaded || boardsLoading ? (
+                    <div className="whiteboard-popover-hint">{t('whiteboard.status.loading')}</div>
+                  ) : (
+                    <div className="whiteboard-popover-hint">{t('whiteboard.boardsEmpty')}</div>
+                  )
+                ) : (
+                  boardsError && (
+                    <>
+                      <div className="whiteboard-popover-sep" />
+                      <div className="whiteboard-popover-error" role="alert">
+                        <span>{boardsError}</span>
+                        <button type="button" className="whiteboard-btn" onClick={() => void loadWhiteboards().catch(() => {})}>
+                          {t('whiteboard.retry')}
+                        </button>
+                      </div>
+                    </>
+                  )
+                )}
               </div>
             )}
           </div>

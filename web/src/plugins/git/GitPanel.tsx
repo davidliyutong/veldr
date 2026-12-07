@@ -36,6 +36,7 @@ import { useTerms } from '../../state/terms';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
 import { isMac } from '../../keys';
+import { isDeleteKey } from '../../rowKeys';
 import { t, type MessageKey } from '../../i18n';
 import { setSetting, useSettings } from '../../settings';
 import { startVisiblePolling } from '../../lib/scheduler';
@@ -867,6 +868,15 @@ function RepoView({
     } else if (ev.key === ' ' && row.kind === 'file' && !isDirFile(row.g.file)) {
       handled();
       void openDiffs([row.g], row.group, true);
+    } else if (!viewOnly && isDeleteKey(ev)) {
+      const targets = targetsOf(row);
+      if (targets.length && targets.every((r) => r.group === 'changes' || r.group === 'untracked')) {
+        const files = rowFiles(targets);
+        if (files.length) {
+          handled();
+          discardFiles(files, row.group);
+        }
+      }
     }
   };
 

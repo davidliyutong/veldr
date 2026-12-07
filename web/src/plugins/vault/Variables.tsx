@@ -53,6 +53,7 @@ export function Variables({ session }: { session: boolean }) {
   const [editing, setEditing] = useState<VaultVariable | 'new' | undefined>();
   const [editingGroup, setEditingGroup] = useState<VaultGroup | 'new' | undefined>();
   const [renaming, setRenaming] = useState<string>();
+  const [renamingGroup, setRenamingGroup] = useState<string>();
   const [bulkAccess, setBulkAccess] = useState(false);
   const [bulkGroup, setBulkGroup] = useState(false);
   const [bulkErr, setBulkErr] = useState('');
@@ -275,7 +276,32 @@ export function Variables({ session }: { session: boolean }) {
       {activeGroupObj && (
         <div className="vault-active-group" data-group-header={activeGroupObj.id}>
           <div className="vault-active-group-text">
-            <b>{activeGroupObj.name}</b>
+            {renamingGroup === activeGroupObj.id && session && !viewOnly ? (
+              <InlineRename
+                value={activeGroupObj.name}
+                className="vault-name-edit"
+                label={t('vault.group.name')}
+                maxLength={128}
+                empty="cancel"
+                unchanged="cancel"
+                commit={(name) =>
+                  vaultApi
+                    .updateGroup(activeGroupObj.id, { name })
+                    .then(() => loadVault())
+                    .catch((e: unknown) => Promise.reject(new Error(errorText(e))))
+                }
+                onDone={() => setRenamingGroup(undefined)}
+              />
+            ) : (
+              <b
+                title={session && !viewOnly ? t('vault.renameHint') : undefined}
+                onDoubleClick={(e) => {
+                  if (session && !viewOnly && renameClick(e)) setRenamingGroup(activeGroupObj.id);
+                }}
+              >
+                {activeGroupObj.name}
+              </b>
+            )}
             {activeGroupObj.description && <small className="muted">{activeGroupObj.description}</small>}
           </div>
           {session && (
@@ -375,19 +401,51 @@ export function Variables({ session }: { session: boolean }) {
                     return (
                       <section key={sec.id} className="vault-group-section" data-group-section={sec.id}>
                         <div className="vault-group-head">
-                          <button
-                            type="button"
-                            className="vault-group-toggle"
-                            aria-expanded={!isCollapsed}
-                            onClick={() => toggleCollapse(sec.id)}
-                          >
-                            {isCollapsed ? <ChevronRight /> : <ChevronDown />}
-                            {sec.group && <Folder />}
-                            <span className="ellipsis" title={sec.description}>
-                              {sec.title}
-                            </span>
-                            <span className="muted small">{sec.items.length}</span>
-                          </button>
+                          {sec.group && renamingGroup === sec.group.id && session && !viewOnly ? (
+                            <div className="vault-group-toggle">
+                              {isCollapsed ? <ChevronRight /> : <ChevronDown />}
+                              <Folder />
+                              <InlineRename
+                                value={sec.group.name}
+                                className="vault-name-edit"
+                                label={t('vault.group.name')}
+                                maxLength={128}
+                                empty="cancel"
+                                unchanged="cancel"
+                                commit={(name) =>
+                                  vaultApi
+                                    .updateGroup(sec.group!.id, { name })
+                                    .then(() => loadVault())
+                                    .catch((e: unknown) => Promise.reject(new Error(errorText(e))))
+                                }
+                                onDone={() => setRenamingGroup(undefined)}
+                              />
+                              <span className="muted small">{sec.items.length}</span>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              className="vault-group-toggle"
+                              aria-expanded={!isCollapsed}
+                              onClick={() => toggleCollapse(sec.id)}
+                            >
+                              {isCollapsed ? <ChevronRight /> : <ChevronDown />}
+                              {sec.group && <Folder />}
+                              <span
+                                className="ellipsis"
+                                title={sec.description || (sec.group && session && !viewOnly ? t('vault.renameHint') : undefined)}
+                                onDoubleClick={(e) => {
+                                  if (sec.group && session && !viewOnly && renameClick(e)) {
+                                    e.stopPropagation();
+                                    setRenamingGroup(sec.group.id);
+                                  }
+                                }}
+                              >
+                                {sec.title}
+                              </span>
+                              <span className="muted small">{sec.items.length}</span>
+                            </button>
+                          )}
                           {sec.group && session && (
                             <div className="vault-group-actions">
                               <button

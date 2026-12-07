@@ -193,6 +193,7 @@ export const timelineEn = {
   'conversation.notice.switchedBudgetedNative':
     'Switched from {agent}: {kept} of {total} turns injected into native history ({omitted} omitted, ~{tokens} tokens).',
   'conversation.notice.openSourceChat': 'Open previous chat',
+  'conversation.notice.openSettings': 'Open Settings',
   'conversation.notice.rewound': 'Conversation rewound to an earlier turn.',
   'conversation.notice.rewoundFiles': 'Conversation rewound and file changes restored.',
   'conversation.notice.stopped.cancelled': 'The turn was interrupted.',

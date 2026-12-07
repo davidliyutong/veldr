@@ -123,10 +123,10 @@ function failure(r: Response, j: AnswerBody): Error {
   return new FilesError(failureCode(r, j), j.message ?? r.statusText, failureDetail(j));
 }
 
-const post = async <T>(m: string, action: string, body: Record<string, unknown>): Promise<T> =>
-  answer<T>(await request(`${base(m)}/${action}`, jsonInit('POST', body)), failure);
+const post = async <T>(m: string, action: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> =>
+  answer<T>(await request(`${base(m)}/${action}`, { ...jsonInit('POST', body), signal }), failure);
 
-const change = (m: string, action: string, body: Record<string, unknown>) => post<Result>(m, action, body);
+const change = (m: string, action: string, body: Record<string, unknown>, signal?: AbortSignal) => post<Result>(m, action, body, signal);
 
 export const filesApi = {
   /** A new folder; a taken name fails, or with unique becomes name-1… */
@@ -138,15 +138,15 @@ export const filesApi = {
   /** Renames or moves one path; never replaces anything. */
   rename: (m: string, path: string, to: string) => change(m, 'rename', { path, to }),
   /** Moves paths into dir under their names; taken names fail. */
-  move: (m: string, paths: string[], dir: string) => change(m, 'move', { paths, dir }),
+  move: (m: string, paths: string[], dir: string, signal?: AbortSignal) => change(m, 'move', { paths, dir }, signal),
   /** Copies paths into dir ("name copy" when the name is taken). */
-  copy: (m: string, paths: string[], dir: string) => change(m, 'copy', { paths, dir }),
+  copy: (m: string, paths: string[], dir: string, signal?: AbortSignal) => change(m, 'copy', { paths, dir }, signal),
   trash: (m: string, paths: string[]) => change(m, 'trash', { paths }),
   /** Puts back what trash moved: paths (in the trash, as trash answered)
    * to dests, replacing nothing. A node of an earlier release: outdated. */
   untrash: (m: string, paths: string[], dests: string[]) => change(m, 'untrash', { paths, dests }),
   /** Deletes for good. */
-  remove: (m: string, paths: string[]) => change(m, 'remove', { paths }),
+  remove: (m: string, paths: string[], signal?: AbortSignal) => change(m, 'remove', { paths }, signal),
 
   /** The state of paths (at most 200; a POST, as their URL would be too
    * long for proxies, that changes nothing). */

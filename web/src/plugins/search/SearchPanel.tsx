@@ -40,7 +40,7 @@ import { PathInput } from '../../components/PathInput';
 import { FileExplorerService, serviceRegistry } from '../platform';
 import { copyWithFeedback, EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
 import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
-import { cancelSearch, dismissResult, openMatch, runSearch, setSearch, useSearch } from './state';
+import { cancelSearch, dismissResult, openMatch, pushHistory, runSearch, setSearch, useSearch } from './state';
 import './search.css';
 
 /** How long typing pauses before the search runs. */
@@ -111,6 +111,8 @@ export function SearchPanel() {
   const rootRef = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement | null>(null);
+  const [histIdx, setHistIdx] = useState(-1);
+  const draftRef = useRef('');
   const ROW_HEIGHT = useSize('row');
   const view = useScrollView(0, ROW_HEIGHT);
 
@@ -161,7 +163,30 @@ export function SearchPanel() {
   if (!m) return <EmptyState>{t('search.noMachine')}</EmptyState>;
 
   const now = () => {
+    setHistIdx(-1);
+    if (s.query.trim()) pushHistory(s.query);
     if (dir) void runSearch(m, dir, true);
+  };
+  const stepHistory = (step: 1 | -1): boolean => {
+    const hist = useSearch.getState().history;
+    if (!hist.length) return false;
+    if (step === 1) {
+      if (histIdx === -1) draftRef.current = s.query;
+      const next = Math.min(histIdx + 1, hist.length - 1);
+      setHistIdx(next);
+      setSearch({ query: hist[next] });
+      return true;
+    }
+    if (histIdx === -1) return false;
+    if (histIdx === 0) {
+      setHistIdx(-1);
+      setSearch({ query: draftRef.current });
+      return true;
+    }
+    const next = histIdx - 1;
+    setHistIdx(next);
+    setSearch({ query: hist[next] });
+    return true;
   };
   const toggleFile = (path: string, open?: boolean) => {
     const collapsed = { ...useSearch.getState().collapsed };
@@ -308,6 +333,7 @@ export function SearchPanel() {
           aria-label={t('search.clear')}
           disabled={!s.query}
           onClick={() => {
+            setHistIdx(-1);
             setSearch({ query: '' });
             input.current?.focus();
           }}
@@ -324,18 +350,40 @@ export function SearchPanel() {
           aria-label={t('search.query')}
           value={s.query}
           spellCheck={false}
-          onChange={(e) => setSearch({ query: e.target.value.replace(/[\r\n]/g, '') })}
+          onChange={(e) => {
+            setHistIdx(-1);
+            setSearch({ query: e.target.value.replace(/[\r\n]/g, '') });
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
               now();
-            } else if (e.key === 'ArrowDown' && rows.length) {
+            } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowUp') {
               e.preventDefault();
-              if (!s.cursor) setSearch({ cursor: rows[0].id });
-              list.current?.focus();
+              stepHistory(1);
+            } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowDown') {
+              e.preventDefault();
+              stepHistory(-1);
+            } else if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowUp') {
+              if (useSearch.getState().history.length) {
+                e.preventDefault();
+                stepHistory(1);
+              }
+            } else if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowDown') {
+              if (histIdx >= 0) {
+                e.preventDefault();
+                stepHistory(-1);
+              } else if (rows.length) {
+                e.preventDefault();
+                if (!s.cursor) setSearch({ cursor: rows[0].id });
+                list.current?.focus();
+              } else if (useSearch.getState().history.length) {
+                e.preventDefault();
+              }
             } else if (e.key === 'Escape' && s.query) {
               e.preventDefault();
               e.stopPropagation();
+              setHistIdx(-1);
               setSearch({ query: '' });
             }
           }}

@@ -134,13 +134,16 @@ export function DictationHud() {
   // dictated and not inserted yet goes with it: a toast says so and keeps
   // it a while, to copy.
   useEscapeLayer(visible, () => {
-    const kept = useDictation.getState().buffer;
+    const { buffer: kept, target: prevTarget } = useDictation.getState();
     cancel();
     if (kept.trim())
       showToast(t('ai.speech.discarded'), undefined, {
-        label: t('ai.speech.copyDiscarded'),
+        label: t(prevTarget ? 'ai.speech.restoreDiscarded' : 'ai.speech.copyDiscarded'),
         ttl: UNDO_TTL,
-        run: () => void copyWithFeedback(kept),
+        run: () => {
+          if (prevTarget) useDictation.getState().restore(prevTarget, kept);
+          else void copyWithFeedback(kept);
+        },
       });
   });
 

@@ -1870,7 +1870,9 @@ function FolderActions({ node, path, viewOnly }: { node: string; path: string; v
           data-reveal="explorer"
           title={inApp}
           aria-label={inApp}
-          onClick={() => explorerSvc.revealInExplorer(node, path)}
+          onClick={() =>
+            explorerSvc.openFolderInExplorer ? explorerSvc.openFolderInExplorer(node, path) : explorerSvc.revealInExplorer(node, path)
+          }
         >
           <FolderTree />
         </button>
@@ -1990,7 +1992,8 @@ function ConfigFiles({
     run(async () => {
       if (!canEdit) return;
       await ensureConfigFolders();
-      explorerSvc!.revealInExplorer(node!, repository!.path);
+      if (explorerSvc!.openFolderInExplorer) explorerSvc!.openFolderInExplorer(node!, repository!.path);
+      else explorerSvc!.revealInExplorer(node!, repository!.path);
       const first = files.find((f) => problemsOf(f.path).length > 0) ?? files[0];
       if (first) open(first.path);
       else setAdding(true);

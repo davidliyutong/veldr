@@ -27,7 +27,7 @@ import { useSettings } from '../settings';
 import { vscodeOn } from './fakeSettings';
 import { SearchPanel, DEBOUNCE_MS } from '../plugins/search/SearchPanel';
 import { joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRow } from '../plugins/search/model';
-import { openMatch, paramsFor, RESPECT_IGNORE_SETTING, runSearch, setSearch, useSearch } from '../plugins/search/state';
+import { openMatch, paramsFor, pushHistory, RESPECT_IGNORE_SETTING, runSearch, setSearch, useSearch } from '../plugins/search/state';
 import type { SearchParams, SearchResult } from '../plugins/search/api';
 import { inPanel } from './inPanel';
 import { readPersistent } from '../lib/persistentState';
@@ -351,5 +351,48 @@ describe('the panel', () => {
     await act(async () => items.find((i) => i.label === t('search.menu.exclude'))!.run!());
     expect(useSearch.getState().exclude).toBe('src/a.go');
     expect(useSearch.getState().details).toBe(true);
+  });
+
+  it('persists bounded query history and steps through it without breaking ArrowDown into results', async () => {
+    setSearch({ query: '', history: [] });
+    pushHistory('first');
+    pushHistory('second');
+    expect(useSearch.getState().history).toEqual(['second', 'first']);
+    setSearch({
+      query: 'draft',
+      result: {
+        m: 'a',
+        key: paramsKey('a', { dir: '/home/u/w1', query: 'draft' }),
+        data: result,
+      },
+    });
+    await act(async () => root.render(inPanel(SearchPanel)));
+    const inp = host.querySelector<HTMLInputElement>('.search-input')!;
+    inp.focus();
+
+    // Plain ArrowDown when not stepping history focuses the results list.
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+    expect(document.activeElement).toBe(host.querySelector('.search-results'));
+
+    // ArrowUp from input steps into history, ArrowDown restores draft.
+    inp.focus();
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })));
+    expect(useSearch.getState().query).toBe('second');
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })));
+    expect(useSearch.getState().query).toBe('first');
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+    expect(useSearch.getState().query).toBe('second');
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+    expect(useSearch.getState().query).toBe('draft');
+
+    // Alt+ArrowUp / Alt+ArrowDown also navigate history.
+    await act(async () =>
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true, cancelable: true })),
+    );
+    expect(useSearch.getState().query).toBe('second');
+    await act(async () =>
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true })),
+    );
+    expect(useSearch.getState().query).toBe('draft');
   });
 });

@@ -20,6 +20,7 @@ import {
   type ConversationHandle,
   type ConversationProps,
 } from '../conversation/Conversation';
+import { conversationHost, setConversationHost } from '../conversation/host';
 import { MAX_DIFF_LINES } from '../conversation/diff';
 import { MARK_TEXT_MAX, minimapMarks } from '../conversation/Minimap';
 import { buildVirtualLayout } from '../conversation/virtual';
@@ -1879,5 +1880,24 @@ describe('Batch 2 chat UX: copy buttons, tool path links, and virtualizer select
     });
     await settle();
     expect(currentTopItem.isConnected).toBe(false);
+  });
+
+  it('offers an Open Settings link on fullAccessOff notices when conversationHost.openSettings is set', async () => {
+    const openSettings = vi.fn();
+    const prev = conversationHost.openSettings;
+    setConversationHost({ openSettings });
+    try {
+      const s = new FakeSource();
+      s.emit(notice(CHAT_NOTICES.fullAccessOff));
+      await show(s, { base: { m: 'm1', dir: '/w' } });
+      const btn = [...qa<HTMLButtonElement>('.conv-notice .conv-link')].find(
+        (b) => b.textContent === t('conversation.notice.openSettings'),
+      )!;
+      expect(btn).not.toBeNull();
+      await click(btn);
+      expect(openSettings).toHaveBeenCalledWith({ page: 'chat', machine: 'm1', row: 'chat.allowFullAccess' });
+    } finally {
+      setConversationHost({ openSettings: prev });
+    }
   });
 });

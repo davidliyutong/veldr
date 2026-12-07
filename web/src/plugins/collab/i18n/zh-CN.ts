@@ -209,7 +209,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'collab.messages.withdraw': '撤回',
   'collab.messages.withdrawTitle': '撤回“{subject}”？',
   'collab.messages.withdrawMessage':
-    '这条从 {from} 发给 {to} 的消息会在送达 {to} 之前被收回：此操作无法撤销。发送者的发件箱会显示已撤回；等待回复的发送者会一直等到超时。',
+    '这条从 {from} 发给 {to} 的消息会在送达 {to} 之前被收回：此操作无法撤销。发送者的发件箱会显示已撤回，等待回复的发送者也会立即收到通知。',
   'collab.messages.withdrawn': '消息已撤回。',
   'collab.messages.awaitsReply': '等待回复',
   'collab.messages.priority.priority': '优先',
@@ -362,6 +362,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'collab.takeover.text': '你操作了 agent 正在驱动的页面：在你交还之前，agent 不能再操作它。',
   'collab.takeover.keep': '保持接管',
   'collab.takeover.giveBack': '交还给 agent',
+  'collab.takeover.giveBackShort': '交还',
   'collab.takeover.heading': '你接管的页面',
   'collab.takeover.listHint': '在你交还之前，智能体无法操作这些页面。',
   'collab.prompt.left': '剩余 {time} 可回复',

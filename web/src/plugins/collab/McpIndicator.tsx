@@ -6,7 +6,7 @@
 // drawn for a chat collaboration has nothing to say of (reach.ts).
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Handshake, Plug, RefreshCw, SquareTerminal } from 'lucide-react';
+import { Hand, Handshake, Plug, RefreshCw, SquareTerminal } from 'lucide-react';
 import { actions, paneTitle } from '../../actions';
 import { AgentIcon } from '../../components/AgentIcon';
 import { useAnchoredFloat, shownRect, workspaceRect, type FloatSpot } from '../../components/anchoredFloat';
@@ -19,7 +19,7 @@ import * as L from '../../term/layout';
 import { showToast, Spinner, StatusBadge, useAsyncAction } from '../../ui';
 import type { CollabChatIndicatorProps } from '../platform';
 import { usePluginOn } from '../registry';
-import { collabErrorText, enableChatCollab, loadCollab, useCollab, type CollabSession } from './api';
+import { collabErrorText, enableChatCollab, giveBackView, loadCollab, useCollab, type CollabSession } from './api';
 import { agentName, agentTitle, showAgent, STATE_STATUS, stateText } from './agents';
 import { COLLAB_PLUGIN } from './constants';
 import { linkText, MCP_STATUS, reachableAgents, reasonText, shownLink, workspaceOfPane, workspaceTerminals, type ShownLink } from './reach';
@@ -296,5 +296,35 @@ function EnableCollab({
         {state.busy ? <Spinner /> : <Plug aria-hidden />} {t('collab.mcp.enable')}
       </button>
     </div>
+  );
+}
+
+/** Toolbar button rendered in a browser pane whose page the user took over,
+ * handing control back to agents without switching to the Collaboration panel. */
+export function BrowserTakeoverButton({ viewId }: { viewId: string }) {
+  const on = usePluginOn(COLLAB_PLUGIN);
+  const taken = useCollab((s) => Boolean(s.takeovers[viewId]));
+  const viewOnly = useStore((s) => s.viewOnly);
+  const [giveBack, state] = useAsyncAction(async () => {
+    try {
+      await giveBackView(viewId);
+    } catch (e) {
+      showToast(collabErrorText(e), 'error');
+    }
+  }, collabErrorText);
+  if (!on || !taken || viewOnly) return null;
+  return (
+    <button
+      type="button"
+      className="sm collab-takeover-btn"
+      data-collab-give-back={viewId}
+      title={t('collab.takeover.giveBack')}
+      aria-label={t('collab.takeover.giveBack')}
+      disabled={state.busy}
+      onClick={() => void giveBack()}
+    >
+      {state.busy ? <Spinner /> : <Hand aria-hidden />}
+      <span>{t('collab.takeover.giveBackShort')}</span>
+    </button>
   );
 }

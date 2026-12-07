@@ -219,7 +219,7 @@ export const en = {
   'collab.messages.withdraw': 'Withdraw',
   'collab.messages.withdrawTitle': 'Withdraw “{subject}”?',
   'collab.messages.withdrawMessage':
-    'The message from {from} to {to} is taken back before it reaches {to}: this cannot be undone. Its sender’s outbox says it was withdrawn; a sender that waits for its reply waits until its time is up.',
+    'The message from {from} to {to} is taken back before it reaches {to}: this cannot be undone. Its sender’s outbox says it was withdrawn, and a sender waiting for its reply is told at once.',
   'collab.messages.withdrawn': 'Message withdrawn.',
   'collab.messages.awaitsReply': 'Awaits reply',
   'collab.messages.priority.priority': 'Priority',
@@ -375,6 +375,7 @@ export const en = {
   'collab.takeover.text': 'You used a page an agent was driving: agents can no longer act on it until you give it back.',
   'collab.takeover.keep': 'Keep control',
   'collab.takeover.giveBack': 'Give back to agents',
+  'collab.takeover.giveBackShort': 'Give back',
   'collab.takeover.heading': 'Pages you took over',
   'collab.takeover.listHint': 'Agents cannot act on these pages until you give them back.',
   'collab.prompt.left': '{time} left to answer',

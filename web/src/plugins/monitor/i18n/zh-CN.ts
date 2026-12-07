@@ -83,6 +83,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'monitor.tm.andMore': '{list}，以及另外 {n} 个',
   'monitor.tm.terminateN': '终止 {n} 个进程',
   'monitor.tm.killN': '强制结束 {n} 个进程',
+  'monitor.tm.terminateTree': '终止进程树（{n}）',
+  'monitor.tm.killTree': '强制结束进程树（{n}）',
   'monitor.tm.endsN': '将结束 {n} 个进程。',
   'monitor.tm.terminateHoldN': '按住以终止 {n} 个进程',
   'monitor.tm.killHoldN': '按住以强制结束 {n} 个进程',

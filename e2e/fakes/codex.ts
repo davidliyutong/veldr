@@ -199,6 +199,35 @@ serve((m: Message) => {
       reply(m.id, threadResult(t));
       break;
     }
+    case 'thread/fork': {
+      if (!readOnly(p)) violation('thread/fork ' + JSON.stringify(m.params ?? null));
+      const t = load(str(p, 'threadId'));
+      if (!t) {
+        fail(m.id, 'no rollout found for thread id ' + str(p, 'threadId'));
+        return;
+      }
+      const turnNum = (s: string): number | undefined => {
+        const match = /^turn-(\d+)$/.exec(s);
+        return match ? Number.parseInt(match[1]!, 10) : undefined;
+      };
+      let turns = t.turns;
+      const before = turnNum(str(p, 'beforeTurnId'));
+      const last = turnNum(str(p, 'lastTurnId'));
+      if (before !== undefined) turns = Math.max(0, Math.min(turns, before - 1));
+      else if (last !== undefined) turns = Math.max(0, Math.min(turns, last));
+      const ts = now();
+      const forked: Thread = {
+        ...t,
+        id: newID(),
+        cwd: str(p, 'cwd') || t.cwd,
+        turns,
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      save(forked);
+      reply(m.id, threadResult(forked));
+      break;
+    }
     case 'thread/list':
       reply(m.id, { data: list(p), nextCursor: null });
       break;

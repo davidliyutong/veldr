@@ -114,6 +114,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'files.busy.move': '正在移动 {what}…',
   'files.busy.trash': '正在将 {what} 移到废纸篓…',
   'files.busy.remove': '正在删除 {what}…',
+  'files.busy.cancel': '取消',
   'files.name.empty': '名称不能为空。',
   'files.name.slash': '名称不能包含“/”。',
   'files.name.dots': '“.”和“..”不能作为名称。',

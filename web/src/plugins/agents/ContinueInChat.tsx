@@ -19,6 +19,7 @@ import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import type { TerminalLeaf } from '../../term/layout';
 import { isLive, type TerminalRecord } from '../../term/protocol';
+import { Spinner } from '../../ui';
 import type { HeaderActionsComponent } from '../api';
 import { ChatImportService, resolveService, serviceRegistry } from '../platform';
 import { usePluginOn } from '../registry';
@@ -70,7 +71,7 @@ export const ContinueInChat: HeaderActionsComponent = ({ m, terminal, leaf }) =>
         void run.finally(() => setBusy(false));
       }}
     >
-      <MessagesSquare aria-hidden />
+      {busy ? <Spinner /> : <MessagesSquare aria-hidden />}
     </button>
   );
 };

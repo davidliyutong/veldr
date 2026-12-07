@@ -12,6 +12,7 @@ import { errorText, search, type SearchParams, type SearchResult } from './api';
 import { paramsKey } from './model';
 
 export const RESPECT_IGNORE_SETTING = 'search.respectIgnoreFiles';
+export const MAX_HISTORY = 30;
 
 const defaultNoIgnore = () => settingValue(RESPECT_IGNORE_SETTING) === false;
 
@@ -37,12 +38,14 @@ export interface SearchState {
   collapsed: Record<string, boolean>;
   /** The keyboard's row. */
   cursor?: string;
+  /** Recent non-empty queries, newest first (kept in this browser). */
+  history: string[];
 }
 
-/** What this browser keeps of the panel across reloads: the last query
- * and its options (the ignore files' switch is a setting's). */
+/** What this browser keeps of the panel across reloads: the last query,
+ * query history and options (the ignore files' switch is a setting's). */
 const KEPT = 'search.panel';
-const KEPT_FIELDS = ['query', 'regex', 'caseSensitive', 'wholeWord', 'include', 'exclude', 'details'] as const;
+const KEPT_FIELDS = ['query', 'regex', 'caseSensitive', 'wholeWord', 'include', 'exclude', 'details', 'history'] as const;
 type Kept = Pick<SearchState, (typeof KEPT_FIELDS)[number]>;
 
 /** The kept fields that have the type they should; none of a value another
@@ -52,6 +55,12 @@ function keptState(): Partial<Kept> {
   const out: Record<string, unknown> = {};
   if (!v || typeof v !== 'object') return out;
   for (const k of KEPT_FIELDS) {
+    if (k === 'history') {
+      if (Array.isArray(v[k])) {
+        out[k] = v[k].filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, MAX_HISTORY);
+      }
+      continue;
+    }
     const want = k === 'query' || k === 'include' || k === 'exclude' ? 'string' : 'boolean';
     if (typeof v[k] === want) out[k] = v[k];
   }
@@ -69,6 +78,7 @@ export const useSearch = create<SearchState>(() => ({
   details: false,
   busy: false,
   collapsed: {},
+  history: [],
   ...keptState(),
 }));
 
@@ -77,6 +87,16 @@ useSearch.subscribe((s, prev) => {
 });
 
 export const setSearch = (patch: Partial<SearchState>) => useSearch.setState(patch);
+
+/** Records a non-empty query at the front of history (deduplicated, bounded). */
+export function pushHistory(query: string): void {
+  const trimmed = query.trim();
+  if (!trimmed) return;
+  useSearch.setState((s) => {
+    if (s.history[0] === trimmed) return s;
+    return { history: [trimmed, ...s.history.filter((x) => x !== trimmed)].slice(0, MAX_HISTORY) };
+  });
+}
 
 useSettings.subscribe((st, prev) => {
   const next = st.values[RESPECT_IGNORE_SETTING]?.value === false;
@@ -131,6 +151,7 @@ export async function runSearch(m: string, dir: string, force = false): Promise<
     const data = await search(m, p, ctl.signal);
     if (inflight?.ctl !== ctl) return;
     const same = useSearch.getState().result?.key === key;
+    pushHistory(s.query);
     setSearch({
       result: { m, key, noIgnore: !!p.noIgnore, data },
       error: undefined,

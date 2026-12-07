@@ -24,6 +24,8 @@ export interface WhiteboardsState {
   boards: Record<string, WhiteboardSummary>;
   order: string[];
   loaded: boolean;
+  loading: boolean;
+  listError?: string;
   /** Deleted board ids noticed during this session (for pane title strike-through). */
   deleted: Record<string, true>;
   /** Last /ws change event per boardId so open panes react cleanly. */
@@ -38,6 +40,8 @@ export const useWhiteboards = create<WhiteboardsState>(() => ({
   boards: {},
   order: [],
   loaded: false,
+  loading: false,
+  listError: undefined,
   deleted: {},
   lastChange: {},
   opened: openedMap(readRecent()),
@@ -85,23 +89,32 @@ export function forgetBoardOpened(boardId: string): void {
 }
 
 export function loadWhiteboards(): Promise<WhiteboardSummary[]> {
-  inflightList ??= whiteboardApi
-    .list()
-    .then((list) => {
-      const boards: Record<string, WhiteboardSummary> = {};
-      for (const b of list) boards[b.id] = b;
-      const order = list.map((b) => b.id);
-      useWhiteboards.setState((s) => ({
-        boards,
-        order,
-        loaded: true,
-        deleted: Object.fromEntries(Object.entries(s.deleted).filter(([id]) => !(id in boards))),
-      }));
-      return list;
-    })
-    .finally(() => {
-      inflightList = undefined;
-    });
+  if (!inflightList) {
+    useWhiteboards.setState({ loading: true, listError: undefined });
+    inflightList = whiteboardApi
+      .list()
+      .then((list) => {
+        const boards: Record<string, WhiteboardSummary> = {};
+        for (const b of list) boards[b.id] = b;
+        const order = list.map((b) => b.id);
+        useWhiteboards.setState((s) => ({
+          boards,
+          order,
+          loaded: true,
+          loading: false,
+          listError: undefined,
+          deleted: Object.fromEntries(Object.entries(s.deleted).filter(([id]) => !(id in boards))),
+        }));
+        return list;
+      })
+      .catch((e: unknown) => {
+        useWhiteboards.setState({ loading: false, listError: whiteboardErrorText(e) });
+        throw e;
+      })
+      .finally(() => {
+        inflightList = undefined;
+      });
+  }
   return inflightList;
 }
 

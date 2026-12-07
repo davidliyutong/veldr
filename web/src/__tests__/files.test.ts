@@ -54,10 +54,12 @@ import {
   badName,
   busy,
   BUSY_AFTER_MS,
+  copyInto,
   fileMenuEntries,
   menuFor,
   moveInto,
   openFileMenu,
+  openFolderInExplorer,
   rename,
   revealInExplorer,
   trash,
@@ -205,8 +207,41 @@ describe('a long change', () => {
       await vi.advanceTimersByTimeAsync(BUSY_AFTER_MS * 2);
       expect(useStore.getState().toasts).toEqual([]);
     } finally {
+      vi.unstubAllGlobals();
       vi.useRealTimers();
     }
+  });
+
+  it('offers Cancel on cancellable busy toasts and aborts copy without an error toast', async () => {
+    vi.useFakeTimers();
+    try {
+      useStore.setState({ toasts: [] });
+      let gotSignal: AbortSignal | undefined;
+      vi.stubGlobal('fetch', (_input: string, init?: RequestInit) => {
+        gotSignal = init?.signal ?? undefined;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      });
+      const done = copyInto('m', ['/a/big'], '/b');
+      await vi.advanceTimersByTimeAsync(BUSY_AFTER_MS);
+      const toast = useStore.getState().toasts[0];
+      expect(toast?.action?.label).toBe(t('files.busy.cancel'));
+      toast!.action!.run();
+      await done;
+      expect(gotSignal?.aborted).toBe(true);
+      expect(useStore.getState().toasts).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('openFolderInExplorer opens the folder directly as root, not its parent', () => {
+    useTree.setState({ m: 'm', root: '/other', follow: true, dirs: {}, expanded: {} });
+    openFolderInExplorer('m', '/home/u/.veldr/collab-config');
+    expect(useTree.getState().root).toBe('/home/u/.veldr/collab-config');
+    expect(useTree.getState().follow).toBe(false);
   });
 });
 

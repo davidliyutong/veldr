@@ -36,7 +36,12 @@ import { mediaExt } from './terminal/links';
 import { openLink, openWebLink } from './terminal/openLink';
 import { setVtHost } from './vt/host';
 
-setConversationHost({ transcriptMenu: transcriptContextMenu, useFindTarget, FindBar: PaneFindBar });
+setConversationHost({
+  transcriptMenu: transcriptContextMenu,
+  useFindTarget,
+  FindBar: PaneFindBar,
+  openSettings: (target) => useStore.getState().openSettings(target),
+});
 
 setMarkdownHost({
   pathMenuEntries: (base, target) =>

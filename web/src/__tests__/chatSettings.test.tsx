@@ -158,6 +158,23 @@ describe("an agent's page", () => {
     expect(row.querySelector('[role="switch"]')?.getAttribute('aria-checked')).toBe('true');
     expect(host.querySelector('[data-key="chat.permissionMode.claude"]')).toBeTruthy();
   });
+
+  it('links to Plugins settings when the Chats plugin is disabled', async () => {
+    const openSettings = vi.fn();
+    const prev = useStore.getState().openSettings;
+    useStore.setState({ openSettings });
+    useSettings.setState({ values: { ...useSettings.getState().values, 'plugins.chat.enabled': { value: false, source: 'global' } } });
+    try {
+      await act(async () => root.render(createElement(ChatAgentPanel, { provider: agent('claude'), viewOnly: false })));
+      await act(settle);
+      const btn = host.querySelector<HTMLButtonElement>('.chat-agent-why button.link')!;
+      expect(btn).not.toBeNull();
+      await act(async () => btn.click());
+      expect(openSettings).toHaveBeenCalledWith({ page: 'plugins', row: 'chat' });
+    } finally {
+      useStore.setState({ openSettings: prev });
+    }
+  });
 });
 
 describe('chat helpers on the registry', () => {

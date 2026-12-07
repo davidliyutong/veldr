@@ -32,6 +32,8 @@ import { chatMenu, chatPaneClosed, cleanDir, kindsMenu, openSideChat, useChatUi 
 import { STATES_PATH, type ChatState } from '../plugins/chat/protocol';
 import { chatSource, dropSources } from '../plugins/chat/source';
 import { agentReach, ChatAgentReach } from '../plugins/chat/AgentReach';
+import { ChatsPanel } from '../plugins/chat/ChatsPanel';
+import { ChatUsageItem } from '../plugins/chat/UsageItem';
 import {
   applyMessage,
   chatGone,
@@ -1099,5 +1101,90 @@ describe('a side chat (/btw)', () => {
     chatPaneClosed('m', F);
     await settle();
     expect(closes()).toEqual([`/api/m/m/p/chat/close?chat=${F}`]);
+  });
+
+  it('reuses an idle side-chat pane of the same origin chat, and splits instead when busy', async () => {
+    answerFork(F);
+    await openSideChat('m', B, { from });
+    await settle();
+    expect(L.pluginViews(panes('w2w2w2w2'), 'chat').map((v) => v.view.chat)).toEqual([B, F]);
+
+    // Refocus origin and open a second side chat while F is idle: F's pane is reused.
+    const F2 = 'c00000000000000a7';
+    const F3 = 'c00000000000000b8';
+    terms.mutate('m', (l) => L.focusPane(l, from));
+    await settle();
+    answerFork(F2);
+    await openSideChat('m', B, { from });
+    await settle();
+    expect(L.pluginViews(panes('w2w2w2w2'), 'chat').map((v) => v.view.chat)).toEqual([B, F2]);
+
+    // Mark F2 as working and open another side chat: F2 must not be stolen, so a new split opens.
+    applyMessage('m', msg([st(F2, { sideOf: B, state: 'working', status: 'working' })], 3));
+    terms.mutate('m', (l) => L.focusPane(l, from));
+    await settle();
+    answerFork(F3);
+    await openSideChat('m', B, { from });
+    await settle();
+    expect(L.pluginViews(panes('w2w2w2w2'), 'chat').map((v) => v.view.chat)).toEqual([B, F3, F2]);
+  });
+
+  it('marks side chats in ChatsPanel rows and shows LoadingState before full state arrives', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      useChats.setState({ states: {}, full: {} });
+      await act(async () => root.render(createElement(ChatsPanel)));
+      expect(host.querySelector('.ui-loading')).not.toBeNull();
+
+      applyMessage('m', msg([st(B, { title: 'Origin Chat' }), st(F, { title: 'Quick side', sideOf: B })], 2, true));
+      await act(async () => root.render(createElement(ChatsPanel)));
+      const sideRow = host.querySelector<HTMLElement>(`[data-chat="${F}"]`)!;
+      const badge = sideRow.querySelector<HTMLElement>('[data-chat-side]')!;
+      expect(badge).not.toBeNull();
+      expect(badge.textContent).toContain(t('chat.side'));
+      expect(badge.title).toBe(t('chat.sideOfHint', { title: 'Origin Chat' }));
+      expect(host.querySelector(`[data-chat="${B}"] [data-chat-side]`)).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('makes ChatUsageItem toggle the usage panel when the usage plugin is enabled', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const prevPanel = useStore.getState().panel;
+    useStore.setState({ panel: undefined });
+    try {
+      setLive('m', B, { usage: { cost: { amount: 0.12, currency: 'USD' }, used: 20_000, size: 100_000 } });
+      definePlugins([
+        chatPlugin,
+        {
+          id: 'usage',
+          title: chatPlugin.title,
+          description: chatPlugin.description,
+          icon: chatPlugin.icon,
+        },
+      ]);
+      await act(async () => root.render(createElement(ChatUsageItem)));
+      const btn = host.querySelector<HTMLButtonElement>('button.chat-usage-item')!;
+      expect(btn).not.toBeNull();
+      await act(async () => btn.click());
+      expect(useStore.getState().panel).toBe('usage');
+
+      // When usage plugin is disabled, renders a non-interactive status span.
+      useSettings.setState({ values: { ...useSettings.getState().values, 'plugins.usage.enabled': { value: false, source: 'global' } } });
+      await act(async () => root.render(createElement(ChatUsageItem)));
+      expect(host.querySelector('button.chat-usage-item')).toBeNull();
+      expect(host.querySelector('span.chat-usage-item')).not.toBeNull();
+    } finally {
+      useStore.setState({ panel: prevPanel });
+      definePlugins([chatPlugin]);
+      await act(async () => root.unmount());
+      host.remove();
+    }
   });
 });

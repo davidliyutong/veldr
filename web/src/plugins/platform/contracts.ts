@@ -122,6 +122,7 @@ export interface FileExplorerApi {
   openFiles(m: string, paths: readonly string[]): Promise<void>;
   reveal(m: string, path: string): void;
   revealInExplorer(m: string, path: string): void;
+  openFolderInExplorer?(m: string, dir: string): void;
   revealInSystem(m: string, path: string): Promise<void>;
   loadRevealable(m: string | undefined): void;
   useRevealable: ReadonlyServiceStore<Record<string, boolean>>;
@@ -333,6 +334,9 @@ export interface CollabLinkApi {
   /** Whether the chat's agent has its collaboration MCP server, and what it
    * reaches through it; draws nothing for a chat that does not collaborate. */
   ChatIndicator: ComponentType<CollabChatIndicatorProps>;
+  /** Toolbar button shown in a browser pane whose page the user took over,
+   * handing control back to agents without switching to the Collab panel. */
+  BrowserTakeoverButton?: ComponentType<{ viewId: string }>;
 }
 
 export const CollabLinkService = createServiceToken<CollabLinkApi>('collab.link');

@@ -229,6 +229,16 @@
   color: var(--fg-dim);
 }
 
+.whiteboard-popover-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px;
+  font-size: var(--fs-sm);
+  color: var(--error);
+}
+
 .whiteboard-popover-section {
   padding: 6px 6px 3px;
   font-size: var(--fs-sm);

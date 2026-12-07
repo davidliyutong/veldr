@@ -12,6 +12,7 @@ import { purposeTitle } from '../../ai/labels';
 import { confirmDialog } from '../../dialog';
 import { t, type MessageKey } from '../../i18n';
 import { useSettings } from '../../settings';
+import { LoadingState } from '../../ui';
 import { HoldButton } from '../../ui/HoldButton';
 import type { ProviderPanelProps } from '../../ai/panels';
 import { usePluginOn } from '../registry';
@@ -171,7 +172,15 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
       setBusy(undefined);
     }
   };
-  const backend = status?.engines.llama.activeBackend;
+  if (!status) {
+    return (
+      <div className="setting ai-local-models">
+        <div className="setting-title">{t('ai.local.title')}</div>
+        <LoadingState />
+      </div>
+    );
+  }
+  const backend = status.engines.llama.activeBackend;
   const gpu = backend === 'metal' || backend === 'cuda';
   return (
     <div className="setting ai-local-models">

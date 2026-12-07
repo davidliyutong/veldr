@@ -42,7 +42,7 @@ import {
 } from '../plugins/collab/api';
 import { CollabOverlays } from '../plugins/collab/Approvals';
 import { CollabPanel } from '../plugins/collab/CollabPanel';
-import { ChatMcpIndicator } from '../plugins/collab/McpIndicator';
+import { BrowserTakeoverButton, ChatMcpIndicator } from '../plugins/collab/McpIndicator';
 import { MCP_STATUS, reachableAgents, shownLink, workspaceOfPane, workspaceTerminals } from '../plugins/collab/reach';
 import '../plugins/files/ops';
 import { FileExplorerService, serviceRegistry } from '../plugins/platform';
@@ -1033,6 +1033,7 @@ describe('the managed config as files', () => {
 
   it('lists the files with what is wrong beside them, and opens them in the editor', async () => {
     const openEditor = vi.spyOn(explorer(), 'openEditor').mockImplementation(() => {});
+    const openFolder = vi.spyOn(explorer(), 'openFolderInExplorer').mockImplementation(() => {});
     const reveal = vi.spyOn(explorer(), 'revealInExplorer').mockImplementation(() => {});
     stub();
     await openTab();
@@ -1049,11 +1050,12 @@ describe('the managed config as files', () => {
     expect(host.querySelector('[data-config-dirty]')?.textContent).toContain(t('collab.config.dirtyInvalid'));
     expect(host.querySelector('[data-save-config]')).toBeNull();
 
-    // Edit configuration: the folder in the explorer, the file to fix in the editor.
+    // Edit configuration: opens repository.path directly as the explorer root, not its parent.
     await act(async () => host.querySelector<HTMLButtonElement>('[data-edit-config]')!.click());
     await act(flush);
     expect(calls.some((c) => c.url === '/api/p/collab/config/folders' && c.method === 'POST')).toBe(true);
-    expect(reveal).toHaveBeenCalledWith('local', REPO);
+    expect(openFolder).toHaveBeenCalledWith('local', REPO);
+    expect(reveal).not.toHaveBeenCalled();
     expect(openEditor).toHaveBeenCalledWith('local', `${REPO}/mcp/tools.json`);
     await act(async () => host.querySelector<HTMLButtonElement>('[data-config-file="rules/safety.md"] .collab-file-open')!.click());
     expect(openEditor).toHaveBeenLastCalledWith('local', `${REPO}/rules/safety.md`);
@@ -1162,5 +1164,18 @@ describe('the managed config as files', () => {
     expect(host.querySelector('[data-config-file="rules/safety.md"] .collab-file-open')).toBeNull();
     expect(host.textContent).toContain(t('collab.config.editAdmin'));
     expect(host.querySelector('[data-config-file="mcp/tools.json"] [data-config-problem]')).not.toBeNull();
+  });
+
+  it('BrowserTakeoverButton hands back a taken-over browser view and hides when clear or viewOnly', async () => {
+    stub();
+    useCollab.setState({ takeovers: { 'v-1': { viewId: 'v-1', kept: true, at: 1 } } });
+    await act(async () => root.render(createElement(BrowserTakeoverButton, { viewId: 'v-1' })));
+    const btn = host.querySelector<HTMLButtonElement>('[data-collab-give-back="v-1"]')!;
+    expect(btn).not.toBeNull();
+    expect(btn.textContent).toContain(t('collab.takeover.giveBackShort'));
+    await act(async () => btn.click());
+    await act(flush);
+    expect(calls.some((c) => c.url === '/api/p/collab/browser/v-1/reauthorize' && c.method === 'POST')).toBe(true);
+    expect(host.querySelector('[data-collab-give-back="v-1"]')).toBeNull();
   });
 });

@@ -55,6 +55,7 @@ import {
   buildFlatProcessList,
   buildProcessTree,
   collectSubtreePids,
+  collectSubtreeProcesses,
   flattenProcessTree,
   formatBytes,
   formatPct,
@@ -437,6 +438,24 @@ export function TaskManagerPanel() {
       entries.push('sep');
       entries.push({ label: t('monitor.tm.terminate'), run: () => void runSignal(proc, 'TERM') });
       entries.push({ label: t('monitor.tm.kill'), danger: true, run: () => void runSignal(proc, 'KILL') });
+      const roots = viewMode === 'tree' ? treeRoots : buildProcessTree(processes, sortKey, sortDir);
+      const subtreeProcs = collectSubtreeProcesses(roots, proc.pid).filter((p) => p.pid > 1);
+      if (subtreeProcs.length > 1) {
+        const hold = mustAsk(subtreeProcs) ? undefined : t('monitor.tm.endsN', { n: subtreeProcs.length });
+        entries.push(
+          {
+            label: t('monitor.tm.terminateTree', { n: subtreeProcs.length }),
+            hold,
+            run: () => void signalMany(subtreeProcs, 'TERM', hold ? { ask: false } : {}),
+          },
+          {
+            label: t('monitor.tm.killTree', { n: subtreeProcs.length }),
+            danger: true,
+            hold,
+            run: () => void signalMany(subtreeProcs, 'KILL', hold ? { ask: false } : {}),
+          },
+        );
+      }
       entries.push('sep');
       entries.push({ label: t('monitor.tm.stop'), run: () => void runSignal(proc, 'STOP') });
       entries.push({ label: t('monitor.tm.cont'), run: () => void runSignal(proc, 'CONT') });

@@ -122,11 +122,20 @@ function toastFailed(m: string, failed: ReadonlyArray<readonly [string, string]>
 /** A change that may take a while (a large tree copied, moved, trashed or
  * deleted) says so once it ran a second, until it ends. */
 export const BUSY_AFTER_MS = 1000;
-export async function busy<T>(msg: () => string, f: () => Promise<T>): Promise<T> {
+export async function busy<T>(msg: () => string, f: (signal: AbortSignal) => Promise<T>, o: { cancellable?: boolean } = {}): Promise<T> {
+  const ac = new AbortController();
   let id: number | undefined;
-  const timer = setTimeout(() => (id = useStore.getState().toast(msg(), undefined, 30 * 60_000)), BUSY_AFTER_MS);
+  const action = o.cancellable ? { label: t('files.busy.cancel'), run: () => ac.abort() } : undefined;
+  const timer = setTimeout(() => (id = useStore.getState().toast(msg(), action, 30 * 60_000)), BUSY_AFTER_MS);
   try {
-    return await f();
+    return await f(ac.signal);
+  } catch (e) {
+    if (ac.signal.aborted && (e as { name?: string } | null)?.name !== 'AbortError') {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+    throw e;
   } finally {
     clearTimeout(timer);
     if (id !== undefined) useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) }));
@@ -143,6 +152,7 @@ async function attempt(m: string, f: () => Promise<Result>): Promise<Result | un
     toastFailed(m, Object.entries(r.failed ?? {}));
     return r;
   } catch (e) {
+    if ((e as { name?: string } | null)?.name === 'AbortError') return undefined;
     toast(errorText(e));
     return undefined;
   }
@@ -251,6 +261,17 @@ export function revealInExplorer(m: string, path: string) {
 
 /** Show in Explorer of the editor pane. */
 export const reveal = revealInExplorer;
+
+/** Opens a folder directly as the File Explorer's root (stopping pane follow
+ * and reloading it if already shown as the root). */
+export function openFolderInExplorer(m: string, dir: string) {
+  if (!isPluginOn('files')) return;
+  const s = useTree.getState();
+  showPanel('files');
+  setFollow(false);
+  if (s.m === m && s.root === dir) reloadDirs([dir]);
+  else showRoot(m, dir);
+}
 
 /** A link to path (PluginDef.openFolder): when the machine says it is a
  * folder, the explorer reveals it and expands it, and this resolves true;
@@ -477,7 +498,8 @@ export async function remove(m: string, paths: string[], why?: string) {
   await attempt(m, () =>
     busy(
       () => t('files.busy.remove', { what: whatOf(paths) }),
-      () => filesApi.remove(m, paths),
+      (signal) => filesApi.remove(m, paths, signal),
+      { cancellable: true },
     ),
   );
   reloadDirs(paths.map(parentOf));
@@ -493,7 +515,8 @@ export async function moveInto(m: string, paths: string[], dir: string): Promise
   const r = await attempt(m, () =>
     busy(
       () => t('files.busy.move', { what: whatOf(paths) }),
-      () => filesApi.move(m, paths, dir),
+      (signal) => filesApi.move(m, paths, dir, signal),
+      { cancellable: true },
     ),
   );
   reloadDirs([dir, ...paths.map(parentOf)]);
@@ -534,7 +557,8 @@ export async function copyInto(m: string, paths: string[], dir: string) {
   const r = await attempt(m, () =>
     busy(
       () => t('files.busy.copy', { what: whatOf(paths) }),
-      () => filesApi.copy(m, paths, dir),
+      (signal) => filesApi.copy(m, paths, dir, signal),
+      { cancellable: true },
     ),
   );
   reloadDirs([dir]);
@@ -929,6 +953,7 @@ export const fileExplorerApi: FileExplorerApi = {
   openFiles,
   reveal,
   revealInExplorer,
+  openFolderInExplorer,
   revealInSystem,
   loadRevealable,
   useRevealable,

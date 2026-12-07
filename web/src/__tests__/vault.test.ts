@@ -575,4 +575,15 @@ describe('vault', () => {
     await first;
     expect(useVault.getState().variables.map((v) => v.name)).toContain('NEW_VAR');
   });
+
+  it('shows LoadingState while initial vault status is loading', async () => {
+    let release!: () => void;
+    hold = new Promise((r) => (release = r));
+    useVault.setState({ status: undefined, error: undefined });
+    await act(async () => root.render(inPanel(VaultPanel)));
+    expect(host.querySelector('.ui-loading')).not.toBeNull();
+    hold = undefined;
+    release();
+    await flush();
+  });
 });

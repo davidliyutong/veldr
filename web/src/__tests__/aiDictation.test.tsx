@@ -643,13 +643,11 @@ describe('a dictation session', () => {
     expect(c.draft).toBe('Note. Then ship it. Context: please fix the bug and add a test');
   });
 
-  it('says that Esc discarded text not inserted yet, and keeps it to copy', async () => {
+  it('says that Esc discarded text not inserted yet, and offers Restore to reopen the paused HUD', async () => {
     const { off, target } = fakeComposer('chat-1', '');
     offs.push(off);
     const shown: Array<{ msg: string; action?: { label: string; run(): void } }> = [];
     setToastSink((msg, action) => (shown.push({ msg, action }), shown.length));
-    const writeText = vi.fn(async () => {});
-    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
     try {
       await act(async () => {
         await useDictation.getState().start(target);
@@ -659,12 +657,13 @@ describe('a dictation session', () => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       });
       expect(useDictation.getState().phase).toBe('idle');
-      expect(shown.at(-1)).toMatchObject({ msg: t('ai.speech.discarded'), action: { label: t('ai.speech.copyDiscarded') } });
+      expect(shown.at(-1)).toMatchObject({ msg: t('ai.speech.discarded'), action: { label: t('ai.speech.restoreDiscarded') } });
       await act(async () => shown.at(-1)!.action!.run());
-      expect(writeText).toHaveBeenCalledWith('words not inserted');
+      expect(useDictation.getState().phase).toBe('paused');
+      expect(useDictation.getState().buffer).toBe('words not inserted');
+      expect(useDictation.getState().target).toEqual(target);
     } finally {
       setToastSink(undefined);
-      vi.unstubAllGlobals();
     }
   });
 
