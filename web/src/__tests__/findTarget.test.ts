@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { commands } from '../commands';
 import {
   SETTINGS_FIND_KEY,
   activeFindTarget,
@@ -303,5 +304,40 @@ describe('findTarget registry', () => {
     expect(monInput.value).toBe('node');
     act(() => monRoot.unmount());
     monPanel.remove();
+  });
+
+  it('seeds find.open only when the selection lies within the resolved target container', () => {
+    const paneA = document.createElement('div');
+    paneA.className = 'pane';
+    paneA.innerHTML = '<p id="sel-a">alphaToken</p>';
+    const paneB = document.createElement('div');
+    paneB.className = 'pane focused';
+    paneB.tabIndex = -1;
+    paneB.innerHTML = '<p id="sel-b">betaToken</p>';
+    document.body.append(paneA, paneB);
+    const openB = vi.fn();
+    const offB = registerFindTarget(makeTarget('pane:m:b', { open: openB }), paneB);
+    try {
+      paneB.focus();
+      const sel = window.getSelection()!;
+      const rangeA = document.createRange();
+      rangeA.selectNodeContents(paneA.querySelector('#sel-a')!);
+      sel.removeAllRanges();
+      sel.addRange(rangeA);
+      commands['find.open'].run();
+      expect(openB).toHaveBeenLastCalledWith(undefined);
+
+      const rangeB = document.createRange();
+      rangeB.selectNodeContents(paneB.querySelector('#sel-b')!);
+      sel.removeAllRanges();
+      sel.addRange(rangeB);
+      commands['find.open'].run();
+      expect(openB).toHaveBeenLastCalledWith('betaToken');
+    } finally {
+      offB();
+      window.getSelection()?.removeAllRanges();
+      paneA.remove();
+      paneB.remove();
+    }
   });
 });

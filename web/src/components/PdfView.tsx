@@ -26,6 +26,8 @@ import { isCommandKey, keyHint } from '../keymap';
 import { docViewState, isValidPdfScaleValue, type DocKey, type PdfDocViewState } from '../lib/docViewState';
 import { documentOptions, loadPdfJs, pdfL10n, type PdfJs } from '../pdf/pdfjs';
 import { PDF_VIEW_CLASS } from '../pdf/scope';
+import { selectionWithin, singleLineSeedWithin } from '../selectionActions';
+import { SELECT_SCOPE } from '../selectionScope';
 import { PaneFindBar } from './FindBar';
 
 /** How long a new version waits for its page in view to be drawn before it
@@ -141,6 +143,7 @@ const once = (bus: Bus, name: string) => new Promise<void>((resolve) => bus.on(n
 function makeGen(pdf: PdfJs, parent: HTMLElement, hidden: boolean, docIdentity: string): Gen {
   const box = document.createElement('div');
   box.className = hidden ? 'pdf-scroll pdf-next' : 'pdf-scroll';
+  if (!hidden) box.setAttribute(SELECT_SCOPE, '');
   box.tabIndex = -1;
   const inner = document.createElement('div');
   inner.className = 'pdfViewer';
@@ -362,6 +365,7 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
         applySavedPdfScroll(g, saved, doc.numPages);
       }
       g.box.classList.remove('pdf-next');
+      g.box.setAttribute(SELECT_SCOPE, '');
       gen.current = g;
       next = undefined;
       prev?.destroy();
@@ -488,10 +492,8 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
   const onBodyContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest('.find-bar')) return;
-    const rawSel = window.getSelection?.()?.toString() ?? '';
-    const trimmedSel = rawSel.trim();
-    const seed =
-      trimmedSel && !trimmedSel.includes('\n') && !trimmedSel.includes('\r') && trimmedSel.length <= 200 ? trimmedSel : undefined;
+    const rawSel = selectionWithin(e.currentTarget)?.text ?? '';
+    const seed = singleLineSeedWithin(e.currentTarget);
     const entries: MenuEntry[] = [];
     if (rawSel) entries.push({ label: t('surface.copy'), icon: <Copy />, run: () => void copyWithFeedback(rawSel) });
     entries.push({ label: t('preview.pdf.find'), hint: keyHint('find.open'), icon: <Search />, run: () => openFind(seed) });

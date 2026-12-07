@@ -60,6 +60,7 @@ import {
   useMulti,
   type MultiScope,
 } from '../state/multiSelect';
+import { clearHiddenSubtreeState } from '../selectionScope';
 import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW, selectPress } from '../rowKeys';
 
 const tabsOf = (m: string, ws: string): MultiScope => ({ kind: 'tab', m, ws });
@@ -765,16 +766,22 @@ const PaneSlot = memo(function PaneSlot({
   shown: boolean;
   kept?: boolean;
 }) {
+  const slotRef = useRef<HTMLDivElement>(null);
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   const onActivate = useCallback(() => {
     if (!focusedRef.current) terms.mutate(m, (l) => focusPaneInLayout(l, pane));
   }, [m, pane]);
+  useLayoutEffect(() => {
+    if (kept) clearHiddenSubtreeState(slotRef.current);
+  }, [kept]);
   const style = useMemo(() => ({ left, top, width, height }), [left, top, width, height]);
   return (
     <div
+      ref={slotRef}
       className={kept ? 'pane kept' : `pane ${focused && !alone ? 'focused' : ''}`}
       style={style}
+      inert={kept || undefined}
       aria-hidden={kept || undefined}
       data-pane={kept ? undefined : pane}
       data-m={kept ? undefined : m}
@@ -902,11 +909,14 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
     return () => ro.disconnect();
   }, []);
 
-  // Re-measure synchronously when returning from hidden (e.g. closing Settings tab).
+  // Clear trapped focus/selection when hidden, and re-measure synchronously when returning (e.g. closing Settings tab).
   useLayoutEffect(() => {
-    if (hidden) return;
     const el = body.current;
     if (!el) return;
+    if (hidden) {
+      clearHiddenSubtreeState(el);
+      return;
+    }
     const r = el.getBoundingClientRect();
     const width = Math.max(0, Math.round(r.width));
     const height = Math.max(0, Math.round(r.height));

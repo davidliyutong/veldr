@@ -394,6 +394,17 @@ describe('a terminal’s pane', () => {
       rightClick();
       item(t('surface.selectAll'))!.run!();
       expect(p.selectionText()).toContain('out 0');
+      p.clearSelection();
+      expect(p.term!.hasSelection).toBe(false);
+      if (navigator.platform.startsWith('Mac')) {
+        const ta = host.querySelector('textarea')!;
+        const cmdA = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', metaKey: true, bubbles: true, cancelable: true });
+        ta.dispatchEvent(cmdA);
+        expect(cmdA.defaultPrevented).toBe(true);
+        expect(p.selectionText()).toContain('out 0');
+        expect(link.written).toEqual([]);
+        p.clearSelection();
+      }
       rightClick();
       item(t('surface.clear'))!.run!();
       await settle(20);

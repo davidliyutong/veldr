@@ -9,6 +9,8 @@
   border-top: 1px solid var(--line);
   background: var(--bg-1);
   min-width: 0;
+  -webkit-user-select: none;
+  user-select: none;
 }
 /* Every item of the status bar is a stretch of text or a button as high
    as a small control, with the same padding and the bar's text color;

@@ -5,7 +5,7 @@ import type { Appearance } from '../appearance';
 import { isCjkText } from '../../terminal/fonts';
 import type { Metrics } from '../atlas';
 import { forgetProgramClipboard, programClipboard, programClipboardCopied } from '../clipboard';
-import { keyInput } from '../input';
+import { isMac, keyInput } from '../input';
 import type { Frame, Terminal } from '../terminal';
 import type { PaneOptions } from './types';
 
@@ -22,6 +22,7 @@ export interface PaneInputHost {
   send(bytes: Uint8Array, user?: boolean): void;
   paste(text: string, o?: { safeNewlines?: boolean }): void;
   type(text: string): void;
+  selectAll(): void;
   hideMath(): void;
   onFocusTransition(focused: boolean): void;
   schedule(): void;
@@ -129,6 +130,11 @@ export class PaneInputController {
     this.h.hideMath();
     if (this.h.o.appKey(ev)) {
       ev.preventDefault();
+      return;
+    }
+    if (isMac && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && (ev.key ?? '').toLowerCase() === 'a') {
+      ev.preventDefault();
+      this.h.selectAll();
       return;
     }
     const term = this.h.getTerm();

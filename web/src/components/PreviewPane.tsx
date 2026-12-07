@@ -18,6 +18,7 @@ import { canDownload, startDownload } from '../download';
 import { paneFindKey, useFindTarget } from '../findTarget';
 import { t } from '../i18n';
 import { keyHint } from '../keymap';
+import { selectionWithin, singleLineSeedWithin } from '../selectionActions';
 import { selectScope } from '../selectionScope';
 import { usePluginOn } from '../plugins/registry';
 import { Code } from '../highlight/Code';
@@ -540,10 +541,8 @@ export function PreviewPane({
   const onBodyContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest('.pdf-view, .find-bar')) return;
-    const rawSel = window.getSelection?.()?.toString() ?? '';
-    const trimmedSel = rawSel.trim();
-    const seed =
-      trimmedSel && !trimmedSel.includes('\n') && !trimmedSel.includes('\r') && trimmedSel.length <= 200 ? trimmedSel : undefined;
+    const rawSel = selectionWithin(e.currentTarget)?.text ?? '';
+    const seed = singleLineSeedWithin(e.currentTarget);
     const entries: MenuEntry[] = [];
     if (rawSel) entries.push({ label: t('surface.copy'), icon: <Copy />, run: () => copyText(rawSel) });
     if (canFindText) entries.push({ label: t('preview.find'), hint: keyHint('find.open'), icon: <Search />, run: () => openFind(seed) });
@@ -650,7 +649,13 @@ export function PreviewPane({
           onClose={closeFind}
         />
       )}
-      <div className="preview-body" ref={bodyRef} {...selectScope} onScroll={onBodyScroll} onContextMenu={onBodyContextMenu}>
+      <div
+        className="preview-body"
+        ref={bodyRef}
+        {...(!isMedia || error ? selectScope : undefined)}
+        onScroll={onBodyScroll}
+        onContextMenu={onBodyContextMenu}
+      >
         {error && <div className="error pad">{error}</div>}
         {isMedia && <MediaView m={m} path={path} pane={pane} shown={shown} menu={fileItems} />}
         {text !== undefined &&

@@ -123,6 +123,13 @@ textarea.input {
   padding: 4px 6px;
   line-height: 1.45;
 }
+/* Editable fields always allow text selection, even inside user-select: none chrome. */
+input,
+textarea,
+[contenteditable]:not([contenteditable='false']) {
+  -webkit-user-select: text;
+  user-select: text;
+}
 select:focus-visible,
 .input:focus,
 .settings-input:focus,

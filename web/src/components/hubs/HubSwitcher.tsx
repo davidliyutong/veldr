@@ -163,7 +163,9 @@ export function HubSwitcher() {
       if (rootRef.current && !rootRef.current.contains(ev.target as Node)) setOpen(false);
     };
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setOpen(false);
+      if (ev.defaultPrevented || ev.key !== 'Escape') return;
+      ev.preventDefault();
+      setOpen(false);
     };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);

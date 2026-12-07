@@ -2,7 +2,7 @@
 // in-preview Cmd+F find bar for EditorPane.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { Code as CodeIcon, Columns2, Copy, ExternalLink, Eye, FolderTree, Link } from 'lucide-react';
+import { Code as CodeIcon, Columns2, Copy, ExternalLink, Eye, FolderTree, Link, TextSelect } from 'lucide-react';
 import { highlightDomMatches } from '../../../components/domFind';
 import { PaneFindBar } from '../../../components/FindBar';
 import { openMenu, type MenuEntry } from '../../../contextMenu';
@@ -11,6 +11,7 @@ import { t } from '../../../i18n';
 import { safeLink } from '../../../markdown/links';
 import { Markdown } from '../../../markdown/Markdown';
 import { rangeAnchor, selectionMenuItems, selectionWithin } from '../../../selectionActions';
+import { selectScope, selectScopeText } from '../../../selectionScope';
 import { openWebLink } from '../../../terminal/openLink';
 import { compileFindQuery } from '../../../vt/find';
 import { copyText, openEditor, reveal, revealEntries } from '../ops';
@@ -173,9 +174,11 @@ export function MarkdownPreview({ m, path, mdMode, deferredContent, previewRef, 
         ref={previewRef}
         className="files-md-preview"
         tabIndex={-1}
+        {...selectScope}
         onScroll={(e) => onScroll(e.currentTarget)}
         onContextMenu={(e) => {
-          const sel = window.getSelection()?.toString() ?? '';
+          const inPreview = selectionWithin(e.currentTarget);
+          const sel = inPreview?.text ?? '';
           const anchor = (e.target as HTMLElement | null)?.closest<HTMLAnchorElement>('a[href]');
           const rawHref = anchor?.getAttribute('href') ?? undefined;
           const webHref = rawHref ? safeLink(rawHref) : undefined;
@@ -186,10 +189,15 @@ export function MarkdownPreview({ m, path, mdMode, deferredContent, previewRef, 
               disabled: !sel,
               run: () => void copyText(sel),
             },
+            {
+              label: t('surface.selectAll'),
+              icon: <TextSelect />,
+              disabled: !deferredContent,
+              run: () => selectScopeText(e.currentTarget),
+            },
           ];
           // The actions on text selected in the preview (Explain,
           // Translate), their result placed by the selection.
-          const inPreview = selectionWithin(e.currentTarget);
           if (inPreview) {
             entries.push(
               'sep',

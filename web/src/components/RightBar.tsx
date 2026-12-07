@@ -9,7 +9,7 @@ import { memo, useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, SquareArrowOutUpLeft, X } from 'lucide-react';
 import { moveRailId, orderRailItems, PANEL_WIDTH, useStore } from '../state/store';
 import { usePanels } from '../plugins/registry';
-import { keyHint } from '../keymap';
+import { keyContext, keyHint } from '../keymap';
 import { t } from '../i18n';
 import type { PanelDef } from '../plugins/api';
 import { openMenu, type MenuEntry } from '../contextMenu';
@@ -152,9 +152,11 @@ const Panel = memo(function Panel({ panel }: { panel: PanelDef }) {
   // Where the body's own actions go (PanelActions): the header's slot.
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   useEffect(() => {
-    // Escape hides the panel while it lies over the panes.
+    // Escape hides the panel while it lies over the panes, unless an overlay or dialog is open.
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape' && window.matchMedia('(max-width: 760px)').matches) useStore.getState().setPanel(undefined);
+      if (ev.defaultPrevented || ev.key !== 'Escape' || keyContext() === 'dialog') return;
+      if (document.querySelector('.context-menu, .picker')) return;
+      if (window.matchMedia('(max-width: 760px)').matches) useStore.getState().setPanel(undefined);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

@@ -8,6 +8,7 @@ import { host, hostCaps } from '../../host';
 import type { HubConnectionState, HubListSnapshot, PairedHubSummary } from '../../host/contract';
 import { t } from '../../i18n';
 import { knownCodeText } from '../../lib/api';
+import { selectScope } from '../../selectionScope';
 import { useStore } from '../../state/store';
 import { HUBS_PAGE } from './HubsPage';
 import { applyHubStatusEvent } from './HubSwitcher';
@@ -176,7 +177,7 @@ export function RemoteDisconnectBanner() {
         </div>
       </div>
       {hub.stderr && (
-        <pre className="remote-banner-stderr" data-testid="remote-banner-stderr">
+        <pre className="remote-banner-stderr" data-testid="remote-banner-stderr" {...selectScope}>
           {hub.stderr}
         </pre>
       )}

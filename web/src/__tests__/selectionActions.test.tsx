@@ -16,7 +16,14 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { isItem, useMenu, type MenuEntry } from '../contextMenu';
 import { surfaceMenu } from '../menus';
-import { pointAnchor, rangeAnchor, registerSelectionAction, selectionMenuItems, selectionWithin } from '../selectionActions';
+import {
+  pointAnchor,
+  rangeAnchor,
+  registerSelectionAction,
+  selectionMenuItems,
+  selectionWithin,
+  singleLineSeedWithin,
+} from '../selectionActions';
 import { Conversation } from '../conversation/Conversation';
 import type { ChatEvent, SourceEvent } from '../conversation/model';
 import type { ChatSource } from '../conversation/source';
@@ -105,6 +112,15 @@ describe('the registry', () => {
       select(outside);
       expect(selectionWithin(root)).toBeUndefined();
       select(root.querySelector('textarea')!);
+      expect(selectionWithin(root)).toBeUndefined();
+      // Hidden, kept and inert subtrees never report stale selections or Find seeds.
+      select(root.querySelector('p')!);
+      expect(singleLineSeedWithin(root)).toBe('inside');
+      root.setAttribute('inert', '');
+      expect(selectionWithin(root)).toBeUndefined();
+      expect(singleLineSeedWithin(root)).toBeUndefined();
+      root.removeAttribute('inert');
+      root.classList.add('pane', 'kept');
       expect(selectionWithin(root)).toBeUndefined();
     } finally {
       root.remove();

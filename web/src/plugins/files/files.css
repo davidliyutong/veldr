@@ -145,6 +145,8 @@
   padding: 0 4px 0 10px;
   border-bottom: 1px solid var(--line);
   font-size: var(--fs-md);
+  -webkit-user-select: none;
+  user-select: none;
 }
 .files-dirty {
   color: var(--fg);

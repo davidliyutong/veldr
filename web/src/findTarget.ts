@@ -113,8 +113,8 @@ function domDepth(el: HTMLElement): number {
   return d;
 }
 
-/** Picks the higher-precedence active target from `list` by priority then recency. */
-function pickBest(list: Entry[]): FindTarget | undefined {
+/** Picks the higher-precedence active entry from `list` by priority then recency. */
+function pickBestEntry(list: Entry[]): Entry | undefined {
   let best: Entry | undefined;
   for (const e of list) {
     if (!e.target.isActive()) continue;
@@ -126,13 +126,13 @@ function pickBest(list: Entry[]): FindTarget | undefined {
     const pb = best.target.priority ?? 0;
     if (pa > pb || (pa === pb && e.order > best.order)) best = e;
   }
-  return best?.target;
+  return best;
 }
 
-/** Active target matching an exact id, or any active target whose DOM container
+/** Active entry matching an exact id, or any active entry whose DOM container
  * lives inside `paneEl` (for child views mounted inside a pane, e.g. PdfView
  * inside PreviewPane). */
-function targetForIdOrPane(id: string, paneEl?: Element | null): FindTarget | undefined {
+function entryForIdOrPane(id: string, paneEl?: Element | null): Entry | undefined {
   const direct = entries.get(id);
   const candidates: Entry[] = [];
   if (direct && direct.target.isActive()) candidates.push(direct);
@@ -157,7 +157,7 @@ function targetForIdOrPane(id: string, paneEl?: Element | null): FindTarget | un
       bestDepth = d;
     }
   }
-  return best.target;
+  return best;
 }
 
 /** The currently focused workspace pane's `(m, pane)` from store/layout state. */
@@ -193,24 +193,37 @@ function paneElement(m: string, pane: string): Element | null {
   return null;
 }
 
-/** Resolves the FindTarget that should handle Find right now, or undefined when
- * no registered surface applies (callers may fall back to terminal search). */
-export function activeFindTarget(): FindTarget | undefined {
+export interface ActiveFindMatch {
+  target: FindTarget;
+  container: HTMLElement | null;
+}
+
+const toMatch = (entry: Entry | undefined, fallbackContainer?: Element | null): ActiveFindMatch | undefined =>
+  entry
+    ? {
+        target: entry.target,
+        container: entry.container?.() ?? (fallbackContainer instanceof HTMLElement ? fallbackContainer : null),
+      }
+    : undefined;
+
+/** Resolves the FindTarget and its DOM container that should handle Find right
+ * now, or undefined when no registered surface applies. */
+export function activeFindMatch(): ActiveFindMatch | undefined {
   // 0a. Explicit synchronous preference (forwarded native WebContentsView shortcut).
   if (preferredId) {
     const hit = entries.get(preferredId);
-    if (hit?.target.isActive()) return hit.target;
+    if (hit?.target.isActive()) return toMatch(hit);
   }
 
   // 0b. Native embedded view currently holding OS focus outside the host DOM.
   if (nativeFocusedId) {
     const hit = entries.get(nativeFocusedId);
-    if (hit?.target.isActive()) return hit.target;
+    if (hit?.target.isActive()) return toMatch(hit);
   }
 
   const activeEl = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-  // 1. Target whose registered container (or closest [data-find-scope]) contains activeElement.
+  // 1. Target whose registered container (or closest [data-find-scope]) contains activeEl.
   if (activeEl) {
     let best: Entry | undefined;
     let bestDepth = -1;
@@ -226,20 +239,20 @@ export function activeFindTarget(): FindTarget | undefined {
         bestDepth = depth;
       }
     }
-    if (best) return best.target;
+    if (best) return toMatch(best);
 
-    // Also inspect closest [data-find-scope] attribute on ancestors of activeElement.
+    // Also inspect closest [data-find-scope] attribute on ancestors of activeEl.
     let scopeEl: Element | null = activeEl.closest('[data-find-scope]');
     while (scopeEl) {
       const id = scopeEl.getAttribute('data-find-scope');
       if (id) {
         const hit = entries.get(id);
-        if (hit?.target.isActive()) return hit.target;
+        if (hit?.target.isActive()) return toMatch(hit, scopeEl);
       }
       scopeEl = scopeEl.parentElement?.closest('[data-find-scope]') ?? null;
     }
 
-    // If activeElement is inside a workspace pane chrome (e.g. .pane-header)
+    // If activeEl is inside a workspace pane chrome (e.g. .pane-header)
     // outside a child's own container, match that pane's registered target(s).
     const domPane = activeEl.closest('.pane[data-pane], .pane-header[data-pane]');
     if (domPane) {
@@ -247,8 +260,8 @@ export function activeFindTarget(): FindTarget | undefined {
       const pane = domPane.getAttribute('data-pane');
       if (m && pane) {
         const paneBox = domPane.closest('.pane[data-pane]') ?? paneElement(m, pane);
-        const hit = targetForIdOrPane(paneFindKey(m, pane), paneBox);
-        if (hit) return hit;
+        const hit = entryForIdOrPane(paneFindKey(m, pane), paneBox);
+        if (hit) return toMatch(hit, paneBox);
       }
     }
 
@@ -258,42 +271,49 @@ export function activeFindTarget(): FindTarget | undefined {
       const panelId = panelEl.getAttribute('data-panel') || useStore.getState().panel;
       if (panelId) {
         const byId = entries.get(panelFindKey(panelId));
-        if (byId?.target.isActive()) return byId.target;
+        if (byId?.target.isActive()) return toMatch(byId, panelEl);
       }
       const inPanel: Entry[] = [];
       for (const e of entries.values()) {
         const el = e.container?.();
         if (el && panelEl.contains(el)) inPanel.push(e);
       }
-      const bestPanel = pickBest(inPanel);
-      if (bestPanel) return bestPanel;
+      const bestPanel = pickBestEntry(inPanel);
+      if (bestPanel) return toMatch(bestPanel, panelEl);
     }
   }
 
   // 3. Currently focused workspace pane's registered target.
   const focused = focusedWorkspacePane();
   if (focused) {
-    const hit = targetForIdOrPane(paneFindKey(focused.m, focused.pane), paneElement(focused.m, focused.pane));
-    if (hit) return hit;
+    const paneBox = paneElement(focused.m, focused.pane);
+    const hit = entryForIdOrPane(paneFindKey(focused.m, focused.pane), paneBox);
+    if (hit) return toMatch(hit, paneBox);
   }
 
   // 4. Active settings tab target when settings tab is shown.
   if (!isDetachedWindow() && useStore.getState().settingsTab?.active) {
-    const direct = entries.get(SETTINGS_FIND_KEY);
-    if (direct?.target.isActive()) return direct.target;
     const settingsEl = typeof document !== 'undefined' ? document.querySelector('.settings-panel') : null;
+    const direct = entries.get(SETTINGS_FIND_KEY);
+    if (direct?.target.isActive()) return toMatch(direct, settingsEl);
     if (settingsEl) {
       const inSettings: Entry[] = [];
       for (const e of entries.values()) {
         const el = e.container?.();
         if (el && settingsEl.contains(el)) inSettings.push(e);
       }
-      const bestSettings = pickBest(inSettings);
-      if (bestSettings) return bestSettings;
+      const bestSettings = pickBestEntry(inSettings);
+      if (bestSettings) return toMatch(bestSettings, settingsEl);
     }
   }
 
   return undefined;
+}
+
+/** Resolves the FindTarget that should handle Find right now, or undefined when
+ * no registered surface applies (callers may fall back to terminal search). */
+export function activeFindTarget(): FindTarget | undefined {
+  return activeFindMatch()?.target;
 }
 
 /** Registers a React surface as a FindTarget while mounted. Handlers stay fresh

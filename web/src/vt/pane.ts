@@ -101,6 +101,7 @@ export class TermPane {
       send: (bytes, user) => this.send(bytes, user),
       paste: (text, opts) => this.paste(text, opts),
       type: (text) => this.type(text),
+      selectAll: () => this.selectAll(),
       hideMath: () => this.hideMath(),
       onFocusTransition: (f) => this.onFocusTransition(f),
       schedule: () => this.schedule(),

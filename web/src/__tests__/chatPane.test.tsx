@@ -736,6 +736,21 @@ describe('the chat pane', () => {
     expect(sel.toString()).toBe('Selectable agent reply text.');
     sel.removeAllRanges();
 
+    // A selection in another pane or plugin panel outside .chat-body does NOT block composer focus.
+    const outside = document.createElement('p');
+    outside.textContent = 'Other pane selection';
+    document.body.appendChild(outside);
+    try {
+      const outsideRange = document.createRange();
+      outsideRange.selectNodeContents(outside);
+      sel.addRange(outsideRange);
+      await act(async () => void body.dispatchEvent(new FocusEvent('focusin', { bubbles: true })));
+      expect(document.activeElement).toBe(input);
+    } finally {
+      sel.removeAllRanges();
+      outside.remove();
+    }
+
     // Pointer-down inside .conv-scroll blocks focus stealing during click/drag.
     input.blur();
     await act(async () => {

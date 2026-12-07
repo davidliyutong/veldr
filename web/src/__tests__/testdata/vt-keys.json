@@ -468,6 +468,16 @@
       }
     },
     {
+      "name": "Cmd+A",
+      "event": {
+        "key": "a",
+        "code": "KeyA",
+        "metaKey": true
+      },
+      "note": "Select All on macOS selects the terminal's view and sends nothing to the program.",
+      "bytes": null
+    },
+    {
       "name": "Cmd+C",
       "event": {
         "key": "c",

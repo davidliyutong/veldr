@@ -50,6 +50,8 @@
   padding: 0 4px;
   font-size: var(--fs-md);
   border-bottom: 1px solid var(--line);
+  -webkit-user-select: none;
+  user-select: none;
 }
 .pdf-page {
   width: 4em;
@@ -72,6 +74,8 @@
 }
 .pdf-scroll.pdf-next {
   visibility: hidden;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .pdf-note {
   position: absolute;
@@ -95,6 +99,8 @@
   padding: 0 4px 0 10px;
   font-size: var(--fs-md);
   border-bottom: 1px solid var(--line);
+  -webkit-user-select: none;
+  user-select: none;
 }
 .preview-body {
   flex: 1;

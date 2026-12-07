@@ -34,6 +34,8 @@ import { EditorPane, resetFileCache, resetWordWrapPref, setWordWrap } from '../p
 import { cursorInfo, cursorLabel, statusColumn, type ModelLike, type SelectionLike } from '../plugins/files/CursorStatus';
 import { isItem, useMenu } from '../contextMenu';
 import { registerSelectionAction } from '../selectionActions';
+import { containSelections } from '../selectionScope';
+import { isMac } from '../keys';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
@@ -231,16 +233,42 @@ describe('Monaco context menu, soft-wrap and Markdown preview context menu', () 
     });
     const labels = (useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label);
     expect(labels).toContain(t('surface.copy'));
+    expect(labels).toContain(t('surface.selectAll'));
     expect(labels).toContain(t('files.markdown.split'));
     expect(labels).toContain(t('files.markdown.source'));
     expect(labels).toContain(t('files.copyPath'));
     expect(labels).toContain(t('files.reveal'));
 
-    // Text selected in the preview: the actions on a selection follow Copy,
+    // A selection in a sibling plugin panel does not enable Copy in Markdown preview,
+    // and Cmd/Ctrl+A selects ONLY the Markdown preview, never the sibling plugin panel.
+    const pluginAside = document.createElement('aside');
+    pluginAside.className = 'panel';
+    pluginAside.innerHTML = '<div class="panel-body"><p id="plugin-p">Plugin sidebar text</p></div>';
+    document.body.appendChild(pluginAside);
+    const offContain = containSelections(window);
+
+    // Text selected in the preview: the actions on a selection follow Copy and Select All,
     // with the file and its language.
     const run = vi.fn();
     const off = registerSelectionAction({ id: 'test.explain', label: 'ai.menu.explain', run });
     try {
+      const stray = document.createRange();
+      stray.selectNodeContents(pluginAside.querySelector('#plugin-p')!);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(stray);
+      await act(async () => {
+        preview.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 60 }));
+      });
+      const strayItems = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      expect(strayItems.find((e) => e.label === t('surface.copy'))?.disabled).toBe(true);
+
+      window.getSelection()!.removeAllRanges();
+      const cmdA = new KeyboardEvent('keydown', { key: 'a', metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true });
+      preview.dispatchEvent(cmdA);
+      expect(cmdA.defaultPrevented).toBe(true);
+      expect(window.getSelection()!.toString()).toContain('Check Example for details.');
+      expect(window.getSelection()!.toString()).not.toContain('Plugin sidebar text');
+
       expect(labels).not.toContain(t('ai.menu.explain'));
       const range = document.createRange();
       range.selectNodeContents(preview.querySelector('p')!);
@@ -250,7 +278,7 @@ describe('Monaco context menu, soft-wrap and Markdown preview context menu', () 
         preview.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 60 }));
       });
       const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
-      expect(items.map((e) => e.label).slice(0, 2)).toEqual([t('surface.copy'), t('ai.menu.explain')]);
+      expect(items.map((e) => e.label).slice(0, 3)).toEqual([t('surface.copy'), t('surface.selectAll'), t('ai.menu.explain')]);
       items.find((e) => e.label === t('ai.menu.explain'))!.run!();
       expect(run).toHaveBeenCalledWith(
         'Check Example for details.',
@@ -258,6 +286,8 @@ describe('Monaco context menu, soft-wrap and Markdown preview context menu', () 
       );
     } finally {
       off();
+      offContain();
+      pluginAside.remove();
       window.getSelection()!.removeAllRanges();
     }
   });

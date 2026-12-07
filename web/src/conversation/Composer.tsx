@@ -178,6 +178,7 @@ export const Composer = memo(function Composer({
   const picker = useRef<HTMLInputElement>(null);
   const plusBtnRef = useRef<HTMLButtonElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
   const listId = useId();
   const inputs = useInputHistory(historyKey ?? (source.id ? `chat:${source.id}` : `composer:${listId}`));
 
@@ -366,7 +367,7 @@ export const Composer = memo(function Composer({
   const togglePreview = () => {
     setPreview((p) => {
       const next = !p;
-      if (!next) queueMicrotask(() => inputRef.current?.focus());
+      queueMicrotask(() => (next ? previewRef.current?.focus({ preventScroll: true }) : inputRef.current?.focus()));
       return next;
     });
   };
@@ -576,6 +577,7 @@ export const Composer = memo(function Composer({
           shown={menu.shown}
           composerTargetId={composerTargetId}
           inputRef={inputRef}
+          previewRef={previewRef}
           backdropRef={backdropRef}
           plusBtnRef={plusBtnRef}
           pickerRef={picker}

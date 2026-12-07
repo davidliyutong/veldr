@@ -12,6 +12,8 @@ import { paneFindKey } from '../../findTarget';
 import { Conversation, type ConversationHandle } from '../../conversation/Conversation';
 import type { ModelPickerConfig } from '../../conversation/source';
 import { t } from '../../i18n';
+import { selectionWithin } from '../../selectionActions';
+import { selectScope } from '../../selectionScope';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
@@ -234,7 +236,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             ) {
               return;
             }
-            if (window.getSelection()?.toString()) return;
+            if (selectionWithin(e.currentTarget)) return;
             conv.current?.focus();
           }}
         >
@@ -270,7 +272,7 @@ function Stderr({ text }: { text: string }) {
   return (
     <details className="chat-stderr" open={open} onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
       <summary>{t('chat.stderr')}</summary>
-      {open && <pre>{text}</pre>}
+      {open && <pre {...selectScope}>{text}</pre>}
     </details>
   );
 }

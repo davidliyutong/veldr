@@ -81,6 +81,40 @@ describe('dialogs', () => {
     await act(async () => root.unmount());
     holder.remove();
   });
+
+  it('moves initial focus into the dialog and wraps Tab / Shift+Tab without escaping to outside controls', async () => {
+    const outside = document.createElement('button');
+    outside.textContent = 'Outside';
+    const holder = document.createElement('div');
+    document.body.append(outside, holder);
+    outside.focus();
+    const root = createRoot(holder);
+    await act(async () => root.render(createElement(Dialogs)));
+    const ask = confirmDialog({ title: 'T', message: 'M', confirm: 'Go' });
+    await act(async () => {});
+    const modal = document.body.querySelector<HTMLElement>('.modal')!;
+    const buttons = [...modal.querySelectorAll<HTMLButtonElement>('button')];
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    // Tab on the last button wraps back to the first button inside the modal.
+    buttons[buttons.length - 1]!.focus();
+    const fwd = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    await act(async () => void buttons[buttons.length - 1]!.dispatchEvent(fwd));
+    expect(fwd.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(buttons[0]);
+
+    // Shift+Tab on the first button wraps to the last button inside the modal.
+    const back = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+    await act(async () => void buttons[0]!.dispatchEvent(back));
+    expect(back.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(buttons[buttons.length - 1]);
+
+    await act(async () => modal.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
+    expect(await ask).toBe(true);
+    await act(async () => root.unmount());
+    holder.remove();
+    outside.remove();
+  });
 });
 
 describe('expandPath and folderProblem', () => {

@@ -4,6 +4,7 @@ import { ArrowUp, FastForward, ListPlus, Square, Zap } from 'lucide-react';
 import { t } from '../../i18n';
 import { Spinner } from '../../ui/Spinner';
 import { Markdown } from '../../markdown/Markdown';
+import { selectScope } from '../../selectionScope';
 import { markComposerDictationActive, type ComposerSpeechProps } from '../aiHooks';
 import { IMAGE_TYPES } from '../attach';
 import type { Delivery } from '../source';
@@ -35,6 +36,7 @@ export function ComposerInputRow({
   shown,
   composerTargetId,
   inputRef,
+  previewRef,
   backdropRef,
   plusBtnRef,
   pickerRef,
@@ -81,6 +83,7 @@ export function ComposerInputRow({
   shown: number;
   composerTargetId: string;
   inputRef: RefObject<HTMLTextAreaElement | null>;
+  previewRef?: RefObject<HTMLDivElement | null>;
   backdropRef: RefObject<HTMLDivElement | null>;
   plusBtnRef: RefObject<HTMLButtonElement | null>;
   pickerRef: RefObject<HTMLInputElement | null>;
@@ -116,7 +119,14 @@ export function ComposerInputRow({
     >
       <div className="conv-field" data-valid-slash={validSlashToken || undefined}>
         {preview && (
-          <div className="conv-composer-preview" role="region" aria-label={t('conversation.markdown.previewLabel')}>
+          <div
+            ref={previewRef}
+            className="conv-composer-preview"
+            role="region"
+            tabIndex={-1}
+            aria-label={t('conversation.markdown.previewLabel')}
+            {...selectScope}
+          >
             {text.trim() ? (
               <Markdown text={text} variant="compact" base={base} codeCopy={false} />
             ) : (

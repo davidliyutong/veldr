@@ -17,7 +17,7 @@ import { ContextMenu } from './ContextMenu';
 import { choiceDialog, quitDialog, useDialog } from '../dialog';
 import { rememberClosed, undoMs } from '../closedPanes';
 import { setLeaving, warnOnUnload } from '../unsaved';
-import { closeWindowPane, handleKey, handleEditorKey, leaveWindowPane } from '../keymap';
+import { closeWindowPane, installPageKeys, leaveWindowPane } from '../keymap';
 import { runMenuCommand } from '../desktop';
 import { host, hostCaps } from '../host';
 import { frameKey as codeFrameKey, windowFocused } from '../codeFrames';
@@ -441,18 +441,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     };
     window.addEventListener('pagehide', onPageHide);
 
-    const onCaptureKey = (ev: KeyboardEvent) => {
-      const el = ev.target as HTMLElement | null;
-      if (!el || el.closest('.term-host') || el.closest('.pane-header') || el.closest('.inline-edit')) return;
-      if (el.closest('.pane')) handleEditorKey(ev);
-    };
-    const onKey = (ev: KeyboardEvent) => {
-      const el = ev.target as HTMLElement | null;
-      if (el?.closest('.term-host') || el?.closest('.monaco-editor') || el?.closest('input, textarea, iframe, [contenteditable]')) return;
-      handleKey(ev);
-    };
-    window.addEventListener('keydown', onCaptureKey, true);
-    window.addEventListener('keydown', onKey);
+    const offPageKeys = installPageKeys(window);
 
     return () => {
       uiClosed = true;
@@ -472,8 +461,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       offCloseReq();
       offMenuCmd();
       window.removeEventListener('pagehide', onPageHide);
-      window.removeEventListener('keydown', onCaptureKey, true);
-      window.removeEventListener('keydown', onKey);
+      offPageKeys();
     };
   }, [m, pane, confirmTabUnsaved, closeOwnedTab]);
 

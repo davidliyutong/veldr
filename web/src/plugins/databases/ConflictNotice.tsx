@@ -2,6 +2,7 @@
 // read (409 conflict): the row as it is now, if it still is, to reload.
 import { TriangleAlert } from 'lucide-react';
 import { t } from '../../i18n';
+import { selectScope } from '../../selectionScope';
 import type { ConflictState } from './model';
 
 export function ConflictNotice({ conflict, onReload, onDismiss }: { conflict: ConflictState; onReload(): void; onDismiss(): void }) {
@@ -15,7 +16,9 @@ export function ConflictNotice({ conflict, onReload, onDismiss }: { conflict: Co
         {conflict.current && (
           <>
             <span className="db-conflict-label">{t('databases.conflict.currentValues')}</span>
-            <pre className="db-conflict-values">{JSON.stringify(conflict.current, null, 2)}</pre>
+            <pre className="db-conflict-values" {...selectScope}>
+              {JSON.stringify(conflict.current, null, 2)}
+            </pre>
           </>
         )}
         <div className="db-conflict-actions">

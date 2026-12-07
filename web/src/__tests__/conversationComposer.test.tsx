@@ -1535,14 +1535,19 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     await key({ key: 'b', ctrlKey: true });
     expect(field().value).toBe('hello **world**');
 
-    // Toggle Markdown preview from the + menu.
+    // Toggle Markdown preview from the + menu: preview carries data-select-scope,
+    // receives focus, and toggles back on Ctrl/Cmd+Shift+P.
     await click(q<HTMLButtonElement>('.conv-plus-btn')!);
     const toggle = document.body.querySelector<HTMLButtonElement>('.conv-plus-menu .conv-preview-toggle')!;
     await click(toggle);
     expect(field().hidden).toBe(true);
-    expect(q('.conv-composer-preview')).not.toBeNull();
-    await click(q<HTMLButtonElement>('.conv-plus-btn')!);
-    await click(document.body.querySelector<HTMLButtonElement>('.conv-plus-menu .conv-preview-toggle')!);
+    const previewEl = q<HTMLElement>('.conv-composer-preview')!;
+    expect(previewEl).not.toBeNull();
+    expect(previewEl.hasAttribute('data-select-scope')).toBe(true);
+    expect(document.activeElement).toBe(previewEl);
+    await act(async () => {
+      previewEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    });
     expect(field().hidden).toBe(false);
     expect(q('.conv-composer-preview')).toBeNull();
   });

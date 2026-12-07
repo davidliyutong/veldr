@@ -45,6 +45,8 @@
 .git-detail-head {
   display: flex;
   align-items: center;
+  -webkit-user-select: none;
+  user-select: none;
   gap: 2px;
   min-width: 0;
 }

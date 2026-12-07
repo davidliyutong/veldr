@@ -194,7 +194,7 @@ export function Palette() {
 
   return (
     <div className="palette-backdrop" data-float="" onMouseDown={close}>
-      <div className="palette" onMouseDown={(e) => e.stopPropagation()}>
+      <div className="palette" onMouseDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
         <input
           ref={inputRef}
           value={q}
@@ -205,7 +205,9 @@ export function Palette() {
           }}
           onKeyDown={(e) => {
             if (e.key === 'Escape') close();
-            else if (e.key === 'ArrowDown') move(sel + 1);
+            else if (e.key === 'Tab') {
+              // Keep focus trapped in the palette's single search input.
+            } else if (e.key === 'ArrowDown') move(sel + 1);
             else if (e.key === 'ArrowUp') move(sel - 1);
             else if (e.key === 'PageDown') move(sel + page);
             else if (e.key === 'PageUp') move(sel - page);

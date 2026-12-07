@@ -7,7 +7,7 @@
 import { actions, attentionList, current, placeOpen } from './actions';
 import { hasClosed } from './closedPanes';
 import { closeDetachedWindow, DETACHED_ALLOWED_COMMANDS, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from './detachedWindow';
-import { activeFindTarget, type FindTarget } from './findTarget';
+import { activeFindMatch, type ActiveFindMatch, type FindTarget } from './findTarget';
 import { fullDiskAccessAvailable, openFullDiskAccess } from './fullDiskAccess';
 import { defineCommands } from './keymap';
 import { openPaneMenu } from './menus';
@@ -15,6 +15,7 @@ import { canGo } from './paneHistory';
 import type { CommandDef } from './plugins/api';
 import { activePanels } from './plugins/registry';
 import { railPool, sidebarPanel } from './railPool';
+import { singleLineSeedWithin } from './selectionActions';
 import { paneHandle } from './state/panes';
 import { useStore } from './state/store';
 import { closeSelectedTabs, hasMultiSelectedTabs } from './state/tabSelection';
@@ -147,17 +148,14 @@ function terminalFindTarget(): FindTarget | undefined {
   };
 }
 
-/** Single-line non-input page selection suitable for seeding Find, if any. */
-function selectionSeed(): string | undefined {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
-  const active = document.activeElement;
-  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) return undefined;
-  const raw = window.getSelection?.()?.toString().trim();
-  if (!raw || raw.includes('\n') || raw.includes('\r') || raw.length > 200) return undefined;
-  return raw;
-}
+const resolveFindMatch = (): ActiveFindMatch | undefined => {
+  const active = activeFindMatch();
+  if (active) return active;
+  const term = terminalFindTarget();
+  return term ? { target: term, container: null } : undefined;
+};
 
-const resolveFind = (): FindTarget | undefined => activeFindTarget() ?? terminalFindTarget();
+const resolveFind = (): FindTarget | undefined => resolveFindMatch()?.target;
 
 /** tab.select1 to tab.select9; the ninth is the last tab, as in browsers
  * (the settings tab, when open). */
@@ -345,7 +343,7 @@ export const commands: Record<string, CommandDef> = {
           return;
         }
       }
-      const paneEl = active?.closest<HTMLElement>('.pane');
+      const paneEl = active?.closest<HTMLElement>('.pane:not(.kept)');
       const paneHeader = paneEl?.querySelector<HTMLElement>('.pane-header');
       if (paneHeader && active !== paneHeader) {
         paneHeader.focus({ preventScroll: true });
@@ -418,7 +416,8 @@ export const commands: Record<string, CommandDef> = {
   'find.open': {
     enabled: () => !!resolveFind(),
     run() {
-      resolveFind()?.open(selectionSeed());
+      const match = resolveFindMatch();
+      match?.target.open(singleLineSeedWithin(match.container));
     },
   },
   'find.next': {

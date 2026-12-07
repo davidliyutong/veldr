@@ -10,6 +10,8 @@
   background: var(--bg-1);
   border-left: 1px solid var(--line);
   min-height: 0;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .rail-button {
   position: relative;
@@ -143,6 +145,8 @@
   flex: none;
   min-height: var(--h-header);
   padding: 0 4px 0 12px;
+  -webkit-user-select: none;
+  user-select: none;
 }
 /* The title and the actions: one line while they fit; else the actions go
    below the title, right-aligned, Open in Pane and Hide staying on the

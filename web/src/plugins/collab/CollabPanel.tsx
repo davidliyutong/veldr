@@ -77,6 +77,7 @@ import type { Layout } from '../../term/layout';
 import { AgentIcon } from '../../components/AgentIcon';
 import { useFollowFile } from '../../components/PluginPane';
 import { Picker, type PickerItem } from '../../components/Picker';
+import { selectScope } from '../../selectionScope';
 import { FileExplorerService, serviceRegistry, useService } from '../platform';
 import { ensurePluginLoaded, usePluginOn } from '../registry';
 import {
@@ -1763,7 +1764,9 @@ function MessageRow({
         {m.replyTo ? ` · ${t('collab.messages.replyTo', { id: m.replyTo })}` : ''}
         {` · ${t('collab.messages.chain', { chain: m.chainId })}`}
       </RowSub>
-      <pre className="collab-message-body">{m.body}</pre>
+      <pre className="collab-message-body" {...selectScope}>
+        {m.body}
+      </pre>
       {err && <ErrorState>{err}</ErrorState>}
     </Row>
   );

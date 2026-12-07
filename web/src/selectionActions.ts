@@ -81,19 +81,29 @@ export function rangeAnchor(range: Range): SelectionAnchor {
   };
 }
 
-/** Text fields keep their own selection and menu. */
-const FIELD = 'textarea, input, [contenteditable=""], [contenteditable="true"]';
+import { HIDDEN_SUBTREE, TEXT_FIELD } from './selectionScope';
 
-/** The page's selected text when it lies within root and outside a text
- * field, with its range; undefined otherwise (nothing selected, white space
- * only, or selected elsewhere). */
+/** The page's selected text when it lies within a visible `root` and outside a
+ * text field, with its range; undefined otherwise (nothing selected, white
+ * space only, hidden/kept subtree, or selected elsewhere). */
 export function selectionWithin(root: Element): { text: string; range: Range } | undefined {
+  if (root.closest(HIDDEN_SUBTREE)) return undefined;
   const sel = root.ownerDocument.defaultView?.getSelection();
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return undefined;
   const range = sel.getRangeAt(0);
   const node = range.commonAncestorContainer;
   const el = node instanceof Element ? node : node.parentElement;
-  if (!el || !root.contains(el) || el.closest(FIELD)) return undefined;
+  if (!el || !root.contains(el) || el.closest(TEXT_FIELD) || el.closest(HIDDEN_SUBTREE)) return undefined;
   const text = sel.toString();
   return text.trim() ? { text, range } : undefined;
+}
+
+/** Single-line non-input selection within `root` suitable for seeding Find. */
+export function singleLineSeedWithin(root: Element | null | undefined, maxLen = 200): string | undefined {
+  if (!root) return undefined;
+  const hit = selectionWithin(root);
+  if (!hit) return undefined;
+  const trimmed = hit.text.trim();
+  if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r') || trimmed.length > maxLen) return undefined;
+  return trimmed;
 }

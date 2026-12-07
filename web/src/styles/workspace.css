@@ -40,6 +40,8 @@
   border-bottom: 1px solid var(--line);
   background: var(--ds-color-tab-bar);
   flex: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .tabs {
   display: flex;
@@ -304,6 +306,8 @@
 .pane.kept {
   content-visibility: hidden;
   pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .pane.kept *,
 .tab-panes[hidden] * {
