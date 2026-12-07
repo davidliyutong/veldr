@@ -25,6 +25,7 @@ import { ago, folderOf, leafName, letterColor, type Badge } from './shared';
 import { FileIcon } from '../../fileIcons';
 import { checkoutRemote, copy, deleteTag, openDiff, openGraph, short } from './ops';
 import { remoteOf } from './pickers';
+import { changedFileEntries, commitEntries } from './commitMenu';
 import { panelMemory, useKept } from './memory';
 import { repoKey, runGit, useGit } from './state';
 import { DragClass } from '../../drag';
@@ -276,10 +277,15 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
         onClick={() => setExpanded(isOpen ? undefined : c.hash)}
         onContextMenu={(e) => {
           e.preventDefault();
-          openMenu(e, [
-            { label: t('git.graph.copyHash'), run: () => copy(c.hash) },
-            { label: t('git.openGraph'), run: () => void openGraph(m, root) },
-          ]);
+          openMenu(
+            e,
+            commitEntries(m, root, c, {
+              viewOnly,
+              current: branch,
+              head,
+              more: [{ label: t('git.graph.showInGraph'), run: () => void openGraph(m, root, c.hash) }],
+            }),
+          );
         }}
       >
         <GraphCell row={row} width={lanes} height={rowH} lane={LANE} kind={c.hash === head ? 'head' : 'commit'} />
@@ -307,15 +313,16 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
 
   const fileRow = (l: Extract<Line, { kind: 'file' }>, top: number) => {
     const f = l.f;
+    const openChanges = () =>
+      void openDiff(m, { repo: root, path: f.path, orig: f.orig, mode: 'commit', rev: l.hash, parent: l.multi ? 1 : undefined });
     return (
       <div
         key={`${l.hash}:${f.path}`}
         className="git-history-file"
         style={{ top, height: rowH }}
         title={f.orig ? `${f.orig} → ${f.path}` : f.path}
-        onClick={() =>
-          void openDiff(m, { repo: root, path: f.path, orig: f.orig, mode: 'commit', rev: l.hash, parent: l.multi ? 1 : undefined })
-        }
+        onClick={openChanges}
+        onContextMenu={(e) => openMenu(e, changedFileEntries(m, root, f.path, { openChanges, deleted: f.status === 'D' }))}
       >
         <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} through />
         <FileIcon name={leafName(f.path)} kind="file" />

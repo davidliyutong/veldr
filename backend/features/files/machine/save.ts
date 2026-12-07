@@ -19,9 +19,9 @@ import { close, constants, fchmod, fstat, fstatSync, fsync, ftruncate, lstatSync
 import { chmod, lstat, mkdir, open, readdir, realpath, rename as renameAsync, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
-import { SLUG } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { ChunkReader } from '#shared/proto/agentproto/index.ts';
+import { notePending, UPLOAD_TEMP_PREFIX } from '#machine/pending.ts';
 import { openNoLinks, renameNoReplace } from '#machine/sys/fs.ts';
 import type { Entry } from '../protocol.ts';
 import { codeOf, entryOf, errCode } from './guard.ts';
@@ -37,7 +37,7 @@ const closeAsync = promisify(close);
 const saving = new Map<string, Promise<unknown>>();
 
 /** Prefix of private 0600 temporary files streamed beside upload targets. */
-export const UPLOAD_TMP_PREFIX = `.${SLUG}-upload-`;
+export const UPLOAD_TMP_PREFIX = UPLOAD_TEMP_PREFIX;
 
 const defaultFileMode = (): number => 0o666 & ~process.umask();
 
@@ -331,6 +331,10 @@ export interface UploadFileOptions {
    * parent directory cannot hold a temp file (e.g. replacing a writable file
    * inside a read-only directory). */
   base: string;
+  /** This host's directory of the agent, where the temporary file is noted
+   * while it exists, for housekeeping to remove it if the node ends
+   * meanwhile (#machine/pending.ts). */
+  pending?: string;
   /** Target path (guard-checked; links resolved when replace is set). */
   path: string;
   /** Incoming ChunkWriter body. */
@@ -405,6 +409,7 @@ export async function uploadFile(opts: UploadFileOptions): Promise<Entry> {
     throw codeOf(tempErr);
   }
 
+  const unnote = await notePending(opts.pending, tmpPath);
   let size = 0;
   let committed = false;
   try {
@@ -520,6 +525,7 @@ export async function uploadFile(opts: UploadFileOptions): Promise<Entry> {
   } finally {
     if (!committed) removeOwn(tmpPath, fd);
     await closeAsync(fd).catch(() => {});
+    await unnote();
   }
 }
 

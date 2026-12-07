@@ -32,6 +32,15 @@ Non-goals: injecting the vault into every terminal (every program would get ever
 - **A new passphrase** needs the current one, seals everything again, and ends every authenticator, unlock entry and exemption (whoever knew the old one may have added theirs). The panel shows when it was set, since a new vault's first passphrase needs no session.
 - **A removed machine** leaves every list, exemption and workspace link, so one added later under the same id asks again; while locked it is held in `forgotten`, which lets nothing read.
 
+#### Saved ssh sign-in secrets
+
+The machines feature keeps the ssh password or key passphrase a user asked to remember here ([02](02-multi-machine-transport.md#saved-sign-in-secrets); `store/ssh.ts`, `ops/ssh.ts`), so that it is under the same key, lock and file as every other secret of the hub rather than in a store of its own.
+
+- **In the file**: `ssh`, one entry per machine: the machine's id, its target and the kind (`password`, `passphrase`) in the clear, so a locked vault can say that one is saved and forget it; the secret and ssh's prompt it answers sealed with AES-256-GCM, the additional data binding the file version, the machine, the target and the kind. Moved to another machine or target it does not open (`corrupt`) and is removed at its next use. A file without `ssh` is a vault without any; the file's version is unchanged.
+- **Kept and given only while unlocked and on**: saving needs the key (`vault_locked`, `no_passphrase`); the hub reads one only to answer ssh on its own host, and gives it to ssh only once that release is recorded in the access log as tool `ssh` (not recorded, not given), which counts as a use for the automatic lock. No route, `/ws` message, MCP tool or export file carries one, and they are no variables: no machine can ask for them.
+- **No vault session**: saving follows a sign-in the user just typed into, and the hub's own use has no page; both are the machines feature's routes (`operate`, category `machines`). A program on the hub host that calls them can at most have a secret it already knows saved, or one forgotten.
+- **A new passphrase** seals them again; one that no longer opens is dropped. **A removed machine** loses its entry at once, locked or not.
+
 ### Hub (`backend/features/vault`: `vault.ts`, `gate.ts`, `hub.ts`)
 
 The plugin `vault` (`plugins.vault.enabled`) opens the store at first use; a file that does not open answers `503` with its code and is tried again at the next use. Routes: [reference](../reference.md#variable-vault). A failure of a code several things share (`not_found`, `exists`, `full`, `busy`) says in `subject` what it is about (`group`, `preset`, `workspace_link`, `authenticator`, `exemption`, `request`, `file`), which the UI shows the text of. Every route that changes something is refused below `operate` and audited, never with values or passphrases.
@@ -113,7 +122,7 @@ The MCP server is the executable's `mcp` command (`backend/features/vault/machin
 
 ### Web UI (`web/src/plugins/vault`)
 
-The panel **Variable Vault** of the right sidebar (`view.panel.vault`): the gate (`Gate.tsx`; passphrase fields keep password managers away), then the tab chosen in the panel's header (icons with the variables' and presets' counts, [27](27-plugins.md)): variables with write-only values (`Variables.tsx`), presets and their workspaces (`Presets.tsx`, `web/src/state/workspacePresets.ts`), the access log (`AccessLog.tsx`) and per machine how to connect an MCP client (`SetupGuide.tsx`). Prompts (`Approvals.tsx`) and transfer dialogs (`Transfer.tsx`) open over every page; Biometrics in Settings (`Biometrics.tsx`) hold authenticators, Verify every Allow and exempt apps.
+The panel **Variable Vault** of the right sidebar (`view.panel.vault`): the gate (`Gate.tsx`; passphrase fields keep password managers away), then the tab chosen in the panel's header (icons with the variables' and presets' counts, [27](27-plugins.md)): variables with write-only values (`Variables.tsx`; chosen with their boxes or with ⌘/Ctrl- and Shift-clicks on their rows, only among the rows shown, [52](52-ui-components.md#selection); the chosen are exported, moved to a group, given who may read them, or deleted after one question in one request, `POST /vars/delete`, so the pages reload once; a double click on a name, or F2, renames it in place, under the same rules as the editor's rename), presets and their workspaces (`Presets.tsx`, `web/src/state/workspacePresets.ts`), the access log (`AccessLog.tsx`; its machine and outcome filters kept, the latest 300 accesses drawn and the rest said to be there) and per machine how to connect an MCP client (`SetupGuide.tsx`); the tab chosen last is shown again. Prompts (`Approvals.tsx`; a request from a terminal a pane of the page shows offers **Show Terminal**) and transfer dialogs (`Transfer.tsx`) open over every page; Biometrics in Settings (`Biometrics.tsx`) hold authenticators, Verify every Allow and exempt apps.
 
 ## Alternatives considered
 
@@ -140,6 +149,7 @@ The panel **Variable Vault** of the right sidebar (`view.panel.vault`): the gate
 - **Access log not writable**: no value leaves (`log_failed`).
 - **Export file with a wrong passphrase or changed**: `file_passphrase` (also `bad_file`, `file_version`, `too_large`); nothing imported.
 - **Hub restarted**: locked, sessions gone, the access log read back.
+- **Saved ssh sign-in while locked**: not used; the machine asks for its sign-in as without one, and the hub uses it again after the unlock.
 
 ## Security
 

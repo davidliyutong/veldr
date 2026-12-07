@@ -31,6 +31,11 @@ The agent collaboration MCP server (stdio) of a chat's agent.
  * first. */
 export const TOOL_TIMEOUT_SEC = 1500;
 
+/** How long an agent waits for the server to start and list its tools,
+ * where its configuration says it (Codex, whose own 10 s is less than the
+ * server waits for the node and its hub: LIST_WAIT_MS). */
+export const STARTUP_TIMEOUT_SEC = 30;
+
 /** The collaboration MCP server the chat host gives a collaborating chat's
  * agent for the agent session of the chat (chatproto Request.collab): this
  * build's collab-mcp command on run's collab.sock. */
@@ -41,6 +46,7 @@ export function collabMcpServer(run: string, session: string, command: readonly 
     args: [...command.slice(1), 'collab-mcp', '--session', session, '--socket', posix.join(run, SOCKET_NAME)],
     env: {},
     toolTimeoutSec: TOOL_TIMEOUT_SEC,
+    startupTimeoutSec: STARTUP_TIMEOUT_SEC,
   };
 }
 

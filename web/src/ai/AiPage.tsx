@@ -38,10 +38,12 @@ import {
   type ProviderView,
   type PurposeView,
 } from './types';
+import { anyString, oneOf, useSettingsMemory } from '../components/settings/memory';
 import type { CorePageProps } from '../components/settings/pages';
 
 export const AI_PAGE = 'aiproviders';
 type Tab = 'providers' | 'purposes';
+const TABS: readonly Tab[] = ['providers', 'purposes'];
 
 /** Where a row of openSettings({page: 'aiproviders', row}) is. */
 function placeOf(row: string | undefined): { tab: Tab; provider?: string } | undefined {
@@ -53,8 +55,12 @@ function placeOf(row: string | undefined): { tab: Tab; provider?: string } | und
 
 export function AiPage({ viewOnly, visit }: CorePageProps) {
   const asked = useStore((s) => s.settingsTab?.view.row);
-  const [tab, setTab] = useState<Tab>(() => placeOf(asked)?.tab ?? 'providers');
-  const [open, setOpen] = useState<string | undefined>(() => placeOf(asked)?.provider);
+  // The tab and provider shown last are shown again (settings/memory.ts),
+  // unless asked for a place; a provider removed since is not.
+  const [tab, setTab] = useSettingsMemory<Tab>('ai.tab', 'providers', oneOf(TABS), placeOf(asked)?.tab);
+  const [remembered, setOpen] = useSettingsMemory<string>('ai.provider', '', anyString, placeOf(asked)?.provider);
+  const gone = useProviders((s) => s.loaded && !!remembered && !s.providers.some((x) => x.id === remembered));
+  const open = remembered && !(gone && remembered !== placeOf(asked)?.provider) ? remembered : undefined;
   const [draft, setDraft] = useState<ApiType>();
   // The purpose a provider was opened from: Back returns to it.
   const [from, setFrom] = useState<string>();
@@ -74,7 +80,7 @@ export function AiPage({ viewOnly, visit }: CorePageProps) {
   const seen = useRef(visit);
   useEffect(() => {
     if (seen.current !== visit) {
-      setOpen(undefined);
+      setOpen('');
       setDraft(undefined);
     }
     seen.current = visit;
@@ -90,7 +96,7 @@ export function AiPage({ viewOnly, visit }: CorePageProps) {
         aria-label={t('settings.section.aiproviders')}
         onChange={(id) => {
           setTab(id);
-          setOpen(undefined);
+          setOpen('');
           setDraft(undefined);
           setFrom(undefined);
         }}
@@ -121,7 +127,7 @@ export function AiPage({ viewOnly, visit }: CorePageProps) {
             viewOnly={viewOnly}
             backLabel={from ? t('aiProviders.purposes.backTo') : undefined}
             onBack={() => {
-              setOpen(undefined);
+              setOpen('');
               if (from) setTab('purposes');
             }}
             onPurposes={() => setTab('purposes')}

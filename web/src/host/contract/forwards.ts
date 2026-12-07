@@ -32,6 +32,22 @@ export interface RemoteForward {
   suspended?: boolean;
 }
 
+/** A kept forward that is not made: why, and whether the host tries it again
+ * by itself (`disconnected`: when the Hub is connected again). */
+export interface RemoteUnrestoredForward {
+  hubId: string;
+  m: string;
+  port: number;
+  /** The local port it had, the only one it is made on again. */
+  local: number;
+  mode: RemoteForwardMode;
+  label?: string;
+  created: string;
+  error: RemoteForwardError;
+  attempts: number;
+  retrying: boolean;
+}
+
 export interface RemoteForwardOpenArgs {
   m: string;
   port: number;
@@ -63,6 +79,8 @@ export interface RemoteForwardListResult {
   available: boolean;
   rev: number;
   forwards: RemoteForward[];
+  /** The kept forwards that are not made. */
+  unrestored?: RemoteUnrestoredForward[];
   upgradeRequired?: boolean;
   error?: RemoteForwardError;
 }
@@ -71,6 +89,7 @@ export interface RemoteForwardsChangedEvent {
   hubId: string;
   rev: number;
   forwards: RemoteForward[];
+  unrestored?: RemoteUnrestoredForward[];
   stopped?: Array<{ m: string; port: number }>;
 }
 
@@ -115,6 +134,42 @@ function decodeRemoteForward(raw: unknown): RemoteForward | undefined {
   if (raw.suspended !== undefined) {
     if (typeof raw.suspended !== 'boolean') return undefined;
     out.suspended = raw.suspended;
+  }
+  return out;
+}
+
+function decodeUnrestored(raw: unknown): RemoteUnrestoredForward[] | undefined {
+  if (!Array.isArray(raw) || raw.length > CONTRACT_LIMITS.maxForwards) return undefined;
+  const out: RemoteUnrestoredForward[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) return undefined;
+    // What a forward has, checked as one.
+    const f = decodeRemoteForward({
+      hubId: item.hubId,
+      m: item.m,
+      port: item.port,
+      local: item.local,
+      mode: item.mode,
+      created: item.created,
+      connections: 0,
+      ...(item.label !== undefined ? { label: item.label } : {}),
+    });
+    if (!f) return undefined;
+    if (typeof item.error !== 'string' || !REMOTE_FORWARD_ERRORS.has(item.error)) return undefined;
+    if (typeof item.attempts !== 'number' || !Number.isInteger(item.attempts) || item.attempts < 0) return undefined;
+    if (typeof item.retrying !== 'boolean') return undefined;
+    out.push({
+      hubId: f.hubId,
+      m: f.m,
+      port: f.port,
+      local: f.local,
+      mode: f.mode,
+      ...(f.label !== undefined ? { label: f.label } : {}),
+      created: f.created,
+      error: item.error as RemoteForwardError,
+      attempts: item.attempts,
+      retrying: item.retrying,
+    });
   }
   return out;
 }
@@ -218,6 +273,11 @@ const remoteForwardListSchema: Schema<RemoteForwardListResult> = {
       forwards.push(fw);
     }
     const out: RemoteForwardListResult = { ok: raw.ok, available: raw.available, rev: raw.rev, forwards };
+    if (raw.unrestored !== undefined) {
+      const unrestored = decodeUnrestored(raw.unrestored);
+      if (!unrestored) return fail('invalid unrestored array');
+      out.unrestored = unrestored;
+    }
     if (typeof raw.upgradeRequired === 'boolean') out.upgradeRequired = raw.upgradeRequired;
     if (typeof raw.error === 'string' && REMOTE_FORWARD_ERRORS.has(raw.error)) out.error = raw.error as RemoteForwardError;
     return ok(out);
@@ -238,6 +298,11 @@ const remoteForwardsChangedSchema: Schema<RemoteForwardsChangedEvent> = {
       forwards.push(fw);
     }
     const out: RemoteForwardsChangedEvent = { hubId: raw.hubId, rev: raw.rev, forwards };
+    if (raw.unrestored !== undefined) {
+      const unrestored = decodeUnrestored(raw.unrestored);
+      if (!unrestored) return fail('invalid unrestored array');
+      out.unrestored = unrestored;
+    }
     if (raw.stopped !== undefined) {
       if (!Array.isArray(raw.stopped) || raw.stopped.length > CONTRACT_LIMITS.maxForwards) return fail('invalid stopped array');
       const stopped: Array<{ m: string; port: number }> = [];

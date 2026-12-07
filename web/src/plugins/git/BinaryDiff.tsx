@@ -9,9 +9,13 @@
 // the file route, followed as a preview follows its file; the index's,
 // HEAD's and a revision's from the raw route (gitApi.rawUrl), verified when
 // the diff reads its sides again. Any other binary file is told by its
-// versions' sizes and whether its contents changed.
+// versions' sizes and whether its contents changed. Each version can be
+// downloaded: from its context menu, or from the row of a binary file's.
 
 import { useMemo, useState } from 'react';
+import { Download } from 'lucide-react';
+import type { MenuEntry } from '../../contextMenu';
+import { canDownload, startDownload } from '../../download';
 import { t } from '../../i18n';
 import { formatSize } from '../../lib/files';
 import { mediaLimits, mediaType } from '../../lib/mediaCache';
@@ -19,7 +23,29 @@ import { MediaView } from '../../components/PreviewPane';
 import { ScrollLink } from '../../components/PdfView';
 import { gitApi, type Blob, type Source } from './api';
 import { Badge, EmptyState, Segmented } from '../../ui';
-import { join, short } from './ops';
+import { baseName, join, short } from './ops';
+
+/** Download of a version: the working tree's as the file's download (not
+ * from the desktop app's own machine, where the file is already), any
+ * other from the raw route, saved under the file's name. */
+function downloadEntries(m: string, repo: string, spec: SideSpec): MenuEntry[] {
+  const label = t('git.diff.downloadVersion', { version: sideLabel(spec) });
+  if (spec.source === 'worktree')
+    return canDownload(m) ? [{ label, icon: <Download />, run: () => void startDownload(m, [join(repo, spec.path)]) }] : [];
+  return [
+    {
+      label,
+      icon: <Download />,
+      run: () => {
+        const a = document.createElement('a');
+        a.href = gitApi.rawUrl(m, repo, spec.path, spec.source as Exclude<Source, 'worktree'>, spec.parent);
+        a.download = baseName(spec.path);
+        a.rel = 'noopener';
+        a.click();
+      },
+    },
+  ];
+}
 
 /** Where a side of a diff is read from: a file of the repository (its path
  * from the top level) at a source, with parent of the source's parent. */
@@ -113,7 +139,16 @@ function Body({ m, repo, side, reload, scroll }: { m: string; repo: string; side
   if (spec.source !== 'worktree' && blob.size > mediaLimits.file)
     return <EmptyState>{t('git.diff.previewTooLarge', { size: formatSize(blob.size) })}</EmptyState>;
   const src = spec.source === 'worktree' ? undefined : gitApi.rawUrl(m, repo, spec.path, spec.source, spec.parent);
-  return <MediaView m={m} path={join(repo, spec.path)} src={src} reload={reload} pdf={scroll ? { scroll } : undefined} />;
+  return (
+    <MediaView
+      m={m}
+      path={join(repo, spec.path)}
+      src={src}
+      reload={reload}
+      pdf={scroll ? { scroll } : undefined}
+      menu={() => downloadEntries(m, repo, spec)}
+    />
+  );
 }
 
 /** Images and PDFs as each version has them (above). reload: changed when
@@ -199,7 +234,7 @@ export function MediaDiff({ m, repo, sides, inline, reload }: { m: string; repo:
 
 /** Any other binary file: the notice, each version's size, and whether
  * its contents changed. */
-export function BinaryNote({ name, sides }: { name: string; sides: Sides }) {
+export function BinaryNote({ m, repo, name, sides }: { m: string; repo: string; name: string; sides: Sides }) {
   const change = contentChange(sides.left, sides.right);
   const rows = [...(sides.leftSpec ? [{ spec: sides.leftSpec, blob: sides.left }] : []), { spec: sides.rightSpec, blob: sides.right }];
   return (
@@ -211,6 +246,16 @@ export function BinaryNote({ name, sides }: { name: string; sides: Sides }) {
             <tr key={i}>
               <th>{sideLabel(r.spec)}</th>
               <td>{r.blob.exists ? formatSize(r.blob.size) : t('git.diff.absent')}</td>
+              <td>
+                {r.blob.exists &&
+                  downloadEntries(m, repo, r.spec).map((e) =>
+                    e === 'sep' ? null : (
+                      <button key={e.label} type="button" className="icon sm" title={e.label} aria-label={e.label} onClick={e.run}>
+                        <Download />
+                      </button>
+                    ),
+                  )}
+              </td>
             </tr>
           ))}
         </tbody>

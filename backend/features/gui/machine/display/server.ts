@@ -1,6 +1,6 @@
 // Virtual display server lifecycle: probing, client ownership check,
 // graceful stop, Xwayland+compositor/Xvfb launch and DRI3 verification.
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, constants, openSync } from 'node:fs';
 import { readFile, rm, utimes } from 'node:fs/promises';
 import { posix } from 'node:path';
@@ -10,7 +10,7 @@ import { socketPair } from '#machine/sys/proc.ts';
 import { lastLine, runHelper } from '../helper.ts';
 import { lastN, run } from '../run.ts';
 import { HEIGHT, IDLE_SECONDS, WIDTH, type GPUDisplay, type State } from './types.ts';
-import { ownClient, pidExists } from './xauth.ts';
+import { lockPid, ownClient, pidExists } from './xauth.ts';
 
 export interface ServerHost {
   readonly home: string;
@@ -105,9 +105,37 @@ export async function terminateArgs(bin: string, environ: () => Record<string, s
   return { args: ['-terminate'], delay: false };
 }
 
+/** How long a display server that was started has to serve its display,
+ * and how long one that did not has after SIGTERM before SIGKILL. */
+export interface LaunchTiming {
+  startMs: number;
+  termMs: number;
+}
+
+export const LAUNCH_TIMING: LaunchTiming = { startMs: 15_000, termMs: 5000 };
+
+/** Ends the display server child (its exit: exited) that did not come to
+ * serve display n, and removes the lock file and socket it left while the
+ * lock names it: a server killed leaves them, and the number would look
+ * taken to the next start. */
+async function abandon(host: ServerHost, n: number, child: ChildProcess, exited: Promise<unknown>, termMs: number): Promise<void> {
+  const pid = child.pid ?? 0;
+  child.kill('SIGTERM');
+  const t = setTimeout(() => child.kill('SIGKILL'), termMs);
+  await exited;
+  clearTimeout(t);
+  if (pid > 0 && (await lockPid(host.xLock(n))) === pid) {
+    await rm(host.xSocket(n), { force: true }).catch(() => {});
+    await rm(host.xLock(n), { force: true }).catch(() => {});
+  }
+}
+
 /** Starts a display server of kind on display n and waits until it serves
- * it. */
-export async function launchDisplayServer(host: ServerHost, n: number, kind: string): Promise<void> {
+ * it. One that does not (it exits, does not take the display in time,
+ * draws without the GPU, or its state cannot be recorded, so that nothing
+ * else would end it) is ended before the error comes back. */
+export async function launchDisplayServer(host: ServerHost, n: number, kind: string, timing: Partial<LaunchTiming> = {}): Promise<void> {
+  const tm = { ...LAUNCH_TIMING, ...timing };
   const st: State = { display: n, kind };
   let gpu: GPUDisplay | null = null;
   if (kind === GUIDisplay.Xwayland) {
@@ -171,49 +199,43 @@ export async function launchDisplayServer(host: ServerHost, n: number, kind: str
     child.unref();
     if (!child.pid) throw new Error(`${name}: ${await exited}`);
     st.pid = child.pid;
-    await host.writeState(st);
     let gone = false;
     void exited.then(() => (gone = true));
-    const deadline = Date.now() + 15_000;
-    while (!(await host.running(n))) {
-      if (gone) {
-        const out = await readFile(logPath, 'utf8').catch(() => '');
-        throw new Error(`${name} exited: ${lastN(out, 600)}`);
-      }
-      if (Date.now() > deadline) {
-        // Not answering, or someone else answers on one of its sockets.
-        child.kill('SIGKILL');
-        throw new Error(`${name} did not take display :${n} within 15 s`);
-      }
-      await new Promise((r) => setTimeout(r, 100));
-    }
-    if (!gpu) {
-      // -terminate counts from the last client leaving: one connection
-      // arms it, so a display nobody attaches to still exits.
-      if (term.delay) await probeDisplay(host, n).catch(() => {});
-      return;
-    }
-    // Without DRI3 Xwayland draws on the CPU (its GPU did not work): Xvfb
-    // does the same with less.
-    const giveUp = async () => {
-      child.kill('SIGTERM');
-      const t = setTimeout(() => child.kill('SIGKILL'), 5000);
-      await exited;
-      clearTimeout(t);
-      await rm(host.xSocket(n), { force: true }).catch(() => {});
-      await rm(host.xLock(n), { force: true }).catch(() => {});
-    };
-    let dri3 = false;
+    let serving = false;
     try {
-      dri3 = (await probeDisplay(host, n)).dri3;
-    } catch (e) {
-      await giveUp();
-      throw new Error(lastLine((e as Error).message));
-    }
-    if (!dri3) {
-      await giveUp();
-      const out = await readFile(logPath, 'utf8').catch(() => '');
-      throw new Error(`Xwayland does not draw with the GPU of ${gpu.node}: ${lastN(out, 600)}`);
+      await host.writeState(st);
+      const deadline = Date.now() + tm.startMs;
+      while (!(await host.running(n))) {
+        if (gone) {
+          const out = await readFile(logPath, 'utf8').catch(() => '');
+          throw new Error(`${name} exited: ${lastN(out, 600)}`);
+        }
+        // Not answering, or someone else answers on one of its sockets.
+        if (Date.now() > deadline) throw new Error(`${name} did not take display :${n} within ${Math.round(tm.startMs / 1000)} s`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (!gpu) {
+        serving = true;
+        // -terminate counts from the last client leaving: one connection
+        // arms it, so a display nobody attaches to still exits.
+        if (term.delay) await probeDisplay(host, n).catch(() => {});
+        return;
+      }
+      // Without DRI3 Xwayland draws on the CPU (its GPU did not work): Xvfb
+      // does the same with less.
+      let dri3 = false;
+      try {
+        dri3 = (await probeDisplay(host, n)).dri3;
+      } catch (e) {
+        throw new Error(lastLine((e as Error).message));
+      }
+      if (!dri3) {
+        const out = await readFile(logPath, 'utf8').catch(() => '');
+        throw new Error(`Xwayland does not draw with the GPU of ${gpu.node}: ${lastN(out, 600)}`);
+      }
+      serving = true;
+    } finally {
+      if (!serving) await abandon(host, n, child, exited, tm.termMs);
     }
   } finally {
     closeSync(log);

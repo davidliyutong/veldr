@@ -106,7 +106,10 @@ export type {
   RemoteForwardsChangedEvent,
   RemoteForwardSetArgs,
   RemoteForwardStopArgs,
+  RemoteUnrestoredForward,
 } from './contract/forwards';
+
+export { DOWNLOAD_ID_RE, type DownloadOpenResult, type DownloadRevealResult, type DownloadSaved } from './contract/downloads';
 
 export {
   decodeEndpointParams,
@@ -129,6 +132,7 @@ export {
 
 export type {
   DesktopBrowser,
+  DesktopDownloads,
   DesktopForwards,
   DesktopHubs,
   DesktopNotifications,

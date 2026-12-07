@@ -40,6 +40,11 @@ export const MAX_SORTS = 5;
 export const MAX_ROW_FIELDS = 256;
 /** Request JSON body cap (1 MiB). */
 export const MAX_BODY = 1 << 20;
+/** The most rows one delete of several removes: a page's. */
+export const MAX_DELETE_ROWS = MAX_PAGE_SIZE;
+/** A delete of several rows carries each row's snapshot: up to a page of
+ * them (8 MiB). */
+export const MAX_DELETE_BODY = 8 << 20;
 /** Synthetic rowid column name for SQLite tables without an explicit primary key. */
 export const SQLITE_ROWID_COL = '__rowid__';
 
@@ -158,6 +163,13 @@ export interface DeleteRowResult {
   deleted: number;
 }
 
+/** Rows to delete together, each by its key and as it was read. */
+export interface DeleteRowsInput {
+  schema?: string;
+  table: string;
+  rows: { key: Record<string, unknown>; original: Record<string, unknown> }[];
+}
+
 /** Uniform adapter interface implemented by Postgres, MySQL, MongoDB and SQLite drivers. */
 export interface DbDriver {
   readonly engine: DbEngine;
@@ -168,6 +180,9 @@ export interface DbDriver {
   insertRow(input: InsertRowInput, signal?: AbortSignal): Promise<InsertRowResult>;
   updateRow(input: UpdateRowInput, signal?: AbortSignal): Promise<UpdateRowResult>;
   deleteRow(input: DeleteRowInput, signal?: AbortSignal): Promise<DeleteRowResult>;
+  /** Deletes every row or none: each by its key, checked against its
+   * snapshot as deleteRow checks one (409 conflict, 409 ambiguous_row). */
+  deleteRows(input: DeleteRowsInput, signal?: AbortSignal): Promise<DeleteRowResult>;
   close(): Promise<void>;
 }
 
@@ -292,6 +307,19 @@ export const deleteRowBodySchema = z.object({
   original: rowRecordSchema,
 });
 
+/** Rows to delete together: 1 to MAX_DELETE_ROWS, each named once. */
+export const deleteRowsSchema = z
+  .array(z.object({ key: rowRecordSchema, original: rowRecordSchema }))
+  .min(1)
+  .max(MAX_DELETE_ROWS)
+  .refine((rows) => new Set(rows.map((r) => JSON.stringify(r.key))).size === rows.length, 'a row is named twice');
+
+export const deleteRowsBodySchema = z.object({
+  schema: cleanString(MAX_IDENT_LEN).optional(),
+  table: cleanString(MAX_IDENT_LEN).min(1),
+  rows: deleteRowsSchema,
+});
+
 export const sqlitePathSchema = z
   .string()
   .min(1, 'path is required')
@@ -319,6 +347,13 @@ export const sqliteDeleteBodySchema = z.object({
   table: cleanString(MAX_IDENT_LEN).min(1),
   key: rowRecordSchema,
   original: rowRecordSchema,
+  allowWrite: z.boolean().default(false),
+});
+
+export const sqliteDeleteRowsBodySchema = z.object({
+  path: sqlitePathSchema,
+  table: cleanString(MAX_IDENT_LEN).min(1),
+  rows: deleteRowsSchema,
   allowWrite: z.boolean().default(false),
 });
 

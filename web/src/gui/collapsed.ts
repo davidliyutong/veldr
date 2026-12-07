@@ -5,7 +5,8 @@
 // message posted while a page goes away may never be delivered); a window
 // that stayed open after all announces that it is shown. Nothing else
 // crosses: a window's title for the offer, the rest comes from the hub's
-// state.
+// state. Close Window in the app's lists asks the browser window showing a
+// program window to close (announceClose), through the same channel.
 
 import { APP_SLUG } from '../brand';
 
@@ -39,6 +40,25 @@ export function announceCollapsed(n: CollapsedNote) {
 /** Tells them it is shown after all (its browser window did not close). */
 export function announceShown(n: CollapsedNote) {
   post({ shown: n });
+}
+
+/** Asks the browser window that shows window id of machine m, if one of
+ * the app's windows does, to close (Close Window in a list of program
+ * windows): its closing asks the hub to close the program window. */
+export function announceClose(m: string, id: number) {
+  post({ close: { m, id } });
+}
+
+/** Calls fn when Close Window asks a browser window showing a program
+ * window to close. */
+export function onCloseAsked(fn: (n: { m: string; id: number }) => void): () => void {
+  if (typeof BroadcastChannel === 'undefined') return () => {};
+  const ch = new BroadcastChannel(CHANNEL);
+  ch.onmessage = (e) => {
+    const c = (e.data as { close?: { m?: unknown; id?: unknown } } | null)?.close;
+    if (c && typeof c.m === 'string' && Number.isInteger(c.id)) fn({ m: c.m, id: c.id as number });
+  };
+  return () => ch.close();
 }
 
 /** Calls fn for each window collapsed (collapsed) or shown again in

@@ -10,9 +10,12 @@ import { useStore } from '../../../state/store';
 import { keepEdit } from '../../../unsaved';
 import type { PaneViewProps } from '../../api';
 import { createEditor, setLanguage, type CodeEditor, type EditorViewState, type Monaco, type TextModel } from '../../monaco';
+import { addEditorMenuItems } from '../../monacoMenu';
 import type { saveHandlers } from '../../saveKey';
 import { errorText, filesApi } from '../api';
 import { noteFile } from '../gone';
+import { movedTo } from '../moved';
+import { openFileMenu } from '../ops';
 import {
   applyText,
   BOM,
@@ -160,6 +163,7 @@ export function useMonacoLifecycle({
     let wrapAction: { dispose(): void } | undefined;
     let scrollSub: { dispose(): void } | undefined;
     let cursorSub: { dispose(): void } | undefined;
+    let fileItems: (() => void) | undefined;
     const myKey = currentKey;
 
     const cleanup = () => {
@@ -171,6 +175,7 @@ export function useMonacoLifecycle({
       wrapAction?.dispose();
       scrollSub?.dispose();
       cursorSub?.dispose();
+      fileItems?.();
       const viewState = pendingViewStateRef.current ?? c?.editor.saveViewState?.() ?? null;
       pendingViewStateRef.current = undefined;
       pendingCodeFallbackRef.current = undefined;
@@ -197,10 +202,12 @@ export function useMonacoLifecycle({
         savedAt: savedAtRef.current,
         raw: loaded,
         save: async () => {
+          // Where the file is now, should the explorer have moved it since.
+          const at = movedTo(m, path) ?? path;
           try {
             const body = keep ? restoreEols(loaded, model.getValue()) : model.getValue();
-            await filesApi.write(m, path, (base?.bom ? BOM : '') + body, base ?? 'new');
-            noteFile(m, path, true);
+            await filesApi.write(m, at, (base?.bom ? BOM : '') + body, base ?? 'new');
+            noteFile(m, at, true);
             return true;
           } catch (err) {
             useStore.getState().toast(t('files.saveFailed', { error: errorText(err) }), undefined, undefined, 'error');
@@ -279,6 +286,8 @@ export function useMonacoLifecycle({
           run: () => setWordWrap(!wordWrapRef.current),
         });
       }
+      // The file's own menu (its tab's) in the text's menu too.
+      fileItems = addEditorMenuItems(editor, () => ['sep', { label: t('files.fileMenu'), submenu: openFileMenu(m, path) }]);
       sub = model.onDidChangeContent(() => {
         setDirty(model.getAlternativeVersionId() !== savedAtRef.current);
         if (isMarkdown) setContent(model.getValue());

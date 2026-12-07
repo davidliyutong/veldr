@@ -13,6 +13,7 @@ import { Conversation, type ConversationProps } from '../conversation/Conversati
 import { emptyConversation, reduceAll, type ChatEvent, type SourceEvent } from '../conversation/model';
 import type { ChatSource } from '../conversation/source';
 import { t } from '../i18n';
+import { HOLD_MS } from '../ui/HoldButton';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -73,6 +74,20 @@ async function emit(source: FakeSource, ...evs: SourceEvent[]) {
   await settle();
 }
 const click = (el: Element | null | undefined) => act(async () => void (el as HTMLElement).click());
+/** Holds a hold button (HoldButton) for its time, then lets go. */
+async function hold(el: Element) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await act(async () => void el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })));
+    await act(async () => void vi.advanceTimersByTime(HOLD_MS + 10));
+    await act(async () => {
+      el.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      (el as HTMLElement).click();
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 describe('activeBackgroundTasks', () => {
   it('merges authoritative chat.tasks with running background/subagent timeline items without duplicates', () => {
@@ -244,7 +259,11 @@ describe('BackgroundTasksBar and inline task controls', () => {
     let release!: () => void;
     s.stopTask.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
     const stopBtn = q<HTMLButtonElement>('.conv-task-stop', reopened[0])!;
+    // A click alone only says to hold: it ends a program.
     await click(stopBtn);
+    expect(s.stopTask).not.toHaveBeenCalled();
+    expect(q('.ui-hold-hint', stopBtn)?.textContent).toBe(t('conversation.task.stopHold', { name: 'Watch tests' }));
+    await hold(stopBtn);
     expect(s.stopTask).toHaveBeenCalledWith('task-shell');
     expect(stopBtn.disabled).toBe(true);
     expect(q('.ui-spinner', stopBtn)).not.toBeNull();
@@ -253,7 +272,7 @@ describe('BackgroundTasksBar and inline task controls', () => {
     expect(stopBtn.disabled).toBe(false);
 
     // Inline stop button on subagent also invokes stopTask.
-    await click(q('.conv-task-stop', subRow));
+    await hold(q('.conv-task-stop', subRow)!);
     expect(s.stopTask).toHaveBeenCalledWith('task-agent');
   });
 
@@ -312,7 +331,7 @@ describe('BackgroundTasksBar and inline task controls', () => {
 
     // Failed stop displays dismissible error banner in BackgroundTasksBar.
     const bar = q('.conv-tasks')!;
-    await click(q('.conv-task-row[data-task="proc-7"] .conv-task-stop', bar));
+    await hold(q('.conv-task-row[data-task="proc-7"] .conv-task-stop', bar)!);
     await settle();
     const err = q('.conv-tasks-error', bar)!;
     expect(err.textContent).toContain(t('conversation.error.offline'));
@@ -325,7 +344,7 @@ describe('BackgroundTasksBar and inline task controls', () => {
     s.stopTask.mockImplementationOnce(async () => {
       throw Object.assign(new Error('no such task'), { code: 'not_found' });
     });
-    await click(q('.conv-task-row[data-task="proc-7"] .conv-task-stop', bar));
+    await hold(q('.conv-task-row[data-task="proc-7"] .conv-task-stop', bar)!);
     await settle();
     const forget = [...(q('.conv-tasks-error', bar)?.querySelectorAll('button') ?? [])].find(
       (b) => b.textContent === t('conversation.task.forget'),

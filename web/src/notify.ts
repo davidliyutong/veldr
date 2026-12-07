@@ -201,8 +201,10 @@ function showFallbackToast(opts: NotifyOptions, visible: boolean, targetFocused:
   if (visible && suppress && targetFocused) return;
   if (!visible && !opts.toastFallback) return;
   const s = useStore.getState();
-  if (opts.visibleToastKind) s.toast(opts.visibleToast, undefined, undefined, opts.visibleToastKind);
-  else s.toast(opts.visibleToast);
+  // The toast leads where the notification would: Show goes to its pane or chat.
+  const target = opts.target;
+  const show = target && !targetFocused ? { label: t('notify.show'), run: () => focusNotificationTarget(target) } : undefined;
+  s.toast(opts.visibleToast, show, undefined, opts.visibleToastKind);
 }
 
 /** Unified notification dispatcher: chooses the shell's native notifications

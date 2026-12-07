@@ -35,6 +35,15 @@ const ALL_STORES: readonly StoreName[] = ['device_keys', 'push_keys', 'pairings'
 
 /** The key of the language choice in `prefs`. */
 const LANGUAGE_PREF = 'language';
+const PENDING_UNREGISTER_PREF = 'push.pendingUnregister';
+
+/** A push subscription's Cloud registration this phone has to end still. */
+export interface PendingPushUnregistration {
+  readonly accountId: string;
+  readonly routingId: string;
+  /** When it was put aside (ms): one too old is dropped. */
+  readonly since: number;
+}
 
 export interface DirectEndpointRecord {
   readonly kind: 'wss' | 'rtc' | 'lan';
@@ -50,7 +59,13 @@ export interface HubPairingRecord {
    * or LOCAL_ACCOUNT_ID for one made directly with the Hub by code. */
   readonly accountId: string;
   readonly hubId: string;
+  /** The Hub's own name: its pairing offer's, the Cloud directory's, then
+   * what the Hub tells on each connection (`hub_name`); '' while none did.
+   * A cloud pairing of an earlier release kept the Hub's id here instead.
+   * Shown through `model/hubName.ts` `hubLabel`, never as it is. */
   readonly hubName: string;
+  /** The name the user gave the Hub on this phone, shown instead of its own. */
+  readonly customName?: string;
   /** Pinned 32-byte Hub static X25519 public key (base64url) captured from QR pairing. */
   readonly hubPubkey: string;
   /** The Hub's id of this device; '' when a direct pairing found the device
@@ -458,6 +473,24 @@ export class MobileNamespaceStore {
     return rec;
   }
 
+  /** Changes the names of a stored pairing, read again first (the Service
+   * Worker may have changed its routing id meanwhile): the Hub's own name,
+   * and the user's (null: none, the Hub's own is shown). Undefined when the
+   * pairing is gone; the record unchanged when nothing changes. */
+  async renamePairing(
+    accountId: string,
+    hubId: string,
+    names: { readonly hubName?: string; readonly customName?: string | null },
+  ): Promise<HubPairingRecord | undefined> {
+    const rec = await this.getPairing(accountId, hubId);
+    if (!rec) return undefined;
+    const hubName = names.hubName ?? rec.hubName;
+    const customName = names.customName === undefined ? rec.customName : (names.customName ?? undefined);
+    if (hubName === rec.hubName && customName === rec.customName) return rec;
+    const { nsKey: _nsKey, customName: _custom, ...rest } = rec;
+    return this.savePairing({ ...rest, hubName, ...(customName ? { customName } : {}) });
+  }
+
   async listPairingsForAccount(accountId: string): Promise<HubPairingRecord[]> {
     const all = await this.driver.getAll<HubPairingRecord>('pairings');
     return all.filter((p) => p.accountId === accountId).sort((a, b) => b.pairedAt - a.pairedAt);
@@ -511,6 +544,24 @@ export class MobileNamespaceStore {
   async getLanguage(): Promise<string | undefined> {
     const v = await this.driver.get<unknown>('prefs', LANGUAGE_PREF);
     return typeof v === 'string' ? v : undefined;
+  }
+
+  /** The Cloud registrations of push subscriptions still to be ended
+   * (a pairing removed while the Cloud could not be reached;
+   * push/forget.ts bounds them). */
+  async getPendingPushUnregistrations(): Promise<PendingPushUnregistration[]> {
+    const v = await this.driver.get<unknown>('prefs', PENDING_UNREGISTER_PREF);
+    return Array.isArray(v)
+      ? v.filter(
+          (e): e is PendingPushUnregistration =>
+            !!e && typeof e.accountId === 'string' && typeof e.routingId === 'string' && typeof e.since === 'number',
+        )
+      : [];
+  }
+
+  async savePendingPushUnregistrations(list: readonly PendingPushUnregistration[]): Promise<void> {
+    if (list.length === 0) await this.driver.delete('prefs', PENDING_UNREGISTER_PREF);
+    else await this.driver.put('prefs', PENDING_UNREGISTER_PREF, list);
   }
 
   // ---- Namespace & Account Purge ----

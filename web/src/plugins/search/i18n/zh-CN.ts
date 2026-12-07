@@ -48,6 +48,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'search.menu.copyPath': '复制路径',
   'search.menu.copyLine': '复制行',
   'search.menu.exclude': '添加到排除',
+  'search.menu.dismiss': '从结果中移除',
+  'search.clear': '清除搜索结果',
   'search.error.bad_regex': '正则表达式无效。',
   'search.error.bad_glob': '包含或排除的模式无效。',
   'search.error.bad_request': '搜索条件无效。',

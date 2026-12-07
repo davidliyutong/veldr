@@ -2,7 +2,7 @@
 // trash (the home trash, or the trash at the top of the path's mount when
 // it is on another file system). A path no trash can take fails with
 // trash_unavailable, and the explorer offers to delete it for good instead.
-import { closeSync, lstatSync, mkdirSync, openSync, realpathSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
 import { renameNoReplace } from '#machine/sys/fs.ts';
@@ -136,6 +136,43 @@ export function trashFreedesktop(dir: string, top: string, p: string, now: Date)
     }
   }
   throw new Fail('trash_unavailable', 409, `no free name in ${dir}`);
+}
+
+/** The info file of p, a path in a freedesktop.org trash
+ * (<trash>/files/<name>: <trash>/info/<name>.trashinfo), when it is one
+ * the trash wrote for orig (its Path names orig; relative to the top of
+ * the mount for a trash there, which recorded orig's real path); undefined
+ * otherwise, and for macOS's trash, which keeps none. Putting p back
+ * removes it, or the trash would list an entry for a file that left. */
+export function trashInfoOf(p: string, orig: string): string | undefined {
+  const files = dirname(p);
+  if (basename(files) !== 'files') return undefined;
+  const dir = dirname(files);
+  const info = join(dir, 'info', `${basename(p)}.trashinfo`);
+  let body: string;
+  try {
+    if (!lstatSync(info).isFile()) return undefined;
+    body = readFileSync(info, 'utf8');
+  } catch {
+    return undefined;
+  }
+  const m = /^\[Trash Info\]\nPath=([^\n]*)\n/.exec(body);
+  if (!m) return undefined;
+  let named: string;
+  try {
+    named = m[1].split('/').map(decodeURIComponent).join('/');
+  } catch {
+    return undefined;
+  }
+  const origs = new Set([orig]);
+  try {
+    origs.add(join(realpathSync(dirname(orig)), basename(orig)));
+  } catch {
+    // its folder is gone: only the path as given
+  }
+  // A mount's trash is $top/.Trash-$uid or $top/.Trash/$uid.
+  const named$ = named.startsWith('/') ? [named] : [join(dirname(dir), named), join(dirname(dirname(dir)), named)];
+  return named$.some((n) => origs.has(n)) ? info : undefined;
 }
 
 /** Moves p into the trash dir (~/.Trash) under its own name, or "stem

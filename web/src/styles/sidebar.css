@@ -302,7 +302,8 @@ body.resizing .sidebar-resizer::after {
 }
 /* Workspaces and machines selected together (state/multiSelect.ts). */
 .ws-item.multi,
-.machine-head.multi {
+.machine-head.multi,
+.inbox-item.multi {
   background: var(--accent-soft);
   color: var(--fg);
 }

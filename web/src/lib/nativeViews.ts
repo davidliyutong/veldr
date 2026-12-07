@@ -3,6 +3,10 @@
 // panes). Builds on SlotTracker's frame-sync model so every native view calls
 // `place(viewId, rect | null)` at most once per animation frame and hides
 // whenever any visible floating layer (`[data-float]`) intersects its slot.
+// A float at the window's edge that only tells something and goes by itself
+// (`data-float="edge"`: a toast) does not hide a view: the view gives way to
+// it, keeping the larger part of its slot beside the float, and so stays
+// loaded and on screen for as long as the float shows.
 
 import type { ViewRect } from '../host';
 import { measureElementRect, slotTrackerFor, type SlotHandle, type SlotRect } from '../vt/slotTracker';
@@ -12,11 +16,43 @@ export interface FloatBounds {
   readonly top: number;
   readonly right: number;
   readonly bottom: number;
+  /** A `data-float="edge"` float: a native view gives way instead of hiding. */
+  readonly edge?: boolean;
 }
+
+/** The value of `data-float` of a float native views give way to. */
+export const EDGE_FLOAT = 'edge';
+
+/** A view keeps at least this share of its slot beside an edge float; a
+ * float that leaves less hides it, as any other float does. */
+export const EDGE_FLOAT_MIN_SHARE = 0.5;
 
 /** True when a slot rectangle intersects a floating overlay's bounding box. */
 export function rectsIntersect(slot: ViewRect, float: FloatBounds): boolean {
   return slot.x < float.right && slot.x + slot.width > float.left && slot.y < float.bottom && slot.y + slot.height > float.top;
+}
+
+/** The part of a slot a native view keeps beside an edge float over it: the
+ * largest of what is above, below, left and right of the float; the slot
+ * itself when the float is not over it, null when less than
+ * EDGE_FLOAT_MIN_SHARE of the slot is left. */
+export function besideFloat(slot: ViewRect, float: FloatBounds): ViewRect | null {
+  if (!rectsIntersect(slot, float)) return slot;
+  const right = slot.x + slot.width;
+  const bottom = slot.y + slot.height;
+  const parts: ViewRect[] = [
+    { x: slot.x, y: slot.y, width: slot.width, height: float.top - slot.y },
+    { x: slot.x, y: float.bottom, width: slot.width, height: bottom - float.bottom },
+    { x: slot.x, y: slot.y, width: float.left - slot.x, height: slot.height },
+    { x: float.right, y: slot.y, width: right - float.right, height: slot.height },
+  ];
+  let best: ViewRect | null = null;
+  for (const part of parts) {
+    if (part.width <= 0 || part.height <= 0) continue;
+    if (!best || part.width * part.height > best.width * best.height) best = part;
+  }
+  if (!best || best.width * best.height < slot.width * slot.height * EDGE_FLOAT_MIN_SHARE) return null;
+  return best;
 }
 
 function sameViewRect(a: ViewRect | null, b: ViewRect | null): boolean {
@@ -44,7 +80,8 @@ export function visibleFloatRects(doc: Document): FloatBounds[] {
     if (!isFloatVisible(el)) continue;
     const r = el.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) {
-      out.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+      const edge = el.getAttribute('data-float') === EDGE_FLOAT;
+      out.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom, ...(edge ? { edge } : {}) });
     }
   }
   return out;
@@ -58,7 +95,8 @@ function nodeContainsFloat(node: Node): boolean {
 
 export interface NativeSlotOptions {
   /** Called at most once per animation frame with the viewport CSS rect, or
-   * `null` when hidden, collapsed, not yet created, or occluded by `[data-float]`. */
+   * `null` when hidden, collapsed, not yet created, or occluded by `[data-float]`
+   * (beside a `data-float="edge"` float it is the part of the slot left). */
   place(rect: ViewRect | null): void;
   /** True once the underlying native view exists in the main process. */
   ready?: boolean;
@@ -312,9 +350,16 @@ export class NativeViewCoordinator {
       if (entry.ready && entry.visible && !entry.el.closest('[hidden], .pane.kept')) {
         const m = measureElementRect(entry.el, dpr);
         if (m) {
-          const candidate: ViewRect = { x: m.left, y: m.top, width: m.width, height: m.height };
-          const occluded = floats.some((f) => rectsIntersect(candidate, f));
-          if (!occluded) next = candidate;
+          const slot: ViewRect = { x: m.left, y: m.top, width: m.width, height: m.height };
+          const occluded = floats.some((f) => !f.edge && rectsIntersect(slot, f));
+          if (!occluded) {
+            // The view gives way to each edge float over it in turn.
+            next = slot;
+            for (const f of floats) {
+              if (!f.edge || !next) continue;
+              next = besideFloat(next, f);
+            }
+          }
         }
       }
       if (!sameViewRect(entry.lastPlaced, next) || (!entry.hasPlaced && next !== null)) {

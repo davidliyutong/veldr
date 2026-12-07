@@ -26,7 +26,7 @@ import {
   type SettingValue,
 } from '../../settings';
 import { useStore } from '../../state/store';
-import { Badge, Segmented, Select, Switch } from '../../ui';
+import { Badge, copyWithFeedback, Segmented, Select, Switch, undoToast } from '../../ui';
 import { Picker } from '../Picker';
 import { FontPicker, type FontPickerKind } from './FontPicker';
 import {
@@ -153,18 +153,30 @@ export function SettingRow({
     if (!err && d.key === 'notifications.system' && v === true) void requestNotifyPermission({ force: true });
   };
   const reset = () => void save(undefined);
+  // Reset asked for (the menu, the row's link): at once, with Undo that
+  // sets the value it had again (docs/features/52-ui-components.md).
+  const resetWithUndo = async () => {
+    const before = machine ? own : value;
+    if (before === undefined) return;
+    setError(undefined);
+    setSaving('saving');
+    const err = await resetSetting(d.key, machine?.id);
+    done(err);
+    if (err) return;
+    undoToast(t('settings.resetDone', { setting: settingLabel(d.key) }), async () => {
+      const again = await setSetting(d.key, before, machine?.id);
+      if (again) throw new Error(again);
+    });
+  };
   const goTo = (key: string) => {
     const other = useSettings.getState().defs.find((x) => x.key === key);
     useStore.getState().openSettings({ page: other?.section ?? d.section, row: key, ...(machine ? { machine: machine.id } : {}) });
   };
   const menu = (): MenuEntry[] => [
-    { label: t('settings.reset'), disabled: disabled || !modified, run: reset },
+    { label: t('settings.reset'), disabled: disabled || !modified, run: () => void resetWithUndo() },
     'sep',
-    { label: t('settings.copyId'), run: () => void navigator.clipboard?.writeText(d.key).catch(() => {}) },
-    {
-      label: t('settings.copyJson'),
-      run: () => void navigator.clipboard?.writeText(`"${d.key}": ${JSON.stringify(value)}`).catch(() => {}),
-    },
+    { label: t('settings.copyId'), run: () => void copyWithFeedback(d.key) },
+    { label: t('settings.copyJson'), run: () => void copyWithFeedback(`"${d.key}": ${JSON.stringify(value)}`) },
   ];
   const description = desc(d.key);
   const owner = d.owner ?? builtinSettingOwners[d.key];
@@ -252,7 +264,14 @@ export function SettingRow({
           <Lock /> {t('settings.adminOnly')}
         </div>
       )}
-      <Foot d={d} machine={machine} modified={modified} disabled={disabled} otherMachines={otherMachines} onReset={reset} />
+      <Foot
+        d={d}
+        machine={machine}
+        modified={modified}
+        disabled={disabled}
+        otherMachines={otherMachines}
+        onReset={() => void resetWithUndo()}
+      />
       {problems.map((p, i) => (
         <div key={i} className="error small">
           {t('settings.problemInFile', { problem: problemText({ ...p, key: undefined, machine: undefined }) })}

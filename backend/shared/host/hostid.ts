@@ -16,6 +16,7 @@ export type MachineID = string | Uint8Array;
 
 let thisKey: string | undefined;
 let thisID: string | undefined;
+let thisSuffix: string | undefined;
 
 /** This host's key: its whole name (name) and, when the system has one,
  * "-" with the first 8 hex digits of the SHA-256 of its machine id
@@ -55,6 +56,40 @@ export function idOf(h: string, id: MachineID): string {
   if (id.length) return idHash('host id', id);
   const n = name(h);
   return n.length <= 24 ? n : idHash('host name', n);
+}
+
+/** What this host's files are named with (hostentry.ts): its id (id) when
+ * the system has a machine id, which the host's name never changes; else
+ * its key (key), the host's name, as a host without a machine id has
+ * nothing else to tell it from another. */
+export function fileKey(): string {
+  return keySuffix() !== '' ? id() : key();
+}
+
+/** What every key of this machine ends with, whatever its name was: "-"
+ * and the hash of its machine id (keyOf); "" without a machine id. */
+export function keySuffix(): string {
+  thisSuffix ??= keySuffixOf(machineID());
+  return thisSuffix;
+}
+
+/** keySuffix for machine id id ("" for none). */
+export function keySuffixOf(id: MachineID): string {
+  id = trimID(id);
+  return id.length ? '-' + idHash('store host', id) : '';
+}
+
+/** Whether k names this machine in a file's name: its fileKey, its key,
+ * or a key it had under another name (name-<hash of its machine id>;
+ * macOS changes a host's name with the network). */
+export function ofThisMachine(k: string): boolean {
+  return ofMachine(k, key(), fileKey(), keySuffix());
+}
+
+/** ofThisMachine for a machine of key, fileKey and keySuffix. */
+export function ofMachine(k: string, key: string, fileKey: string, suffix: string): boolean {
+  if (k === key || k === fileKey) return true;
+  return suffix !== '' && k.length > suffix.length && k.endsWith(suffix) && validKey(k);
 }
 
 function idHash(prefix: string, s: MachineID): string {

@@ -124,7 +124,7 @@ export async function runUpload(id: string, file: File): Promise<string | undefi
         return await attempt(x.dir);
       } catch (e) {
         if (e instanceof UploadCancelled || e instanceof UploadDisconnected) throw e;
-        useStore.getState().toast(t('app.uploadDirFailed', { dir: x.dir, error: errorText(e) }), undefined, undefined, 'error');
+        useStore.getState().toast(t('app.uploadDirFailed', { dir: x.dir, error: errorText(e) }), showUploads(), undefined, 'error');
       }
     }
     return attempt(undefined);
@@ -140,7 +140,7 @@ export async function runUpload(id: string, file: File): Promise<string | undefi
       return undefined;
     }
     end(id, { status: 'failed', error: errorText(e) });
-    useStore.getState().toast(t('app.uploadFailed', { error: errorText(e) }), undefined, undefined, 'error');
+    useStore.getState().toast(t('app.uploadFailed', { error: errorText(e) }), showUploads(), undefined, 'error');
   }
 }
 
@@ -231,7 +231,7 @@ async function runPlaced(id: string, it: PlacedUpload): Promise<string | undefin
         ? t('transfers.someFailed', { n: failed.length, total: it.files.length, name, error: errorText(e) })
         : errorText(e);
     end(id, { status: 'failed', error });
-    useStore.getState().toast(t('app.uploadFailed', { error }), undefined, undefined, 'error');
+    useStore.getState().toast(t('app.uploadFailed', { error }), showUploads(), undefined, 'error');
     return undefined;
   }
   const path = it.path ?? last;
@@ -266,6 +266,13 @@ export function cancelAllUploads() {
 export const forgetUpload = list.forget;
 
 export const clearUploadHistory = list.clear;
+
+/** A failure toast's action: the uploads panel, where the failed one is. */
+function showUploads() {
+  return { label: t('transfers.show'), run: () => useTransfers.getState().setPanel(true) };
+}
+
+export const restoreUploadHistory = list.restore;
 
 /** Sent and total bytes of the active uploads. */
 export function activeProgress(active: Transfer[]): { sent: number; size: number } {

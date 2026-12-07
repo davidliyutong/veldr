@@ -9,8 +9,10 @@ import type { MenuPage } from '../../app/nav.ts';
 import { navigate, navigateBack } from '../../app/navigation.ts';
 import { useAppearance } from '../../app/appearance.ts';
 import { t } from '../../i18n/index.ts';
+import { hubLabel } from '../../model/hubName.ts';
 import { useMobileStore } from '../../state/mobileStore.ts';
 import { AppBar, BackButton } from '../AppBar.tsx';
+import { UndoNotice } from '../Notices.tsx';
 import { Group, Page, Rows } from '../Page.tsx';
 import { AboutPage } from './AboutPage.tsx';
 import { AppearancePage, ColorThemePage, themeChoiceName } from './AppearancePage.tsx';
@@ -26,13 +28,28 @@ export function MenuFrame({
   title,
   children,
   actions,
+  keepScroll,
+  bar,
+  foot,
 }: {
   readonly title: string;
   readonly children: ReactNode;
   readonly actions?: ReactNode;
+  /** Where the page keeps the place it was scrolled to (Page). */
+  readonly keepScroll?: string;
+  /** In place of its bar (a list selecting its rows). */
+  readonly bar?: ReactNode;
+  /** At its foot (the actions on the rows selected). */
+  readonly foot?: ReactNode;
 }) {
   return (
-    <Page layer label={title} bar={<AppBar leading={<BackButton onBack={navigateBack} />} title={title} actions={actions} />}>
+    <Page
+      layer
+      label={title}
+      {...(keepScroll ? { keepScroll } : {})}
+      bar={bar ?? <AppBar leading={<BackButton onBack={navigateBack} />} title={title} actions={actions} below={<UndoNotice />} />}
+      foot={foot}
+    >
       {children}
     </Page>
   );
@@ -77,7 +94,7 @@ function MenuRoot() {
           <MenuRow
             icon={<Server />}
             title={t('menu.hubs')}
-            meta={pairing?.hubName}
+            meta={pairing ? hubLabel(pairing) : undefined}
             onOpen={() => navigate({ page: 'menu', menu: 'hubs' })}
             row="hubs"
           />

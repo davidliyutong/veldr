@@ -94,6 +94,11 @@ export interface RemoteStatus {
   pubkey: string;
   /** keyFingerprint of pubkey. */
   fingerprint: string;
+  /** The hub's name as its devices show it (hubname.ts): the remote.name
+   * setting, else defaultName; '' when there is none. */
+  name: string;
+  /** The name the hub has while remote.name is empty: the computer's. */
+  defaultName: string;
   /** The host name and account user the hub runs as. */
   host: string;
   user: string;

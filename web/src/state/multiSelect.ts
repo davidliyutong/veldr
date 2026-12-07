@@ -3,8 +3,9 @@
 // tab known by its first pane, since tabs have no ids of their own). A
 // click with ⌘ (Ctrl elsewhere) adds or removes a row, Shift adds the rows
 // from the last one clicked, ⌘/Ctrl+A takes every row of the list and
-// Escape clears; a plain click clears the selection and does what it
-// always does. The workspace shown and the tab shown start a selection.
+// Escape or a press outside the rows clears; a plain click clears the
+// selection and does what it always does. A click that selects moves the
+// keyboard to its row (rowKeys.ts selectPress). The workspace shown and the tab shown start a selection.
 // Rows that went away (closed, removed, here or by another client) drop
 // out when it is read.
 
@@ -13,7 +14,7 @@ import { detachedRecordForTab, useDetachedTabs } from '../detachedWindow';
 import * as L from '../term/layout';
 import { terms } from './terms';
 import { useStore } from './store';
-import { clickSelection, rangeOf, selectAll, selectRange, selectToggle, type Selection } from '../components/tree/selection';
+import { clickSelection, rangeOf, selectAll, selectRange, selectToggle, type Selection } from '../ui/selection';
 
 export type MultiKind = 'machine' | 'workspace' | 'tab';
 
@@ -67,6 +68,21 @@ export function targetIds(scope: MultiScope, id: string): string[] {
 export function clearMulti() {
   if (useMulti.getState().sel) useMulti.setState({ sel: undefined });
 }
+
+/** While rows are selected, a press outside every row (the sidebar's or
+ * the tab bar's empty space, a terminal, a panel) clears the selection;
+ * a press in a menu or a dialog is part of acting on it. */
+const outside = (e: Event) => {
+  const el = e.target as Element | null;
+  if (!el || typeof el.closest !== 'function' || el.closest('[data-nav], [role="menu"], [role="dialog"]')) return;
+  clearMulti();
+};
+if (typeof document !== 'undefined')
+  useMulti.subscribe((s, prev) => {
+    if (!!s.sel === !!prev.sel) return;
+    if (s.sel) document.addEventListener('pointerdown', outside, true);
+    else document.removeEventListener('pointerdown', outside, true);
+  });
 
 const store = (scope: MultiScope, s: Selection) =>
   useMulti.setState({ sel: { kind: scope.kind, m: scope.m, ws: scope.ws, selection: s.selection, cursor: s.cursor, anchor: s.anchor } });

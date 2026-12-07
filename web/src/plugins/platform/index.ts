@@ -24,14 +24,18 @@ export {
 export { consumeDiffJump, gitAiHooksApi, registerGitAiHooks, requestDiffJump, useGitAiHooks } from './gitAiHooks';
 export {
   ChatImportService,
+  CollabLinkService,
   DatabasesService,
   FileDecorationsService,
   FileExplorerService,
   GitAiHooksService,
   GitRepoService,
   QuickDiffService,
+  SearchService,
   type ChatImportApi,
   type ChatImportTarget,
+  type CollabChatIndicatorProps,
+  type CollabLinkApi,
   type DatabasesApi,
   type DecorationProvider,
   type DecorationVersionState,
@@ -61,6 +65,7 @@ export {
   type QuickDiffApi,
   type QuickDiffProvider,
   type ReadonlyServiceStore,
+  type SearchApi,
   type ShownDirsState,
 } from './contracts';
 export {

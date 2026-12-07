@@ -2,9 +2,10 @@
 // request or a message on one of the Hub's own routes, carried by the
 // phone's hublink session (`../transport/hublink.ts`, `../transport/bridge.ts`).
 // The Hub serves them as it serves the desktop, behind its guards, and the
-// paired device's class `mobile` admits only the attention (with the phone's
+// paired device's class `mobile` admits only the Hub's own reads (its
+// configuration, machine discovery), the attention (with the phone's
 // own push target and the coding agents' sessions: the agents plugin's
-// routes), chat, machine discovery and terminal operations
+// routes), chat and terminal operations
 // (`backend/kernel/access`): a route outside
 // them is refused `device_class_denied` there, whatever the phone sends.
 //
@@ -131,6 +132,10 @@ export class HubOpsLink implements MobileOpLink {
 
   private dispatch(op: MobileAllowedOp, p: Params, signal?: AbortSignal): Promise<unknown> {
     switch (op) {
+      // The Hub's runtime configuration, its name among it (`hub_name`;
+      // none from a Hub of an earlier release).
+      case 'hub.info':
+        return this.request('GET', '/api/backend/config');
       case 'machines.list':
         return this.request('GET', '/api/machines');
       case 'inbox.list':
@@ -230,6 +235,24 @@ export class HubOpsLink implements MobileOpLink {
           ...(instructions ? { instructions } : {}),
         }));
       }
+      // A chat's agent ended (the chat stays, closed), the chat archived or
+      // taken back: the chat plugin's routes, as the desktop app's.
+      case 'chat.close':
+      case 'chat.archive':
+      case 'chat.unarchive': {
+        const route = op === 'chat.close' ? 'close' : op === 'chat.archive' ? 'archive' : 'unarchive';
+        return this.request('POST', `/api/m/${seg(str(p, 'machineId'))}/p/chat/${route}?chat=${seg(str(p, 'chatId'))}`);
+      }
+      // A side chat (`/btw`): the chat's fork through its newest finished
+      // reply, as the desktop app's; the host says where it ends.
+      case 'chat.side': {
+        const title = optStr(p, 'title');
+        return this.request('POST', `/api/m/${seg(str(p, 'machineId'))}/p/chat/fork`, {
+          chat: str(p, 'chatId'),
+          side: true,
+          ...(title ? { title } : {}),
+        });
+      }
       case 'chat.stopTask': {
         const task = str(p, 'task');
         return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), () => ({ op: 'stop_task', task }));
@@ -295,6 +318,14 @@ export class HubOpsLink implements MobileOpLink {
         return this.termChannel().focus(str(p, 'machineId'), str(p, 'terminal'), p.focused !== false);
       case 'terminal.unsubscribe':
         return this.termChannel().detach(str(p, 'machineId'), str(p, 'terminal'));
+      // A terminal's program ended, as the desktop app's End does: a
+      // terminal core's write method, which the Hub admits from operate up.
+      case 'terminal.kill': {
+        const m = str(p, 'machineId');
+        const terminal = str(p, 'terminal');
+        const t = this.termChannel();
+        return t.ready(m, true).then(() => t.call(m, 'terminal.kill', { terminal }));
+      }
       // The Hub takes the device from the session, never from the request.
       case 'push.setTarget':
         return this.request('PUT', '/api/push/target', { routingId: str(p, 'routingId'), pushPubkey: str(p, 'pushPubkey') });

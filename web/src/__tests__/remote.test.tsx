@@ -22,6 +22,7 @@ import { notifyAccessChanged, resetAccessForTests, useAccess, type CallerCapabil
 import type { AccessAdminSnapshot } from '../accessApi';
 import { APP_SLUG } from '../brand';
 import { useDialog } from '../dialog';
+import { t } from '../i18n';
 import type { PairedDevicesSnapshot } from '../components/hubs/devicesApi';
 import { RemotePage } from '../components/remote/RemotePage';
 import { authorizedKeyLine, KeyError, validCloudUrl, validListen } from '../components/remote/PublishingTab';
@@ -287,6 +288,8 @@ function fakeHub(admin = true): Hub {
 }
 
 beforeEach(() => {
+  // The tab shown last is remembered (settings/memory.ts): each test starts afresh.
+  localStorage.clear();
   resetAccessForTests();
   useStore.setState({ viewOnly: false, machines: {}, order: [], settingsTab: undefined });
   useSettings.setState({
@@ -735,8 +738,22 @@ describe('Settings › Remote Access', () => {
     });
     expect(pubSwitch.getAttribute('aria-checked')).toBe('true');
 
-    // Sign out.
+    // Sign out: published with 2 sessions running, it asks first, naming them.
     await click(q('[data-action="cloud-logout"]'));
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', title: t('remote.cloud.signOutTitle'), danger: true });
+    expect(ask?.kind === 'confirm' && ask.message).toContain('2');
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(false);
+    });
+    await settle();
+    expect(hub.calls.some((c) => c.method === 'POST' && c.url === '/api/remote/cloud/logout')).toBe(false);
+    await click(q('[data-action="cloud-logout"]'));
+    await act(async () => {
+      const req = useDialog.getState().current;
+      if (req?.kind === 'confirm') req.resolve(true);
+    });
+    await settle();
     expect(hub.calls.some((c) => c.method === 'POST' && c.url === '/api/remote/cloud/logout')).toBe(true);
     expect(q('[data-testid="remote-cloud-account"]')).toBeNull();
 

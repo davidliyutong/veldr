@@ -609,6 +609,13 @@
 }
 
 /* ---- Process detail footer ---- */
+/* Several processes selected: the bar of them in the details' place. */
+.monitor-tm-selection {
+  flex: none;
+  padding: 6px 10px;
+  border-top: 1px solid var(--line-2);
+  background: var(--bg-1);
+}
 .monitor-tm-detail {
   flex: none;
   display: flex;

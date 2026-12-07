@@ -4,7 +4,6 @@
 
 import { actions } from '../../actions';
 import { confirmDialog } from '../../dialog';
-import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { confirmUnsaved } from '../../unsaved';
@@ -13,6 +12,8 @@ import { FileExplorerService, serviceRegistry } from '../platform';
 import { attachGitOps, type Stash, type StatusFile } from './api';
 import { badRefName, promptDialog } from './prompt';
 import { runGit } from './state';
+import { requestJump } from './graphJump';
+import { copyWithFeedback } from '../../ui';
 
 export type DiffMode = 'worktree' | 'staged' | 'commit' | 'compare';
 
@@ -61,8 +62,10 @@ export function openDiff(m: string, d: DiffView, from?: string, o: { own?: boole
   return actions.openView(m, { plugin: 'git', kind: 'diff', ...view }, { from, reuse, tab: !o.beside });
 }
 
-/** Opens the graph of a repository in a tab of its own (one pane per repository). */
-export function openGraph(m: string, repo: string) {
+/** Opens the graph of a repository in a tab of its own (one pane per
+ * repository); with hash, the graph selects that commit or stash. */
+export function openGraph(m: string, repo: string, hash?: string) {
+  requestJump(hash ? { m, repo, hash } : undefined);
   return actions.openView(m, { plugin: 'git', kind: 'graph', repo }, { reuse: (v) => v.repo === repo, tab: true });
 }
 
@@ -227,6 +230,20 @@ export async function stashPush(m: string, repo: string) {
  * dropped meanwhile renumbers them, and the machine refuses (stale). */
 export const stashParams = (s: Stash) => ({ index: s.index, hash: s.hash });
 
+/** Drop All: every stash, after asking; the oldest first, so the newer
+ * keep their numbers until their turn. */
+export async function stashDropAll(m: string, repo: string, stashes: readonly Stash[]) {
+  if (!stashes.length) return;
+  const ok = await confirmDialog({
+    title: t('git.stash.dropAll'),
+    message: t('git.stash.dropAllMessage', { n: stashes.length }),
+    confirm: t('git.stash.dropAll'),
+    danger: true,
+  });
+  if (!ok) return;
+  for (const s of [...stashes].sort((a, b) => b.index - a.index)) if (!(await runGit(m, repo, 'stashDrop', stashParams(s)))) return;
+}
+
 export async function stashDrop(m: string, repo: string, s: Stash) {
   const ok = await confirmDialog({
     title: t('git.stash.drop'),
@@ -237,12 +254,9 @@ export async function stashDrop(m: string, repo: string, s: Stash) {
   if (ok) await runGit(m, repo, 'stashDrop', stashParams(s));
 }
 
-/** Copies text, with a toast. */
+/** Copies text, and says that it did or why it could not. */
 export function copy(text: string) {
-  void navigator.clipboard?.writeText(text).then(
-    () => useStore.getState().toast(t('git.copied')),
-    () => undefined,
-  );
+  void copyWithFeedback(text, { done: t('git.copied') });
 }
 
 attachGitOps(openDiff);

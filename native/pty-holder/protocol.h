@@ -19,7 +19,10 @@
  *                     max(from_seq, ring_start_seq), then REPLAY_END (0x84)
  *   0x05 STATUS     : empty payload -> triggers a HELLO (0x81) snapshot
  *   0x06 STOP       : empty payload -> SIGTERM -> grace -> SIGKILL child
- *                     process group, unlink socket, and exit
+ *                     process group, unlink socket, and exit.
+ *                     The same frame in every protocol version: a node
+ *                     sends it without reading HELLO to end a holder whose
+ *                     version it does not speak.
  *
  * Holder -> Client frames:
  *   0x81 HELLO      : UTF-8 JSON object:
@@ -35,6 +38,9 @@
  *                     Passing seq to REPLAY resumes strictly after this chunk.
  *   0x83 EXITED     : UTF-8 JSON object: {"exit_code":int,"signal":int}
  *   0x84 REPLAY_END : [u64be ring_end_seq]
+ *                     Also sent unasked when a client that fell behind by
+ *                     its whole queue was fed from the ring and caught up
+ *                     (DATA's seq then skips what the ring no longer held).
  */
 
 #define PTY_HOLDER_PROTO_VERSION       1u

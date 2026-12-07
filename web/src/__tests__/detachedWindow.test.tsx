@@ -689,6 +689,100 @@ describe('detached tab windows', () => {
     stopMain();
   });
 
+  it('closes its tab as the main window closes one: terminals end by their closing label, Undo is offered there, failures are told', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    let request: ((reason?: 'close' | 'quit' | 'switch') => void) | undefined;
+    const answers: string[] = [];
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: (fn: (reason?: 'close' | 'quit' | 'switch') => void) => {
+        request = fn;
+        return () => (request = undefined);
+      },
+      answerClose: (a: string) => answers.push(a),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    const getLayout = setLiveLayout(twoTabLayout());
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    vi.spyOn(terms, 'call').mockImplementation(async (_m, method, params) => {
+      calls.push({ method, params: (params ?? {}) as Record<string, unknown> });
+      // The hub offers no terminal.close.
+      if (method === 'terminal.close') throw new Error('refused');
+      return {};
+    });
+    const closedTabs: unknown[] = [];
+    const failed: string[][] = [];
+    const stopMain = initMainWindowSync({
+      onDock: () => {},
+      onTabClosed: (r) => closedTabs.push(r),
+      onCloseFailed: (_m, terminals) => failed.push(terminals),
+    });
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+
+    await act(async () => request?.('close'));
+    await flush();
+    await flush();
+    expect(answers).toEqual(['asking', 'close']);
+    // The tab left the layout, and its terminal ends by its closing label
+    // (which the main window follows), not by a call the hub refuses.
+    expect(getLayout().workspaces[0].tabs.length).toBe(1);
+    expect(calls.map((c) => c.method)).not.toContain('terminal.close');
+    const label = calls.find((c) => c.method === 'terminal.label');
+    expect(label?.params.terminal).toBe('t1');
+    const deadline = Number(Object.values(label!.params.labels as Record<string, string>).find((v) => /^\d+$/.test(v)));
+    expect(deadline).toBeGreaterThan(Date.now());
+    // The main window got the record to undo with, and no failure.
+    expect(closedTabs).toHaveLength(1);
+    expect(closedTabs[0]).toMatchObject({ m: 'local', terminals: ['t1'], closed: ['t1'], deadline });
+    expect(failed).toEqual([]);
+    stopMain();
+  });
+
+  it('tells the main window which terminals it could not end when it closes its tab', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    let request: ((reason?: 'close' | 'quit' | 'switch') => void) | undefined;
+    const answers: string[] = [];
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: (fn: (reason?: 'close' | 'quit' | 'switch') => void) => {
+        request = fn;
+        return () => (request = undefined);
+      },
+      answerClose: (a: string) => answers.push(a),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    setLiveLayout(twoTabLayout());
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    const methods: string[] = [];
+    vi.spyOn(terms, 'call').mockImplementation(async (_m, method) => {
+      methods.push(method);
+      if (method.startsWith('terminal.')) throw new Error('refused');
+      return {};
+    });
+    const failed: string[][] = [];
+    const stopMain = initMainWindowSync({ onDock: () => {}, onCloseFailed: (_m, terminals) => failed.push(terminals) });
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+    await act(async () => request?.('close'));
+    await flush();
+    await flush();
+    // The label could not be set, so it ended the terminal itself; that failed too, and is told.
+    expect(methods).toContain('terminal.kill');
+    expect(failed).toEqual([['t1']]);
+    expect(answers).toEqual(['asking', 'close']);
+    stopMain();
+  });
+
   it('fixes main-window current(), onTabsKey, tabDrag slot mapping, and switchTab when tabs are detached (P0-3, P1-16)', () => {
     const getLayout = setLiveLayout(threeTabLayout());
     // Detach tab 0 (t1); ws.selected is 0 in layout, tabs 1 (t2) and 2 (t3) remain visible.

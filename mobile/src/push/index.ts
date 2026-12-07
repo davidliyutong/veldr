@@ -13,6 +13,8 @@ export {
 export {
   detectPushEnvironment,
   evaluatePushSupport,
+  releaseBrowserSubscription,
+  rotateBrowserSubscription,
   subscribeWebPush,
   unsubscribeWebPush,
   vapidKeyToApplicationServerKey,
@@ -31,6 +33,18 @@ export {
   type PushSubscriptionKeys,
   type PushTargetOps,
 } from './hubTarget.ts';
+
+export {
+  CLEAR_TARGET_MS,
+  PENDING_DAYS,
+  PENDING_MAX,
+  clearHubTarget,
+  forgetAccountPush,
+  forgetPairingPush,
+  retryPendingUnregistrations,
+  type ForgetOutcome,
+  type ForgetPushInput,
+} from './forget.ts';
 
 export { followPresence, type FollowPresenceOptions, type PresenceOps, type PresencePage } from './presence.ts';
 

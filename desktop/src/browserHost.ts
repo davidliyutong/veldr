@@ -644,7 +644,10 @@ export class BrowserHost {
     entry.tearingDown = true;
     this.automationActive.delete(entry.viewId);
     this.emitAutomation({ kind: 'view_destroyed', viewId: entry.viewId });
-    this.registry.delete(regKey(entry.windowId, entry.viewId));
+    // Only its own registrations go: a view registered again under the id
+    // (closed and opened again) has an entry of its own.
+    const key = regKey(entry.windowId, entry.viewId);
+    if (this.registry.get(key) === entry) this.registry.delete(key);
     if (this.byViewId.get(entry.viewId) === entry) this.byViewId.delete(entry.viewId);
     const view = entry.view;
     entry.view = undefined;

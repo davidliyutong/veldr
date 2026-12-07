@@ -45,7 +45,10 @@ import {
   Section,
   TreeRow,
   TypeAhead,
+  clearKeepCursor,
+  clickAdds,
   clickSelection,
+  selectAddRange,
   navigationKey,
   selectAll,
   selectOnly,
@@ -56,14 +59,14 @@ import {
 } from '../../components/tree';
 import { FileIcon } from '../../fileIcons';
 import { Picker } from '../../components/Picker';
-import { confirmSync, fetchFrom, pickBranch, pullFrom, pushTo, repoItems } from './pickers';
+import { confirmForcePush, confirmSync, fetchFrom, pickBranch, pickBranchToDelete, pullFrom, pushTo, repoItems } from './pickers';
 import { actions, current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
 import * as L from '../../term/layout';
 import { FileExplorerService, serviceRegistry } from '../platform';
 import { gitApi, type StatusFile, type WorktreeInfo } from './api';
 import { folderOf, leafName, letterColor, letterMark } from './shared';
-import { baseName, createBranch, discard, join, openGraph, openStatusDiff, short, stashPush } from './ops';
+import { baseName, createBranch, discard, join, openGraph, openStatusDiff, renameBranch, short, stashPush } from './ops';
 import { fileEntries } from './fileMenu';
 import { History } from './History';
 import { changed, forgetRepos, repoKey, runGit, useGit, useRepo, useReposOf, type RepoState } from './state';
@@ -660,7 +663,9 @@ function RepoView({
    * when there are several). */
   const push = async (anchor: Element, force = false) => {
     if (!status?.upstream) return branch ? pushTo(m, root, anchor, info, branch) : undefined;
-    if (await confirmSync('push', status.upstream)) await runGit(m, root, 'push', force ? { forceWithLease: true } : {});
+    // A force push always asks, whatever git.confirmSync says.
+    if (force ? await confirmForcePush(status.upstream) : await confirmSync('push', status.upstream))
+      await runGit(m, root, 'push', force ? { forceWithLease: true } : {});
   };
 
   // Fetches every remote now and then while the panel shows the
@@ -716,6 +721,12 @@ function RepoView({
       },
       'sep',
       { label: t('git.branch.create'), run: () => void createBranch(m, root) },
+      { label: t('git.branch.rename'), disabled: !branch, run: () => branch && void renameBranch(m, root, branch) },
+      {
+        label: t('git.branch.deleteItem'),
+        danger: true,
+        run: () => void pickBranchToDelete(m, root, anchor, { current: branch, remotes }),
+      },
       { label: t('git.stash.push'), run: () => void stashPush(m, root) },
       'sep',
       { label: t(tree ? 'git.viewList' : 'git.viewTree'), run: toggleChangesView },
@@ -788,14 +799,12 @@ function RepoView({
     list.current?.focus();
     const how = clickSelection(ev);
     if (how === 'toggle') return setSel((s) => selectToggle(s, row.id));
-    if (how === 'range')
-      return setSel((s) =>
-        selectRange(
-          s,
-          navigable.map((r) => r.id),
-          row.id,
-        ),
-      );
+    if (how === 'range') {
+      const ids = navigable.map((r) => r.id);
+      // With ⌘/Ctrl too, the range is added to what is selected.
+      const add = clickAdds(ev);
+      return setSel((s) => (add ? selectAddRange(s, ids, row.id) : selectRange(s, ids, row.id)));
+    }
     setSel(selectOnly(row.id));
     if (row.kind === 'dir') toggleDir(row.id);
     // The diff, as VS Code's preview: the keyboard stays here (submodules
@@ -834,6 +843,12 @@ function RepoView({
         );
       return;
     }
+    // Escape selects nothing, as in every list; the keyboard's row stays.
+    if (ev.key === 'Escape' && sel.selection.length) {
+      handled();
+      setSel((s) => clearKeepCursor(s));
+      return;
+    }
     const row = sel.cursor ? byId.get(sel.cursor) : undefined;
     if (!row) return;
     if (ev.key === 'Enter') {
@@ -852,9 +867,6 @@ function RepoView({
     } else if (ev.key === ' ' && row.kind === 'file' && !isDirFile(row.g.file)) {
       handled();
       void openDiffs([row.g], row.group, true);
-    } else if (ev.key === 'Escape' && sel.selection.length > 1) {
-      handled();
-      setSel(selectOnly(row.id));
     }
   };
 
@@ -1086,7 +1098,14 @@ function RepoView({
       <div className="git-branch" data-repo={root}>
         {/* The repository's name, unless the picker above names it. */}
         {!onOpenRepo && (
-          <span className="git-title ellipsis" title={root}>
+          <span
+            className="git-title ellipsis"
+            title={root}
+            // The repository's folder: Open in Terminal or VS Code, Copy Path, Reveal…
+            onContextMenu={(e) =>
+              openMenu(e, fileEntries(m, { paths: [root], root: root.slice(0, root.lastIndexOf('/')) || '/', dirs: new Set([root]) }))
+            }
+          >
             {baseName(root)}
           </span>
         )}
@@ -1284,6 +1303,18 @@ function ChangeSection(p: {
   );
 }
 
+/** Abort of a merge, rebase, cherry-pick or revert under way, after asking:
+ * the conflicts resolved so far and what it applied are given up. */
+async function abortOp(m: string, root: string, state: string) {
+  const ok = await confirmDialog({
+    title: t('git.abort.title'),
+    message: t(`git.abort.${state}` as 'git.abort.merge'),
+    confirm: t('git.abort'),
+    danger: true,
+  });
+  if (ok) await runGit(m, root, 'abort', { op: state });
+}
+
 function StateBanner({ m, root, state }: { m: string; root: string; state: string }) {
   const viewOnly = useStore((s) => s.viewOnly);
   return (
@@ -1292,7 +1323,7 @@ function StateBanner({ m, root, state }: { m: string; root: string; state: strin
       <span className="spacer" />
       {!viewOnly && (
         <>
-          <button className="btn" onClick={() => void runGit(m, root, 'abort', { op: state })}>
+          <button className="btn" onClick={() => void abortOp(m, root, state)}>
             {t('git.abort')}
           </button>
           <button className="btn" onClick={() => void runGit(m, root, 'continue', { op: state })}>

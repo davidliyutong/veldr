@@ -1,4 +1,4 @@
-import { memo, Suspense, useEffect, useRef, useState } from 'react';
+import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BellOff,
   Check,
@@ -48,8 +48,10 @@ import { PluginBoundary } from './PluginBoundary';
 import { StatusDot, statusLabel } from './StatusDot';
 import { t } from '../i18n';
 import { withKey } from '../keymap';
-import { APP_NAME, storage } from '../brand';
-import { InlineEdit } from './InlineEdit';
+import { APP_NAME } from '../brand';
+import { readPersistent, usePersistentState, writePersistent } from '../lib/persistentState';
+import { InlineRename } from '../ui/InlineRename';
+import { useSelection } from '../ui/useSelection';
 import { DeployProgress } from './DeployProgress';
 import { HubSwitcher } from './hubs/HubSwitcher';
 import { startMachineDrag, startWorkspaceDrag } from '../reorderDrag';
@@ -68,7 +70,7 @@ import {
   type MultiScope,
 } from '../state/multiSelect';
 import { navigationKey, TypeAhead, type NavRow } from './tree';
-import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW } from '../rowKeys';
+import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW, selectPress } from '../rowKeys';
 import { agentKey, agentOfKey, useSwipe, workspaceKey } from '../swipe';
 import { isMac } from '../keys';
 import { DragClass } from '../drag';
@@ -332,27 +334,18 @@ function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }
   );
 }
 
-const SCROLL_KEY = `${storage}.sidebarScroll`;
+const SCROLL_KEY = 'sidebarScroll';
 
-/** Where the sidebar's list was scrolled in this tab of the browser. */
+/** Where the sidebar's list was scrolled, kept by this browser: it is
+ * there again after a restart. */
 function keptScroll(): number {
-  try {
-    return Number(sessionStorage.getItem(SCROLL_KEY)) || 0;
-  } catch {
-    return 0;
-  }
+  return Number(readPersistent<number>(SCROLL_KEY, 0)) || 0;
 }
 
 let scrollTimer: ReturnType<typeof setTimeout> | undefined;
 function keepScroll(top: number) {
   clearTimeout(scrollTimer);
-  scrollTimer = setTimeout(() => {
-    try {
-      sessionStorage.setItem(SCROLL_KEY, String(Math.round(top)));
-    } catch {
-      // Storage refused (private mode): the position is not kept.
-    }
-  }, 150);
+  scrollTimer = setTimeout(() => writePersistent(SCROLL_KEY, Math.round(top)), 150);
 }
 
 /** The sidebar's right edge: dragging it updates --sidebar-w directly with
@@ -456,6 +449,41 @@ function inboxItemMenu(item: AttentionItem): MenuEntry[] {
   return entries;
 }
 
+/** The menu of several agents selected together: each item says how many
+ * it acts on (only the agents it applies to count). */
+function inboxItemsMenu(items: AttentionItem[]): MenuEntry[] {
+  const n = items.length;
+  const allDone = items.every((i) => i.status === 'done');
+  const entries: MenuEntry[] = [
+    { label: t('sidebar.inbox.openN', { n }), icon: <ExternalLink />, run: () => items.forEach(focusAttention) },
+    {
+      label: t(allDone ? 'sidebar.inbox.markReadN' : 'sidebar.inbox.dismissN', { n }),
+      icon: allDone ? <Check /> : <X />,
+      run: () => dismissAllAttentionItems(items),
+    },
+  ];
+  if (!useStore.getState().viewOnly) {
+    // The panes shown in a tab; a tab holding several of them is muted once.
+    const tabs = new Map<string, { m: string; ws: string; tab: number }>();
+    let panes = 0;
+    for (const item of items) {
+      if (item.unopened) continue;
+      const layout = terms.layout(item.m);
+      const loc = layout ? L.locate(layout, item.terminal) : null;
+      if (!layout || !loc) continue;
+      panes++;
+      tabs.set(`${item.m} ${loc.workspace} ${loc.tab}`, { m: item.m, ws: layout.workspaces[loc.workspace].id, tab: loc.tab });
+    }
+    if (panes)
+      entries.push('sep', {
+        label: t('sidebar.inbox.mutePanesN', { n: panes }),
+        icon: <BellOff />,
+        run: () => [...tabs.values()].forEach((x) => actions.muteTab(x.m, x.ws, x.tab, true)),
+      });
+  }
+  return entries;
+}
+
 const Inbox = memo(function Inbox() {
   const order = useStore((s) => s.order);
   const machines = useStore((s) => s.machines);
@@ -485,7 +513,13 @@ const Inbox = memo(function Inbox() {
   const items = all.filter((i) => i.status === 'blocked' || i.status === 'done');
   const working = all.filter((i) => i.status === 'working').length;
   const swipePick = useSidebarPick();
-  const box = useRef<HTMLDivElement>(null);
+  // Agents selected together (⌘/Ctrl- and Shift-click, Shift+arrows,
+  // ⌘/Ctrl+A): their menu and Delete act on all of them.
+  const idOf = (i: AttentionItem) => `${i.m} ${i.terminal}`;
+  const ids = useMemo(() => items.map(idOf), [items.map(idOf).join('\n')]); // eslint-disable-line react-hooks/exhaustive-deps
+  const itemsOf = (picked: string[]) => items.filter((i) => picked.includes(idOf(i)));
+  const sel = useSelection({ ids, onDelete: (picked) => dismissAllAttentionItems(itemsOf(picked)) });
+  const box = sel.listProps.ref;
   useEffect(() => ensureTabStop(box.current, `.inbox-item${ROW}`));
   return (
     <div
@@ -493,7 +527,12 @@ const Inbox = memo(function Inbox() {
       className="inbox"
       role="group"
       aria-label={t('sidebar.agents')}
-      onKeyDown={onInboxKey}
+      tabIndex={-1}
+      onMouseDown={sel.listProps.onMouseDown}
+      onKeyDown={(e) => {
+        sel.listProps.onKeyDown(e);
+        if (!e.defaultPrevented) onInboxKey(e);
+      }}
       onFocus={(e) => {
         const row = (e.target as HTMLElement).closest<HTMLElement>(ROW);
         if (row && box.current) rove(box.current, row);
@@ -535,14 +574,16 @@ const Inbox = memo(function Inbox() {
         return (
           <div
             key={`${m} ${terminal}`}
-            className={`inbox-item st-${status} ${swipePick === agentKey(m, terminal) ? 'swipe-pick' : ''}`}
+            className={`inbox-item st-${status} ${sel.isSelected(idOf(item)) ? 'multi' : ''} ${swipePick === agentKey(m, terminal) ? 'swipe-pick' : ''}`}
             role="button"
+            aria-pressed={sel.isSelected(idOf(item)) || undefined}
             tabIndex={-1}
             data-nav={`${m} ${terminal}`}
+            data-sel-id={idOf(item)}
             // A swipe over the sidebar goes through these rows too (swipe.ts).
             data-m={m}
             data-pane={terminal}
-            onMouseDown={keepFocus}
+            onMouseDown={selectPress}
             onKeyDown={(e) => {
               if ((e.target as HTMLElement).closest('button')) return;
               if (isMenuKey(e)) {
@@ -555,9 +596,16 @@ const Inbox = memo(function Inbox() {
               e.preventDefault();
               focusAttention(item);
             }}
-            onContextMenu={(e) => openMenu(e, inboxItemMenu(item))}
+            // On one of several selected: the menu of them all.
+            onContextMenu={(e) => {
+              const picked = sel.menu(idOf(item));
+              openMenu(e, picked.length > 1 ? inboxItemsMenu(itemsOf(picked)) : inboxItemMenu(item));
+            }}
             title={[where, shortPath(dir, machines[m]?.info?.home)].filter(Boolean).join('\n')}
-            onClick={() => focusAttention(item)}
+            // A click shows the agent; with ⌘/Ctrl or Shift it selects instead.
+            onClick={(e) => {
+              if (!sel.click(e, idOf(item))) focusAttention(item);
+            }}
           >
             <StatusDot status={status} />
             <div className="inbox-text">
@@ -577,9 +625,12 @@ const Inbox = memo(function Inbox() {
                 keepFocus(e);
               }}
               onKeyDown={(e) => e.stopPropagation()}
+              // The × of one of several selected dismisses them all.
               onClick={(e) => {
                 e.stopPropagation();
-                dismissAttention(item);
+                const picked = sel.targets(idOf(item));
+                if (picked.length > 1) dismissAllAttentionItems(itemsOf(picked));
+                else dismissAttention(item);
               }}
             >
               <X aria-hidden />
@@ -640,7 +691,7 @@ const WorkspaceItem = memo(function WorkspaceItem({
       aria-selected={picked || selected}
       aria-current={selected || undefined}
       tabIndex={-1}
-      onMouseDown={keepFocus}
+      onMouseDown={selectPress}
       // A click shows it; with ⌘/Ctrl or Shift it selects instead.
       onClick={(e) => {
         if (editing || clickRow(e, workspacesOf(m.id), w.id, shownWorkspace(m.id))) return;
@@ -670,7 +721,7 @@ const WorkspaceItem = memo(function WorkspaceItem({
     >
       <span className="ws-num">{index + 1}</span>
       {editing ? (
-        <InlineEdit
+        <InlineRename
           value={name}
           onDone={(v) => {
             setRenaming(undefined);
@@ -713,13 +764,17 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
   // Disabled machines start folded: their body only holds the Enable button
   // (also in the machine's menu). Disabling folds a machine and enabling
   // unfolds it; clicking the header toggles it in between.
+  // A fold the user chose is kept per machine (this browser), so it is as
+  // it was after a reload or a hub switch.
   const disabled = m.status === 'disabled';
-  const [open, setOpen] = useState(!disabled);
+  const [fold, setFold] = usePersistentState<boolean | null>('sidebar.machineOpen', null, { scope: m.id });
   const [wasDisabled, setWasDisabled] = useState(disabled);
   if (disabled !== wasDisabled) {
     setWasDisabled(disabled);
-    setOpen(!disabled);
+    setFold(!disabled);
   }
+  const open = fold ?? !disabled;
+  const setOpen = (v: boolean | ((prev: boolean) => boolean)) => setFold(typeof v === 'function' ? v(open) : v);
   const selM = useStore((s) => s.machineId);
   const viewOnly = useStore((s) => s.viewOnly);
   const sshLogin = useStore((s) => s.sshLogin);
@@ -756,7 +811,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
         aria-expanded={open}
         aria-selected={machinePicked}
         tabIndex={-1}
-        onMouseDown={keepFocus}
+        onMouseDown={selectPress}
         onPointerDown={(e) => {
           if (e.button !== 0 || viewOnly || renamingMachine || (e.target as HTMLElement).closest('button, input')) return;
           if (e.shiftKey || e.metaKey || e.ctrlKey) return;
@@ -792,7 +847,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
         <span className="caret">{open ? <ChevronDown /> : <ChevronRight />}</span>
         <span className={`mstatus ms-${m.status}`} title={machineStatusLabel(m)} />
         {renamingMachine ? (
-          <InlineEdit
+          <InlineRename
             value={m.label}
             onDone={(v) => {
               setRenaming(undefined);

@@ -227,7 +227,8 @@ describe('route, WebSocket and /ws event ownership', () => {
       settings,
       features,
     });
-    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: false });
+    // A host named in another script, with a control character to drop.
+    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), sshLogin: false, hubName: () => ' 张三的MacBook Pro\n' });
     try {
       const call = async (path: string, desktop = false) => {
         const res = await hub.fetch(new Request(`http://localhost:7780${path}`, { headers: { Host: 'localhost:7780' } }), {
@@ -244,7 +245,8 @@ describe('route, WebSocket and /ws event ownership', () => {
 
       const be = await call('/api/backend/config');
       expect(be.status).toBe(200);
-      expect(Object.keys(be.body).sort()).toEqual(['capabilities', 'device_class', 'level', 'ssh_login', 'user', 'version']);
+      expect(Object.keys(be.body).sort()).toEqual(['capabilities', 'device_class', 'hub_name', 'level', 'ssh_login', 'user', 'version']);
+      expect(be.body.hub_name).toBe('张三的MacBook Pro');
       expect(be.body.level).toBe('view');
       expect(be.body.ssh_login).toBe(false);
 

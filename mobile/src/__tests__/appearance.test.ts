@@ -1,7 +1,7 @@
 // The phone's appearance and its screen: light or dark (the user's choice,
 // else the system's), the color theme, the language and the terminals' text
-// size kept on this phone, the browser's bar in the theme's background
-// token; the shell on the visual viewport, so that the soft keyboard
+// size kept on this phone, the status bar and the browser's bar in the
+// theme's bars' grey (the top bar's); the shell on the visual viewport, so that the soft keyboard
 // shortens it rather than scrolling the page.
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -91,14 +91,14 @@ describe('the theme on the page', () => {
     expect(root.dataset.theme).toBe('light');
     expect(root.dataset.accent).toBe('violet');
     const meta = () => document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content;
-    expect(meta()).toBe(tokens.color.background.light);
+    expect(meta()).toBe(tokens.color.sidebar.light);
 
     // The default color theme has no attribute of its own.
     applyAppearance({ ...DEFAULT_APPEARANCE, colorTheme: tokens.themes[0]!.id }, true);
     expect(root.dataset.theme).toBe('dark');
     expect(root.dataset.accent).toBeUndefined();
-    expect(meta()).toBe(tokens.color.background.dark);
-    expect(themeColor('dark')).toBe(tokens.color.background.dark);
+    expect(meta()).toBe(tokens.color.sidebar.dark);
+    expect(themeColor('dark')).toBe(tokens.color.sidebar.dark);
     expect(document.querySelectorAll('meta[name="theme-color"]')).toHaveLength(1);
   });
 
@@ -117,7 +117,7 @@ describe('the theme on the page', () => {
       expect(root.dataset.theme).toBe('dark');
       for (const fn of listeners) fn({ matches: false } as MediaQueryListEvent);
       expect(root.dataset.theme).toBe('light');
-      expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content).toBe(tokens.color.background.light);
+      expect(document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content).toBe(tokens.color.sidebar.light);
       setAppearance({ theme: 'dark' }, null);
       expect(root.dataset.theme).toBe('dark');
       setAppearance({ colorTheme: 'amber' }, null);

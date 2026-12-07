@@ -1,4 +1,5 @@
 // Single-provider tab of the AI usage panel: merged summary, account cards, diagnostics, spend, and DeepSeek key form.
+import { confirmDialog } from '../../../dialog';
 import { useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../../../state/store';
@@ -206,7 +207,22 @@ function DeepseekKey() {
         <button className="primary" disabled={!key.trim()} onClick={() => void save(key.trim())}>
           {t('usage.deepseek.save')}
         </button>
-        <button onClick={() => void save('')}>{t('usage.deepseek.remove')}</button>
+        <button
+          data-deepseek-remove=""
+          onClick={async () => {
+            // The key file goes from the machine: asked first, naming it.
+            const machine = machines.find((x) => x.id === target)?.label ?? target;
+            const ok = await confirmDialog({
+              title: t('usage.deepseek.removeTitle'),
+              message: t('usage.deepseek.removeConfirm', { machine }),
+              confirm: t('usage.deepseek.remove'),
+              danger: true,
+            });
+            if (ok) void save('');
+          }}
+        >
+          {t('usage.deepseek.remove')}
+        </button>
       </div>
       {msg && <p className="usage-footnote">{msg}</p>}
     </section>

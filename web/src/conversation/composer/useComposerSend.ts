@@ -9,13 +9,16 @@ import { errorText } from '../parts';
 import type { ChatSource, Delivery, FileSuggestion } from '../source';
 import { sendFailure, unsureOf, type Failure } from './ComposerBanners';
 import { newClientId, type ComposerDraft } from './drafts';
-import { parseCompact } from './mentions';
+import { parseCompact, parseSide } from './mentions';
+import { showToast, undoToast } from '../../ui/toast';
 
 export function useComposerSend({
   source,
   agent,
   caps,
   activity,
+  openSide,
+  sideReason,
   state,
   working,
   viewOnly,
@@ -48,6 +51,10 @@ export function useComposerSend({
   agent: string;
   caps: Capabilities;
   activity?: 'compacting';
+  /** `/btw`: opens a side chat with the question, and why it cannot now
+   * (null: it can; undefined: `/btw` is a message as any other). */
+  openSide?: (question: string) => Promise<void>;
+  sideReason?: string | null;
   state?: string;
   working: boolean;
   viewOnly: boolean;
@@ -122,14 +129,38 @@ export function useComposerSend({
   const hasBody = body.trim() !== '' || attachments.length > 0 || attachedFiles.length > 0;
   const parsedCompact = caps.compact && !attachments.length && !attachedFiles.length ? parseCompact(body) : undefined;
   const compact = parsedCompact !== undefined;
-  const queues = working && !compact;
-  const canSend = !viewOnly && !pending && !starting && hasBody && (compact ? !working : !working || caps.queue);
-  const showSteerAction = working && !viewOnly && !compact && (!!caps.steer || caps.queue);
+  // A side chat (`/btw`): opened beside the turn that runs, never queued.
+  const parsedSide = openSide && sideReason !== undefined ? parseSide(body) : undefined;
+  const sideCommand = parsedSide !== undefined;
+  const queues = working && !compact && !sideCommand;
+  const canSend = !viewOnly && !pending && !starting && hasBody && (sideCommand ? true : compact ? !working : !working || caps.queue);
+  const showSteerAction = working && !viewOnly && !compact && !sideCommand && (!!caps.steer || caps.queue);
   const canSteerNow = showSteerAction && !pending && !starting && hasBody;
 
   const send = (delivery?: Delivery) => {
     const allowed = delivery === 'steer' || delivery === 'interrupt' ? canSteerNow : canSend;
     if (!allowed) return;
+    if (sideCommand) {
+      // Text only; the draft stays until the side chat has the question.
+      setFailed(undefined);
+      if (sideReason) return fail(sideReason);
+      if (attachments.length > 0 || attachedFiles.length > 0) return fail(t('conversation.side.textOnly'));
+      if (parsedSide.question !== '') recordHistory(body, history);
+      setPending(true);
+      openSide!(parsedSide.question).then(
+        () => {
+          if (!live.current) return;
+          clear();
+          setPending(false);
+        },
+        (e: unknown) => {
+          if (!live.current) return;
+          setPending(false);
+          setFailed({ text: errorText(e, agent, 'conversation.side.failed') });
+        },
+      );
+      return;
+    }
     onSend?.();
     setFailed(undefined);
     recordHistory(body, history);
@@ -227,13 +258,41 @@ export function useComposerSend({
     });
   };
 
+  // Withdrawn messages come back by Undo: sent again, in their order, as
+  // new messages (queued while a turn runs, else the next prompt).
+  const turn = useRef({ working, queue: caps.queue });
+  turn.current = { working, queue: caps.queue };
+  const requeue = async (items: readonly QueuedMessage[]) => {
+    for (const q of items) {
+      const d: Delivery | undefined = turn.current.working && turn.current.queue ? 'queue' : undefined;
+      await (d ? source.send(q.content, newClientId(), d) : source.send(q.content, newClientId()));
+    }
+  };
+
+  const withdrawQueued = (q: QueuedMessage) =>
+    run(async () => {
+      await source.cancelQueued(q.message);
+      undoToast(t('conversation.queued.withdrawn'), () => requeue([q]));
+    });
+
   const clearAllQueued = () => {
-    void Promise.allSettled(queued.map((q) => source.cancelQueued(q.message))).then((results) => {
+    const items = [...queued];
+    void Promise.allSettled(items.map((q) => source.cancelQueued(q.message))).then((results) => {
+      const done = items.filter((_, i) => results[i]!.status === 'fulfilled');
+      if (done.length) undoToast(t('conversation.queued.cleared', { n: done.length }), () => requeue(done));
       if (!live.current) return;
       const firstErr = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (firstErr) fail(errorText(firstErr.reason, agent, 'conversation.commandFailed'));
     });
   };
+
+  /** Esc's Stop: the turn ends where the user may not have looked, so it
+   * says so. */
+  const stopByKey = () =>
+    run(async () => {
+      await source.cancel();
+      showToast(t('conversation.stoppedByKey', { agent }));
+    });
 
   return {
     pending,
@@ -242,6 +301,7 @@ export function useComposerSend({
     canCompactNow,
     compactDisabledReason,
     compact,
+    sideCommand,
     queues,
     canSend,
     showSteerAction,
@@ -251,6 +311,8 @@ export function useComposerSend({
     stop,
     editQueued,
     steerQueuedItem,
+    withdrawQueued,
     clearAllQueued,
+    stopByKey,
   };
 }

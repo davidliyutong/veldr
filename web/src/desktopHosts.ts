@@ -63,6 +63,8 @@ setVtHost({
         copy: menu.copy,
         paste: menu.paste,
         find: menu.find,
+        selectAll: menu.selectAll,
+        clear: menu.clear,
         // A result about the selection shows by the pointer.
         selection: menu.selection ? { text: menu.selection, anchor: pointAnchor(ev.clientX, ev.clientY) } : undefined,
       }),

@@ -166,6 +166,26 @@
       "kind": "ws"
     },
     {
+      "method": "DELETE",
+      "path": "/api/m/:id/auth/login",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/auth/login",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/auth/secret",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/auth/secret",
+      "kind": "http"
+    },
+    {
       "method": "POST",
       "path": "/api/m/:id/bridge",
       "kind": "http"
@@ -276,6 +296,11 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/m/:id/p/browser/listening/:port/stop",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/m/:id/p/chat/agents",
       "kind": "http"
@@ -303,6 +328,11 @@
     {
       "method": "POST",
       "path": "/api/m/:id/p/chat/close",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/chat/collab",
       "kind": "http"
     },
     {
@@ -406,6 +436,11 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/m/:id/p/databases/sqlite/rows/delete-many",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/m/:id/p/databases/sqlite/schema",
       "kind": "http"
@@ -473,6 +508,11 @@
     {
       "method": "POST",
       "path": "/api/m/:id/p/files/trash",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/untrash",
       "kind": "http"
     },
     {
@@ -917,7 +957,27 @@
     },
     {
       "method": "POST",
+      "path": "/api/p/collab/config/deactivate",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/file",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/folders",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
       "path": "/api/p/collab/config/publish",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/config/save",
       "kind": "http"
     },
     {
@@ -928,6 +988,11 @@
     {
       "method": "POST",
       "path": "/api/p/collab/mcp",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/messages/:id/withdraw",
       "kind": "http"
     },
     {
@@ -981,8 +1046,18 @@
       "kind": "http"
     },
     {
+      "method": "DELETE",
+      "path": "/api/p/collab/workspaces/:node/:workspace",
+      "kind": "http"
+    },
+    {
       "method": "PUT",
       "path": "/api/p/collab/workspaces/:node/:workspace",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/workspaces/:node/:workspace/stop",
       "kind": "http"
     },
     {
@@ -1023,6 +1098,11 @@
     {
       "method": "POST",
       "path": "/api/p/databases/connections/:connId/rows/delete",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/databases/connections/:connId/rows/delete-many",
       "kind": "http"
     },
     {
@@ -1263,6 +1343,11 @@
     {
       "method": "POST",
       "path": "/api/p/vault/vars/:name/reveal",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/vault/vars/delete",
       "kind": "http"
     },
     {
@@ -1583,6 +1668,7 @@
         "seen",
         "seq",
         "sessionId",
+        "sideOf",
         "stale",
         "state",
         "status",
@@ -1735,6 +1821,7 @@
     "cancelled",
     "cannot_end_self",
     "channel_pinned",
+    "chat_host_outdated",
     "chat_unavailable",
     "checksum_mismatch",
     "code_server_unavailable",
@@ -1742,6 +1829,7 @@
     "command_failed",
     "compressed",
     "config_bundle_too_large",
+    "config_file_exists",
     "config_file_too_large",
     "config_not_found",
     "config_repo_unavailable",
@@ -1780,10 +1868,12 @@
     "git_missing",
     "handshake_failed",
     "has_passphrase",
+    "host_key",
     "host_not_allowed",
     "hub_not_running",
     "internal",
     "invalid",
+    "invalid_config_encoding",
     "invalid_config_path",
     "invalid_key",
     "invalid_mcp_json",
@@ -1817,6 +1907,8 @@
     "local_machine",
     "locked",
     "log_failed",
+    "login_gone",
+    "machine_changed",
     "machine_exists",
     "machine_offline",
     "machines_changed",
@@ -1957,6 +2049,7 @@
     "weak_export_passphrase",
     "weak_passphrase",
     "webauthn_origin",
+    "workspace_busy",
     "workspace_hub_mismatch",
     "wrong_passphrase"
   ]

@@ -95,6 +95,8 @@ describe('vault groups, presets and workspace linking UI', () => {
   let nextId = 1;
 
   beforeEach(async () => {
+    // The panel's tab and the log's filters are remembered: each test starts afresh.
+    localStorage.clear();
     calls = [];
     nextId = 1;
     locked = false;

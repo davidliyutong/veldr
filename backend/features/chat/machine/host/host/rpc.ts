@@ -95,6 +95,7 @@ export interface RpcHost {
   closeChat(id: string | undefined): Promise<chat.Response>;
   deleteChat(id: string | undefined): Promise<chat.Response>;
   archiveChat(id: string | undefined, on: boolean): Promise<chat.Response>;
+  collabChat(id: string | undefined): Promise<chat.Response>;
   sessions(req: Request, connSignal?: AbortSignal): Promise<chat.Response>;
   seen(req: Request): chat.Response;
   configure(req: Request): Promise<chat.Response>;
@@ -250,6 +251,8 @@ async function serveConnection(h: RpcHost, sock: Socket): Promise<void> {
         return void (await writeReply(h, sock, await h.exportChat(req)));
       case chat.Op.Events:
         return void (await writeReply(h, sock, await h.chatEvents(req)));
+      case chat.Op.Collab:
+        return void (await writeReply(h, sock, await h.collabChat(req.chat)));
     }
     await writeReply(h, sock, refusal(chat.Code.BadRequest, 'unknown op'));
   } finally {

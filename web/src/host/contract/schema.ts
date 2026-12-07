@@ -90,6 +90,8 @@ export const CONTRACT_LIMITS = {
   maxPairRequestIdLen: 128,
   maxForwardLabelLen: 64,
   maxForwards: 32,
+  /** Downloads the page asks about at once (download.ts keeps fewer). */
+  maxDownloads: 200,
 } as const;
 
 // ---- Schema & decoder primitives ----

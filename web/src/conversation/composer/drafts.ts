@@ -1,6 +1,15 @@
 // Composer draft persistence (per-source and cross-window BroadcastChannel sync),
 // textarea auto-sizing, and path/id helpers.
-import { APP_SLUG } from '../../brand';
+//
+// A named draft (a chat's, a Send to Terminal bar's) is also kept in the
+// browser's storage, so that unsent text outlives a reload, a restart and a
+// phone that put the app away: its text, file chips and mentions, never its
+// images (multi-megabyte, and read again from where they came is not
+// possible). It is bounded (MAX_KEPT_DRAFTS, MAX_KEPT_CHARS, a draft longer
+// than MAX_KEPT_DRAFT_CHARS stays in memory only), goes when it is sent or
+// emptied and after DRAFT_RETENTION_MS without an edit, and with the
+// client's scope (a hub removed on the phone).
+import { APP_SLUG, storage } from '../../brand';
 import { inClientScope, onForgetClientScope } from '../../lib/clientScope';
 import { MAX_ATTACHMENTS, MAX_FILE_ATTACHMENTS, type Attachment } from '../attach';
 import type { ChatSource, FileSuggestion } from '../source';
@@ -61,6 +70,109 @@ export type DraftWireMsg =
 let draftBc: BroadcastChannel | null | undefined;
 let draftBcName = '';
 
+/** The browser storage's key of the kept drafts (brand.ts adds the slug). */
+const KEPT_KEY = 'composerDrafts';
+/** The most drafts kept in the browser's storage, the least recently edited
+ * going first. */
+export const MAX_KEPT_DRAFTS = 100;
+/** The characters of every kept draft together. */
+export const MAX_KEPT_CHARS = 500_000;
+/** A draft longer than this stays in this page's memory only. */
+export const MAX_KEPT_DRAFT_CHARS = 100_000;
+/** A kept draft not edited for this long is dropped. */
+export const DRAFT_RETENTION_MS = 30 * 24 * 3600_000;
+const KEPT_WRITE_MS = 400;
+
+interface KeptDraft {
+  text: string;
+  files: FileSuggestion[];
+  mentions: FileSuggestion[];
+  /** When it was last edited (ms). */
+  at: number;
+}
+
+let hydrated = false;
+/** Named drafts this page changed since it last wrote the kept ones. */
+const keptDirty = new Set<string>();
+let keptTimer: ReturnType<typeof setTimeout> | undefined;
+
+const keptChars = (k: KeptDraft): number =>
+  k.text.length + [...k.files, ...k.mentions].reduce((n, f) => n + f.path.length + f.label.length, 0);
+
+/** The kept drafts, oldest edit first, those past retention left out. */
+function readKept(): Map<string, KeptDraft> {
+  const out = new Map<string, KeptDraft>();
+  const raw = storage.get(KEPT_KEY);
+  if (!raw) return out;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return out;
+    const now = Date.now();
+    for (const entry of parsed) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || !entry[0]) continue;
+      const v = entry[1] as Partial<KeptDraft> | null;
+      if (!v || typeof v !== 'object' || typeof v.text !== 'string' || typeof v.at !== 'number') continue;
+      if (!(now - v.at < DRAFT_RETENTION_MS)) continue;
+      const files = Array.isArray(v.files) ? v.files.map(sanitizeFile).filter((x): x is FileSuggestion => !!x) : [];
+      const mentions = Array.isArray(v.mentions) ? v.mentions.map(sanitizeFile).filter((x): x is FileSuggestion => !!x) : [];
+      out.set(entry[0], { text: v.text, files: files.slice(0, MAX_FILE_ATTACHMENTS), mentions, at: v.at });
+    }
+  } catch {
+    // Malformed: nothing is kept.
+  }
+  return out;
+}
+
+function writeKept(kept: Map<string, KeptDraft>) {
+  let chars = 0;
+  for (const k of kept.values()) chars += keptChars(k);
+  while (kept.size > MAX_KEPT_DRAFTS || (kept.size > 0 && chars > MAX_KEPT_CHARS)) {
+    const oldest = kept.keys().next().value!;
+    chars -= keptChars(kept.get(oldest)!);
+    kept.delete(oldest);
+  }
+  if (kept.size === 0) storage.remove(KEPT_KEY);
+  else storage.set(KEPT_KEY, JSON.stringify([...kept.entries()]));
+}
+
+/** Writes what this page changed into the kept drafts, read again first so
+ * that another window's drafts stay as it wrote them. */
+function flushKept() {
+  if (keptTimer !== undefined) clearTimeout(keptTimer);
+  keptTimer = undefined;
+  if (keptDirty.size === 0) return;
+  const kept = readKept();
+  const now = Date.now();
+  for (const id of keptDirty) {
+    kept.delete(id);
+    const d = namedDrafts.get(id);
+    if (!d || (!d.text && d.attachedFiles.length === 0 && d.mentions.length === 0)) continue;
+    const k: KeptDraft = { text: d.text, files: d.attachedFiles, mentions: d.mentions, at: now };
+    if (keptChars(k) <= MAX_KEPT_DRAFT_CHARS) kept.set(id, k);
+  }
+  keptDirty.clear();
+  writeKept(kept);
+}
+
+/** Marks a named draft changed here; an emptied one (sent) is written at
+ * once, so that a reload right after sending brings nothing back. */
+function markKept(id: string, now: boolean) {
+  keptDirty.add(id);
+  if (now) flushKept();
+  else if (keptTimer === undefined) keptTimer = setTimeout(flushKept, KEPT_WRITE_MS);
+}
+
+/** Loads the kept drafts once, under what this page holds already. */
+function hydrateKept() {
+  if (hydrated) return;
+  hydrated = true;
+  for (const [id, k] of readKept()) {
+    if (namedDrafts.has(id)) continue;
+    namedDrafts.set(id, { text: k.text, attachments: [], attachedFiles: k.files, mentions: k.mentions });
+  }
+  if (typeof window !== 'undefined') window.addEventListener('pagehide', flushKept);
+}
+
 function sanitizeAttachment(v: unknown): Attachment | undefined {
   if (!v || typeof v !== 'object') return undefined;
   const a = v as Partial<Attachment>;
@@ -105,6 +217,7 @@ function sanitizeDraft(v: unknown): ComposerDraft | undefined {
 }
 
 function getDraftChannel(): BroadcastChannel | null {
+  hydrateKept();
   if (typeof BroadcastChannel === 'undefined') return null;
   const name = `${APP_SLUG}:composer-drafts`;
   if (draftBc && draftBcName === name) return draftBc;
@@ -243,6 +356,7 @@ export function bumpClearGen(s: ChatSource) {
 }
 
 export function draftOf(s: ChatSource): ComposerDraft {
+  if (s.id) hydrateKept();
   const d = s.id ? namedDrafts.get(s.id) : drafts.get(s);
   return d ? cloneDraft(d) : emptyDraft();
 }
@@ -254,8 +368,10 @@ export function keepDraft(s: ChatSource, draft: ComposerDraft, sync = true) {
     else drafts.set(s, cloneDraft(draft));
     return;
   }
+  hydrateKept();
   if (empty) namedDrafts.delete(s.id);
   else storeNamedDraft(s.id, draft);
+  markKept(s.id, empty);
   if (!sync) return;
   if (empty) {
     const pendingTimer = draftBroadcastTimers.get(s.id);
@@ -276,18 +392,35 @@ onForgetClientScope((scope) => {
     if (!inClientScope(id, scope)) continue;
     namedDrafts.delete(id);
     namedClearGen.delete(id);
+    keptDirty.delete(id);
     const timer = draftBroadcastTimers.get(id);
     if (timer !== undefined) clearTimeout(timer);
     draftBroadcastTimers.delete(id);
   }
+  const kept = readKept();
+  let changed = false;
+  for (const id of [...kept.keys()]) if (inClientScope(id, scope)) changed = kept.delete(id) || changed;
+  if (changed) writeKept(kept);
 });
 
-/** Clears cached named drafts (for tests). */
+/** Writes the named drafts changed here into the browser's storage now
+ * (for tests; the page writes them shortly after an edit and as it goes). */
+export function flushKeptDrafts() {
+  flushKept();
+}
+
+/** Clears cached named drafts, the kept ones too (for tests). */
 export function clearDrafts() {
   for (const timer of draftBroadcastTimers.values()) clearTimeout(timer);
   draftBroadcastTimers.clear();
   namedDrafts.clear();
   namedClearGen.clear();
+  if (keptTimer !== undefined) clearTimeout(keptTimer);
+  keptTimer = undefined;
+  keptDirty.clear();
+  storage.remove(KEPT_KEY);
+  if (typeof window !== 'undefined') window.removeEventListener('pagehide', flushKept);
+  hydrated = false;
   if (draftBc) {
     try {
       draftBc.close();

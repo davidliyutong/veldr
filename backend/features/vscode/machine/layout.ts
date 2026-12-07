@@ -25,7 +25,8 @@ export interface Layout {
   /** Its extensions (--extensions-dir) and the markers of what the hubs
    * installed there. */
   readonly ext: string;
-  /** code-server's output, overwritten at each start. */
+  /** code-server's output, overwritten at each start and kept within its
+   * bound while it runs (#machine/logbound.ts). */
   readonly log: string;
 }
 

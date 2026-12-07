@@ -69,7 +69,7 @@ else
 fi
 
 echo "==> Linux container tests ($darch): ${tests[*]:-all backend tests}"
-docker run --rm --label "${SLUG}.test-linux=1" \
+docker run --rm --init --label "${SLUG}.test-linux=1" \
   -v "$PWD:/w:ro" -v "$tmp/x:/x:ro" \
   -e EXTENDED_TESTS="${EXTENDED_TESTS:-1}" \
   -e GUI_TEST_XCLIENT=/x/e2e-xclient \

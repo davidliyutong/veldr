@@ -20,9 +20,10 @@ import type { Client, Ctx } from '#kernel/http/env.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { Op, readLine, writeLine } from '#shared/proto/agentproto/index.ts';
 import { hubDBBeside } from '#shared/store/index.ts';
+import { watchConfigFolders, type ConfigWatch } from './configWatch.ts';
 import { ManagedConfigRepo } from './managedConfig.ts';
 import { handleMcpJsonRpc } from './mcp.ts';
-import { collabProtocol } from './protocol.ts';
+import { collabProtocol, KNOWN_SESSION } from './protocol.ts';
 import { CollabService, type NodeSummary } from './service.ts';
 import { COLLAB_APPROVAL_TIMEOUT, COLLAB_MANAGED_CONFIG_DEFAULT, COLLAB_MCP_DEFAULT, COLLAB_WAIT_TIMEOUT, settings } from './settings.ts';
 import { CollabStore } from './store.ts';
@@ -170,13 +171,22 @@ async function serveNodeMcp(
       () => gone.abort(),
       () => gone.abort(),
     );
-    const response = await handleMcpJsonRpc(service, req.rpc, {
+    // The agent of the session asked through its collaboration server: it
+    // has it (what the pages show of the chat). An answer that acts as no
+    // session (tools/list) says whether the session is this hub's, so that
+    // a node of several hubs asks the session's own.
+    const known = sessionId !== '' && validCollabId(sessionId) ? service.agentAsked(nodeId, sessionId) : undefined;
+    const answered = await handleMcpJsonRpc(service, req.rpc, {
       sessionId,
       principal: nodePrincipal(nodeId),
       verifiedNodeId: nodeId,
       client: 'desktop',
       signal: gone.signal,
     });
+    const response =
+      known !== undefined && answered && rpc?.method === 'tools/list' && typeof answered.result === 'object' && answered.result !== null
+        ? { ...answered, result: { ...answered.result, _meta: { [KNOWN_SESSION]: known } } }
+        : answered;
     const result = response?.result as { isError?: boolean } | undefined;
     audit({
       machine: nodeId,
@@ -203,6 +213,9 @@ export interface CollabOptions {
   now?: () => number;
   /** Wait poll interval in ms (tests). */
   pollIntervalMs?: number;
+  /** How long an agent that runs has to ask for its collaboration
+   * server's tools before it is told without it (tests). */
+  mcpAttachGraceMs?: number;
   /** Bridges wired by compose.ts (or mocked in tests). */
   terminals?: TerminalBridge | (() => TerminalBridge | undefined);
   chats?: ChatBridge | (() => ChatBridge | undefined);
@@ -214,8 +227,14 @@ export interface CollabOptions {
   forbiddenBrowserOrigins?: readonly string[];
   /** Overrides node config activation push (tests). */
   pushConfigToNode?: NonNullable<ConstructorParameters<typeof CollabService>[0]['pushConfigToNode']>;
+  /** Overrides a node's deactivation of its config version (tests). */
+  deactivateOnNode?: NonNullable<ConstructorParameters<typeof CollabService>[0]['deactivateOnNode']>;
   /** Overrides node session config env fetch (tests). */
   fetchSessionConfigEnv?: NonNullable<ConstructorParameters<typeof CollabService>[0]['fetchSessionConfigEnv']>;
+  /** How the hub follows the managed config's folders on disk; null: not
+   * at all. By default the repository beside settings.json is followed
+   * (configWatch.ts) and one configRepoDir names is not. */
+  watchConfig?: ConfigWatch | null;
 }
 
 export interface CollabFeature extends FeatureDef {
@@ -371,6 +390,21 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
           return ctx.call(m, collabProtocol, 'activateConfig', bundle, { signal });
         });
 
+      const deactivateOnNode =
+        opts.deactivateOnNode ??
+        (async (nodeId: string, signal?: AbortSignal) => {
+          const m = ctx.machines.get(nodeId);
+          if (!m) throw new Fail('machine_offline', 409, `node ${nodeId} not found`);
+          try {
+            return await ctx.call(m, collabProtocol, 'deactivateConfig', {}, { signal });
+          } catch (e) {
+            // A node of an earlier build has no such action.
+            if (e instanceof Fail && e.code === 'bad_params')
+              throw new Fail('outdated', 409, 'the node cannot deactivate a config version');
+            throw e;
+          }
+        });
+
       const fetchSessionConfigEnv =
         opts.fetchSessionConfigEnv ??
         (async (nodeId, params, signal) => {
@@ -404,6 +438,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         forbiddenBrowserOrigins: opts.forbiddenBrowserOrigins,
         listNodes,
         pushConfigToNode,
+        deactivateOnNode,
         fetchSessionConfigEnv,
         isPluginEnabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('remote'),
         defaultMcpEnabled: () => readBool(COLLAB_MCP_DEFAULT, false),
@@ -411,6 +446,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         approvalTimeoutMs: () => readInt(COLLAB_APPROVAL_TIMEOUT, 60) * 1000,
         defaultWaitSeconds: () => readInt(COLLAB_WAIT_TIMEOUT, 30),
         pollIntervalMs: opts.pollIntervalMs,
+        mcpAttachGraceMs: opts.mcpAttachGraceMs,
         now: opts.now,
         broadcast: (data, machine) => {
           if (data.kind === 'message') {
@@ -487,6 +523,34 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         c.var.audit.workspace = workspaceId;
         c.var.audit.mcp_enabled = result.workspace.mcpEnabled;
         c.var.audit.managed_config_enabled = result.workspace.managedConfigEnabled;
+        return c.json(result);
+      });
+
+      // Stops collaboration in a workspace and ends what it started there
+      // (the agents that agents started, the terminals they ran).
+      api.post('/workspaces/:node/:workspace/stop', ctx.mutating('workspace_stop'), async (c) => {
+        const nodeId = c.req.param('node');
+        const workspaceId = c.req.param('workspace');
+        const result = await service.stopWorkspace(nodeId, workspaceId, c.req.raw.signal);
+        c.var.audit.node = nodeId;
+        c.var.audit.workspace = workspaceId;
+        c.var.audit.stopped_agents = result.stoppedAgents.length;
+        c.var.audit.closed_terminals = result.closedTerminals.length;
+        c.var.audit.failed = result.failed.length;
+        return c.json(result);
+      });
+
+      // Removes a workspace's collaboration: stopped, its sessions ended,
+      // its switches forgotten.
+      api.delete('/workspaces/:node/:workspace', ctx.mutating('workspace_remove'), async (c) => {
+        const nodeId = c.req.param('node');
+        const workspaceId = c.req.param('workspace');
+        const result = await service.removeWorkspace(nodeId, workspaceId, c.req.raw.signal);
+        c.var.audit.node = nodeId;
+        c.var.audit.workspace = workspaceId;
+        c.var.audit.stopped_agents = result.stoppedAgents.length;
+        c.var.audit.closed_terminals = result.closedTerminals.length;
+        c.var.audit.ended_sessions = result.endedSessions.length;
         return c.json(result);
       });
 
@@ -606,6 +670,14 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
 
       // 7. An agent's messages: its receive queue and what it received
       // (received), and its outbox (sent), the latest first.
+      // The user takes back a message still queued for its receiver.
+      api.post('/messages/:id/withdraw', ctx.mutating('message_withdraw'), (c) => {
+        const id = c.req.param('id');
+        const message = service.withdrawMessage(id);
+        c.var.audit.message = id;
+        return c.json({ message });
+      });
+
       api.get('/messages/:sessionId', (c) => {
         const sessionId = c.req.param('sessionId');
         if (!validCollabId(sessionId)) throw new Fail('invalid_session_id', 400, 'invalid sessionId');
@@ -627,7 +699,66 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         const releases = store.listConfigReleases();
         const activations = store.listNodeActivations();
         const currentFiles = configRepo ? await configRepo.readFiles('HEAD').catch(() => []) : [];
-        return c.json({ releases, activations, files: currentFiles, repository: repository(c) });
+        // The folders as they are on disk, where the user edits them.
+        const working = await service.configWorking().catch(() => null);
+        // autoVersion: the hub follows the folders and makes a version of a
+        // save itself, so a page need not.
+        return c.json({ releases, activations, files: currentFiles, working, repository: repository(c), autoVersion: configFollowed });
+      });
+
+      // Editing the managed config as files: the repository's folders are
+      // edited in place (the file explorer's editor, on the hub's own
+      // machine), and a save there makes a version. Both are the
+      // administrators', as the repository's folder is.
+      const requireConfigAdmin = (c: Ctx): ManagedConfigRepo => {
+        if (!configRepo) throw new Fail('config_repo_unavailable', 503, 'managed config repository is not configured');
+        if (!atLeast(c.var.level, 'admin')) throw new Fail('forbidden', 403, 'the managed config is edited by administrators');
+        return configRepo;
+      };
+      const saveBody = z.object({
+        summary: z.string().max(200).optional(),
+        confirmExecutableMcp: z.boolean().optional(),
+        confirmationToken: z.string().max(128).optional(),
+      });
+      api.post('/config/save', ctx.mutating('config_save'), async (c) => {
+        requireConfigAdmin(c);
+        const b = await parseJson(c, saveBody);
+        const result = await service.saveConfig({ ...b, publisher: c.var.who.user ?? c.var.client });
+        c.var.audit.result = result.status;
+        if (result.status === 'confirmation_required') {
+          return c.json(
+            {
+              error: 'executable_mcp_confirmation_required',
+              confirmationToken: result.confirmationToken,
+              bundleDigest: result.bundleDigest,
+              executableMcp: result.executableMcp,
+            },
+            409,
+          );
+        }
+        if (result.status === 'published') {
+          c.var.audit.version = result.release.version;
+          return c.json({ status: result.status, release: result.release, working: result.working });
+        }
+        if (result.status === 'invalid') c.var.audit.problems = result.working.problems.length;
+        return c.json({ status: result.status, working: result.working });
+      });
+
+      const fileBody = z.object({ path: z.string().min(1).max(512) });
+      api.post('/config/file', ctx.mutating('config_file'), async (c) => {
+        const repo = requireConfigAdmin(c);
+        const b = await parseJson(c, fileBody);
+        const made = await repo.createFile(b.path);
+        c.var.audit.path = made.path;
+        return c.json({ ...made, working: await repo.working() });
+      });
+
+      // The folders a version is made of, made when absent, for a page
+      // about to show them.
+      api.post('/config/folders', ctx.mutating('config_folders'), async (c) => {
+        const repo = requireConfigAdmin(c);
+        await repo.ensureFolders();
+        return c.json({ ok: true });
       });
 
       const publishBody = z.object({
@@ -671,6 +802,15 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         return c.json({ activations });
       });
 
+      // Stops nodes injecting their active version.
+      const deactivateBody = z.object({ nodeIds: z.array(z.string().min(1).max(128)).min(1).max(64) });
+      api.post('/config/deactivate', ctx.mutating('config_deactivate'), async (c) => {
+        const b = await parseJson(c, deactivateBody);
+        const activations = await service.deactivateConfig(b, c.req.raw.signal);
+        c.var.audit.nodes = b.nodeIds;
+        return c.json({ activations });
+      });
+
       // 9. P9 Browser CDP Takeover & Re-authorization
       api.get('/browser/:viewId/status', async (c) => {
         const viewId = c.req.param('viewId');
@@ -709,6 +849,36 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         return c.env.upgrade((ch) => adopt(ch, { user: c.var.who.user ?? '', deviceId }));
       });
 
+      // A save of a file of the managed config's folders makes a version,
+      // whether or not a page shows the panel: the hub follows the folders
+      // while the feature is on. Where the platform refuses to follow them,
+      // a page makes the version as its panel's tab opens (autoVersion
+      // false).
+      let configFollowed = false;
+      // The repository beside settings.json is followed; one named by the
+      // options (tests) only as they say (watchConfig).
+      const watchConfig = opts.watchConfig !== undefined ? opts.watchConfig : opts.configRepoDir === undefined ? watchConfigFolders : null;
+      if (configRepo && watchConfig) {
+        ctx.service(
+          'config-watch',
+          async (signal) => {
+            let stop: (() => void) | undefined;
+            try {
+              stop = watchConfig(configRepo.dir, () => {
+                void service.configChanged().catch((e: unknown) => ctx.logger(`collab config: no version made: ${(e as Error).message}`));
+              });
+              configFollowed = true;
+            } catch (e) {
+              ctx.logger(`collab config: its folders are not followed: ${(e as Error).message}`);
+            }
+            await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
+            configFollowed = false;
+            stop?.();
+          },
+          { whileEnabled: true },
+        );
+      }
+
       // Background retention pruning (on-demand single-shot timer only while
       // unexpired messages exist) & graceful shutdown.
       ctx.service('retention', async (signal) => {
@@ -731,13 +901,7 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         store.close();
       });
 
-      ctx.onForget((nodeId) => {
-        for (const s of store.listSessions({ nodeId })) {
-          service.endSession(s.sessionId);
-        }
-        service.openings.forgetNode(nodeId);
-        store.forgetNode(nodeId);
-      });
+      ctx.onForget((nodeId) => service.forgetNode(nodeId));
     },
   });
 

@@ -4,7 +4,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { en as collabEn } from '../plugins/collab/i18n/en';
 import { zhCN as collabZhCN } from '../plugins/collab/i18n/zh-CN';
-import { CollabError, collabErrorText, collabMessage, loadCollab, publishManagedConfig, useCollab } from '../plugins/collab/api';
+import { CollabError, collabErrorText, collabMessage, loadCollab, saveManagedConfig, useCollab } from '../plugins/collab/api';
 import { actionText, CollabOverlays, reasonText } from '../plugins/collab/Approvals';
 import { CollabPanel } from '../plugins/collab/CollabPanel';
 import { inPanel } from './inPanel';
@@ -83,6 +83,8 @@ describe('collab web plugin', () => {
   let root: Root;
 
   beforeEach(() => {
+    // What the panel keeps between showings (its tab, filters) starts afresh.
+    localStorage.clear();
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
@@ -97,7 +99,7 @@ describe('collab web plugin', () => {
       questions: {},
       notifications: [],
       messagesBySession: {},
-      configFiles: [],
+      configWorking: null,
       configReleases: [],
       nodeActivations: [],
       pendingConfirmation: null,
@@ -240,6 +242,8 @@ describe('collab web plugin', () => {
   });
 
   it('supports workspace toggles, turning auto-wake off, the messages viewer, and executable MCP publisher confirmation', async () => {
+    useAccess.setState({ loaded: true, rev: 1, capabilities: { canAdmin: true } as never });
+    const working = { files: [{ path: 'mcp/tool.json', state: 'added' }], removed: [], problems: [], dirty: true };
     const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
     vi.stubGlobal(
       'fetch',
@@ -290,7 +294,7 @@ describe('collab web plugin', () => {
           return jsonResponse({
             releases: [],
             activations: [],
-            files: [{ path: 'mcp/tool.json', content: '{"mcpServers":{"x":{"command":"npx","args":["tool"]}}}' }],
+            working,
           });
         }
         if (url === '/api/p/collab/workspaces/local/ws1') {
@@ -327,7 +331,7 @@ describe('collab web plugin', () => {
             ],
           });
         }
-        if (url === '/api/p/collab/config/publish') {
+        if (url === '/api/p/collab/config/save') {
           if (!body?.confirmExecutableMcp) {
             return jsonResponse(
               {
@@ -340,6 +344,8 @@ describe('collab web plugin', () => {
             );
           }
           return jsonResponse({
+            status: 'published',
+            working: { ...working, files: [{ path: 'mcp/tool.json', state: 'same' }], dirty: false },
             release: {
               version: 'v1-12345678',
               commitSha: '12345678',
@@ -352,7 +358,6 @@ describe('collab web plugin', () => {
               fileCount: 1,
               createdAt: 10,
             },
-            files: body.files,
           });
         }
         return jsonResponse({ ok: true });
@@ -422,13 +427,13 @@ describe('collab web plugin', () => {
     expect(sent.textContent).toContain(t('collab.messages.to', { name: 'sess_0' }));
     expect(sent.textContent).toContain(t('collab.messages.via.steer'));
 
-    // 4. Switch to Managed Config tab -> Publish -> Executable MCP confirmation box -> Confirm!
+    // 4. The Managed Config tab makes a version of what was saved in its
+    // folders: one that runs MCP programs asks first (a dialog), then is made.
     await act(async () => {
       (host.querySelector('[role="tab"][data-value="config"]') as HTMLButtonElement).click();
     });
-    await act(async () => {
-      (host.querySelector('[data-publish-config]') as HTMLButtonElement).click();
-    });
+    await act(async () => {});
+    expect(host.querySelector('[data-config-file="mcp/tool.json"]')?.getAttribute('data-state')).toBe('added');
     expect(document.querySelector('[data-exec-mcp-confirm]')).not.toBeNull();
     expect(document.querySelector('[data-exec-mcp-confirm]')?.textContent).toContain('npx');
 
@@ -438,12 +443,15 @@ describe('collab web plugin', () => {
     expect(
       calls.some(
         (c) =>
-          c.url === '/api/p/collab/config/publish' &&
+          c.url === '/api/p/collab/config/save' &&
           (c.body as { confirmExecutableMcp?: boolean; confirmationToken?: string })?.confirmExecutableMcp === true &&
           (c.body as { confirmationToken?: string })?.confirmationToken === 'cfm_abc123',
       ),
     ).toBe(true);
     expect(host.querySelector('[data-release="v1-12345678"]')).not.toBeNull();
+    expect(document.querySelector('[data-exec-mcp-confirm]')).toBeNull();
+    expect(host.querySelector('[data-config-file="mcp/tool.json"]')?.getAttribute('data-state')).toBe('same');
+    expect(host.querySelector('[data-config-dirty]')).toBeNull();
   });
 
   it("configures a workspace by choosing among every machine and that machine's workspaces, by name", async () => {
@@ -652,7 +660,7 @@ describe('collab web plugin', () => {
       'fetch',
       vi.fn(async () => jsonResponse({ error: 'git_failed', message: `git add: ${detail}`, detail }, 500)),
     );
-    const e = await publishManagedConfig({ files: [] }).catch((x: unknown) => x);
+    const e = await saveManagedConfig().catch((x: unknown) => x);
     expect(e).toBeInstanceOf(CollabError);
     expect((e as CollabError).detail).toBe(detail);
     expect(collabErrorText(e)).toContain(t('error.git_failed'));

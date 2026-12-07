@@ -11,7 +11,11 @@ const connMock = vi.hoisted(() => ({ setTheme: () => {}, api: () => Promise.reso
 vi.mock('../lib/conn', () => ({ conn: connMock }));
 
 import { resetAccessForTests } from '../access';
-import type { AccessAdminSnapshot, AccessUser } from '../accessApi';
+import type { AccessAdminSnapshot, AccessUser, PendingPairRequest } from '../accessApi';
+import { useDialog } from '../dialog';
+import { isMac } from '../keys';
+import { PairingTab } from '../components/remote/PairingTab';
+import type { PairCodesSnapshot, PairCodeView } from '../components/remote/remoteApi';
 import type { PairedDevicesSnapshot } from '../components/hubs/devicesApi';
 import { DevicesTab } from '../components/remote/DevicesTab';
 import { filterAndSort } from '../components/remote/table';
@@ -253,5 +257,246 @@ describe('Users & Access: tags as chips', () => {
     // Saved: the chips start over.
     await vi.waitFor(() => expect(qa('[data-chip]')).toHaveLength(0));
     expect(onChanged).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Users & Access: a user’s row', () => {
+  it('renames a user in place (double-click or its menu), whose menu also copies the id and shows the grants', async () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        return new Response(JSON.stringify({ rev: 2, user: user('bob', 'Robert Ma') }), { status: 200 });
+      }),
+    );
+    const onChanged = vi.fn();
+    const onTab = vi.fn();
+    await act(async () =>
+      root.render(createElement(UsersAccess, { snapshot: snapshot(), tab: AccessTab.Users, onTab, onError: () => {}, onChanged })),
+    );
+    await act(async () => {
+      q('[data-user-row="bob"] .access-who-name')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+    const field = q<HTMLInputElement>('[data-user-row="bob"] input')!;
+    expect(field.value).toBe('Bob Ma');
+    await type(field, 'Robert Ma');
+    await key(field, 'Enter');
+    await vi.waitFor(() => expect(calls).toEqual([{ url: '/api/access/users/bob', method: 'PATCH', body: { name: 'Robert Ma' } }]));
+    expect(onChanged).toHaveBeenCalled();
+
+    const { closeMenu, isItem, useMenu } = await import('../contextMenu');
+    await act(async () => {
+      q('[data-user-row="alice"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    const items = useMenu.getState().menu!.entries.filter(isItem);
+    expect(items.map((e) => e.label)).toEqual(['Rename…', 'Copy User ID', 'Show Devices', 'Show Grants', 'Disable', 'Delete user']);
+    await act(async () => items[3]!.run!());
+    expect(onTab).toHaveBeenCalledWith(AccessTab.Grants);
+    act(() => closeMenu(false));
+  });
+});
+
+describe('Remote Access: rows selected together', () => {
+  // The tables' sort and filter are kept (table.tsx useTableView): each test starts afresh.
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+  const mod = isMac ? { metaKey: true } : { ctrlKey: true };
+  const click = (el: Element, init: MouseEventInit = {}) =>
+    act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init })));
+  const picked = (attr: string) => qa(`[${attr}][aria-selected="true"]`).map((r) => r.getAttribute(attr));
+  const menu = async (el: Element) => {
+    const { isItem, useMenu } = await import('../contextMenu');
+    await act(async () => void el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    return useMenu.getState().menu!.entries.filter(isItem);
+  };
+  const answer = async (yes: boolean) => {
+    const ask = useDialog.getState().current;
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(yes);
+    });
+    return ask;
+  };
+  /** The hub answering every change, and what it was asked. */
+  const stubCalls = () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        return new Response(JSON.stringify({ rev: 2 }), { status: 200 });
+      }),
+    );
+    return calls;
+  };
+
+  it('selects users with clicks, counts what each action applies to, and deletes several after one question', async () => {
+    const calls = stubCalls();
+    const onChanged = vi.fn();
+    await renderAccess(AccessTab.Users, snapshot(), onChanged);
+    await click(q('[data-user-row="alice"] td')!);
+    expect(picked('data-user-row')).toEqual(['alice']);
+    // One alone shows no bar; Shift takes the rows between.
+    expect(q('.access-selection')).toBeNull();
+    await click(q('[data-user-row="carol"] td')!, { shiftKey: true });
+    expect(picked('data-user-row')).toEqual(['alice', 'bob', 'carol']);
+    const bar = q('.access-selection')!;
+    expect([...bar.querySelectorAll('.ui-selection-actions button')].map((b) => b.textContent?.trim())).toEqual([
+      'Disable 2 Users…',
+      // One of them applies: no count.
+      'Enable',
+      'Delete 3 Users…',
+    ]);
+    // ⌘/Ctrl takes one out; a control in a row stays the row's.
+    await click(q('[data-user-row="bob"] td')!, mod);
+    expect(picked('data-user-row')).toEqual(['alice', 'carol']);
+    await click(q('[data-user-row="bob"] [data-action="toggle-disabled"]')!);
+    expect(picked('data-user-row')).toEqual(['alice', 'carol']);
+    await answer(false);
+
+    // A right click on one of them acts on both, counted.
+    const items = await menu(q('[data-user-row="carol"]')!);
+    expect(items.map((e) => e.label)).toEqual(['Disable', 'Enable', 'Copy 2 User IDs', 'Delete 2 Users…']);
+    await act(async () => items.at(-1)!.run!());
+    const ask = await answer(true);
+    expect(ask).toMatchObject({ kind: 'confirm', danger: true, title: 'Delete 2 users?' });
+    expect(ask?.kind === 'confirm' && ask.message).toContain('Alice Chen, carol');
+    await vi.waitFor(() =>
+      expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.url)).toEqual(['/api/access/users/alice', '/api/access/users/carol']),
+    );
+    await vi.waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('leaves a key a row’s control takes to it (a picker opening on ↓)', async () => {
+    await renderAccess(AccessTab.Users);
+    await click(q('[data-user-row="alice"] td')!);
+    const picker = q<HTMLButtonElement>('[data-user-row="alice"] .picker-button')!;
+    await act(async () => picker.focus());
+    await key(picker, 'ArrowDown');
+    expect(picker.getAttribute('aria-expanded')).toBe('true');
+    expect(picked('data-user-row')).toEqual(['alice']);
+  });
+
+  it('drops the rows a filter hides from the selection', async () => {
+    await renderAccess(AccessTab.Users);
+    await click(q('[data-user-row="alice"] td')!);
+    await click(q('[data-user-row="bob"] td')!, { shiftKey: true });
+    expect(picked('data-user-row')).toEqual(['alice', 'bob']);
+    await type(q<HTMLInputElement>('.access-filter input')!, 'ali');
+    expect(picked('data-user-row')).toEqual(['alice']);
+    await type(q<HTMLInputElement>('.access-filter input')!, '');
+    expect(picked('data-user-row')).toEqual(['alice']);
+  });
+
+  it('deletes several grants after one question naming what each subject loses', async () => {
+    const calls = stubCalls();
+    await renderAccess(AccessTab.Grants);
+    const rows = qa('[data-grant-row]');
+    await click(rows[0]!.querySelector('td')!);
+    await click(rows[1]!.querySelector('td')!, { shiftKey: true });
+    await act(async () => q<HTMLButtonElement>('.access-selection button.danger')!.click());
+    const ask = await answer(true);
+    expect(ask).toMatchObject({ title: 'Delete 2 grants?' });
+    expect(ask?.kind === 'confirm' && ask.message).toContain('Alice Chen: Admin on gpu,prod');
+    await vi.waitFor(() => expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(2));
+  });
+
+  it('revokes several devices after one question naming them and their users; a device’s menu copies what names it', async () => {
+    const calls = stubCalls();
+    const onChanged = vi.fn();
+    const devices: PairedDevicesSnapshot = {
+      hubId: 'hub',
+      pubkey: 'pk',
+      rev: 1,
+      readOnly: false,
+      maxDevices: 8,
+      online: [],
+      devices: [
+        { id: 'd1', name: 'Phone', user: 'alice', deviceClass: 'mobile', pubkey: 'pk1', createdAt: 1, lastSeen: 2 },
+        { id: 'd2', name: 'Laptop', user: 'bob', deviceClass: 'desktop', pubkey: 'pk2', createdAt: 1, lastSeen: 3 },
+      ],
+    };
+    await act(async () => root.render(createElement(DevicesTab, { devices, users: snapshot().users, onChanged })));
+    expect((await menu(q('[data-device-id="d1"]')!)).map((e) => e.label)).toEqual([
+      'Copy Name',
+      'Copy Public Key',
+      'Copy Device ID',
+      'Revoke…',
+    ]);
+    await click(q('[data-device-id="d2"] td')!, mod);
+    expect(picked('data-device-id')).toEqual(['d2', 'd1']);
+    const items = await menu(q('[data-device-id="d2"]')!);
+    expect(items.map((e) => e.label)).toEqual(['Copy 2 Public Keys', 'Revoke 2 Devices…']);
+    await act(async () => items.at(-1)!.run!());
+    const ask = await answer(true);
+    expect(ask).toMatchObject({ danger: true, title: 'Revoke 2 devices?' });
+    expect(ask?.kind === 'confirm' && ask.message).toContain('Laptop (Bob Ma), Phone (Alice Chen)');
+    await vi.waitFor(() =>
+      expect(calls.map((c) => `${c.method} ${c.url}`).sort()).toEqual(['DELETE /api/devices/d1', 'DELETE /api/devices/d2']),
+    );
+    await vi.waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('approves several pairing requests, each for its row’s user, and withdraws several codes, after one question each', async () => {
+    const calls = stubCalls();
+    const req = (id: string, deviceName: string): PendingPairRequest => ({
+      id,
+      pubkey: `${id}-key-0123456789abcdef`,
+      deviceName,
+      deviceClass: 'desktop',
+      createdAt: 1,
+      expiresAt: Date.now() + 60_000,
+    });
+    const code = (id: string, user: string): PairCodeView => ({
+      id,
+      user,
+      deviceClass: 'mobile',
+      issuedBy: 'admin',
+      createdAt: 1,
+      expiresAt: Date.now() + 60_000,
+      state: 'waiting',
+    });
+    const access = snapshot({ pendingPairRequests: [req('r1', 'Mac mini'), req('r2', 'Pixel')] });
+    const codes: PairCodesSnapshot = { rev: 1, codes: [code('c1', 'alice'), code('c2', 'bob')], limits: { max: 8, ttlMs: 600_000 } };
+    await act(async () =>
+      root.render(
+        createElement(PairingTab, {
+          status: undefined,
+          codes,
+          access,
+          onPair: () => {},
+          onError: () => {},
+          onChanged: () => {},
+        }),
+      ),
+    );
+    await click(q('[data-pair-request-row="r1"] td')!);
+    await click(q('[data-pair-request-row="r2"] td')!, { shiftKey: true });
+    const items = await menu(q('[data-pair-request-row="r2"]')!);
+    expect(items.map((e) => e.label)).toEqual(['Approve 2 Devices…', 'Reject 2 Requests…', 'Copy 2 Public Keys']);
+    await act(async () => items[0]!.run!());
+    const ask = await answer(true);
+    expect(ask).toMatchObject({ title: 'Approve 2 devices?' });
+    // Each by its key, for the user its row chose (the first active one).
+    expect(ask?.kind === 'confirm' && ask.message).toContain('for Alice Chen');
+    await vi.waitFor(() =>
+      expect(calls.filter((c) => c.url.endsWith('/approve')).map((c) => [c.url, c.body])).toEqual([
+        ['/api/access/pair-requests/r1/approve', { user: 'alice' }],
+        ['/api/access/pair-requests/r2/approve', { user: 'alice' }],
+      ]),
+    );
+
+    await click(q('[data-pair-code-row="c1"] td')!);
+    await click(q('[data-pair-code-row="c2"] td')!, mod);
+    await act(async () =>
+      q<HTMLButtonElement>('[data-table="codes"]')!
+        .parentElement!.querySelector<HTMLButtonElement>('.access-selection button.danger')!
+        .click(),
+    );
+    const withdraw = await answer(true);
+    expect(withdraw).toMatchObject({ danger: true, title: 'Withdraw 2 codes?' });
+    await vi.waitFor(() => expect(calls.filter((c) => c.method === 'DELETE' && c.url.includes('/c'))).toHaveLength(2));
   });
 });

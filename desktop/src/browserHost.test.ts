@@ -124,12 +124,18 @@ class FakeWebContents implements BrowserWebContentsLike {
   focus() {
     this.focusCount++;
   }
+  /** As Electron: `close()` returns before `destroyed` is reported, which
+   * `reportDestroyed()` does then. */
+  lateDestroyed = false;
   close() {
     this.closeCount++;
     if (!this.destroyed) {
       this.destroyed = true;
-      this.emit('destroyed');
+      if (!this.lateDestroyed) this.emit('destroyed');
     }
+  }
+  reportDestroyed() {
+    this.emit('destroyed');
   }
   setUserAgent(ua: string) {
     this.userAgents.push(ua);
@@ -576,6 +582,55 @@ test('detach reparenting moves WebContentsView across windows without reloading 
   // Detached window closing immediately destroys its reparented view.
   f.host.destroyWindow('detached:local\nv1');
   assert.equal(view.webContents.isDestroyed(), true);
+  assert.equal(f.host.inspect('v1'), undefined);
+});
+
+test('a view the host closed is reported destroyed later: an unloaded view comes back, and one opened again under its id stays', async () => {
+  const f = await createFixture();
+  const main = f.windows.get('main')!;
+  const showRect = { x: 0, y: 0, width: 500, height: 400 };
+
+  // Unloaded after 15 min hidden; Electron reports its WebContents destroyed afterwards.
+  f.host.create('main', { viewId: 'v1', url: 'https://example.com/1' });
+  f.host.place('main', 'v1', showRect);
+  const first = f.createdViews[0]!;
+  first.webContents.lateDestroyed = true;
+  f.host.place('main', 'v1', null);
+  await f.advance(UNLOAD_AFTER_MS);
+  assert.equal(f.host.inspect('v1')?.state, 'unloaded');
+  first.webContents.reportDestroyed();
+  assert.equal(f.host.inspect('v1')?.state, 'unloaded', 'the entry stays, to be shown again');
+  assert.equal(f.host.place('main', 'v1', showRect), true);
+  const second = f.createdViews[1]!;
+  assert.equal(second.webContents.url, 'https://example.com/1');
+  assert.equal(f.host.inspect('v1')?.hasLiveView, true);
+
+  // Shown again before the report: the new view is not taken for the one that went.
+  second.webContents.lateDestroyed = true;
+  f.host.place('main', 'v1', null);
+  await f.advance(UNLOAD_AFTER_MS);
+  assert.equal(f.host.inspect('v1')?.state, 'unloaded');
+  assert.equal(f.host.place('main', 'v1', showRect), true);
+  const third = f.createdViews[2]!;
+  second.webContents.reportDestroyed();
+  assert.equal(f.host.inspect('v1')?.hasLiveView, true);
+  assert.equal(f.host.inspect('v1')?.visible, true);
+  assert.ok(main.children.includes(third), 'the view shown stays in the window');
+  assert.equal(third.webContents.isDestroyed(), false);
+
+  // Closed and opened again under the same id (Undo Close) before the report.
+  third.webContents.lateDestroyed = true;
+  assert.equal(f.host.destroy('main', 'v1'), true);
+  assert.deepEqual(f.host.create('main', { viewId: 'v1', url: 'https://example.com/1' }), { ok: true });
+  assert.equal(f.host.place('main', 'v1', showRect), true);
+  const fourth = f.createdViews[3]!;
+  third.webContents.reportDestroyed();
+  assert.equal(f.host.inspect('v1')?.hasLiveView, true);
+  assert.ok(main.children.includes(fourth));
+  assert.equal(f.host.place('main', 'v1', showRect), true, 'still registered in its window');
+
+  // A page that closes itself (window.close()) still takes its view away.
+  fourth.webContents.close();
   assert.equal(f.host.inspect('v1'), undefined);
 });
 

@@ -6,6 +6,8 @@ import { create } from 'zustand';
 import { t } from './i18n';
 
 export interface NewWorkspace {
+  /** The machine chosen, where the dialog offered a choice (pickMachine). */
+  m?: string;
   cwd: string;
   label: string;
   /** Vault preset ids to link to this workspace (omitted when unset/unchanged). */
@@ -36,6 +38,10 @@ export type DialogRequest =
       kind: 'workspace';
       m: string;
       cwd: string;
+      /** A new workspace whose machine may be chosen among the connected
+       * ones (m first); the folder then starts as this gives it for the
+       * machine chosen. */
+      pickMachine?: (m: string) => string;
       /** Set when an existing workspace is edited: its name (and id, to load
        * linked vault presets). Its directory may then be left empty. */
       edit?: { name: string; id?: string };
@@ -106,6 +112,8 @@ export function choiceDialog(opts: {
   extra?: string;
   check?: string;
   checked?: boolean;
+  /** Confirming destroys something: Cancel has the keyboard. */
+  danger?: boolean;
 }): Promise<{ answer: 'confirm' | 'alt' | 'extra' | 'cancel'; checked: boolean }> {
   return new Promise((resolve) =>
     show({
@@ -142,9 +150,11 @@ export function quitDialog(files: { name: string; place: string }[], switching =
   return new Promise((resolve) => show({ kind: 'unsaved', files, switching, resolve: (v) => resolve(v ?? 'cancel') }));
 }
 
-/** Asks for the working directory and name of a new workspace on machine m. */
-export function newWorkspaceDialog(m: string, cwd: string): Promise<NewWorkspace | undefined> {
-  return new Promise((resolve) => show({ kind: 'workspace', m, cwd, resolve }));
+/** Asks for the working directory and name of a new workspace on machine
+ * m; with pickMachine, on another connected machine if the user chooses
+ * it (NewWorkspace.m), its folder starting as pickMachine gives it. */
+export function newWorkspaceDialog(m: string, cwd: string, pickMachine?: (m: string) => string): Promise<NewWorkspace | undefined> {
+  return new Promise((resolve) => show({ kind: 'workspace', m, cwd, ...(pickMachine ? { pickMachine } : {}), resolve }));
 }
 
 /** Asks for a workspace's new name, directory (empty: its new terminals

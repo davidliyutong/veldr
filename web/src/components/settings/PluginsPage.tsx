@@ -17,6 +17,7 @@ import { useStore } from '../../state/store';
 import { t } from '../../i18n';
 import { EmptyState, Switch } from '../../ui';
 import { matchesText } from './helpers';
+import { anyString, useSettingsMemory } from './memory';
 import { DOMAIN_LABEL_KEYS, pluginSettingsPage, sectionDomain, SETTINGS_DOMAINS } from './pages';
 
 /** A plugin's switch (its enable setting), or "Always on". */
@@ -78,7 +79,8 @@ export function PluginsPage({ viewOnly, onOpen }: { viewOnly: boolean; onOpen?(p
   const defs = useSettings((s) => s.defs);
   const sections = useSettings((s) => s.sections);
   const [error, setError] = useState<string>();
-  const [query, setQuery] = useState('');
+  // The filter typed is kept for the next visit (memory.ts); it shows in its field.
+  const [query, setQuery] = useSettingsMemory<string>('plugins.filter', '', anyString);
   const open = onOpen ?? ((page: string) => useStore.getState().openSettings({ page }));
   const webApps = hostCaps().webApps;
   const shown = list.filter((p) => matchesText([t(p.title), p.description ? t(p.description) : undefined, p.id], query));

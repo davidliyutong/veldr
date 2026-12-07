@@ -228,6 +228,17 @@
   font-family: var(--mono);
   font-weight: 600;
 }
+/* The rows of the variables: where the keyboard goes after a click that
+   chooses rows, with no ring of its own. */
+.vault-rows:focus {
+  outline: none;
+}
+/* A name being changed in its row. */
+.vault-name-edit {
+  flex: 1;
+  font-family: var(--mono);
+  font-weight: 600;
+}
 /* The copy button beside a variable's name: quiet until the row is
    pointed at. */
 .vault-row-head .vault-copy {

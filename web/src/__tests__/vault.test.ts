@@ -76,6 +76,8 @@ describe('vault', () => {
   }>;
 
   beforeEach(async () => {
+    // The panel's tab and the log's filters are remembered: each test starts afresh.
+    localStorage.clear();
     calls = [];
     status = { mode: 'passphrase', locked: false };
     hold = undefined;

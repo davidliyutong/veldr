@@ -1,7 +1,10 @@
 // Queued messages list rendered above the composer box with steer, edit, withdraw, and clear-all actions.
-import { ArrowUp, Clock, FileText, Image as ImageIcon, Pencil, X, Zap } from 'lucide-react';
+import { ArrowUp, Clock, Copy, FileText, Image as ImageIcon, Pencil, X, Zap } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
 import { Badge } from '../../ui/Badge';
+import { copyWithFeedback } from '../../ui/toast';
+import { conversationHost } from '../host';
 import { blocksText, type QueuedMessage } from '../model';
 import { baseNameOf } from './drafts';
 
@@ -45,7 +48,31 @@ export function QueuePanel({
         const isSteering = steeringId === q.message;
         const steered = !!q.steered;
         return (
-          <div key={q.message} className="conv-queued-item" role="listitem" data-message={q.message}>
+          <div
+            key={q.message}
+            className="conv-queued-item"
+            role="listitem"
+            data-message={q.message}
+            onContextMenu={(e) => {
+              // Where the client draws menus of its own (the desktop app's):
+              // its text copied, and what its buttons do.
+              if (!conversationHost.transcriptMenu) return;
+              const entries: MenuEntry[] = [];
+              if (qText)
+                entries.push({ label: t('conversation.queued.copyText'), icon: <Copy />, run: () => void copyWithFeedback(qText) });
+              if (canSteerQueued && !steered && !isSteering)
+                entries.push({
+                  label: canSteer ? t('conversation.queued.menuSteer') : t('conversation.queued.menuInterrupt'),
+                  run: () => onSteer(q),
+                });
+              if (canCancelQueued && !isSteering)
+                entries.push(
+                  { label: t('conversation.queued.menuEdit'), icon: <Pencil />, run: () => onEdit(q) },
+                  { label: t('conversation.queued.menuWithdraw'), icon: <X />, run: () => onCancel(q) },
+                );
+              openMenu(e, entries);
+            }}
+          >
             <div className="conv-queued-body">
               <span className="conv-queued-text" title={qText}>
                 {qText ||

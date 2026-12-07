@@ -184,6 +184,13 @@ export interface UpdateConnectionBody {
   readOnly?: boolean;
 }
 
+/** A row to change by its key, with the values it was read with (checked
+ * to be unchanged first). */
+export interface RowRef {
+  key: Record<string, unknown>;
+  original: Record<string, unknown>;
+}
+
 /** A failed request: its code, the hub's message for the log and the
  * status; a conflict's row as it is now (null: it is gone), and what the
  * database engine said (detail, its own words). */
@@ -256,6 +263,9 @@ export const databasesApi = {
   ) => send<{ updated: number; row?: Record<string, unknown> }>(`${connBase(connId)}/rows`, jsonInit('PATCH', body)),
   deleteRow: (connId: string, body: { schema?: string; table: string; key: Record<string, unknown>; original: Record<string, unknown> }) =>
     send<{ deleted: number }>(`${connBase(connId)}/rows/delete`, jsonInit('POST', body)),
+  /** Several rows of a page in one transaction: all or none. */
+  deleteRows: (connId: string, body: { schema?: string; table: string; rows: RowRef[] }) =>
+    send<{ deleted: number }>(`${connBase(connId)}/rows/delete-many`, jsonInit('POST', body)),
 
   // Machine-side SQLite routes.
   sqliteSchema: (m: string, path: string, signal?: AbortSignal) =>
@@ -285,6 +295,8 @@ export const databasesApi = {
       allowWrite: boolean;
     },
   ) => send<{ deleted: number }>(`${sqliteBase(m)}/rows/delete`, jsonInit('POST', body)),
+  sqliteDeleteRows: (m: string, body: { path: string; table: string; rows: RowRef[]; allowWrite: boolean }) =>
+    send<{ deleted: number }>(`${sqliteBase(m)}/rows/delete-many`, jsonInit('POST', body)),
   sqliteClose: (m: string, path: string) =>
     send<{ ok: boolean; closed: boolean }>(`${sqliteBase(m)}/session?${new URLSearchParams({ path }).toString()}`, { method: 'DELETE' }),
 };

@@ -359,6 +359,27 @@ export class Terminal {
     return s.offset + s.len >= s.total;
   }
 
+  /** The cursor's row on the active screen (0 at its top), whatever the view shows. */
+  get cursorRow(): number {
+    return this.get('CURSOR_Y', this.scratch) === SUCCESS ? this.vt.dv().getUint16(this.scratch, true) : 0;
+  }
+
+  /** Clears the scrollback and the rows above the cursor's, which becomes
+   * the first row (a shell's prompt stays where it is typed), as a
+   * terminal's Clear does (xterm.js clear()). Only this emulator changes:
+   * nothing reaches the program. Returns false on the alternate screen, a
+   * full-screen program's own, which it is left to (as Ghostty does). */
+  clearHistory(): boolean {
+    if (this.disposed || this.altScreen) return false;
+    this.clearSelection();
+    const y = this.cursorRow;
+    // Scroll the screen up to the cursor's row, drop the scrollback, and
+    // move the cursor up with its row.
+    this.writeText(y > 0 ? `\x1b[${y}S\x1b[3J\x1b[${y}A` : '\x1b[3J');
+    this.scroll('bottom');
+    return true;
+  }
+
   // ---- render state ----
 
   /** Brings a frame up to date: the rows that changed, the cursor, the colors.

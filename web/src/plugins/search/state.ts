@@ -1,10 +1,12 @@
 // Project Search's state, kept while its panel is away: the query and its
-// options, the folder chosen to search (else the panel follows the focused
-// pane's), the last result, and which files are collapsed. One search runs
+// options (also across reloads, in this browser), the folder chosen to
+// search (else the panel follows the focused pane's), the last result, and
+// which files are collapsed. One search runs
 // at a time: a new one cancels the one in flight (the machine stops it).
 import { create } from 'zustand';
 import { actions } from '../../actions';
 import { localOverridesChanged, registerLocalOverride } from '../../localOverrides';
+import { readPersistent, writePersistent } from '../../lib/persistentState';
 import { settingValue, useSettings } from '../../settings';
 import { errorText, search, type SearchParams, type SearchResult } from './api';
 import { paramsKey } from './model';
@@ -37,6 +39,25 @@ export interface SearchState {
   cursor?: string;
 }
 
+/** What this browser keeps of the panel across reloads: the last query
+ * and its options (the ignore files' switch is a setting's). */
+const KEPT = 'search.panel';
+const KEPT_FIELDS = ['query', 'regex', 'caseSensitive', 'wholeWord', 'include', 'exclude', 'details'] as const;
+type Kept = Pick<SearchState, (typeof KEPT_FIELDS)[number]>;
+
+/** The kept fields that have the type they should; none of a value another
+ * version wrote otherwise. */
+function keptState(): Partial<Kept> {
+  const v = readPersistent<Record<string, unknown>>(KEPT, {});
+  const out: Record<string, unknown> = {};
+  if (!v || typeof v !== 'object') return out;
+  for (const k of KEPT_FIELDS) {
+    const want = k === 'query' || k === 'include' || k === 'exclude' ? 'string' : 'boolean';
+    if (typeof v[k] === want) out[k] = v[k];
+  }
+  return out as Partial<Kept>;
+}
+
 export const useSearch = create<SearchState>(() => ({
   query: '',
   regex: false,
@@ -48,7 +69,12 @@ export const useSearch = create<SearchState>(() => ({
   details: false,
   busy: false,
   collapsed: {},
+  ...keptState(),
 }));
+
+useSearch.subscribe((s, prev) => {
+  if (KEPT_FIELDS.some((k) => s[k] !== prev[k])) writePersistent(KEPT, Object.fromEntries(KEPT_FIELDS.map((k) => [k, s[k]])));
+});
 
 export const setSearch = (patch: Partial<SearchState>) => useSearch.setState(patch);
 
@@ -117,6 +143,23 @@ export async function runSearch(m: string, dir: string, force = false): Promise<
   } finally {
     if (inflight?.ctl === ctl) inflight = undefined;
   }
+}
+
+/** Dismiss: a file, or one of its lines, out of the result shown (as VS
+ * Code's), its matches taken off the count; the next search shows it
+ * again. A file without lines left goes too. */
+export function dismissResult(path: string, index?: number) {
+  const r = useSearch.getState().result;
+  if (!r) return;
+  let removed = 0;
+  const files = r.data.files.flatMap((f) => {
+    if (f.path !== path) return [f];
+    const gone = index === undefined ? f.matches : f.matches.filter((_, i) => i === index);
+    removed += gone.reduce((n, x) => n + Math.max(1, x.ranges.length), 0);
+    const matches = index === undefined ? [] : f.matches.filter((_, i) => i !== index);
+    return matches.length ? [{ ...f, matches }] : [];
+  });
+  setSearch({ result: { ...r, data: { ...r.data, files, matchCount: Math.max(0, r.data.matchCount - removed) } } });
 }
 
 /** Cancels the search in flight. */

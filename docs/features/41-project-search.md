@@ -29,6 +29,8 @@ The hub's route only reads: it is not mutating, so viewers search too and nothin
 
 `SearchPanel.tsx` searches after a pause in typing, at once on Enter, and each new search aborts the one in flight (`state.ts`), so only the last answer is shown. The folder comes from the explorer's `followedDir` and `recentDirectory`. Results are windowed tree rows (`components/tree/TreeRow`); the status line gives counts, why the search stopped early and the engine, and a failed search with Try Again. Refresh (Stop while a search runs) and Collapse All are in the panel's header ([27](27-plugins.md)). Opening a line (`openMatch`) goes through `actions.openPath`, as a terminal's path does ([06](06-quick-look-and-files.md)): by default the explorer's editor at the line and column.
 
+The query and its options (Match Case, Whole Word, regular expressions, include and exclude, the fields shown) are kept in this browser (`state.ts`, one key), so a reload or a restart shows the last search; the ignore files' switch is a setting's. **Clear Search Results** in the panel's header empties the query. A result's menu opens it at the line, copies the line, has the explorer's entries for its file (Open to the Side, Open in VS Code, Copy Path, Copy Relative Path from the folder searched, Download, Reveal…), adds its path to the excluded ones, or **Dismisses** the line or the file from what is shown (VS Code's; the next search shows it again). Other plugins start a search over a folder through `SearchService` (`findInFolder`: the explorer's **Find in Folder…**, [28](28-file-explorer.md)), which sets the panel's folder and shows it.
+
 ## Alternatives considered
 
 - **`grep -rn` or `git grep`**: `grep` differs between GNU and BSD and has no structured output; `git grep` only searches repositories.
@@ -50,4 +52,4 @@ A search reads what the agent's user can read and writes nothing. ripgrep runs w
 
 - `backend/features/search/machine.test.ts`: the same searches with the walker and, where `rg` is installed, ripgrep; recorded `--json` output; globs, previews, limits, parameter checks; expressions and globs that backtrack catastrophically in JavaScript finish quickly in the walker, and backreferences and lookaround are refused.
 - `backend/features/search/search.test.ts`: the route, viewers, an offline machine, the timeout.
-- `web/src/__tests__/search.test.ts` (rows, params, the followed folder, aborting, opening a match); `filesEditor.test.ts` (the editor at the requested line).
+- `web/src/__tests__/search.test.ts` (rows, params, the followed folder, aborting, opening a match, a result's menu and Dismiss, what is kept across reloads); `filesEditor.test.ts` (the editor at the requested line).

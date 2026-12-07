@@ -604,6 +604,33 @@
 .db-row-actions:focus-within {
   opacity: 1;
 }
+/* A number selects its row (a press dragged down the numbers, several). */
+.db-grid tbody .db-gutter {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.db-grid tbody .db-gutter:focus {
+  outline: none;
+}
+.db-grid-wrap:focus-within tbody .db-gutter:focus {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* Rows selected together, as the kit marks them (ui.css .ui-row.picked). */
+.db-grid tbody tr.picked > td {
+  background: var(--accent-soft);
+}
+/* The number stays opaque over the cells scrolled under it. */
+.db-grid tbody tr.picked > .db-gutter {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg-1);
+  box-shadow: inset 2px 0 0 var(--accent);
+  color: var(--fg);
+}
+.db-selection {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+}
 /* Takes the width the columns leave, so they keep theirs. */
 .db-fill {
   width: 100%;

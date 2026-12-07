@@ -119,6 +119,7 @@ export function readState(v: unknown): ChatState | undefined {
   if (v.unread === true) out.unread = true;
   if (v.stale === true) out.stale = true;
   if (v.archived === true || (typeof v.archived === 'string' && v.archived !== '')) out.archived = true;
+  if (isChatId(v.sideOf)) out.sideOf = v.sideOf;
   return out;
 }
 
@@ -408,7 +409,7 @@ export const chatApi = {
   /** Forks an existing chat (up to upToSeq, or its end) into a new chat, returning optional vault summary. */
   async forkWithVault(
     m: string,
-    body: { chat: string; upToSeq?: number; title?: string; maxBytes?: number; workspace?: string },
+    body: { chat: string; upToSeq?: number; title?: string; maxBytes?: number; workspace?: string; side?: boolean },
   ): Promise<{ chat: ChatState; vault?: NewChatVault }> {
     const r = await send<{ chat?: unknown; vault?: unknown }>(`${base(m)}/fork`, jsonInit('POST', body));
     const chat = readState(r.chat);

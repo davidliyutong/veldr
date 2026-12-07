@@ -5,10 +5,12 @@ import { describeView, ensurePluginLoaded, isPluginOn } from '../plugins/registr
 import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../detachedWindow';
 import type { TerminalRecord } from '../term/protocol';
 import { terms, useTerms } from '../state/terms';
-import { useStore, type SettingsView } from '../state/store';
+import { TOAST_PAUSE_MAX, useStore, type SettingsView } from '../state/store';
 import { withView } from '../state/panes';
-import { terminalTitle } from '../lib/machine';
-import { closingGroup, rememberClosed, undoMs, type ClosedRecord } from '../closedPanes';
+import { agentOf, agentStatus, terminalTitle } from '../lib/machine';
+import { procName, SHELLS } from '../term/place';
+import { confirmDialog } from '../dialog';
+import { closingGroup, extendClosed, notifyUndoClose, rememberClosed, undoMs, type ClosedRecord } from '../closedPanes';
 import { nameList } from '../state/multiSelect';
 import { isSettingsSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from '../paneHistory';
 import { pageOf } from '../components/settings/pages';
@@ -170,26 +172,129 @@ export function openBeside(m: string, leaf: L.Leaf, ws: L.Workspace | undefined,
   });
 }
 
+/** Says that an action failed, as a failure (an icon, role="alert"). */
 export function report(e: unknown) {
   console.warn(e);
-  useStore.getState().toast?.(errorText(e));
+  useStore.getState().toast?.(errorText(e), undefined, undefined, 'error');
 }
 
 /** Records panes about to close for Undo Close (each list a tab's, all
  * brought back by one undo), has their terminals end when it can no
- * longer bring them back, and says how to bring them back. */
-export function closeWithUndo(m: string, layout: L.Layout, tabs: string[][], message: string, onUndo: () => void) {
+ * longer bring them back, and says how to bring them back: `onUndo` gets
+ * the closing to bring back, so each toast undoes its own. */
+export function closeWithUndo(m: string, layout: L.Layout, tabs: string[][], message: string, onUndo: (group: number) => void) {
   const group = closingGroup();
   const now = Date.now();
   const closed = tabs.flatMap((panes) => rememberClosed(m, layout, panes, now, group) ?? []);
-  undoable(m, closed, message, onUndo);
+  undoable(m, group, closed, message, onUndo);
 }
 
-/** Has the terminals of records end when Undo Close can no longer bring
- * them back, and says how to bring them back (nothing without records). */
-export function undoable(m: string, closed: ClosedRecord[], message: string, onUndo: () => void, always = false) {
+/** Has the terminals of a closing's records end when Undo Close can no
+ * longer bring them back, and says how to bring them back (nothing without
+ * records). While the toast's time is stopped (the pointer is on it) the
+ * terminals wait with it. */
+export function undoable(
+  m: string,
+  group: number,
+  closed: ClosedRecord[],
+  message: string,
+  onUndo: (group: number) => void,
+  always = false,
+) {
   for (const c of closed) for (const a of c.terminals) terms.closeLater(m, a, c.deadline);
-  if (closed.length || always) useStore.getState().toast(message, { label: t('closed.undo'), run: onUndo, ttl: undoMs() });
+  if (!closed.length && !always) return;
+  notifyUndoClose(
+    group,
+    message,
+    () => onUndo(group),
+    (paused, left) => {
+      const deadline = Date.now() + left + (paused ? TOAST_PAUSE_MAX : 0);
+      for (const c of extendClosed(group, deadline)) for (const a of c.terminals) terms.closeLater(c.m, a, deadline);
+    },
+  );
+}
+
+/** What closing panes ends: their terminals, and among them the agents at
+ * work (working, or waiting for an answer: their turn is lost) and the
+ * other programs running in front of a shell. */
+export interface CloseCount {
+  terminals: number;
+  working: number;
+  running: number;
+}
+
+export function closeCount(m: string, panes: readonly string[]): CloseCount {
+  const out: CloseCount = { terminals: 0, working: 0, running: 0 };
+  const layout = terms.layout(m);
+  for (const key of new Set(panes)) {
+    const leaf = layout ? L.findLeaf(layout, key) : null;
+    if (leaf ? !L.isTerminalLeaf(leaf) : !terms.terminal(m, key)) continue;
+    out.terminals++;
+    const r = terms.terminal(m, key);
+    const status = agentStatus(r);
+    if (agentOf(r)) {
+      if (status === 'working' || status === 'blocked') out.working++;
+      continue;
+    }
+    const fg = (r?.foreground as { name?: unknown } | null | undefined)?.name;
+    if (typeof fg === 'string' && fg && !SHELLS.has(procName(fg))) out.running++;
+  }
+  return out;
+}
+
+/** What a closing ends, as a guard names it: "3 terminals, 1 working
+ * agent, 2 running programs"; '' when it ends nothing. */
+export function lostText(c: CloseCount): string {
+  const parts = [
+    c.terminals ? t(c.terminals === 1 ? 'guard.terminal' : 'guard.terminals', { n: c.terminals }) : '',
+    c.working ? t(c.working === 1 ? 'guard.workingAgent' : 'guard.workingAgents', { n: c.working }) : '',
+    c.running ? t(c.running === 1 ? 'guard.runningProgram' : 'guard.runningPrograms', { n: c.running }) : '',
+  ].filter(Boolean);
+  return parts.join(t('list.sep'));
+}
+
+/** What a menu item that closes these panes holds for (MenuItem.hold):
+ * the text of what ends, undefined when the item needs no hold (nothing
+ * ends, or agents at work are among them and a confirmation asks). */
+export function holdFor(m: string, panes: readonly string[]): string | undefined {
+  const c = closeCount(m, panes);
+  return c.terminals && !c.working ? t('guard.ends', { what: lostText(c) }) : undefined;
+}
+
+/** The guard before panes close (docs/features/52-ui-components.md):
+ * resolves with whether to go on. It asks, naming what ends and with the
+ * keyboard on Cancel, when agents at work would end, and before a closing
+ * of several things (`bulk`) that ends terminals; a closing that ends
+ * nothing, or one pane or tab without an agent at work, goes on at once
+ * (Undo Close brings it back). `held`: the user held the menu item that
+ * said what ends, which is the answer. */
+export async function confirmBulkClose(
+  m: string,
+  panes: readonly string[],
+  opts: { title?: string; confirm?: string; bulk?: boolean; held?: boolean; subject?: string } = {},
+): Promise<boolean> {
+  if (opts.held) return true;
+  const c = closeCount(m, panes);
+  if (!c.working && !((opts.bulk ?? true) && c.terminals)) return true;
+  const s = Math.round(undoMs() / 1000);
+  return confirmDialog({
+    title: opts.title ?? t('guard.closeTitle'),
+    message: [
+      opts.subject,
+      t(c.working ? 'guard.closeWorking' : 'guard.closeBody', { what: lostText(c) }),
+      s > 0 ? t('guard.undoFor', { s }) : t('guard.noUndo'),
+    ]
+      .filter(Boolean)
+      .join(' '),
+    confirm: opts.confirm ?? t('guard.close'),
+    danger: true,
+  });
+}
+
+/** How a closing was started: `held` when the user held the menu item
+ * that said what ends, which answers the guard. */
+export interface CloseOptions {
+  held?: boolean;
 }
 
 /** Names as a confirmation lists them: quoted, the first few, then how many more. */

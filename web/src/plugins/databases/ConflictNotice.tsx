@@ -11,6 +11,7 @@ export function ConflictNotice({ conflict, onReload, onDismiss }: { conflict: Co
       <div className="db-conflict-body">
         <strong>{t('databases.conflict.title')}</strong>
         <span>{conflict.current ? t('databases.conflict.modified') : t('databases.conflict.deleted')}</span>
+        {conflict.rows !== undefined && <span>{t('databases.conflict.noneDeleted', { n: conflict.rows })}</span>}
         {conflict.current && (
           <>
             <span className="db-conflict-label">{t('databases.conflict.currentValues')}</span>

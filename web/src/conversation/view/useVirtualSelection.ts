@@ -540,7 +540,7 @@ export function useVirtualSelection({
 
   // When a kept pane becomes visible again, synchronously restore its scroll
   // position before paint so returning to an active or paused chat never animates
-  // from top to bottom. When hidden, flush its latest reading state to sessionStorage.
+  // from top to bottom. When hidden, flush its latest reading state to the browser's storage.
   useLayoutEffect(() => {
     const wasShown = prevShown.current;
     prevShown.current = isShown;

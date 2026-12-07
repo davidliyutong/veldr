@@ -1,5 +1,5 @@
 // Registration of all allowlisted desktopShell IPC endpoints via createIpcRouter.
-import { app, ipcMain, shell, type WebContents } from 'electron';
+import { app, ipcMain, session, shell, type WebContents } from 'electron';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isWebAppIcon } from '../../../web/src/host/contract';
@@ -192,6 +192,17 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
   ipc.handle('profiles.deletePartition', async (_ctx, profileId) =>
     state.profileWhitelist ? await state.profileWhitelist.deletePartition(profileId) : false,
   );
+  // A profile's site data (cookies, storage, cache), of the Default profile
+  // or one the hub's Web Apps list names (webApps.ts clearData).
+  ipc.handle('profiles.clearData', async (_ctx, profileId) =>
+    state.profileWhitelist
+      ? await state.profileWhitelist.clearData(profileId, async (part) => {
+          const ses = session.fromPartition(part);
+          await ses.clearStorageData();
+          await ses.clearCache();
+        })
+      : false,
+  );
   ipc.handle('profiles.sync', async () => (state.profileWhitelist ? await state.profileWhitelist.sync() : { ok: false, profiles: [] }));
   // Detected Web App icons (webAppIcons.ts): raster data URLs of at most 32 KiB only.
   ipc.handle('profiles.appIcons', () => ({ icons: (state.webAppIcons?.list() ?? []).filter((u) => isWebAppIcon(u.icon)) }));
@@ -241,6 +252,12 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
       ? state.remoteForwards.list(hubIdOf(state, ctx))
       : { ok: false, available: false, rev: 0, forwards: [], error: 'unavailable' as const },
   );
+
+  // Downloads of the windows, on this computer (downloads.ts): by id only,
+  // and only those of the hub the asking window shows.
+  ipc.handle('downloads.saved', (ctx, ids) => state.downloads?.saved(hubIdOf(state, ctx), ids) ?? []);
+  ipc.handle('downloads.reveal', (ctx, id) => state.downloads?.reveal(hubIdOf(state, ctx), id) ?? 'unknown');
+  ipc.handle('downloads.open', async (ctx, id) => (state.downloads ? await state.downloads.open(hubIdOf(state, ctx), id) : 'unknown'));
 
   const unwiredIpc = ipc.missingEndpoints();
   if (unwiredIpc.length > 0) throw new Error(`unwired IPC endpoints: ${unwiredIpc.join(', ')}`);

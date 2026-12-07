@@ -29,7 +29,18 @@ import {
   waitFor,
 } from '#kernel/testing.ts';
 import { browserFeature, LISTENING_CACHE_TTL_MS, PROBE_CACHE_TTL_MS, type BrowserOptions } from './hub.ts';
-import { Forwards, listenLoopback, MAX_FORWARDS, MAX_LABEL_LEN, sanitizeLabel, temporary, type Listening } from './forwards.ts';
+import {
+  Forwards,
+  listenLoopback,
+  preferredLocal,
+  MAX_FORWARDS,
+  MAX_LABEL_LEN,
+  sanitizeLabel,
+  temporary,
+  type Listening,
+} from './forwards.ts';
+import { SavedForwards } from './saved.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Fail } from '#kernel/fail.ts';
 import { DEFAULT_IDLE, settings } from './settings.ts';
 
@@ -39,52 +50,60 @@ afterEach(async () => {
 });
 
 /** Serves the browser actions as the agent does, on this host. */
-const browserAgent = (listening: () => Reply, probe?: (params: { ports?: number[] }) => Reply) => async (h: Header, conn: AgentStream) => {
-  if (h.op !== Op.Plugin || h.plugin !== 'browser') {
-    await writeLine(conn.stream, { ok: false, error: 'unsupported' }).catch(() => {});
-    conn.reader.release();
-    return closeStream(conn.stream);
-  }
-  const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as {
-    port?: number;
-    ports?: number[];
+const browserAgent =
+  (listening: () => Reply, probe?: (params: { ports?: number[] }) => Reply, stop?: (params: { port?: number; pid?: number }) => Reply) =>
+  async (h: Header, conn: AgentStream) => {
+    if (h.op !== Op.Plugin || h.plugin !== 'browser') {
+      await writeLine(conn.stream, { ok: false, error: 'unsupported' }).catch(() => {});
+      conn.reader.release();
+      return closeStream(conn.stream);
+    }
+    const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as {
+      port?: number;
+      ports?: number[];
+      pid?: number;
+    };
+    if (h.action === 'stop') {
+      await writeLine(conn.stream, stop ? stop(params) : { ok: false, code: 'bad_params', error: 'unknown action "stop"' });
+      conn.reader.release();
+      return closeStream(conn.stream);
+    }
+    if (h.action === 'listening') {
+      await writeLine(conn.stream, listening());
+      conn.reader.release();
+      return closeStream(conn.stream);
+    }
+    if (h.action === 'probe') {
+      const reply = probe ? probe(params) : { ok: false, code: 'bad_params', error: 'unknown action "probe"' };
+      await writeLine(conn.stream, reply);
+      conn.reader.release();
+      return closeStream(conn.stream);
+    }
+    // dial: 127.0.0.1, else ::1.
+    const dial = (host: string) =>
+      new Promise<Socket>((resolve, reject) => {
+        const s = connect({ host, port: params.port ?? 0 });
+        s.once('connect', () => resolve(s)).once('error', reject);
+      });
+    let sock: Socket;
+    try {
+      sock = await dial('127.0.0.1').catch(() => dial('::1'));
+    } catch (e) {
+      await writeLine(conn.stream, { ok: false, code: 'refused', error: (e as Error).message }).catch(() => {});
+      conn.reader.release();
+      return closeStream(conn.stream);
+    }
+    await writeLine(conn.stream, { ok: true });
+    const rest = conn.reader.release();
+    const end = () => {
+      sock.destroy();
+      closeStream(conn.stream);
+    };
+    sock.on('error', end).on('close', end);
+    rest.on('error', end).on('end', end).on('close', end);
+    rest.pipe(sock);
+    sock.pipe(conn.stream, { end: false });
   };
-  if (h.action === 'listening') {
-    await writeLine(conn.stream, listening());
-    conn.reader.release();
-    return closeStream(conn.stream);
-  }
-  if (h.action === 'probe') {
-    const reply = probe ? probe(params) : { ok: false, code: 'bad_params', error: 'unknown action "probe"' };
-    await writeLine(conn.stream, reply);
-    conn.reader.release();
-    return closeStream(conn.stream);
-  }
-  // dial: 127.0.0.1, else ::1.
-  const dial = (host: string) =>
-    new Promise<Socket>((resolve, reject) => {
-      const s = connect({ host, port: params.port ?? 0 });
-      s.once('connect', () => resolve(s)).once('error', reject);
-    });
-  let sock: Socket;
-  try {
-    sock = await dial('127.0.0.1').catch(() => dial('::1'));
-  } catch (e) {
-    await writeLine(conn.stream, { ok: false, code: 'refused', error: (e as Error).message }).catch(() => {});
-    conn.reader.release();
-    return closeStream(conn.stream);
-  }
-  await writeLine(conn.stream, { ok: true });
-  const rest = conn.reader.release();
-  const end = () => {
-    sock.destroy();
-    closeStream(conn.stream);
-  };
-  sock.on('error', end).on('close', end);
-  rest.on('error', end).on('end', end).on('close', end);
-  rest.pipe(sock);
-  sock.pipe(conn.stream, { end: false });
-};
 
 interface Setup {
   request(method: string, path: string, o?: { body?: string; remote?: string }): Promise<{ status: number; body: Record<string, unknown> }>;
@@ -100,11 +119,17 @@ interface Setup {
 /** The feature in a hub with two machines: x, an ssh machine whose agent
  * reaches the test's loopback, and the local one (not connected). */
 async function setup(
-  o: BrowserOptions & { run?: boolean; listening?: () => Reply; probe?: (params: { ports?: number[] }) => Reply; level?: Level } = {},
+  o: BrowserOptions & {
+    run?: boolean;
+    listening?: () => Reply;
+    probe?: (params: { ports?: number[] }) => Reply;
+    stop?: (params: { port?: number; pid?: number }) => Reply;
+    level?: Level;
+  } = {},
 ): Promise<Setup> {
   const listening = o.listening ?? (() => ({ ok: true, plugin: { ports: [] } }));
   const machines = testMachines([sshSpec('x'), localSpec('here', false)], {
-    dial: agentDialer({ serve: browserAgent(listening, o.probe) }),
+    dial: agentDialer({ serve: browserAgent(listening, o.probe, o.stop) }),
   });
   const feature = browserFeature(o);
   const st = new Settings('', { modules: hubModules([feature]) });
@@ -528,13 +553,14 @@ test('listenLoopback', async () => {
     expect(l.local).not.toBe(p6);
     closeAll(l.servers);
   }
-  // A port of the system's is not asked for.
+  // A port of the system's is not asked for: 10000 above it when free.
   l = await listenLoopback(80);
-  expect(l.local).not.toBe(80);
+  expect(l.local).toBeGreaterThanOrEqual(1024);
   closeAll(l.servers);
+  expect([80, 443, 1023, 1024, 3000, 0, 70000].map(preferredLocal)).toEqual([10080, 10443, 11023, 1024, 3000, 0, 0]);
 });
 
-// The machine's listening ports, with only their port and process; cached
+// The machine's listening ports, with only their port, process and pid; cached
 // briefly on the hub and refreshed after TTL.
 test('listening', async () => {
   const c = clock();
@@ -556,17 +582,62 @@ test('listening', async () => {
     },
   });
   let r = await t.request('GET', '/api/m/x/p/browser/listening');
-  expect([r.status, r.body]).toEqual([200, { ports: [{ port: 3000, process: 'node' }, { port: 5432 }] }]);
+  expect([r.status, r.body]).toEqual([200, { ports: [{ port: 3000, process: 'node', pid: 7 }, { port: 5432 }] }]);
   // Within TTL: served from hub cache without calling the machine again.
   reply = { ok: true, plugin: { ports: [] } };
   r = await t.request('GET', '/api/m/x/p/browser/listening');
-  expect([calls, r.body]).toEqual([1, { ports: [{ port: 3000, process: 'node' }, { port: 5432 }] }]);
+  expect([calls, r.body]).toEqual([1, { ports: [{ port: 3000, process: 'node', pid: 7 }, { port: 5432 }] }]);
   // Past TTL: refreshes from the machine.
   c.t += LISTENING_CACHE_TTL_MS;
   r = await t.request('GET', '/api/m/x/p/browser/listening');
   expect([calls, r.body]).toEqual([2, { ports: [] }]);
   r = await t.request('GET', '/api/m/local/p/browser/listening');
   expect([r.status, r.body.error]).toEqual([409, 'offline']);
+});
+
+// Ending the program that listens on a port: the machine's stop action,
+// audited with the port and the pid, the cached list dropped; refused for
+// bad numbers and for the hub's own process on its host (to viewers: the
+// guards' test below).
+test('stopping a listening program', async () => {
+  const asked: Array<{ port?: number; pid?: number }> = [];
+  let listed = 0;
+  const t = await setup({
+    own: [4242],
+    listening: () => {
+      listed++;
+      return { ok: true, plugin: { ports: [{ port: 3000, process: 'vite', pid: 4242 }] } };
+    },
+    stop: (p) => {
+      asked.push(p);
+      return p.pid === 4242 ? { ok: true, plugin: { pid: 4242, process: 'vite' } } : { ok: false, code: 'stale', error: 'another process' };
+    },
+  });
+  await t.request('GET', '/api/m/x/p/browser/listening');
+  let r = await t.request('POST', '/api/m/x/p/browser/listening/3000/stop', { body: '{"pid":4242}' });
+  expect([r.status, r.body]).toEqual([200, { ok: true, pid: 4242, process: 'vite' }]);
+  expect(asked).toEqual([{ port: 3000, pid: 4242 }]);
+  expect(t.audit.records().filter((l) => l.event === 'browser.listener_stop')).toMatchObject([
+    { machine: 'x', port: '3000', pid: 4242, status: 200 },
+  ]);
+  // The list is read again after it.
+  await t.request('GET', '/api/m/x/p/browser/listening');
+  expect(listed).toBe(2);
+  // The machine's refusal, by its code.
+  r = await t.request('POST', '/api/m/x/p/browser/listening/3000/stop', { body: '{"pid":5}' });
+  expect(r.body.error).toBe('stale');
+  for (const [path, body] of [
+    ['/api/m/x/p/browser/listening/0/stop', '{"pid":4242}'],
+    ['/api/m/x/p/browser/listening/3000/stop', '{"pid":1}'],
+    ['/api/m/x/p/browser/listening/3000/stop', '{}'],
+  ]) {
+    r = await t.request('POST', path, { body });
+    expect([path, body, r.status, r.body.error]).toEqual([path, body, 400, 'bad_request']);
+  }
+  // The hub's own process, on its own host: refused before the machine is asked.
+  r = await t.request('POST', '/api/m/local/p/browser/listening/3000/stop', { body: '{"pid":4242}' });
+  expect([r.status, r.body.error]).toEqual([400, 'invalid_pid']);
+  expect(asked).toHaveLength(2);
 });
 
 // The guards: the forwards' changes are refused to other sites and to
@@ -584,6 +655,7 @@ test('guards', async () => {
   expect(checked.sort()).toEqual([
     'DELETE /api/m/:id/p/browser/forwards/:port',
     'POST /api/m/:id/p/browser/forwards',
+    'POST /api/m/:id/p/browser/listening/:port/stop',
     'PUT /api/m/:id/p/browser/forwards/:port',
   ]);
 });
@@ -851,6 +923,64 @@ test('forwards broadcasts and stopped field', async () => {
   t.forget('x');
   expect(fwEvents().at(-1)).toEqual({ t: 'forwards', rev: 7 });
   expect('stopped' in fwEvents().at(-1)!).toBe(false);
+});
+
+// A manual forward comes back when the hub starts again: on the local port
+// it had, audited; one whose port another program took is listed with why
+// and made on no other port, and stopping it forgets it.
+test('kept forwards across a restart', async () => {
+  // The hub's database, as two runs of the hub open it.
+  const store = new SavedForwards(join(tempDir('fwd-'), 'hub.db'), () => {});
+  const recs = {
+    get size() {
+      return store.list().length;
+    },
+    values: () => store.list(),
+  };
+  const a = await setup({ run: true, store });
+  const kept = await echo();
+  const lost = await echo();
+  const once = await echo();
+  let r = await a.request('PUT', `/api/m/x/p/browser/forwards/${kept}`, { body: JSON.stringify({ label: 'API' }) });
+  const keptLocal = r.body.local as number;
+  r = await a.request('PUT', `/api/m/x/p/browser/forwards/${lost}`, { body: '{}' });
+  const lostLocal = r.body.local as number;
+  await forward(a, once);
+  expect([...recs.values()].map((f) => f.port).sort((x, y) => x - y)).toEqual([kept, lost].sort((x, y) => x - y));
+  await cleanups.shift()!(); // the hub stops
+  expect(await refusedAt('127.0.0.1', keptLocal)).toBe(true);
+  expect(recs.size).toBe(2);
+
+  // Another program takes one of the local ports meanwhile.
+  const squatter = createServer();
+  await new Promise<void>((res) => squatter.listen(lostLocal, '127.0.0.1', () => res()));
+  cleanups.push(() => void squatter.close());
+
+  const b = await setup({ run: true, store, retryDelaysMs: [] });
+  await waitFor('the kept forward', () => b.forwards.list().length === 1 && b.forwards.unrestored()[0]?.error === 'port_in_use');
+  r = await b.request('GET', '/api/p/browser/forwards');
+  expect((r.body.forwards as Array<Record<string, unknown>>).map((f) => [f.port, f.local, f.mode, f.label])).toEqual([
+    [kept, keptLocal, 'manual', 'API'],
+  ]);
+  expect((r.body.unrestored as Array<Record<string, unknown>>).map((f) => [f.m, f.port, f.local, f.error, f.retrying])).toEqual([
+    ['x', lost, lostLocal, 'port_in_use', false],
+  ]);
+  expect(await (await dial('127.0.0.1', keptLocal)).line('again')).toBe('echo: again');
+  expect(b.audit.records().filter((x) => x.event === 'browser.forward_restore')).toMatchObject([{ m: 'x', port: kept, local: keptLocal }]);
+
+  // Retry is on the port it had, and no other.
+  r = await b.request('PUT', `/api/m/x/p/browser/forwards/${lost}`, { body: '{}' });
+  expect(r.status).toBe(409);
+  expect(b.forwards.list().length).toBe(1);
+  r = await b.request('DELETE', `/api/m/x/p/browser/forwards/${lost}`);
+  expect(r.status).toBe(200);
+  expect([b.forwards.unrestored().length, recs.size]).toEqual([0, 1]);
+  r = await b.request('DELETE', `/api/m/x/p/browser/forwards/${lost}`);
+  expect(r.status).toBe(404);
+
+  // The machine removed: nothing of it is kept.
+  b.forget('x');
+  expect(recs.size).toBe(0);
 });
 
 // GET /listening?probe=1 caches probe results for 30 s and falls back to

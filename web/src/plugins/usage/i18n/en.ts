@@ -139,6 +139,8 @@ export const en = {
   'usage.deepseek.placeholder': 'sk-…',
   'usage.deepseek.save': 'Save',
   'usage.deepseek.remove': 'Remove',
+  'usage.deepseek.removeTitle': 'Remove the DeepSeek key?',
+  'usage.deepseek.removeConfirm': "The key file is deleted on {machine}; DeepSeek's usage is not read there until a key is saved again.",
   'usage.deepseek.saved': 'Saved.',
   'usage.deepseek.removed': 'Removed.',
   'usage.deepseek.failed': 'Could not save the key: {error}',
@@ -229,6 +231,7 @@ export const en = {
   'settings.usage.prices.desc':
     'API prices for models the built-in price table does not know yet, or to correct it, in US dollars per million tokens.',
   'usage.prices.table': 'Your prices',
+  'usage.prices.removed': 'Price of {model} removed',
   'usage.prices.model': 'Model',
   'usage.prices.input': 'Input',
   'usage.prices.output': 'Output',

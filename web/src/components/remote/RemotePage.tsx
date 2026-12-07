@@ -7,7 +7,8 @@
 // and Users & Access (users, grants, resource tags). What it shows follows
 // the hub: each {t: 'access'} event on /ws reloads what its kind changed.
 // Opened at a place (openSettings({page: REMOTE_PAGE, row})), it shows
-// that tab: `pairing`, or `access/grants` for a sub-tab.
+// that tab: `pairing`, or `access/grants` for a sub-tab; otherwise the tab
+// shown last.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { loadCapabilities, subscribeAccessChanges, useAccess } from '../../access';
 import { accessErrorText, fetchAccessSnapshot, type AccessAdminSnapshot, type ApiResult } from '../../accessApi';
@@ -15,6 +16,7 @@ import { TabPanel, Tabs } from '../../ui';
 import { t, type MessageKey } from '../../i18n';
 import { useStore } from '../../state/store';
 import { fetchPairedDevices, type PairedDevicesSnapshot } from '../hubs/devicesApi';
+import { oneOf, useSettingsMemory } from '../settings/memory';
 import type { CorePageProps } from '../settings/pages';
 import { AccessSummary } from './AccessSummary';
 import { DevicesTab } from './DevicesTab';
@@ -127,8 +129,9 @@ function useRemoteData(visit: number): [Slots, (parts?: readonly Part[]) => void
 
 function RemoteAdmin({ visit }: { visit: number }) {
   const asked = useStore((s) => s.settingsTab?.view.row);
-  const [tab, setTab] = useState<RemoteTab>(() => placeOf(asked)?.tab ?? RemoteTab.Publishing);
-  const [sub, setSub] = useState<AccessTab>(() => placeOf(asked)?.sub ?? AccessTab.Users);
+  // The tab shown last is shown again (settings/memory.ts), unless asked for one.
+  const [tab, setTab] = useSettingsMemory<RemoteTab>('remote.tab', RemoteTab.Publishing, oneOf(REMOTE_TABS), placeOf(asked)?.tab);
+  const [sub, setSub] = useSettingsMemory<AccessTab>('remote.access', AccessTab.Users, oneOf(ACCESS_TABS), placeOf(asked)?.sub);
   const [pairing, setPairing] = useState(false);
   const [error, setError] = useState<string>();
   const [slots, load] = useRemoteData(visit);

@@ -7,6 +7,8 @@
 
 import { create } from 'zustand';
 import { APP_SLUG } from '../brand';
+import { request } from '../lib/api';
+import { announceClose } from './collapsed';
 
 export interface GuiWindow {
   id: number;
@@ -157,6 +159,20 @@ export function terminalWindows(g: GuiStore, m: string, terminal: string): GuiWi
 
 export function guiUrl(m: string, id: number): string {
   return `/m/${encodeURIComponent(m)}/gui/${id}`;
+}
+
+/** Asks a program window to close, as its own close button does (the
+ * program may ask first, or stay): a browser window of the app showing it
+ * closes, and the hub closes the program window once, after its grace, no
+ * window of any client shows it. Resolves with whether the hub took the
+ * request. */
+export async function closeGuiWindow(m: string, id: number): Promise<boolean> {
+  announceClose(m, id);
+  try {
+    return (await request(`${guiUrl(m, id)}/close`, { method: 'POST' })).ok;
+  } catch {
+    return false;
+  }
 }
 
 /** Opens (or brings forward) the browser window showing a program window.

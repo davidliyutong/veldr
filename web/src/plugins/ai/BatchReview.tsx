@@ -11,6 +11,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Database, Sparkles, Square, X } from 'lucide-react';
+import { confirmDialog } from '../../dialog';
 import { locale, t } from '../../i18n';
 import { Markdown } from '../../markdown/Markdown';
 import { selectScope } from '../../selectionScope';
@@ -319,6 +320,14 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
   const clearCached = async () => {
     if (viewOnly || batch.clearing || !batch.cached) return;
     const paths = batch.paths;
+    // The explanations cost model calls to get back: asked first.
+    const ok = await confirmDialog({
+      title: t('ai.review.clearBatchTitle'),
+      message: t('ai.review.clearBatchBody', { n: batch.cached, files: paths.length }),
+      confirm: t('ai.review.clearConfirm'),
+      danger: true,
+    });
+    if (!ok) return;
     setBatch((p) => ({ ...p, clearing: true, error: undefined }));
     try {
       const removed = await runPool(paths, MAX_CLEAR_CONCURRENCY, async (path) =>

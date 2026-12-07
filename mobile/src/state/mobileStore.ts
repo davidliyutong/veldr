@@ -35,6 +35,16 @@ export interface AttentionInboxItem {
   readonly timestamp: number;
 }
 
+/** What was just done, said with the Undo that puts it back where the app
+ * can (else said alone: what came of an action on several rows). */
+export interface UndoNotice {
+  readonly id: number;
+  readonly text: string;
+  readonly undo?: () => void;
+}
+
+let undoSeq = 0;
+
 export interface LiveNotificationBanner {
   readonly id: string;
   readonly kind: 'blocked' | 'done';
@@ -84,8 +94,17 @@ export interface MobileAppState {
   // Legacy/override inbox list (merged with derived live inbox)
   inbox: readonly AttentionInboxItem[];
   liveBanner: LiveNotificationBanner | null;
+  /** What was just done that the app can put back, with its Undo
+   * (ui/Notices.tsx `UndoNotice`); the active Hub's only. */
+  undoNotice: UndoNotice | null;
   uncertainActions: readonly UncertainActionRecord[];
   statusMessage: string | null;
+  /** Why the Hubs page was opened in place of what a notification or link
+   * named: its Hub is not paired here, or its Cloud account not signed in. */
+  hubsNote: 'notPaired' | 'signIn' | null;
+  /** The code with which each Hub refused this phone's push target (its
+   * notifications do not reach the phone), by Hub. */
+  pushRefusals: Readonly<Record<string, string>>;
 
   /** The language: 'auto' follows the browser's. */
   setLocaleChoice: (choice: string) => void;
@@ -126,12 +145,17 @@ export interface MobileAppState {
   setInbox: (items: readonly AttentionInboxItem[]) => void;
   markInboxSeenLocal: (id: string) => void;
   setLiveBanner: (banner: LiveNotificationBanner | null) => void;
+  /** Says what was done, with its Undo; null takes it away. */
+  showUndo: (notice: Omit<UndoNotice, 'id'> | null) => void;
 
   selectChat: (chatId: string | null, machineId?: string | null) => void;
 
   selectTerminal: (terminalId: string | null, machineId?: string | null) => void;
   setUncertainActions: (items: readonly UncertainActionRecord[]) => void;
   setStatusMessage: (msg: string | null) => void;
+  setHubsNote: (note: 'notPaired' | 'signIn' | null) => void;
+  /** A Hub refused the push target (code), or took it (null). */
+  setPushRefusal: (hubId: string, code: string | null) => void;
   resetNamespaceData: () => void;
 }
 
@@ -147,6 +171,7 @@ function emptyHubData() {
     locallySeenIds: [] as readonly string[],
     inbox: [] as readonly AttentionInboxItem[],
     liveBanner: null as LiveNotificationBanner | null,
+    undoNotice: null as UndoNotice | null,
     selectedChatId: null as string | null,
     selectedChatMachineId: null as string | null,
     selectedTerminalId: null as string | null,
@@ -169,6 +194,8 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   noiseVerified: false,
   leaseExpiresAt: null,
   statusMessage: null,
+  hubsNote: null,
+  pushRefusals: {},
   ...emptyHubData(),
 
   setLocaleChoice(choice) {
@@ -343,6 +370,9 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   setLiveBanner(banner) {
     set({ liveBanner: banner });
   },
+  showUndo(notice) {
+    set({ undoNotice: notice ? { ...notice, id: ++undoSeq } : null });
+  },
 
   selectChat(chatId, machineId) {
     set((s) => ({
@@ -358,6 +388,18 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   },
   setUncertainActions(items) {
     set({ uncertainActions: items });
+  },
+  setHubsNote(note) {
+    set({ hubsNote: note });
+  },
+  setPushRefusal(hubId, code) {
+    set((s) => {
+      if ((s.pushRefusals[hubId] ?? null) === code) return {};
+      const next = { ...s.pushRefusals };
+      if (code) next[hubId] = code;
+      else delete next[hubId];
+      return { pushRefusals: next };
+    });
   },
   setStatusMessage(msg) {
     set({ statusMessage: msg });

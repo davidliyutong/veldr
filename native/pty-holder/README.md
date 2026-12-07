@@ -56,13 +56,15 @@ All frames over the unix domain socket use a 5-byte big-endian header:
 - **Peer UID authentication**: every `accept()`ed connection is verified against `geteuid()` using `getpeereid()` on macOS/BSD and `SO_PEERCRED` on Linux; connections failing verification or from another UID are closed immediately.
 - **No takeover of live sockets**: startup refuses to unlink a non-socket path or a socket with an active listener; only stale (`ECONNREFUSED`) sockets are removed before bind. On exit, the holder unlinks the socket only if its `(st_dev, st_ino)` still matches what it bound.
 - **Seamless client takeover**: accepting a new authenticated client cleanly closes any previously attached client so a newly started node can take over without killing the PTY.
-- **Backpressure isolation**: the PTY master is always drained into the bounded circular ring buffer on a non-blocking `poll()` loop. If an attached client stalls (outbound queue reaches 512 KiB or makes no write progress for 5 s), the holder disconnects the stalled client rather than blocking PTY reads, preventing child processes from deadlocking on full PTY buffers.
+- **Backpressure isolation**: the PTY master is always drained into the bounded circular ring buffer on a non-blocking `poll()` loop. A client whose outbound queue is full (512 KiB) is fed from the ring from there on, as after a `REPLAY` (what the ring no longer holds is skipped, a `REPLAY_END` follows when it has caught up); one that makes no write progress for 5 s is disconnected. Neither blocks PTY reads, so child processes never deadlock on full PTY buffers.
 - **Signal allowlist**: `SIGNAL` frames only forward allowlisted job-control and termination signals to `-child_pgid`.
 
 ## Lifecycle
 
 1. **Startup**: validates socket path, spawns child in a new session (`setsid`, `TIOCSCTTY`, extra FDs closed), verifies `chdir`/`execvp` succeeded over an internal `FD_CLOEXEC` pipe, binds the unix socket, and signals readiness.
-2. **Steady state**: single-threaded `poll()` loop sleeps with infinite timeout when idle (zero periodic wakeups), multiplexing PTY master I/O, client control frames, incoming connections, and the `SIGCHLD`/`SIGTERM`/`SIGINT` self-pipe.
+2. **Steady state**: single-threaded `poll()` loop sleeps with infinite timeout when idle and a client is attached (zero periodic wakeups), multiplexing PTY master I/O, client control frames, incoming connections, and the `SIGCHLD`/`SIGTERM`/`SIGINT` self-pipe.
 3. **Exit & grace window**: on child exit, remaining kernel PTY output is drained into the ring buffer and emitted before `EXITED`. If a client was connected during child exit and closes after `EXITED` has been flushed (or any client sends `STOP`), the holder unlinks its socket and exits `0` immediately. Otherwise, the socket remains open for `--exit-grace-ms` so a reconnecting node can inspect `HELLO`/`EXITED` and replay tail output before cleanup.
+
+4. **Never without an owner**: a holder whose launcher is gone before the readiness line could be written kills its child and exits. A holder with no client attached checks every 30 s, and as soon as its client disconnects, that its socket path still names the socket it bound; once it does not (unlinked, its directory removed), no node can attach again, so it stops as on `STOP`.
 
 Built and tested by [`native/build.sh`](../README.md).

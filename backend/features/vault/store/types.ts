@@ -23,6 +23,11 @@ const MAX_APP_FIELD = 64;
 export const MAX_AUTHENTICATORS = 16;
 /** In a variable's machines: every machine may read it. */
 export const ALL_MACHINES = '*';
+/** Saved ssh sign-in secrets: one per machine, each at most this long. */
+export const MAX_SSH_SECRETS = 256;
+export const MAX_SSH_SECRET = 4 << 10;
+export const MAX_SSH_PROMPT = 1 << 10;
+export const MAX_SSH_TARGET = 1 << 10;
 export const KIND_WEBAUTHN = 'webauthn';
 export const KIND_DESKTOP = 'desktop';
 export const MODE_PASSPHRASE = 'passphrase';
@@ -87,6 +92,36 @@ export interface Entry {
   value: Sealed | null;
   created: string;
   updated: string;
+}
+
+/** What ssh asked for when a sign-in secret was saved. */
+export type SSHSecretKind = 'password' | 'passphrase';
+export const SSH_SECRET_KINDS: readonly SSHSecretKind[] = ['password', 'passphrase'];
+
+/** A machine's saved ssh sign-in secret in the file: the machine, the
+ * target it was saved for and its kind in the clear, the secret and the
+ * prompt it answers sealed with them (sshAdOf). */
+export interface SSHEntry {
+  machine: string;
+  target: string;
+  kind: SSHSecretKind;
+  value: Sealed;
+  updated: string;
+}
+
+/** A saved ssh sign-in secret as clients see it: never the secret. */
+export interface SSHInfo {
+  machine: string;
+  kind: SSHSecretKind;
+  updated: string;
+}
+
+/** A saved ssh sign-in secret, opened: the secret and ssh's prompt it
+ * answers, word for word. */
+export interface SSHSecret {
+  kind: SSHSecretKind;
+  prompt: string;
+  secret: string;
 }
 
 /** A user-defined group for organizing variables in the vault. */
@@ -250,6 +285,8 @@ export interface FileState {
   workspaceLinks: WorkspaceLink[];
   policy?: Sealed;
   forgotten: string[];
+  /** Saved ssh sign-in secrets, one per machine (store/ssh.ts). */
+  ssh: SSHEntry[];
   guard?: Sealed;
   unlock: UnlockEntry[];
   passphraseAt?: Sealed;
@@ -345,6 +382,13 @@ export function checkImport(im: Import): VaultError | undefined {
  * name, machines (sorted by their bytes) and flag as HTML-safe JSON. */
 export const adOf = (e: Pick<Entry, 'name' | 'machines' | 'injectOnly'>) =>
   htmlSafeJSON({ v: FILE_VERSION, name: e.name, machines: sortByUTF8(e.machines), injectOnly: !!e.injectOnly });
+
+/** The additional data of a saved ssh sign-in secret: the file's version,
+ * the machine, its target and the kind, so a ciphertext moved to another
+ * machine, or a machine pointed at another target in the file, does not
+ * open. */
+export const sshAdOf = (e: Pick<SSHEntry, 'machine' | 'target' | 'kind'>) =>
+  htmlSafeJSON({ v: FILE_VERSION, ssh: e.machine, target: e.target, kind: e.kind });
 
 export const info = (e: Entry, forgotten: readonly string[]): Info => ({
   name: e.name,

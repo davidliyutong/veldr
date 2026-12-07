@@ -168,6 +168,8 @@ export class MobileOpsClient {
   private readonly inFlight = new Map<string, OutboundEntry>();
   private readonly uncertain = new Map<string, UncertainActionRecord>();
   private readonly uncertainMeta = new Map<string, { readonly op: MobileAllowedOp }>();
+  /** Counts the sets replaced (another Hub's): an Undo of an earlier set puts nothing back. */
+  private uncertainGeneration = 0;
 
   constructor(opts?: MobileOpsClientOptions) {
     this.now = opts?.now ?? (() => Date.now());
@@ -261,6 +263,7 @@ export class MobileOpsClient {
    * records across `(accountId, hubId)` boundaries.
    */
   replaceUncertainActions(items: readonly UncertainActionRecord[]): void {
+    this.uncertainGeneration++;
     this.uncertain.clear();
     this.uncertainMeta.clear();
     for (const item of items) {
@@ -391,6 +394,11 @@ export class MobileOpsClient {
 
   // ---- Convenience typed v1 mobile operations ----
 
+  /** What the Hub tells of itself (GET /api/backend/config): its name (`hub_name`) among it. */
+  hubInfo() {
+    return this.invoke('hub.info', {});
+  }
+
   listMachines() {
     return this.invoke('machines.list', {});
   }
@@ -483,7 +491,8 @@ export class MobileOpsClient {
       },
       {
         targetId: input.approvalId,
-        summary: input.summary ?? `${input.decision}: ${input.approvalId}`,
+        // Words for the user, or none (the page names the kind): never the request's id.
+        summary: input.summary ?? '',
       },
     );
   }
@@ -506,9 +515,31 @@ export class MobileOpsClient {
       },
       {
         targetId: input.questionId,
-        summary: input.summary ?? `answer: ${input.questionId}`,
+        summary: input.summary ?? '',
       },
     );
+  }
+
+  /** Ends a chat's agent; the chat stays, closed (the next prompt resumes it). */
+  closeChat(machineId: string, chatId: string) {
+    return this.invoke('chat.close', { machineId, chatId }, { targetId: chatId });
+  }
+
+  /** Ends a terminal's program (its pane goes once a desktop sees it end).
+   * Ending one that ended already does nothing; never sent again by itself. */
+  killTerminal(machineId: string, terminal: string) {
+    return this.invoke('terminal.kill', { machineId, terminal }, { targetId: terminal });
+  }
+
+  /** Archives a chat, or (archived false) takes it back. */
+  archiveChat(machineId: string, chatId: string, archived = true) {
+    return this.invoke(archived ? 'chat.archive' : 'chat.unarchive', { machineId, chatId }, { targetId: chatId });
+  }
+
+  /** Opens a side chat of a chat (`/btw`): a chat of its own, forked by the
+   * agent from the chat's newest finished reply while the chat goes on. */
+  sideChat(machineId: string, chatId: string, title?: string) {
+    return this.invoke('chat.side', { machineId, chatId, ...(title ? { title } : {}) }, { targetId: chatId, summary: title ?? '' });
   }
 
   cancelChat(machineId: string, chatId: string) {
@@ -606,7 +637,7 @@ export class MobileOpsClient {
   /** The user's choice of the session of the agent in terminal ("": none of
    * those offered). Its outcome unknown, it is never sent again by itself. */
   chooseSession(machineId: string, terminal: string, session: string, summary?: string) {
-    return this.invoke('agents.choose', { machineId, terminal, session }, { targetId: terminal, summary: summary ?? (session || '—') });
+    return this.invoke('agents.choose', { machineId, terminal, session }, { targetId: terminal, summary: summary ?? '' });
   }
 
   /** The terminal's own answers to its program on stream s (automatic input). */
@@ -627,6 +658,36 @@ export class MobileOpsClient {
     this.uncertainMeta.delete(actionId);
     if (existed) this.emitUncertain();
     return existed;
+  }
+
+  /**
+   * The user puts actions aside at once (having checked the Hub's state);
+   * returns what puts them back, as they were and still never sent by
+   * themselves (their Undo). After the set was replaced (another Hub's) it
+   * puts nothing back.
+   */
+  putAsideUncertainActions(ids: readonly string[]): () => void {
+    const generation = this.uncertainGeneration;
+    const taken: Array<{ readonly rec: UncertainActionRecord; readonly meta: { readonly op: MobileAllowedOp } | undefined }> = [];
+    for (const id of ids) {
+      const rec = this.uncertain.get(id);
+      if (!rec) continue;
+      taken.push({ rec, meta: this.uncertainMeta.get(id) });
+      this.uncertain.delete(id);
+      this.uncertainMeta.delete(id);
+    }
+    if (taken.length > 0) this.emitUncertain();
+    return () => {
+      if (generation !== this.uncertainGeneration) return;
+      let changed = false;
+      for (const { rec, meta } of taken) {
+        if (this.uncertain.has(rec.id)) continue;
+        this.uncertain.set(rec.id, rec);
+        this.uncertainMeta.set(rec.id, meta ?? { op: inferUncertainOp(rec) });
+        changed = true;
+      }
+      if (changed) this.emitUncertain();
+    };
   }
 
   /**
@@ -777,12 +838,10 @@ export class MobileOpsClient {
     if (op === 'chat.send' && typeof params.text === 'string') return params.text.slice(0, 80);
     if (op === 'terminal.input' && (typeof params.data === 'string' || typeof params.bytes === 'string'))
       return inputSummary(typeof params.data === 'string' ? { data: params.data } : { bytes: params.bytes as string });
-    if ((op === 'chat.approve' || op === 'chat.deny') && typeof params.approvalId === 'string') {
-      return `${op} (${params.approvalId})`;
-    }
-    if (op === 'chat.answer' && typeof params.questionId === 'string') {
-      return `${op} (${params.questionId})`;
-    }
+    // An action of unknown outcome is shown with its summary: words for the
+    // user, or none (the page names its kind), never an operation's or a
+    // request's id.
+    if (op === 'chat.approve' || op === 'chat.deny' || op === 'chat.answer' || op === 'agents.choose') return '';
     return op;
   }
 

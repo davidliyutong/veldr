@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom';
 import { Check, CircleAlert, FileCode, MessageSquare, Mic, Pause, Play, Sparkles, SquareTerminal, Undo2 } from 'lucide-react';
 import { t } from '../../i18n';
 import { Spinner } from '../../ui/Spinner';
+import { copyWithFeedback, showToast, UNDO_TTL } from '../../ui/toast';
 import { useKeys } from '../../keybindings';
 import { keyHint } from '../../keymap';
 import { gestureOf, keyLabel } from '../../keys';
@@ -129,8 +130,19 @@ export function DictationHud() {
   }, [showBuffer, phase, flushing, hasBuffer]);
 
   // Escape ends the session started any way (button, push-to-talk, the
-  // palette), or closes an error; only when no float opened later.
-  useEscapeLayer(visible, () => cancel());
+  // palette), or closes an error; only when no float opened later. Text
+  // dictated and not inserted yet goes with it: a toast says so and keeps
+  // it a while, to copy.
+  useEscapeLayer(visible, () => {
+    const kept = useDictation.getState().buffer;
+    cancel();
+    if (kept.trim())
+      showToast(t('ai.speech.discarded'), undefined, {
+        label: t('ai.speech.copyDiscarded'),
+        ttl: UNDO_TTL,
+        run: () => void copyWithFeedback(kept),
+      });
+  });
 
   // Enter while listening pauses (and sends nothing to the place the
   // keyboard is in); while paused it is the target's again (a chat sends).

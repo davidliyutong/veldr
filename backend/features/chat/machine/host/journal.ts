@@ -104,6 +104,9 @@ export const MIGRATIONS: readonly string[] = [
   // collab: the chat's agent gets the collaboration MCP server
   // (Request.collab).
   `ALTER TABLE chats ADD COLUMN collab INTEGER NOT NULL DEFAULT 0;`,
+  // side_of: the chat this one is a side chat of (Chat.sideOf), '' for
+  // any other chat.
+  `ALTER TABLE chats ADD COLUMN side_of TEXT NOT NULL DEFAULT '';`,
 ];
 
 /** What the journal keeps of a chat. */
@@ -309,7 +312,7 @@ export class Journal {
     return {
       sql: `UPDATE chats SET kind = ?, title = ?, cwd = ?, session_id = ?, state = ?, error = ?, created = ?, seen = ?,
 		closed = ?, handed_off = ?, agent_version = ?, config = ?, commands = ?, usage = ?, capabilities = ?, options = ?,
-		fresh = ?, renamed = ?, untrusted_told = ?, archived = ?, collab = ? WHERE id = ?`,
+		fresh = ?, renamed = ?, untrusted_told = ?, archived = ?, collab = ?, side_of = ? WHERE id = ?`,
       params: [
         c.kind,
         c.title,
@@ -332,6 +335,7 @@ export class Journal {
         r.untrustedTold ? 1 : 0,
         ms(c.archived),
         r.collab ? 1 : 0,
+        c.sideOf ?? '',
         c.id,
       ],
     };
@@ -374,7 +378,7 @@ export class Journal {
   async loadChats(): Promise<(Row & { first: number })[]> {
     const rows = await this.all(`SELECT id, kind, title, cwd, session_id, state, error, created, updated, seq, seen,
 		closed, handed_off, agent_version, config, commands, usage, capabilities, turn_end, options, history_after, bytes,
-		fresh, renamed, untrusted_told, archived, collab,
+		fresh, renamed, untrusted_told, archived, collab, side_of,
 		(SELECT MIN(seq) FROM events WHERE chat = chats.id) AS first FROM chats`);
     return rows.map((r) => {
       const c: chat.Chat = {
@@ -396,6 +400,7 @@ export class Journal {
       const archived = rfc(r.archived!);
       if (archived) c.archived = archived;
       if (num(r.handed_off!)) c.handedOff = true;
+      if (text(r.side_of!)) c.sideOf = text(r.side_of!);
       if (text(r.agent_version!)) c.agentVersion = text(r.agent_version!);
       const err = parse<chat.ChatError | null>(text(r.error!), null);
       if (err) c.error = { code: String(err.code ?? ''), message: String(err.message ?? '') };

@@ -20,6 +20,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { createPortal } from 'react-dom';
 import { Database, RefreshCw, Sparkles, Square, X } from 'lucide-react';
 import type * as MonacoNs from 'monaco-editor';
+import { confirmDialog } from '../../dialog';
 import { locale, t } from '../../i18n';
 import { Markdown } from '../../markdown/Markdown';
 import { selectScope } from '../../selectionScope';
@@ -166,7 +167,17 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
           disabled={cached === 0 || viewOnly}
           title={cacheTitle}
           aria-label={cacheTitle}
-          onClick={() => bus.clearFile()}
+          onClick={() =>
+            // The explanations cost model calls to get back: asked first.
+            void confirmDialog({
+              title: t('ai.review.clearFileTitle'),
+              message: t('ai.review.clearFileBody', { n: cached }),
+              confirm: t('ai.review.clearConfirm'),
+              danger: true,
+            }).then((ok) => {
+              if (ok) bus.clearFile();
+            })
+          }
         >
           <Database size={12} />
           <span>{t('ai.review.cacheCount', { n: cached })}</span>

@@ -2,44 +2,17 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import tokens from '../spec/tokens.json' with { type: 'json' };
 import { katexWoff2, monacoWithoutMaps } from '../web/vitePlugins.ts';
-import { APP_NAME } from './src/brand.ts';
-import { en } from './src/i18n/en.ts';
+import { fillIndexHtml, webManifest } from './src/app/manifest.ts';
 
-/** The installed app's splash and bar before the page shows: the design
- * tokens' dark background (the app sets `theme-color` to the theme in use). */
-const BACKGROUND = tokens.color.background.dark;
-
+/** The installed app's manifest, and index.html's name, description and
+ * bar colors (src/app/manifest.ts). */
 function mobilePwaManifest(): Plugin {
-  const manifest = JSON.stringify(
-    {
-      name: APP_NAME,
-      short_name: APP_NAME,
-      description: en['app.description'],
-      lang: 'en',
-      start_url: '/?source=pwa',
-      scope: '/',
-      display: 'standalone',
-      background_color: BACKGROUND,
-      theme_color: BACKGROUND,
-      icons: [
-        { src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
-        { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
-        { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
-      ],
-    },
-    null,
-    2,
-  );
+  const manifest = JSON.stringify(webManifest(), null, 2);
 
   return {
     name: 'mobile-pwa-manifest',
-    transformIndexHtml: (html) =>
-      html
-        .replaceAll('%APP_NAME%', APP_NAME)
-        .replaceAll('%THEME_COLOR%', BACKGROUND)
-        .replaceAll('%APP_DESCRIPTION%', en['app.description']),
+    transformIndexHtml: fillIndexHtml,
     configureServer(server) {
       server.middlewares.use('/manifest.webmanifest', (_req, res) => {
         res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');

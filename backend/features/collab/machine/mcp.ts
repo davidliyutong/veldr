@@ -27,7 +27,7 @@ import { VERSION } from '#shared/proto/agentproto/index.ts';
 import type { MachineSession } from '#machine/feature.ts';
 import { serveSocket } from '#machine/sockets.ts';
 import { peerCred, socketFd } from '#machine/sys/proc.ts';
-import { relayToHubs, unanswered, type Rpc, type SocketRequest } from './relay.ts';
+import { notSentTo, relayToHubs, unanswered, type Rpc, type SocketRequest } from './relay.ts';
 
 /** The server's name in MCP (serverInfo) and in the agents' configurations. */
 export const SERVER_NAME = `${SLUG}-collab`;
@@ -42,6 +42,17 @@ const MAX_RESPONSE = 16 << 20;
 const REQUEST_MS = 30_000;
 /** Bounds the calls relayed at once; more wait. */
 const MAX_CONNS = 32;
+/** How long the server asks again for the tools while its request reaches
+ * no hub (the node starts, or its hub connects again): an agent lists its
+ * servers' tools once, at its start, and one that got none then has none
+ * as long as it runs. Below the agents' own bounds of a server's start
+ * (STARTUP_TIMEOUT_SEC of hosts/machine/collabmcp.ts is Codex's). */
+export const LIST_WAIT_MS = 15_000;
+/** The same for a tool call, which the agent may make while the hub
+ * starts again. */
+export const CALL_WAIT_MS = 5_000;
+/** The waits between two tries, the last one repeated. */
+const RETRY_MS = [100, 200, 400, 800, 1000] as const;
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
@@ -146,6 +157,10 @@ export interface CollabMcpOptions {
   dial(signal: AbortSignal): Promise<Socket>;
   /** The agent session the calls act as (the chat's id). */
   session: string;
+  /** How long tools/list and a tool call are asked again while they reach
+   * no hub (LIST_WAIT_MS, CALL_WAIT_MS). */
+  listWaitMs?: number;
+  callWaitMs?: number;
 }
 
 /** A connection to the socket at path. */
@@ -174,7 +189,7 @@ export async function ask(o: CollabMcpOptions, method: string, params: unknown, 
     c = await o.dial(signal);
   } catch (e) {
     if (signal.aborted) throw e;
-    return unanswered(rpc, 'unavailable', `the ${NAME} node is not running on this machine (${(e as Error).message})`);
+    return unanswered(rpc, 'unavailable', `the ${NAME} node is not running on this machine (${(e as Error).message})`, true);
   }
   const end = () => c.destroy();
   signal.addEventListener('abort', end, { once: true });
@@ -193,6 +208,32 @@ export async function ask(o: CollabMcpOptions, method: string, params: unknown, 
   } finally {
     signal.removeEventListener('abort', end);
     c.destroy();
+  }
+}
+
+const pause = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      if (signal.aborted) reject(signal.reason as Error);
+      else resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+
+/** ask, again while the request reaches no hub (no node serves the socket
+ * yet, or no hub is connected to it: relay.ts notSentTo), for at most
+ * waitMs: the last answer then. A request a hub took is never sent
+ * twice. */
+export async function askReady(o: CollabMcpOptions, method: string, params: unknown, signal: AbortSignal, waitMs: number): Promise<Rpc> {
+  const until = Date.now() + waitMs;
+  for (let n = 0; ; n++) {
+    const res = await ask(o, method, params, signal);
+    const wait = RETRY_MS[Math.min(n, RETRY_MS.length - 1)]!;
+    if (!notSentTo(res) || Date.now() + wait > until) return res;
+    await pause(wait, signal);
   }
 }
 
@@ -218,10 +259,18 @@ export async function serveCollabMcp(o: CollabMcpOptions, input: Readable, outpu
     return p;
   };
   server.setRequestHandler('tools/list', (request, ctx) =>
-    track(ask(o, 'tools/list', request.params, ctx.mcpReq.signal).then((res) => resultOf(res) as ListToolsResult)),
+    track(
+      askReady(o, 'tools/list', request.params, ctx.mcpReq.signal, o.listWaitMs ?? LIST_WAIT_MS).then(
+        (res) => resultOf(res) as ListToolsResult,
+      ),
+    ),
   );
   server.setRequestHandler('tools/call', (request, ctx) =>
-    track(ask(o, 'tools/call', request.params, ctx.mcpReq.signal).then((res) => resultOf(res) as CallToolResult)),
+    track(
+      askReady(o, 'tools/call', request.params, ctx.mcpReq.signal, o.callWaitMs ?? CALL_WAIT_MS).then(
+        (res) => resultOf(res) as CallToolResult,
+      ),
+    ),
   );
   let failure: Error | null = null;
   let inputEnded = false;

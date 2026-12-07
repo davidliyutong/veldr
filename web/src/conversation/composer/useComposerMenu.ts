@@ -5,12 +5,13 @@ import type { SlashCommand } from '../../plugins/chat/protocol';
 import type { ChatInfo } from '../model';
 import type { ChatSource, FileSuggestion } from '../source';
 import { parentDirOf, type ComposerDraft } from './drafts';
-import { matchSlashCommands, MAX_MENU, menuAt, SUGGEST_MS, type MenuItem } from './mentions';
+import { matchSlashCommands, MAX_MENU, menuAt, SIDE_COMMANDS, SUGGEST_MS, type MenuItem } from './mentions';
 
 export function useComposerMenu({
   source,
   chat,
   canCompact,
+  side,
   viewOnly,
   preview,
   text,
@@ -28,6 +29,10 @@ export function useComposerMenu({
   source: ChatSource;
   chat?: ChatInfo;
   canCompact: boolean;
+  /** The side chat's commands (`/btw`, `/side`): offered (null), listed
+   * with why they cannot be used now (the reason), or not the view's at
+   * all (undefined). */
+  side?: string | null;
   viewOnly: boolean;
   preview: boolean;
   text: string;
@@ -47,12 +52,22 @@ export function useComposerMenu({
   const menuListRef = useRef<HTMLDivElement>(null);
 
   const allCommands = useMemo((): SlashCommand[] => {
-    const list = [...(chat?.commands ?? [])];
+    let list = [...(chat?.commands ?? [])];
+    if (side !== undefined) {
+      // The view's own commands come first, in place of the agent's of
+      // those names: unavailable, the row says why.
+      const own = new Set<string>(SIDE_COMMANDS);
+      const description = side ?? t('conversation.command.side');
+      list = [
+        ...SIDE_COMMANDS.map((name) => ({ name, description, argumentHint: t('conversation.command.sideHint') })),
+        ...list.filter((c) => !own.has(c.name.replace(/^\/+/, '').toLowerCase())),
+      ];
+    }
     if (canCompact && !list.some((c) => c.name.replace(/^\/+/, '').toLowerCase() === 'compact')) {
       list.push({ name: 'compact', description: t('conversation.command.compact') });
     }
     return list;
-  }, [chat?.commands, canCompact]);
+  }, [chat?.commands, canCompact, side]);
 
   const knownCommands = useMemo(
     () => new Set(allCommands.map((c) => c.name.replace(/^\/+/, '').toLowerCase()).filter(Boolean)),

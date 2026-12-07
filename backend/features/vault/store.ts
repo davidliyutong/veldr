@@ -63,6 +63,7 @@ import {
   updatePresetOp,
   variableInLinkedPreset,
 } from './store/policy.ts';
+import { deleteSSHOp, getSSHOp, listSSH, setSSHOp } from './store/ssh.ts';
 import {
   DEFAULT_KDF,
   err,
@@ -79,6 +80,8 @@ import {
   type Preset,
   type PresetUpdate,
   type ResolvedWorkspaceEnv,
+  type SSHInfo,
+  type SSHSecret,
   type Status,
   type StoreInternal,
   type StoreOptions,
@@ -135,6 +138,9 @@ export {
   type Preset,
   type PresetUpdate,
   type ResolvedWorkspaceEnv,
+  type SSHInfo,
+  type SSHSecret,
+  type SSHSecretKind,
   type Status,
   type StoreOptions,
   type StoreVerifier,
@@ -320,6 +326,25 @@ export class Store {
 
   resolveWorkspaceEnv(machine: string, workspace: string): Promise<ResolvedWorkspaceEnv> {
     return resolveWorkspaceEnvOp(this.#ctx, machine, workspace);
+  }
+
+  // ---- saved ssh sign-in secrets (store/ssh.ts)
+
+  /** The machines with a saved ssh sign-in secret; never the secrets. */
+  listSSH(): SSHInfo[] {
+    return listSSH(this.#f);
+  }
+
+  setSSH(machine: string, target: string, s: SSHSecret): Promise<SSHInfo> {
+    return setSSHOp(this.#ctx, machine, target, s);
+  }
+
+  sshSecret(machine: string, target: string): Promise<SSHSecret | undefined> {
+    return getSSHOp(this.#ctx, machine, target);
+  }
+
+  deleteSSH(machine: string): Promise<boolean> {
+    return deleteSSHOp(this.#ctx, machine);
   }
 
   // ---- guard, passphrases and unlock entries

@@ -23,18 +23,18 @@
 //
 // Every mutation takes effect immediately without restart and notifies open
 // /ws pages via Pages.reconcileAccess so revocations and level changes apply live.
-import { hostname } from 'node:os';
 import { z } from 'zod';
 import { normalizePairingCode, PairingErrorCode } from '#shared/proto/hublink/pairing.ts';
 import {
+  cleanHubName,
   encodePairingOffer,
-  MAX_OFFER_NAME,
   PAIRING_OFFER_TYPE,
   PAIRING_OFFER_VERSION,
   type PairingOffer,
 } from '#shared/proto/pairing/offer.ts';
 import type { HubIdentity } from '../devices/identity.ts';
 import { Fail, forbidden } from '../fail.ts';
+import { hubName } from '../hublink/hubname.ts';
 import type { OfferEndpoints } from '../hublink/remote-types.ts';
 import { jsonBody, type Http } from '../http/app.ts';
 import type { Ctx } from '../http/env.ts';
@@ -96,7 +96,8 @@ export interface AccessRoutesDeps {
   /** Where pairing offers say the hub is reached (kernel/hublink/publisher.ts);
    * none: the hub is not published and issues no pairing codes. */
   offerEndpoints?: () => OfferEndpoints;
-  /** The hub's name in pairing offers (default: the host's name). */
+  /** The hub's name in pairing offers (default: the computer's,
+   * kernel/hublink/hubname.ts). */
   hubName?: () => string;
 }
 
@@ -121,14 +122,6 @@ function encodeOffer(offer: PairingOffer): string {
   }
   throw new Fail(PairingErrorCode.RemoteNotPublished, 409, `the hub's endpoints cannot be offered: ${(last as Error).message}`);
 }
-
-const hubNameOf = (name: string): string | undefined => {
-  const n = name
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
-    .trim()
-    .slice(0, MAX_OFFER_NAME);
-  return n || undefined;
-};
 
 const levelEnum = z.enum(LEVELS);
 const resourceKindEnum = z.enum(RESOURCE_KINDS);
@@ -408,7 +401,7 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
       const { view, secret } = access.issuePairCode({ user, deviceClass: cls, issuer });
       let offer: string;
       try {
-        const name = hubNameOf(deps.hubName?.() ?? hostname());
+        const name = deps.hubName ? cleanHubName(deps.hubName()) : hubName('');
         offer = encodeOffer({
           v: PAIRING_OFFER_VERSION,
           t: PAIRING_OFFER_TYPE,

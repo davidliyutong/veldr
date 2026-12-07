@@ -44,6 +44,8 @@ import {
 import { useAi } from '../plugins/ai/state';
 import { useProviders } from '../ai/providers';
 import { teardown } from './teardown';
+import { useDialog } from '../dialog';
+import { t } from '../i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -254,6 +256,17 @@ const base = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
 const text = (lines: string[]) => lines.join('\n') + '\n';
 /** base with `line 10` replaced (the change X) and, optionally, lines inserted at the top. */
 const withX = (lines: string[]) => lines.map((l) => (l === 'line 10' ? 'line ten' : l));
+
+/** The confirmation shown says message; it is accepted. */
+async function confirmShown(message: string) {
+  await vi.waitFor(() => expect(useDialog.getState().current?.kind).toBe('confirm'));
+  const req = useDialog.getState().current;
+  expect(req?.kind === 'confirm' && req.message).toBe(message);
+  await act(async () => {
+    useDialog.setState({ current: undefined });
+    if (req?.kind === 'confirm') req.resolve(true);
+  });
+}
 
 describe('hunk identity', () => {
   it('keeps a hunk’s id and hashes when its lines move, and changes its id in another file', async () => {
@@ -551,7 +564,9 @@ describe('review cache visibility', () => {
     expect(btn().disabled).toBe(false);
     expect(btn().title).toContain('3 cached explanations for this file');
 
+    // Clearing asks first, naming how many go.
     await act(async () => btn().click());
+    await confirmShown(t('ai.review.clearFileBody', { n: 3 }));
     await waitUntil(() => expect(btn().textContent).toBe('Cached 0'));
     expect(deletes).toEqual([{ scope: 'file', machine: 'local', repo: '/repo', path: 'src/a.ts' }]);
     expect(btn().disabled).toBe(true);
@@ -642,6 +657,7 @@ describe('review cache visibility', () => {
 
     const clear = [...dialog().querySelectorAll('.ai-batch-cache button')].find((b) => b.textContent === 'Clear') as HTMLButtonElement;
     await act(async () => clear.click());
+    await confirmShown(t('ai.review.clearBatchBody', { n: 4, files: 2 }));
     await waitUntil(() => expect(dialog().querySelector('.ai-batch-cache')?.textContent).toContain('0 cached'));
     expect(deletes.map((d) => d.path).sort()).toEqual(['src/a.ts', 'src/b.ts']);
     expect(dialog().textContent).not.toContain('Cached ·');

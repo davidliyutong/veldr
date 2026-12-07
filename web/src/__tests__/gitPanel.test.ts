@@ -27,6 +27,7 @@ import { useTree } from '../plugins/files/tree';
 import { forgetPanels } from '../plugins/git/memory';
 import { ago } from '../plugins/git/shared';
 import { kindOfInfo, repoItems } from '../plugins/git/pickers';
+import { remoteWebUrl } from '../plugins/git/Remotes';
 import { pickerRows } from '../components/Picker';
 import type { StatusFile } from '../plugins/git/api';
 import { settle } from './fakeTerms';
@@ -49,6 +50,18 @@ const files: StatusFile[] = [
   { path: 'conflict.c', x: 'U', y: 'U', kind: 'unmerged' },
   { path: 'renamed.txt', orig: 'before.txt', x: 'R', y: '.', kind: 'renamed' },
 ];
+
+describe('a remote’s web page', () => {
+  it('is its host’s page for https, scp-like and ssh URLs, none for a path or with a credential', () => {
+    expect(remoteWebUrl('https://github.com/o/r.git')).toBe('https://github.com/o/r');
+    expect(remoteWebUrl('https://user:secret@gitlab.com/g/s/r.git')).toBe('https://gitlab.com/g/s/r');
+    expect(remoteWebUrl('git@github.com:o/r.git')).toBe('https://github.com/o/r');
+    expect(remoteWebUrl('ssh://git@example.com:2222/o/r.git')).toBe('https://example.com/o/r');
+    expect(remoteWebUrl('/srv/git/r.git')).toBeUndefined();
+    expect(remoteWebUrl('file:///srv/git/r.git')).toBeUndefined();
+    expect(remoteWebUrl(undefined)).toBeUndefined();
+  });
+});
 
 describe('grouping', () => {
   it('puts files in the groups VS Code shows, with the side’s letter', () => {
@@ -794,6 +807,24 @@ describe('GitPanel', () => {
     );
     await flush();
     expect(posts[3]).toEqual({ action: 'branchCreate', body: { name: 'new-thing', checkout: true, repo: ROOT } });
+    // Delete Branch…: a branch other than the current one, after asking.
+    await open();
+    await act(async () =>
+      rows()
+        .find((r) => r.textContent === t('git.branch.deleteItem'))!
+        .click(),
+    );
+    await flush();
+    expect(rows().map((r) => r.textContent?.split(/\s|origin\/main/)[0])).not.toContain('main');
+    await act(async () =>
+      rows()
+        .find((r) => r.textContent?.startsWith('topic'))!
+        .click(),
+    );
+    await flush();
+    await act(async () => (useDialog.getState().current as { resolve(ok: boolean): void }).resolve(true));
+    await flush();
+    expect(posts[4]).toEqual({ action: 'branchDelete', body: { name: 'topic', repo: ROOT } });
   });
 
   // Several remotes: the one to push to, fetch from or pull from is asked
@@ -869,6 +900,65 @@ describe('GitPanel', () => {
     await flush();
     expect(posts[0]).toEqual({ action: 'pull', body: { repo: ROOT } });
     useSettings.setState((st) => ({ values: { ...st.values, 'git.confirmSync': { value: false, source: 'global' } } }));
+  });
+
+  it('always asks before a force push, naming the remote branch, with Cancel first', async () => {
+    await act(async () => button(t('git.more'))!.click());
+    await act(async () => menuItem(t('git.forcePush'))!.run!());
+    const req = useDialog.getState().current as { kind: string; title: string; danger?: boolean; resolve(ok: boolean): void };
+    expect(req.title).toBe(t('git.confirm.forcePushTitle', { target: 'origin/main' }));
+    expect(req.danger).toBe(true);
+    await act(async () => req.resolve(false));
+    await flush();
+    expect(posts).toEqual([]);
+    await act(async () => button(t('git.more'))!.click());
+    await act(async () => menuItem(t('git.forcePush'))!.run!());
+    await act(async () => (useDialog.getState().current as { resolve(ok: boolean): void }).resolve(true));
+    await flush();
+    expect(posts[0]).toEqual({ action: 'push', body: { forceWithLease: true, repo: ROOT } });
+  });
+
+  it('offers the graph’s commit menu on a commit of the history, and its files’ menu', async () => {
+    const history = section(t('git.group.recent'));
+    if (!history.classList.contains('open')) await act(async () => history.querySelector<HTMLElement>('.section-toggle, button')!.click());
+    await flush();
+    const commit = history.querySelector<HTMLElement>('.git-history-row')!;
+    await act(async () => commit.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })));
+    for (const l of [
+      t('git.graph.checkout'),
+      t('git.graph.cherryPick'),
+      t('git.graph.revert'),
+      t('git.graph.copyHash'),
+      t('git.graph.showInGraph'),
+    ])
+      expect(menuItem(l)).toBeDefined();
+    useMenu.setState({ menu: undefined });
+    await act(async () => commit.click());
+    await flush();
+    const file = history.querySelector<HTMLElement>('.git-history-file')!;
+    await act(async () => file.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })));
+    expect(menuItem(t('git.openDiff'))).toBeDefined();
+  });
+
+  it('asks before aborting a merge, naming what is lost', async () => {
+    // Through the hub's answer: a repository in the middle of a merge.
+    useGit.setState((s) => {
+      const k = Object.keys(s.repos)[0];
+      const r = s.repos[k];
+      return { repos: { ...s.repos, [k]: { ...r, status: { ...r.status!, state: 'merge' } } } };
+    });
+    await flush();
+    await act(async () => button(t('git.abort'))!.click());
+    const req = useDialog.getState().current as { message: string; danger?: boolean; resolve(ok: boolean): void };
+    expect(req.message).toBe(t('git.abort.merge'));
+    expect(req.danger).toBe(true);
+    await act(async () => req.resolve(false));
+    await flush();
+    expect(posts.filter((p) => p.action === 'abort')).toEqual([]);
+    await act(async () => button(t('git.abort'))!.click());
+    await act(async () => (useDialog.getState().current as { resolve(ok: boolean): void }).resolve(true));
+    await flush();
+    expect(posts.find((p) => p.action === 'abort')).toEqual({ action: 'abort', body: { op: 'merge', repo: ROOT } });
   });
 
   it('fetches every remote now and then when told to, pausing while hidden and resuming when visible', async () => {

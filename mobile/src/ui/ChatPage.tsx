@@ -30,6 +30,9 @@ export interface ChatPageProps {
   readonly kind?: string;
   /** The chat was shown up to its stored event seq. */
   readonly onSeen: (seq: number) => void;
+  /** Opens a side chat of the chat (`/btw`) with the question; without it
+   * the chat has none. */
+  readonly onSideChat?: (question: string) => Promise<void>;
 }
 
 /** Tells onSeen the last stored event shown, a moment after it came, while
@@ -61,7 +64,7 @@ function useSeen(source: PhoneChatSource | undefined, onSeen: (seq: number) => v
   }, [source, onSeen]);
 }
 
-export function ChatPage({ ops, machineId, chatId, locale, kind, onSeen }: ChatPageProps) {
+export function ChatPage({ ops, machineId, chatId, locale, kind, onSeen, onSideChat }: ChatPageProps) {
   const source = useChatSource(ops, machineId, chatId);
   useSeen(source, onSeen);
 
@@ -79,7 +82,11 @@ export function ChatPage({ ops, machineId, chatId, locale, kind, onSeen }: ChatP
 
   return (
     <div className="chat-page">
-      {source ? <Conversation key={`${machineId}:${chatId}`} source={source} kind={kind ?? ''} minimap={false} /> : <LoadingState />}
+      {source ? (
+        <Conversation key={`${machineId}:${chatId}`} source={source} kind={kind ?? ''} minimap={false} onSideChat={onSideChat} />
+      ) : (
+        <LoadingState />
+      )}
     </div>
   );
 }

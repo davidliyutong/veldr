@@ -160,6 +160,7 @@ const shared = {
   },
   profilesMain: {
     deletePartition: (profileId: string) => invokeValidated('profiles.deletePartition', profileId),
+    clearData: (profileId: string) => invokeValidated('profiles.clearData', profileId),
     sync: () => invokeVoid('profiles.sync'),
     appIcons: () => invokeVoid('profiles.appIcons'),
     onAppIcon: (fn: (update: EndpointParams<'profiles.appIcon'>) => void) => listenEndpoint('profiles.appIcon', fn),
@@ -221,6 +222,11 @@ const shared = {
     setNotifications: (args: EndpointParams<'hubs.setNotifications'>) => invokeValidated('hubs.setNotifications', args),
     onStatus: (fn: (ev: EndpointParams<'hubs.status'>) => void) => listenEndpoint('hubs.status', fn),
   },
+  downloads: {
+    saved: (ids: string[]) => invokeValidated('downloads.saved', ids),
+    reveal: (id: string) => invokeValidated('downloads.reveal', id),
+    open: (id: string) => invokeValidated('downloads.open', id),
+  },
   forwards: {
     open: (args: EndpointParams<'forwards.open'>) => invokeValidated('forwards.open', args),
     set: (args: EndpointParams<'forwards.set'>) => invokeValidated('forwards.set', args),
@@ -267,6 +273,7 @@ export function desktopShellFor(
       profiles: shared.profilesDetached,
       vscode: shared.vscode,
       ...(permits('forwards.list') && { forwards: shared.forwards }),
+      downloads: shared.downloads,
       materials,
     };
   }
@@ -286,6 +293,7 @@ export function desktopShellFor(
     vscode: shared.vscode,
     ...(permits('hubs.list') && { hubs: shared.hubs }),
     ...(permits('forwards.list') && { forwards: shared.forwards }),
+    downloads: shared.downloads,
     metrics: shared.metrics,
     notifications: shared.notifications,
     verifyUser: shared.verifyUser,

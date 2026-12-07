@@ -257,6 +257,19 @@ export const databasesMachine = (o: DatabasesMachineOptions = {}) =>
           }
         },
 
+        deleteMany: async (p, ctx) => {
+          if (p.allowWrite !== true) {
+            throw new Fail('read_only', 403, 'SQLite editing must be explicitly enabled');
+          }
+          const resolved = resolveSqliteFile(p.path, ctx);
+          try {
+            const driver = await openDriver(resolved, false);
+            return await driver.deleteRows({ table: p.table, rows: p.rows });
+          } catch (e) {
+            encodeWireError(e);
+          }
+        },
+
         close: async (p, ctx) => {
           const g = new Guard({ home: ctx.home, base: ctx.base, expand: ctx.expand });
           const abs = g.expand(p.path);

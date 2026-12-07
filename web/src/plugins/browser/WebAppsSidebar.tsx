@@ -3,18 +3,20 @@
 //
 // - Clicking an App opens it with its default profile (or focuses an existing
 //   tab matching the same App + same profile).
-// - Context menu offers "Open with profile…", Edit, and Remove.
+// - Context menu offers Open, "Open with profile…", Open in the system
+//   browser, Copy Address, Edit (Settings at that app) and Remove (at once,
+//   with Undo: only the launcher goes).
 
 import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, Settings } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, ExternalLink, Pencil, Settings, Trash2 } from 'lucide-react';
 import { storage } from '../../brand';
 import { openMenu, type MenuEntry } from '../../contextMenu';
-import { confirmDialog } from '../../dialog';
 import { hostCaps } from '../../host';
 import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
-import { loadWebApps, openWebApp, resolveProfile, saveWebApps, useWebApps, WEBAPPS_PAGE, WEBAPPS_VERSION, type WebApp } from './webApps';
+import { copyWithFeedback } from '../../ui/toast';
+import { loadWebApps, openWebApp, removeWebApp, resolveProfile, useWebApps, webAppRow, WEBAPPS_PAGE, type WebApp } from './webApps';
 import { AppIcon } from './appIcons';
 import './browser.css';
 
@@ -56,20 +58,8 @@ export function WebAppsSidebar() {
   const openManage = () => useStore.getState().openSettings({ page: WEBAPPS_PAGE });
 
   const removeApp = async (app: WebApp) => {
-    const ok = await confirmDialog({
-      title: t('browser.webApps.removeConfirmTitle'),
-      message: t('browser.webApps.removeConfirm', { name: app.name }),
-      confirm: t('browser.webApps.remove'),
-      danger: true,
-    });
-    if (!ok) return;
-    const latest = useWebApps.getState();
     try {
-      await saveWebApps({
-        version: WEBAPPS_VERSION,
-        apps: latest.apps.filter((a) => a.id !== app.id),
-        profiles: latest.profiles,
-      });
+      await removeWebApp(app);
     } catch (e) {
       useStore.getState().toast(t('browser.webApps.saveFailed', { error: errorText(e) }), undefined, undefined, 'error');
     }
@@ -89,10 +79,17 @@ export function WebAppsSidebar() {
       })),
     ];
     openMenu(ev, [
+      { label: t('browser.webApps.openApp'), run: () => void openWebApp(app) },
       { label: t('browser.webApps.openWithProfile'), submenu: profileItems },
+      { label: t('browser.openOutside'), icon: <ExternalLink />, run: () => void window.open(app.url, '_blank', 'noopener,noreferrer') },
+      { label: t('browser.copyAddress'), icon: <Copy />, run: () => void copyWithFeedback(app.url) },
       'sep',
-      { label: t('browser.webApps.edit'), run: openManage },
-      { label: t('browser.webApps.remove'), danger: true, run: () => void removeApp(app) },
+      {
+        label: t('browser.webApps.edit'),
+        icon: <Pencil />,
+        run: () => useStore.getState().openSettings({ page: WEBAPPS_PAGE, row: webAppRow('app', app.id) }),
+      },
+      { label: t('browser.webApps.remove'), icon: <Trash2 />, danger: true, run: () => void removeApp(app) },
     ]);
   };
 

@@ -31,6 +31,8 @@ import {
 } from '../keys';
 import { keysOf, resetRules, rulesFor, saveUserRules, useKeys, type Conflict } from '../keybindings';
 import { openMenu, type MenuEntry } from '../contextMenu';
+import { confirmDialog } from '../dialog';
+import { copyWithFeedback, undoToast } from '../ui';
 import { rowOffsets, visibleRows } from '../lib/windowed';
 
 function sectionLabel(id: string): string {
@@ -161,15 +163,43 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
     setError(undefined);
     const err = await saveUserRules(rules);
     if (err) setError(err);
+    return !err;
+  };
+  /** Takes keys away at once, with Undo that puts the rules back as they were. */
+  const saveWithUndo = async (rules: Parameters<typeof saveUserRules>[0], done: string) => {
+    const before = k.user;
+    if (!(await save(rules))) return;
+    undoToast(done, async () => {
+      const err = await saveUserRules(before);
+      if (err) throw new Error(err);
+    });
+  };
+  /** Every rule of the user's, after a question naming how many are lost. */
+  const resetAll = async () => {
+    const ok = await confirmDialog({
+      title: t('keys.resetAllTitle'),
+      message: t('keys.resetAllConfirm', { n: k.user.length }),
+      confirm: t('keys.resetAll'),
+      danger: true,
+    });
+    if (ok) void saveWithUndo([], t('keys.resetAllDone'));
   };
   const changed = (id: string) => k.user.some((r) => r.command === id || r.command === `-${id}`);
   const menu = (id: string, keys: string[]): MenuEntry[] => [
     { label: t('keys.change'), disabled: viewOnly, run: () => setRecording({ command: id, replace: true }) },
     { label: t('keys.add'), disabled: viewOnly, run: () => setRecording({ command: id, replace: false }) },
-    { label: t('keys.removeAll'), disabled: viewOnly || keys.length === 0, run: () => void save(rulesFor(k.user, k.defaults, id, [])) },
-    { label: t('keys.reset'), disabled: viewOnly || !changed(id), run: () => void save(resetRules(k.user, id)) },
+    {
+      label: t('keys.removeAll'),
+      disabled: viewOnly || keys.length === 0,
+      run: () => void saveWithUndo(rulesFor(k.user, k.defaults, id, []), t('keys.removedAll', { command: commandLabel(id) })),
+    },
+    {
+      label: t('keys.reset'),
+      disabled: viewOnly || !changed(id),
+      run: () => void saveWithUndo(resetRules(k.user, id), t('keys.resetDone', { command: commandLabel(id) })),
+    },
     'sep',
-    { label: t('keys.copyId'), run: () => void navigator.clipboard?.writeText(id).catch(() => {}) },
+    { label: t('keys.copyId'), run: () => void copyWithFeedback(id) },
   ];
 
   return (
@@ -177,6 +207,11 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
       {embedded ? <h3>{t('settings.section.keyboard')}</h3> : <h2 className="settings-page-title">{t('settings.section.keyboard')}</h2>}
       {!embedded && (
         <div className="keys-toolbar">
+          {!viewOnly && k.user.length > 0 && (
+            <button type="button" className="sm" data-keys-reset-all="" onClick={() => void resetAll()}>
+              {t('keys.resetAll')}
+            </button>
+          )}
           <span className="spacer" />
           <KeySearch
             active={byKeys}
@@ -257,13 +292,14 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
                             className="icon key-remove"
                             title={t('keys.remove')}
                             onClick={() =>
-                              void save(
+                              void saveWithUndo(
                                 rulesFor(
                                   k.user,
                                   k.defaults,
                                   c.id,
                                   keys.filter((x) => x !== key),
                                 ),
+                                t('keys.removedKey', { key: bindingLabel(key), command: commandLabel(c.id) }),
                               )
                             }
                           >
@@ -294,7 +330,11 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
               <span className="keys-source muted small" role="cell">
                 {user ? t('keys.sourceUser') : keys.length ? t('keys.sourceDefault') : ''}
                 {!viewOnly && user && (
-                  <button className="icon" title={t('keys.reset')} onClick={() => void save(resetRules(k.user, c.id))}>
+                  <button
+                    className="icon"
+                    title={t('keys.reset')}
+                    onClick={() => void saveWithUndo(resetRules(k.user, c.id), t('keys.resetDone', { command: commandLabel(c.id) }))}
+                  >
                     <RotateCcw />
                   </button>
                 )}

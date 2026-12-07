@@ -13,6 +13,7 @@ function fakeDriver(onClose: () => void): DbDriver {
     insertRow: async () => ({ inserted: 1 }),
     updateRow: async () => ({ updated: 1 }),
     deleteRow: async () => ({ deleted: 1 }),
+    deleteRows: async () => ({ deleted: 1 }),
     close: async () => {
       onClose();
     },

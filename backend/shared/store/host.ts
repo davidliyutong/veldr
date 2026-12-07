@@ -8,21 +8,50 @@ import * as fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { extname, join } from 'node:path';
 import * as hostid from '#shared/host/hostid.ts';
+import { machineEntries, resolveHostEntry, type HostEntry } from '#shared/host/hostentry.ts';
 import { owned, sameFile } from './owner.ts';
 import { pools } from './shared.ts';
 
-/** The database name of this host in dir: name with this host's key
+/** The database of this host in dir: name with what names this host
  * before its extension (machine.db → <dir>/machine-<host>.db; a name
- * without an extension gets -<host> at its end). The key is the host's
- * whole name and, when the system has one, a hash of its machine id
- * (hostid.key): two hosts of one name (cloned machines, or node01 of two
- * clusters that share a home) do not share a database. */
+ * without an extension gets -<host> at its end). A new one is named with
+ * the host's id (hostid.fileKey), which its name does not change; one
+ * this machine made under a key of an earlier release, whatever its name
+ * was then, is adopted where it is, the one written last of several
+ * (#shared/host/hostentry.ts has the rule): two hosts of one name (cloned
+ * machines, or node01 of two clusters that share a home) do not share a
+ * database, and a host whose name changed keeps its own. */
 export function hostFile(dir: string, name: string): string {
-  return join(dir, hostFileName(name, thisHost()));
+  return hostFileEntry(dir, name).path;
 }
 
-/** This host's key as database names have it (hostid.key). */
-export const thisHost = (): string => hostid.key();
+/** hostFile with the other databases of this machine it left alone. */
+export function hostFileEntry(dir: string, name: string): HostEntry {
+  const [prefix, e] = hostFileParts(name);
+  return resolveHostEntry(dir, prefix, e, { skip: otherInstance(name), stamps: ['-wal'] });
+}
+
+/** The names of this machine's databases of name in dir, under every key
+ * it had. */
+export function machineFiles(dir: string, name: string): string[] {
+  const [prefix, e] = hostFileParts(name);
+  return machineEntries(dir, prefix, e, { skip: otherInstance(name) }).map((f) => f.name);
+}
+
+const hostFileParts = (name: string): [string, string] => {
+  const e = extname(name);
+  return [name.slice(0, name.length - e.length) + '-', e];
+};
+
+/** Whether a name that matches name's is another instance's file
+ * (instancesBeside). */
+const otherInstance =
+  (name: string) =>
+  (host: string, names: readonly string[]): boolean =>
+    hasInstancePrefix(host, instancesBeside(names, name));
+
+/** What names this host in the databases it makes (hostid.fileKey). */
+export const thisHost = (): string => hostid.fileKey();
 
 /** The key of host name h with machine id id ("" for none). */
 export const hostKey = (h: string, id: hostid.MachineID): string => hostid.keyOf(h, id);
@@ -60,8 +89,10 @@ export class PruneError extends Error {
 
 /** Removes from dir the databases of name (hostFile) of other hosts that
  * no process opened for retention (ms) and no process holds, with their
- * journal files; this host's stays. It returns the names of the databases
- * it removed.
+ * journal files; this machine's stay, also those it made under another
+ * name (hostid.ofThisMachine: the one in use, and the ones hostFile did
+ * not adopt, which only their user removes). It returns the names of the
+ * databases it removed.
  *
  * A database is opened when its file's modification time is that of its
  * last use: open sets it, at most once an hour, and a write sets it or its
@@ -86,13 +117,12 @@ export function pruneHostFiles(dir: string, name: string, retention = HOST_FILE_
   }
   const e = extname(name);
   const stem = name.slice(0, name.length - e.length) + '-';
-  const mine = hostFileName(name, thisHost());
   const otherInstances = instancesBeside(names, name);
   const removed: string[] = [];
   for (const n of names) {
-    if (n === mine || !n.startsWith(stem) || !n.endsWith(e) || n.length < stem.length + e.length) continue;
+    if (!n.startsWith(stem) || !n.endsWith(e) || n.length < stem.length + e.length) continue;
     const host = n.slice(stem.length, n.length - e.length);
-    if (!validHostKey(host) || hasInstancePrefix(host, otherInstances)) continue;
+    if (hostid.ofThisMachine(host) || !validHostKey(host) || hasInstancePrefix(host, otherInstances)) continue;
     const p = join(dir, n);
     if (!stale(p, retention, now) || openHere(p)) continue;
     let ok: boolean;
@@ -122,9 +152,9 @@ function readNames(dir: string): string[] {
   return names;
 }
 
-/** The hub's databases of the default instance: hub.db, and core.db as
- * releases before the rename named it (hubdb.ts). */
-const DEFAULT_HUB_DBS: readonly string[] = ['hub.db', 'core.db'];
+/** The hub's files of the default instance: hub.db, core.db as releases
+ * before the rename named it (hubdb.ts), and the hub's lock. */
+const DEFAULT_HUB_DBS: readonly string[] = ['hub.db', 'core.db', 'hub.lock'];
 
 /** The instance suffixes (e.g. "dev", "desktop") of dir's configuration
  * files when target is the default instance's hub database, so that

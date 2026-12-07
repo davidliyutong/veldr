@@ -22,6 +22,12 @@ export const en = {
   'whiteboard.deleteConfirmTitle': 'Delete Whiteboard?',
   'whiteboard.deleteConfirm': 'Delete “{title}” permanently? Any tabs pointing to it will show it as deleted.',
   'whiteboard.deleteConfirmButton': 'Delete',
+  'whiteboard.deleteN': 'Delete {n} Whiteboards…',
+  'whiteboard.deleteNTitle': 'Delete {n} whiteboards?',
+  'whiteboard.deleteNConfirm':
+    '{names} are deleted permanently. This cannot be undone. Any tabs pointing to them will show them as deleted.',
+  'whiteboard.deleteNButton': 'Delete {n} Whiteboards',
+  'whiteboard.panel.open': 'Open',
 
   // The landing of a new whiteboard tab
   'whiteboard.landing.title': 'Whiteboards',
@@ -30,6 +36,7 @@ export const en = {
   'whiteboard.landing.opened': 'Opened {when}',
   'whiteboard.landing.edited': 'Edited {when}',
   'whiteboard.landing.more': 'Show {n} more',
+  'whiteboard.landing.forget': 'Remove from Recent',
 
   // The right sidebar's panel
   'whiteboard.panel.title': 'Whiteboards',

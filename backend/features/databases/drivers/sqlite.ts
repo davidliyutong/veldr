@@ -10,7 +10,8 @@
 // other primary keys may hold NULL in any number of rows, so they identify
 // nothing. A table with neither (every name of its rowid hidden by a column) is
 // not edited row by row. Every update and delete runs in a transaction that is
-// rolled back unless it changed exactly one row.
+// rolled back unless it changed exactly one row (a delete of several rows:
+// one transaction, exactly one row for each of them).
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { basename } from 'node:path';
 import { Fail } from '#kernel/fail.ts';
@@ -38,6 +39,7 @@ import {
   type DbSchemaResult,
   type DeleteRowInput,
   type DeleteRowResult,
+  type DeleteRowsInput,
   type InsertRowInput,
   type InsertRowResult,
   type QueryRowsInput,
@@ -325,38 +327,50 @@ export class SqliteDriver implements DbDriver {
   }
 
   async deleteRow(input: DeleteRowInput): Promise<DeleteRowResult> {
+    return this.deleteRows({ table: input.table, rows: [{ key: input.key, original: input.original }] });
+  }
+
+  /** Every row in one transaction: rolled back at the first row that changed,
+   * went, or whose key matched more than one row. */
+  async deleteRows(input: DeleteRowsInput): Promise<DeleteRowResult> {
     this.#assertWritable();
     const db = this.#conn();
     let inTx = false;
     try {
       const meta = this.#introspectTable(input.table);
       if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot delete from a view');
-      const built = buildDeleteQuery('sqlite', {
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        primaryKeys: meta.primaryKeys,
-        key: input.key,
-        original: input.original,
-        sqliteRowId: meta.rowId,
-      });
-      const byKey = buildSelectByKeyQuery('sqlite', {
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        key: input.key,
-        sqliteRowId: meta.rowId,
-      });
+      // Every row's statements first: a bad key refuses them all before any runs.
+      const queries = input.rows.map((row) => ({
+        del: buildDeleteQuery('sqlite', {
+          table: meta.name,
+          knownColumns: meta.knownColumns,
+          primaryKeys: meta.primaryKeys,
+          key: row.key,
+          original: row.original,
+          sqliteRowId: meta.rowId,
+        }),
+        byKey: buildSelectByKeyQuery('sqlite', {
+          table: meta.name,
+          knownColumns: meta.knownColumns,
+          key: row.key,
+          sqliteRowId: meta.rowId,
+        }),
+      }));
 
       db.exec('BEGIN IMMEDIATE');
       inTx = true;
-      const res = db.prepare(built.sql).run(...asSqlParams(built.params));
-      const deleted = Number(res.changes);
-      if (deleted === 0) {
-        const cur = db.prepare(byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;
-        db.exec('ROLLBACK');
-        inTx = false;
-        throw new ConflictFail(cur ? normalizeRow(cur) : null);
+      let deleted = 0;
+      for (const { del, byKey } of queries) {
+        const n = Number(db.prepare(del.sql).run(...asSqlParams(del.params)).changes);
+        if (n === 0) {
+          const cur = db.prepare(byKey.sql).get(...asSqlParams(byKey.params)) as Record<string, unknown> | undefined;
+          db.exec('ROLLBACK');
+          inTx = false;
+          throw new ConflictFail(cur ? normalizeRow(cur) : null);
+        }
+        if (n > 1) throw ambiguousRowFail(n);
+        deleted += n;
       }
-      if (deleted > 1) throw ambiguousRowFail(deleted);
       db.exec('COMMIT');
       inTx = false;
       return { deleted };

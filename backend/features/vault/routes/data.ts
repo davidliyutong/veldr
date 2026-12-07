@@ -8,6 +8,9 @@ import { ALL_MACHINES, MAX_VALUE, type Info, type Update } from '../store.ts';
 import { clip, For, type Fresh, type Vault } from '../vault.ts';
 import { body, fresh, opt, str, type VaultGate } from './common.ts';
 
+/** The most variables one request deletes. */
+const MAX_BATCH = 1000;
+
 export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void {
   const { api } = ctx;
   const { gated } = gate;
@@ -68,6 +71,33 @@ export function dataRoutes(ctx: FeatureContext, v: Vault, gate: VaultGate): void
     v.audit(c, 'vault.deleted', { name });
     v.changed();
     return c.json({ ok: true });
+  });
+
+  // Several variables in one request, behind the same gate as one: the
+  // pages reload once (one changed()), where a call per variable would have
+  // each of them reload every page. A name that is not there is skipped
+  // and said (another page removed it first); any other failure ends the
+  // request, with what went before it gone.
+  api.post('/vars/delete', ctx.mutating('delete'), gated, async (c) => {
+    const s = open();
+    const b = await body(c, z.object({ names: z.array(z.string()).max(MAX_BATCH).default([]) }), 256 << 10);
+    const deleted: string[] = [];
+    const missing: string[] = [];
+    try {
+      for (const name of new Set(b.names)) {
+        try {
+          await s.delete(name);
+          deleted.push(name);
+          v.audit(c, 'vault.deleted', { name });
+        } catch (e) {
+          if (!isCode(e, 'not_found')) throw e;
+          missing.push(name);
+        }
+      }
+    } finally {
+      if (deleted.length) v.changed();
+    }
+    return c.json({ deleted, missing });
   });
 
   // Groups: organize variables cleanly, with ungrouped fallback on delete.

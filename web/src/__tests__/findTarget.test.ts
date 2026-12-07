@@ -255,6 +255,8 @@ describe('findTarget registry', () => {
           onNewConnection: () => {},
           onEditConnection: () => {},
           onDeleteConnection: () => {},
+          onDuplicateConnection: () => {},
+          onDisconnectConnection: () => {},
           onTestConnection: () => {},
           schema: { objects: [{ name: 'users', kind: 'table' }] } as never,
           schemaLoading: false,

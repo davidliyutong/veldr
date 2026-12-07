@@ -3,6 +3,13 @@
 import { z } from 'zod';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 
+/** The mark a hub puts on its answer (the result's _meta) to a relayed
+ * request that names an agent session without acting as it (tools/list):
+ * whether the session is its own, so that a node of several hubs asks the
+ * session's hub (machine/relay.ts relayToHubs), which learns from it that
+ * the agent has its server. */
+export const KNOWN_SESSION = 'knownSession';
+
 const configFileSchema = z.object({
   path: z.string().min(1).max(512),
   content: z.string().max(256 * 1024),
@@ -25,6 +32,17 @@ export const collabProtocol = defineProtocol('collab', {
     timeoutMs: 30_000,
   },
   configStatus: {
+    params: z.object({}),
+    result: z.object({
+      activeVersion: z.string().nullable(),
+      activePath: z.string().nullable(),
+      retainedVersions: z.array(z.string()),
+    }),
+    timeoutMs: 10_000,
+  },
+  /** Stops injecting the active version (a node of an earlier build has no
+   * such action: the hub says the node is outdated). */
+  deactivateConfig: {
     params: z.object({}),
     result: z.object({
       activeVersion: z.string().nullable(),

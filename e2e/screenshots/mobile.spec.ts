@@ -11,7 +11,6 @@ import { expect, type Page } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateSelfSignedCert } from '../../backend/shared/proto/hublink-transports/cert.ts';
-import { encodePairingOffer, parsePairingOffer } from '../../backend/shared/proto/pairing/offer.ts';
 import { test } from '../harness/fixtures';
 import type { Instance } from '../harness/instance';
 import { paths } from '../harness/paths';
@@ -64,10 +63,11 @@ async function publishWss(instance: Instance): Promise<Cert> {
 /** Pairs the phone by a one-time code: its pairing text pasted, the claim
  * approved by the hub's administrator. */
 async function pair(phone: Phone, instance: Instance) {
+  // The hub's name as its administrator gives it: without one the hub names
+  // itself after this machine, and the phone shows what the hub says.
+  await instance.api('PUT', '/api/settings', { key: 'remote.name', value: 'Lab Hub' });
   const issued = await instance.api<{ code: { id: string }; offer: string }>('POST', '/api/access/pair-codes', { deviceClass: 'mobile' });
-  // The hub's name as its administrator would give it: the offer names the
-  // host, which here is this machine.
-  const offer = encodePairingOffer({ ...parsePairingOffer(issued.offer, Date.now()), name: 'Lab Hub' });
+  const offer = issued.offer;
   const page = phone.page;
   await page.getByRole('button', { name: 'Pair a Hub' }).first().click();
   await page.locator('#mobile-qr-payload').fill(offer);
@@ -146,7 +146,8 @@ async function speak(phone: Phone, locale: Locale) {
   // What needs the user: the chat's permission, answered from its row, and Claude.
   const needsYou = async () => {
     await expect(page.locator('[data-row^="attention:"]')).toHaveCount(2, { timeout: 30_000 });
-    await expect(page.locator('[data-row^="attention:"] .ui-row-actions button')).toHaveCount(2, { timeout: 30_000 });
+    // Approve and deny on the chat's row, and each row's menu button.
+    await expect(page.locator('[data-row^="attention:"] .ui-row-actions button')).toHaveCount(4, { timeout: 30_000 });
   };
   const chat = async () => {
     await expect(page.locator('.chat-page .conv')).toContainText('Training review', { timeout: 30_000 });

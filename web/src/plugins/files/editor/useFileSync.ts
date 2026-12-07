@@ -13,6 +13,7 @@ import { saveHandlers } from '../../saveKey';
 import { ConflictError, errorText, FilesError, filesApi } from '../api';
 import { dropCachedFile, dropInflightFile, getCachedFile, putCachedFile, REVALIDATE_MS, touchCachedFile } from '../fileCache';
 import { followFile, isPushed, noteFile, onPushChange } from '../gone';
+import { sameFile } from '../moved';
 import { keepEditor } from '../ops';
 import { startPolling } from '../poller';
 import {
@@ -314,7 +315,8 @@ export function useFileSync({
     pendingKeptRef.current = undefined;
     shownRef.current = undefined;
 
-    const kept = takeEdit<KeptText>(m, pane, (k) => k.path === path);
+    // Text kept for the file before the explorer renamed or moved it is its own.
+    const kept = takeEdit<KeptText>(m, pane, (k) => sameFile(m, k.path, path));
     lifecycleRef.current.onBeforeLoad?.(m, pane, path, isMarkdown, !!kept);
 
     const finishHydrated = (text: string, v: Version | undefined, isDirty: boolean, savedVer: number, revalidate: boolean) => {

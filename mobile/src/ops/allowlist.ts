@@ -1,12 +1,18 @@
 // Versioned Mobile v1 Operation Set & strict allowlist (PLAN.md §8.4).
 //
 // Mobile v1 strictly permits ONLY:
+//   - The Hub's own name (`hub.info`, read on every connection)
 //   - Machine discovery (`machines.list`)
 //   - Attention Inbox (`inbox.*`)
 //   - Chat read/write, approvals, questions, cancel and the composer's other
-//     commands: configuration, the queue, compacting, background tasks (`chat.*`)
-//   - Terminal watch/layout/list/subscribe/focus/input/resize, and a
-//     terminal view's acknowledgements and automatic answers (`terminal.*`)
+//     commands: configuration, the queue, compacting, background tasks; a
+//     chat's agent ended, the chat archived or taken back, and a side chat
+//     of it opened (`/btw`: the agent's fork of its session, a chat of its
+//     own) (`chat.*`; not deleting it, which cannot be undone)
+//   - Terminal watch/layout/list/subscribe/focus/input/resize, a terminal
+//     view's acknowledgements and automatic answers, and a terminal's
+//     program ended (`terminal.kill`, asked first or held) (`terminal.*`;
+//     not removing a terminal, labelling it or editing the layout)
 //   - The phone's own lock-screen notification target on the Hub, and whether
 //     its app is shown, which holds them back (`push.*`)
 //   - Coding agents' sessions in terminals: their transcripts read (`agents.tail`,
@@ -18,6 +24,7 @@
 
 export const MOBILE_OP_SET_VERSION = 1;
 
+export type MobileHubOp = 'hub.info';
 export type MobileMachineOp = 'machines.list';
 export type MobileInboxOp = 'inbox.list' | 'inbox.subscribe' | 'inbox.markSeen';
 export type MobileChatOp =
@@ -34,7 +41,11 @@ export type MobileChatOp =
   | 'chat.withdraw'
   | 'chat.steer'
   | 'chat.compact'
-  | 'chat.stopTask';
+  | 'chat.stopTask'
+  | 'chat.close'
+  | 'chat.archive'
+  | 'chat.unarchive'
+  | 'chat.side';
 export type MobileTerminalOp =
   | 'terminal.watch'
   | 'terminal.unwatch'
@@ -46,17 +57,20 @@ export type MobileTerminalOp =
   | 'terminal.answer'
   | 'terminal.ack'
   | 'terminal.resize'
-  | 'terminal.focus';
+  | 'terminal.focus'
+  | 'terminal.kill';
 
 export type MobilePushOp = 'push.setTarget' | 'push.clearTarget' | 'push.presence';
 
 export type MobileAgentsOp = 'agents.tail' | 'agents.resolve' | 'agents.candidates' | 'agents.choose';
 
-export type MobileAllowedOp = MobileMachineOp | MobileInboxOp | MobileChatOp | MobileTerminalOp | MobilePushOp | MobileAgentsOp;
+export type MobileAllowedOp =
+  MobileHubOp | MobileMachineOp | MobileInboxOp | MobileChatOp | MobileTerminalOp | MobilePushOp | MobileAgentsOp;
 
 export type MobileMutatingCategory = 'approval' | 'chat' | 'terminal' | 'session';
 
 export const MOBILE_V1_ALLOWED_OPS: ReadonlySet<string> = new Set<MobileAllowedOp>([
+  'hub.info',
   'machines.list',
   'inbox.list',
   'inbox.subscribe',
@@ -75,6 +89,10 @@ export const MOBILE_V1_ALLOWED_OPS: ReadonlySet<string> = new Set<MobileAllowedO
   'chat.steer',
   'chat.compact',
   'chat.stopTask',
+  'chat.close',
+  'chat.archive',
+  'chat.unarchive',
+  'chat.side',
   'terminal.watch',
   'terminal.unwatch',
   'terminal.layout',
@@ -86,6 +104,7 @@ export const MOBILE_V1_ALLOWED_OPS: ReadonlySet<string> = new Set<MobileAllowedO
   'terminal.ack',
   'terminal.resize',
   'terminal.focus',
+  'terminal.kill',
   'push.setTarget',
   'push.clearTarget',
   'push.presence',

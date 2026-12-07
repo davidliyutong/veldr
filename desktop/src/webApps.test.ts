@@ -298,3 +298,23 @@ test(
     assert.equal(new FaviconCache({ dir: join(dir, 'icons'), iconsOnly: true }).size, 0, 'gone from disk too');
   }),
 );
+
+test("clears the site data of the Default profile or a profile the hub's list names, nothing else", async () => {
+  const profiles = ['work'];
+  const wl = new ProfileWhitelist({
+    hub: {
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({ version: 1, apps: [], profiles: profiles.map((id) => ({ id, name: id, color: 'blue' })) }),
+      }),
+    },
+    userDataDir: '',
+  });
+  const cleared: string[] = [];
+  const clear = async (part: string) => void cleared.push(part);
+  assert.equal(await wl.clearData('', clear), true);
+  assert.equal(await wl.clearData('work', clear), true);
+  assert.equal(await wl.clearData('home', clear), false, 'a profile the hub does not list');
+  assert.equal(await wl.clearData('../work', clear), false, 'not a profile id');
+  assert.deepEqual(cleared, ['persist:browser', 'persist:profile-work']);
+});

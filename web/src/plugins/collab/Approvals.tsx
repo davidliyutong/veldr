@@ -6,27 +6,34 @@
 // level, for a notification).
 import { useEffect, useState, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Bell, Hand, MessageCircleQuestion, ShieldAlert, X } from 'lucide-react';
+import { Bell, Eye, Hand, MessageCircleQuestion, ShieldAlert, X } from 'lucide-react';
+import { actions } from '../../actions';
+import { AgentIcon } from '../../components/AgentIcon';
 import { duration } from '../../components/TransferPanel';
 import { hasMessage, t } from '../../i18n';
 import { useSecondTick } from '../../lib/scheduler';
 import { useStore } from '../../state/store';
-import { terms } from '../../state/terms';
+import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
+import { undoToast } from '../../ui';
 import {
   answerApproval,
   answerQuestion,
   collabErrorText,
+  dismissAllNotifications,
   dismissNotification,
   giveBackView,
   keepView,
   loadCollab,
+  restoreNotifications,
   useCollab,
   type CollabApproval,
   type CollabNotification,
   type CollabQuestion,
+  type CollabSession,
   type CollabTakeover,
 } from './api';
+import { agentName, agentTitle, hasWorkspace, Link, shownChat, showAgent, showWorkspace, viewPane, Where } from './agents';
 import { BROWSER_ACT, Decision } from './constants';
 import './collab.css';
 
@@ -89,12 +96,49 @@ const PromptText = ({ children }: { children: ReactNode }) => <div className="co
 /** A line of a prompt about where it comes from, in the dim text. */
 const PromptMeta = ({ children }: { children: ReactNode }) => <div className="collab-prompt-meta">{children}</div>;
 
-/** The workspace a prompt comes from: its machine's id and its own. */
-const Where = ({ node, workspace }: { node: string; workspace: string }) => (
-  <code>
-    {node}/{workspace}
-  </code>
-);
+/** The agent session a prompt comes from, as this page knows it. */
+const useSession = (id: string): CollabSession | undefined => useCollab((s) => s.sessions.find((x) => x.sessionId === id));
+
+/** Who asks and from where: the agent by its name and kind (its chat shown
+ * when pressed), and its machine and workspace by their names (the
+ * workspace shown when pressed). */
+function FromAgent({ sessionId, node, workspace }: { sessionId: string; node: string; workspace: string }) {
+  const s = useSession(sessionId);
+  // Followed, so that a workspace this page reads later becomes a link.
+  useTerms((st) => st.machines[node]?.layout);
+  return (
+    <PromptMeta>
+      <span className="collab-prompt-agent" data-prompt-agent={sessionId}>
+        {s && <AgentIcon kind={s.agentKind} className="collab-agent-icon" title={agentTitle(s.agentKind)} />}
+        <Link onShow={s && shownChat(s) ? () => void showAgent(s) : undefined} title={sessionId} data-link="agent">
+          {s ? agentName(s) : sessionId}
+        </Link>
+      </span>
+      {' · '}
+      <Link onShow={hasWorkspace(node, workspace) ? () => showWorkspace(node, workspace) : undefined} data-link="workspace">
+        <Where node={node} workspace={workspace} />
+      </Link>
+    </PromptMeta>
+  );
+}
+
+/** Shows the chat of the agent a prompt comes from, when it has one. */
+function ShowAgentButton({ sessionId }: { sessionId: string }) {
+  const s = useSession(sessionId);
+  if (!s || !shownChat(s)) return null;
+  return (
+    <button
+      type="button"
+      className="icon sm"
+      data-action="show-agent"
+      title={t('collab.agents.show')}
+      aria-label={t('collab.agents.show')}
+      onClick={() => void showAgent(s)}
+    >
+      <Eye />
+    </button>
+  );
+}
 
 /** A prompt's answers; a viewer, who cannot answer, is told so instead. */
 function PromptAnswers({ children }: { children: ReactNode }) {
@@ -140,7 +184,10 @@ export function CollabOverlays() {
   const approvalList = Object.values(approvals).sort((a, b) => a.createdAt - b.createdAt);
   const questionList = Object.values(questions).sort((a, b) => a.createdAt - b.createdAt);
 
-  const takeoverList = Object.values(takeovers).sort((a, b) => a.at - b.at);
+  // A view kept on this page has no card: the panel offers to give it back.
+  const takeoverList = Object.values(takeovers)
+    .filter((v) => !v.kept)
+    .sort((a, b) => a.at - b.at);
 
   if (approvalList.length === 0 && questionList.length === 0 && notifications.length === 0 && takeoverList.length === 0) return null;
 
@@ -152,6 +199,22 @@ export function CollabOverlays() {
       {questionList.map((q) => (
         <QuestionCard key={q.id} question={q} />
       ))}
+      {notifications.length > 1 && (
+        <div className="collab-overlays-bar">
+          <button
+            type="button"
+            className="sm ghost"
+            data-action="dismiss-all"
+            onClick={() => {
+              // Put back from the toast: nothing is lost.
+              const gone = dismissAllNotifications();
+              undoToast(t('collab.notify.dismissedAll', { n: gone.length }), () => restoreNotifications(gone));
+            }}
+          >
+            {t('collab.notify.dismissAll', { n: notifications.length })}
+          </button>
+        </div>
+      )}
       {notifications.map((n) => (
         <NotificationCard key={n.id} notification={n} />
       ))}
@@ -170,18 +233,16 @@ function ApprovalCard({ approval }: { approval: CollabApproval }) {
   return (
     <Prompt role="alertdialog" aria-label={t('collab.approval.title')} data-approval={approval.id}>
       <PromptHead icon={<ShieldAlert />} title={t('collab.approval.title')}>
+        <ShowAgentButton sessionId={approval.agentSessionId} />
         <TimeLeft expiresAt={approval.expiresAt} />
       </PromptHead>
       <PromptText>{reasonText(approval.reason)}</PromptText>
+      <FromAgent sessionId={approval.agentSessionId} node={approval.nodeId} workspace={approval.workspaceId} />
       <PromptMeta>
         {t('collab.approval.binding', {
-          session: approval.agentSessionId,
           object: approval.objectId,
           action: actionText(approval.action),
         })}
-      </PromptMeta>
-      <PromptMeta>
-        <Where node={approval.nodeId} workspace={approval.workspaceId} />
       </PromptMeta>
       <PromptAnswers>
         <PromptActions>
@@ -212,12 +273,11 @@ function QuestionCard({ question }: { question: CollabQuestion }) {
   return (
     <Prompt role="dialog" aria-label={t('collab.question.title')} data-question={question.id}>
       <PromptHead icon={<MessageCircleQuestion />} title={t('collab.question.title')}>
+        <ShowAgentButton sessionId={question.agentSessionId} />
         <TimeLeft expiresAt={question.expiresAt} />
       </PromptHead>
       <PromptText>{question.question}</PromptText>
-      <PromptMeta>
-        <code>{question.agentSessionId}</code> · <Where node={question.nodeId} workspace={question.workspaceId} />
-      </PromptMeta>
+      <FromAgent sessionId={question.agentSessionId} node={question.nodeId} workspace={question.workspaceId} />
       <PromptAnswers>
         {question.options && question.options.length > 0 && (
           <div className="collab-prompt-options">
@@ -259,9 +319,11 @@ function QuestionCard({ question }: { question: CollabQuestion }) {
 }
 
 function NotificationCard({ notification }: { notification: CollabNotification }) {
+  const s = useSession(notification.sessionId);
   return (
     <Prompt className={`collab-notify-${notification.level}`} role="status" data-notification={notification.id}>
-      <PromptHead icon={<Bell />} title={notification.title || notification.sessionId}>
+      <PromptHead icon={<Bell />} title={notification.title || (s ? agentName(s) : notification.sessionId)}>
+        <ShowAgentButton sessionId={notification.sessionId} />
         <button
           type="button"
           className="icon sm collab-dismiss"
@@ -273,6 +335,7 @@ function NotificationCard({ notification }: { notification: CollabNotification }
         </button>
       </PromptHead>
       {notification.body && <PromptText>{notification.body}</PromptText>}
+      <FromAgent sessionId={notification.sessionId} node={notification.nodeId} workspace={notification.workspaceId} />
     </Prompt>
   );
 }
@@ -287,8 +350,23 @@ function pageOf(viewId: string): string {
   return typeof view?.url === 'string' && view.url ? view.url : viewId;
 }
 
+/** The page of a browser view, shown in its pane when pressed (a view of
+ * no pane of this page's layout is its address only). */
+export function PageLink({ viewId }: { viewId: string }) {
+  const at = viewPane(viewId);
+  // Followed, so that the pane this page places later becomes a link.
+  const layout = useTerms((s) => (at ? s.machines[at.node]?.layout : undefined));
+  const shown = !!at && !!layout && !!L.findLeaf(layout, at.pane);
+  return (
+    <Link onShow={shown ? () => actions.focusPane(at!.node, at!.pane) : undefined} data-link="page">
+      <code>{pageOf(viewId)}</code>
+    </Link>
+  );
+}
+
 /** A browser view the user took over: agents drive it no more until the
- * user gives it back (or keeps it, and the card goes). */
+ * user gives it back (or keeps it, and the card goes: the panel still
+ * offers to give it back). */
 function TakeoverCard({ takeover }: { takeover: CollabTakeover }) {
   const { busy, err, send } = useAnswer();
   return (
@@ -296,7 +374,7 @@ function TakeoverCard({ takeover }: { takeover: CollabTakeover }) {
       <PromptHead icon={<Hand />} title={t('collab.takeover.title')} />
       <PromptText>{t('collab.takeover.text')}</PromptText>
       <PromptMeta>
-        <code>{pageOf(takeover.viewId)}</code>
+        <PageLink viewId={takeover.viewId} />
       </PromptMeta>
       <PromptAnswers>
         <PromptActions>

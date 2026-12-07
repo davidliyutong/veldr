@@ -16,18 +16,21 @@
 // setting without them shows its key.
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, FileJson } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Copy, FileJson, FolderOpen, FolderSearch } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { canOperateResource, useAccess } from '../access';
+import { openMenu, type MenuEntry } from '../contextMenu';
 import { confirmDialog } from '../dialog';
 import { SETTINGS_FIND_KEY, useFindTarget } from '../findTarget';
 import { hostCaps } from '../host';
 import { t } from '../i18n';
 import { useKeys } from '../keybindings';
-import { enableSetting, ensurePluginLoaded, PluginSettingsBoundary, usePluginList } from '../plugins/registry';
+import { FileExplorerService, serviceRegistry } from '../plugins/platform';
+import { enableSetting, ensurePluginLoaded, isPluginOn, PluginSettingsBoundary, usePluginList } from '../plugins/registry';
 import { removeUnknownSettings, useSettings } from '../settings';
-import { canOpenSettingsFile, openSettingsFile } from '../settingsFile';
+import { canOpenSettingsFile, hubMachine, openSettingsFile } from '../settingsFile';
 import { useStore, type SettingsView } from '../state/store';
+import { copyWithFeedback } from '../ui/toast';
 import { KeyboardShortcuts } from './KeyboardShortcuts';
 import { colorKeys } from './settings/Colors';
 import { DependenciesPanel } from './settings/DependenciesPanel';
@@ -43,6 +46,7 @@ import {
   valueLabel,
 } from './settings/helpers';
 import { MachineSettingsOverview } from './settings/MachineSettingsOverview';
+import { useRememberedScroll } from './settings/memory';
 import { MACHINES_PAGE, MachinesLinks } from './settings/MachinesArea';
 import { groupSettingsPages, KEYS_PAGE, MACHINE_PAGE, pageOf, PLUGINS_PAGE, settingsPages, useCorePages } from './settings/pages';
 import { Performance } from './settings/Performance';
@@ -76,7 +80,10 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const core = useCorePages((s) => s.list);
   const webAppsAvailable = hostCaps().webApps;
   const rootRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
+  // The search a result was opened from, offered again ("Back to results").
+  const [back, setBack] = useState<string>();
 
   // Shown, the tab gives the keyboard to its search.
   useEffect(() => search.current?.focus({ preventScroll: true }), []);
@@ -124,6 +131,9 @@ function SettingsBody({ view }: { view: SettingsView }) {
     // A page with pages of its own (a plugin's layout, a core page) starts over.
     setVisit((v) => v + 1);
   };
+  // Each page keeps its scroll per scope (settings/memory.ts); a row asked
+  // for brings itself into view instead, and search results start at the top.
+  useRememberedScroll(bodyRef, `${scope}:${searching ? '?' : current}`, () => searching || !!useStore.getState().settingsTab?.view.row);
   const dualFiles = current !== KEYS_PAGE && Boolean(st.uiFile && st.file && st.uiFile !== st.file);
   // The machines that can have their own values, chosen in a searchable
   // list beside User (as VS Code's folder settings): any number fits.
@@ -172,10 +182,19 @@ function SettingsBody({ view }: { view: SettingsView }) {
           values={st.values}
           plugins={plugins}
           labelCtx={labelCtx}
-          onSelectPage={(id) => go(id)}
+          onSelectPage={(id) => {
+            setBack(undefined);
+            go(id);
+          }}
         />
-        <div className="settings-body">
+        <div className="settings-body" ref={bodyRef}>
           <div className="settings-content">
+            {back && !searching && (
+              <button type="button" className="link settings-back" data-settings-back="" onClick={() => setQuery(back)}>
+                <ArrowLeft aria-hidden />
+                {t('settings.search.back', { query: back })}
+              </button>
+            )}
             {effectiveViewOnly && <p className="settings-note">{t('settings.viewOnly')}</p>}
             {!st.loaded && <p className="error small">{t('settings.error.network')}</p>}
             {fileProblems.length > 0 && current !== KEYS_PAGE && (
@@ -207,7 +226,10 @@ function SettingsBody({ view }: { view: SettingsView }) {
                 effectiveViewOnly={effectiveViewOnly}
                 webAppsAvailable={webAppsAvailable}
                 labelCtx={labelCtx}
-                onNavigate={go}
+                onNavigate={(id, row) => {
+                  setBack(query);
+                  go(id, row);
+                }}
                 onOpenShortcuts={(q) => setView({ page: KEYS_PAGE, query: q })}
               />
             ) : current === MACHINE_PAGE && machine ? (
@@ -305,7 +327,8 @@ function RemoveUnknown() {
 /** Opens settings.json (or keybindings.json) in an editor on the hub's own
  * machine, where the file is (openPath); without one (a hub on Windows,
  * view only, or a local UI file while connected to a remote Hub) it copies
- * the file's path. */
+ * the file's path. Its menu also shows the file in the explorer and, on
+ * the hub's own computer, in the system's file manager. */
 function OpenFileButton({
   file,
   which,
@@ -329,14 +352,42 @@ function OpenFileButton({
       aria-label={label ? `${label} — ${tooltip}` : tooltip}
       data-file={which}
       onClick={() => {
-        if (!openSettingsFile(file, owner)) {
-          void navigator.clipboard?.writeText(file).catch(() => {});
-          useStore.getState().toast(t('transfers.copied', { path: file }));
-        }
+        if (!openSettingsFile(file, owner)) void copyWithFeedback(file, { done: t('transfers.copied', { path: file }) });
       }}
+      onContextMenu={(e) => openMenu(e, settingsFileMenu(file, owner))}
     >
       <FileJson />
       {label && <span>{label}</span>}
     </button>
   );
+}
+
+/** What a settings file's menu offers: open it, show it in the explorer
+ * and the system's file manager (the hub's own machine, where it is), copy
+ * its path. A UI file of this computer while on a remote hub is not on any
+ * machine of the hub: only its path. */
+export function settingsFileMenu(file: string, owner: 'ui' | 'backend' | 'all'): MenuEntry[] {
+  const onHub = canOpenSettingsFile(owner);
+  const m = onHub ? hubMachine() : undefined;
+  const explorer = m && isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
+  if (m) explorer?.loadRevealable(m);
+  const finder = m ? useStore.getState().machines[m]?.info?.os === 'darwin' : false;
+  return [
+    ...(onHub ? [{ label: t('settings.fileMenu.open'), icon: <FileJson />, run: () => void openSettingsFile(file, owner) }] : []),
+    ...(m && explorer
+      ? [
+          { label: t('settings.fileMenu.explorer'), icon: <FolderSearch />, run: () => explorer.revealInExplorer(m, file) },
+          ...(explorer.useRevealable.getState()[m]
+            ? [
+                {
+                  label: t(finder ? 'settings.fileMenu.finder' : 'settings.fileMenu.fileManager'),
+                  icon: <FolderOpen />,
+                  run: () => void explorer.revealInSystem(m, file),
+                },
+              ]
+            : []),
+        ]
+      : []),
+    { label: t('menu.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(file) },
+  ];
 }

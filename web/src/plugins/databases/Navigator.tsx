@@ -4,14 +4,15 @@
 // (components/tree): rows chosen with a press or the keyboard (↑ ↓ Home
 // End, ← → to fold and unfold, Enter), their tools shown while pointed at.
 import { useId, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import { Pencil, PlugZap, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Copy, CopyPlus, Pencil, PlugZap, Plus, RefreshCw, Search, Trash2, Unplug } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { Section, TreeRow, navigationKey, type NavRow } from '../../components/tree';
 import { useFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
 import { Engine, ObjectKind, type DbColumn, type DbConnectionSummary, type DbObject, type DbSchemaResult } from './api';
 import { groupObjects, matchRanges, objectKey, qualifiedName, sameObject, type ObjectRef } from './model';
 import { EngineIcon, ErrorNote, KeyIcon, KindIcon } from './parts';
-import { Badge } from '../../ui';
+import { Badge, copyWithFeedback, usePersistentState } from '../../ui';
 
 /** A tree's keyboard: the row it is on (the cursor), moved by the keys
  * the app's trees answer; Enter or Space opens it. */
@@ -86,6 +87,10 @@ export interface NavigatorProps {
   onEditConnection(c: DbConnectionSummary): void;
   onDeleteConnection(c: DbConnectionSummary): void;
   onTestConnection(id: string): void;
+  /** A new connection's dialog with c's settings (its password typed again). */
+  onDuplicateConnection(c: DbConnectionSummary): void;
+  /** Ends the hub's session with c's database. */
+  onDisconnectConnection(c: DbConnectionSummary): void;
   schema: DbSchemaResult | null;
   schemaLoading: boolean;
   schemaError: string | null;
@@ -132,6 +137,24 @@ function connectionTitle(c: DbConnectionSummary): string {
   return [c.name, `${t(`databases.engine.${c.engine}`)} · ${who}${c.host}:${c.port}${db}`, c.readOnly ? t('databases.field.readOnly') : '']
     .filter(Boolean)
     .join('\n');
+}
+
+/** A saved connection's menu: what its row's buttons do, and more. */
+function connectionMenu(p: NavigatorProps, c: DbConnectionSummary): MenuEntry[] {
+  const ro = p.viewOnly;
+  return [
+    { label: t('databases.open'), run: () => p.onSelectConnection(c.id) },
+    'sep',
+    { label: t('databases.test'), icon: <PlugZap />, disabled: ro || p.testingConnId === c.id, run: () => p.onTestConnection(c.id) },
+    { label: t('databases.disconnect'), icon: <Unplug />, disabled: ro, run: () => p.onDisconnectConnection(c) },
+    'sep',
+    { label: t('databases.edit'), icon: <Pencil />, disabled: ro, run: () => p.onEditConnection(c) },
+    { label: t('databases.duplicate'), icon: <CopyPlus />, disabled: ro, run: () => p.onDuplicateConnection(c) },
+    { label: t('databases.copyName'), icon: <Copy />, run: () => void copyWithFeedback(c.name) },
+    { label: t('databases.copyAddress'), run: () => void copyWithFeedback(`${c.host}:${c.port}`) },
+    'sep',
+    { label: t('databases.delete'), icon: <Trash2 />, danger: true, disabled: ro, run: () => p.onDeleteConnection(c) },
+  ];
 }
 
 function Connections(p: NavigatorProps) {
@@ -185,6 +208,7 @@ function Connections(p: NavigatorProps) {
                 keys.setCursor(c.id);
                 p.onSelectConnection(c.id);
               }}
+              onContextMenu={(e) => openMenu(e, connectionMenu(p, c))}
               actions={
                 p.viewOnly ? undefined : (
                   <>
@@ -241,8 +265,11 @@ function columnTitle(c: DbColumn): string {
 }
 
 function Objects(p: NavigatorProps & { sideRef: RefObject<HTMLElement | null> }) {
-  const [query, setQuery] = useState('');
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  // The filter and the tables opened, per source (a connection, a SQLite
+  // file), kept in this window while it stays open.
+  const kept = { backing: 'session', scope: p.sqlitePath || p.selectedConnId } as const;
+  const [query, setQuery] = usePersistentState('databases.nav.filter', '', kept);
+  const [expanded, setExpanded] = usePersistentState<Record<string, boolean>>('databases.nav.expanded', {}, kept);
   const searchRef = useRef<HTMLInputElement>(null);
   const targetKey = `db-nav:${useId()}`;
 

@@ -30,6 +30,7 @@ import {
   type DbSchemaResult,
   type DeleteRowInput,
   type DeleteRowResult,
+  type DeleteRowsInput,
   type InsertRowInput,
   type InsertRowResult,
   type QueryRowsInput,
@@ -384,39 +385,52 @@ export class MysqlDriver implements DbDriver {
   }
 
   async deleteRow(input: DeleteRowInput): Promise<DeleteRowResult> {
+    return this.deleteRows({ schema: input.schema, table: input.table, rows: [{ key: input.key, original: input.original }] });
+  }
+
+  /** Every row in one transaction: rolled back at the first row that changed,
+   * went, or whose key matched more than one row. */
+  async deleteRows(input: DeleteRowsInput): Promise<DeleteRowResult> {
     this.#assertOpen();
     this.#assertWritable();
     let conn: MysqlConnLike | undefined;
     try {
       const meta = await this.#introspectTable(input.schema, input.table);
       if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot delete from a view');
-      const built = buildDeleteQuery('mysql', {
-        schema: meta.schema,
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        primaryKeys: meta.primaryKeys,
-        key: input.key,
-        original: input.original,
-      });
-      const byKey = buildSelectByKeyQuery('mysql', {
-        schema: meta.schema,
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        key: input.key,
-      });
+      // Every row's statements first: a bad key refuses them all before any runs.
+      const queries = input.rows.map((row) => ({
+        del: buildDeleteQuery('mysql', {
+          schema: meta.schema,
+          table: meta.name,
+          knownColumns: meta.knownColumns,
+          primaryKeys: meta.primaryKeys,
+          key: row.key,
+          original: row.original,
+        }),
+        byKey: buildSelectByKeyQuery('mysql', {
+          schema: meta.schema,
+          table: meta.name,
+          knownColumns: meta.knownColumns,
+          key: row.key,
+        }),
+      }));
       conn = await this.#pool.getConnection();
       await conn.beginTransaction();
-      const [hdrRaw] = await conn.execute(built.sql, built.params);
-      const hdr = hdrRaw as MysqlExecHeader;
-      if ((hdr.affectedRows ?? 0) === 0) {
-        const [curRaw] = await conn.execute(byKey.sql, byKey.params);
-        const cur = (curRaw as Record<string, unknown>[])[0];
-        await conn.rollback();
-        throw new ConflictFail(cur ? normalizeRow(cur) : null);
+      let deleted = 0;
+      for (const { del, byKey } of queries) {
+        const [hdrRaw] = await conn.execute(del.sql, del.params);
+        const n = (hdrRaw as MysqlExecHeader).affectedRows ?? 0;
+        if (n === 0) {
+          const [curRaw] = await conn.execute(byKey.sql, byKey.params);
+          const cur = (curRaw as Record<string, unknown>[])[0];
+          await conn.rollback();
+          throw new ConflictFail(cur ? normalizeRow(cur) : null);
+        }
+        if (n > 1) throw ambiguousRowFail(n);
+        deleted += n;
       }
-      if (hdr.affectedRows > 1) throw ambiguousRowFail(hdr.affectedRows);
       await conn.commit();
-      return { deleted: hdr.affectedRows };
+      return { deleted };
     } catch (e) {
       if (conn) await conn.rollback().catch(() => {});
       throw mapMysqlError(e);

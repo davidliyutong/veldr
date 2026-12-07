@@ -1,7 +1,7 @@
 // The body of a plugin's pane (term/layout.ts PluginLeaf), drawn by the
 // plugin that made it (web/src/plugins); while that plugin is off or
 // unknown to this version the pane says so and keeps its place.
-import { memo, useEffect, useRef, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Eye, Puzzle } from 'lucide-react';
 import { registerPane } from '../state/panes';
 import * as L from '../term/layout';
@@ -18,6 +18,8 @@ import {
 } from '../plugins/registry';
 import type { PluginDef } from '../plugins/api';
 import { t } from '../i18n';
+import { errorText } from '../lib/api';
+import { ErrorState, LoadingState } from '../ui/States';
 import { CodeIcon } from './icons';
 import { PluginBoundary } from './PluginBoundary';
 
@@ -59,9 +61,22 @@ export const PluginPane = memo(function PluginPane({
   );
   const Body = on ? def?.component : undefined;
   const loading = on && !Body && isPluginPending(view.plugin);
+  // A plugin whose code could not be fetched (offline, a hub restarted
+  // with another build) says so and offers to try again, never a blank pane.
+  const [failed, setFailed] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (loading) void ensurePluginLoaded(view.plugin).catch((err) => console.warn(`plugin ${view.plugin}: failed to load`, err));
-  }, [loading, view.plugin]);
+    if (!loading) return;
+    let gone = false;
+    setFailed(undefined);
+    void ensurePluginLoaded(view.plugin).catch((err) => {
+      console.warn(`plugin ${view.plugin}: failed to load`, err);
+      if (!gone) setFailed(errorText(err));
+    });
+    return () => {
+      gone = true;
+    };
+  }, [loading, view.plugin, attempt]);
   const activate = () => {
     if (shown && !focused) onActivate?.();
   };
@@ -71,7 +86,15 @@ export const PluginPane = memo(function PluginPane({
         <PluginBoundary plugin={pluginName(view.plugin)} resetKey={JSON.stringify(view)}>
           <Body m={m} pane={pane} view={view} focused={focused} shown={shown} />
         </PluginBoundary>
-      ) : loading ? null : (
+      ) : loading ? (
+        failed !== undefined ? (
+          <ErrorState onRetry={() => setAttempt((n) => n + 1)}>
+            {t('plugins.paneLoadFailed', { plugin: pluginName(view.plugin), error: failed })}
+          </ErrorState>
+        ) : (
+          <LoadingState />
+        )
+      ) : (
         <div className="plugin-pane-off muted">{t(def ? 'plugins.paneOff' : 'plugins.paneUnknown', { plugin: view.plugin })}</div>
       )}
     </div>

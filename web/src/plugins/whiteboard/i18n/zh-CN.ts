@@ -20,6 +20,11 @@ export const zhCN: Record<keyof typeof en, string> = {
   'whiteboard.deleteConfirmTitle': '删除白板？',
   'whiteboard.deleteConfirm': '确定永久删除“{title}”吗？所有指向它的标签页将显示为已删除。',
   'whiteboard.deleteConfirmButton': '删除',
+  'whiteboard.deleteN': '删除 {n} 个白板…',
+  'whiteboard.deleteNTitle': '删除 {n} 个白板？',
+  'whiteboard.deleteNConfirm': '将永久删除{names}，此操作无法撤销。所有指向它们的标签页将显示为已删除。',
+  'whiteboard.deleteNButton': '删除 {n} 个白板',
+  'whiteboard.panel.open': '打开',
 
   // The landing of a new whiteboard tab
   'whiteboard.landing.title': '白板',
@@ -28,6 +33,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'whiteboard.landing.opened': '{when}打开',
   'whiteboard.landing.edited': '{when}编辑',
   'whiteboard.landing.more': '再显示 {n} 个',
+  'whiteboard.landing.forget': '从最近列表中移除',
 
   // The right sidebar's panel
   'whiteboard.panel.title': '白板',

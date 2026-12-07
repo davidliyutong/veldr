@@ -569,6 +569,7 @@ describe('MongoDriver (mock client)', () => {
         return { matchedCount: 1, modifiedCount: 1 };
       },
       deleteOne: async () => ({ deletedCount: 1 }),
+      deleteMany: async () => ({ deletedCount: 0 }),
     };
     const client: MongoClientLike = {
       db: () => ({
@@ -633,6 +634,226 @@ describe('MongoDriver (mock client)', () => {
     expect(sanitizeDbError(new Error('failed mongodb://alice:secret@db.internal:27017/app'))).toBe(
       'failed mongodb://***@db.internal:27017/app',
     );
+    await drv.close();
+  });
+});
+
+describe('deleteRows: several rows at once, all or none', () => {
+  test('SQLite deletes them in one transaction and keeps every one when one changed meanwhile', async () => {
+    const path = tempSqlite(`
+      CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+      INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+    `);
+    const count = () => {
+      const db = new DatabaseSync(path);
+      try {
+        return (db.prepare('SELECT COUNT(*) AS n FROM items').get() as { n: number }).n;
+      } finally {
+        db.close();
+      }
+    };
+    const ro = new SqliteDriver(path);
+    const rw = new SqliteDriver(path, { readOnly: false });
+    try {
+      const row = (id: number, title: string) => ({ key: { id }, original: { id, title } });
+      await expect(ro.deleteRows({ table: 'items', rows: [row(1, 'a')] })).rejects.toMatchObject({ code: 'read_only', status: 403 });
+
+      // Another connection changed the third: none goes, and the answer has it as it is.
+      const other = new DatabaseSync(path);
+      other.prepare('UPDATE items SET title = ? WHERE id = ?').run('C!', 3);
+      other.close();
+      let caught: unknown;
+      try {
+        await rw.deleteRows({ table: 'items', rows: [row(1, 'a'), row(2, 'b'), row(3, 'c')] });
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(ConflictFail);
+      expect((caught as ConflictFail).current).toEqual({ id: 3, title: 'C!' });
+      expect(count()).toBe(4);
+
+      // A key that names no key column refuses them all before any runs.
+      await expect(
+        rw.deleteRows({ table: 'items', rows: [row(1, 'a'), { key: { title: 'b' }, original: { title: 'b' } }] }),
+      ).rejects.toMatchObject({
+        status: 400,
+      });
+      expect(count()).toBe(4);
+
+      const res = await rw.deleteRows({ table: 'items', rows: [row(1, 'a'), row(2, 'b'), row(3, 'C!')] });
+      expect(res.deleted).toBe(3);
+      expect(count()).toBe(1);
+    } finally {
+      await ro.close();
+      await rw.close();
+    }
+  });
+
+  test('PostgreSQL and MySQL run every DELETE in one transaction and roll back at the first stale row', async () => {
+    const pgQueries: string[] = [];
+    let pgDeletes: number[] = [];
+    const pgQuery = async (sql: string) => {
+      pgQueries.push(sql);
+      if (sql.includes('FROM information_schema.tables'))
+        return { rows: [{ table_schema: 'public', table_name: 't', table_type: 'BASE TABLE' }], rowCount: 1 };
+      if (sql.includes('FROM information_schema.columns'))
+        return {
+          rows: [
+            {
+              table_schema: 'public',
+              table_name: 't',
+              column_name: 'id',
+              data_type: 'integer',
+              is_nullable: 'NO',
+              column_default: null,
+              is_pk: true,
+              pk_pos: 1,
+            },
+            {
+              table_schema: 'public',
+              table_name: 't',
+              column_name: 'v',
+              data_type: 'text',
+              is_nullable: 'YES',
+              column_default: null,
+              is_pk: false,
+              pk_pos: 0,
+            },
+          ],
+          rowCount: 2,
+        };
+      if (sql.startsWith('DELETE FROM')) return { rows: [], rowCount: pgDeletes.shift() ?? 0 };
+      if (sql.startsWith('SELECT * FROM')) return { rows: [{ id: 2, v: 'changed' }], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    };
+    const pgClient: PgClientLike = { query: pgQuery, release: () => {} };
+    const pg = new PostgresDriver({ query: pgQuery, connect: async () => pgClient, end: async () => {} } satisfies PgPoolLike, {
+      database: 'app',
+      readOnly: false,
+    });
+    const rows = [1, 2, 3].map((id) => ({ key: { id }, original: { id, v: 'x' } }));
+    pgDeletes = [1, 1, 1];
+    expect(await pg.deleteRows({ schema: 'public', table: 't', rows })).toEqual({ deleted: 3 });
+    const tx = pgQueries.filter((q) => q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK' || q.startsWith('DELETE'));
+    expect(tx.map((q) => (q.startsWith('DELETE') ? 'DELETE' : q))).toEqual(['BEGIN', 'DELETE', 'DELETE', 'DELETE', 'COMMIT']);
+    pgQueries.length = 0;
+    pgDeletes = [1, 0];
+    await expect(pg.deleteRows({ schema: 'public', table: 't', rows })).rejects.toMatchObject({
+      code: 'conflict',
+      current: { id: 2, v: 'changed' },
+    });
+    expect(pgQueries).toContain('ROLLBACK');
+    expect(pgQueries).not.toContain('COMMIT');
+    expect(pgQueries.filter((q) => q.startsWith('DELETE'))).toHaveLength(2);
+    await pg.close();
+
+    const myExec: string[] = [];
+    let myDeletes: number[] = [];
+    let commits = 0;
+    let rollbacks = 0;
+    const exec = async (sql: string): Promise<[unknown, unknown]> => {
+      myExec.push(sql);
+      if (sql.includes('FROM information_schema.TABLES'))
+        return [[{ TABLE_SCHEMA: 'shop', TABLE_NAME: 't', TABLE_TYPE: 'BASE TABLE' }], []];
+      if (sql.includes('FROM information_schema.COLUMNS'))
+        return [
+          [
+            {
+              TABLE_SCHEMA: 'shop',
+              TABLE_NAME: 't',
+              COLUMN_NAME: 'id',
+              DATA_TYPE: 'int',
+              IS_NULLABLE: 'NO',
+              COLUMN_DEFAULT: null,
+              COLUMN_KEY: 'PRI',
+            },
+            {
+              TABLE_SCHEMA: 'shop',
+              TABLE_NAME: 't',
+              COLUMN_NAME: 'v',
+              DATA_TYPE: 'varchar',
+              IS_NULLABLE: 'YES',
+              COLUMN_DEFAULT: null,
+              COLUMN_KEY: '',
+            },
+          ],
+          [],
+        ];
+      if (sql.startsWith('DELETE')) return [{ affectedRows: myDeletes.shift() ?? 0 }, []];
+      return [[], []];
+    };
+    const myConn: MysqlConnLike = {
+      execute: exec,
+      beginTransaction: async () => {},
+      commit: async () => void commits++,
+      rollback: async () => void rollbacks++,
+      release: () => {},
+    };
+    const my = new MysqlDriver({ execute: exec, getConnection: async () => myConn, end: async () => {} } satisfies MysqlPoolLike, {
+      database: 'shop',
+      readOnly: false,
+    });
+    myDeletes = [1, 1, 1];
+    expect(await my.deleteRows({ table: 't', rows })).toEqual({ deleted: 3 });
+    expect(commits).toBe(1);
+    myDeletes = [1, 1, 2];
+    await expect(my.deleteRows({ table: 't', rows })).rejects.toMatchObject({ code: 'ambiguous_row', status: 409 });
+    expect(commits).toBe(1);
+    expect(rollbacks).toBeGreaterThanOrEqual(1);
+    await my.close();
+  });
+
+  test('MongoDB checks every document first and deletes them with one deleteMany of the same checks', async () => {
+    const a = new ObjectId();
+    const b = new ObjectId();
+    const docs: Record<string, unknown>[] = [
+      { _id: a, v: 1 },
+      { _id: b, v: 2 },
+    ];
+    const deleteManyFilters: Record<string, unknown>[] = [];
+    // A document matches a check when every field's $eq holds.
+    const matches = (doc: Record<string, unknown>, f: Record<string, unknown>): boolean => {
+      if (Array.isArray(f.$or)) return (f.$or as Record<string, unknown>[]).some((x) => matches(doc, x));
+      if (Array.isArray(f.$and)) return (f.$and as Record<string, unknown>[]).every((x) => matches(doc, x));
+      return Object.entries(f).every(([k, cond]) => String(doc[k]) === String((cond as { $eq: unknown }).$eq));
+    };
+    const col = {
+      find: () => ({ sort: () => col.find(), skip: () => col.find(), limit: () => col.find(), toArray: async () => docs }),
+      findOne: async (f: Record<string, unknown>) => docs.find((d) => matches(d, f)) ?? null,
+      countDocuments: async (f: Record<string, unknown>) => docs.filter((d) => matches(d, f)).length,
+      insertOne: async () => ({ insertedId: new ObjectId() }),
+      updateOne: async () => ({ matchedCount: 0, modifiedCount: 0 }),
+      deleteOne: async () => ({ deletedCount: 0 }),
+      deleteMany: async (f: Record<string, unknown>) => {
+        deleteManyFilters.push(f);
+        const gone = docs.filter((d) => matches(d, f));
+        for (const d of gone) docs.splice(docs.indexOf(d), 1);
+        return { deletedCount: gone.length };
+      },
+    };
+    const client: MongoClientLike = {
+      db: () => ({
+        command: async () => ({ ok: 1 }),
+        listCollections: () => ({ toArray: async () => [{ name: 'w' }] }),
+        collection: () => col,
+      }),
+      close: async () => {},
+    };
+    const drv = new MongoDriver(client, { database: 'd', readOnly: false });
+    const ref = (id: ObjectId, v: number) => ({
+      key: { _id: { $oid: id.toHexString() } },
+      original: { _id: { $oid: id.toHexString() }, v },
+    });
+
+    // b changed since it was read: nothing goes.
+    await expect(drv.deleteRows({ table: 'w', rows: [ref(a, 1), ref(b, 1)] })).rejects.toMatchObject({ code: 'conflict' });
+    expect(deleteManyFilters).toHaveLength(0);
+    expect(docs).toHaveLength(2);
+
+    expect(await drv.deleteRows({ table: 'w', rows: [ref(a, 1), ref(b, 2)] })).toEqual({ deleted: 2 });
+    expect(deleteManyFilters).toHaveLength(1);
+    expect(Object.keys(deleteManyFilters[0]!)).toEqual(['$or']);
+    expect(docs).toHaveLength(0);
     await drv.close();
   });
 });

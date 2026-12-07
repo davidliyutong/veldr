@@ -415,11 +415,21 @@ export function toolWithdrawMessage(ctx: ServiceContext, session: CollabSession,
   if (!validCollabId(messageId)) throw new Fail('invalid_params', 400, 'withdraw_message requires messageId');
   const m = ctx.store.getMessage(messageId);
   if (!m || m.fromSessionId !== session.sessionId) throw new Fail('message_not_found', 404, 'no such message of yours');
+  withdraw(ctx, m);
+  return { withdrawn: true, messageId: m.id, toSessionId: m.toSessionId };
+}
+
+/** Takes back message m while it is still queued (not delivered, nor on its
+ * way into its receiver's turn), by its sender (withdraw_message) or the
+ * user (the panel): not_withdrawable otherwise. Its sender's outbox then
+ * says withdrawn. */
+export function withdraw(ctx: ServiceContext, m: CollabMessage): CollabMessage {
   if (m.status !== 'queued' || ctx.delivery.isInFlight(m.id) || !ctx.store.settleMessage(m.id, 'withdrawn')) {
     throw new Fail('not_withdrawable', 409, `the message is ${ctx.delivery.isInFlight(m.id) ? 'being delivered' : m.status}`);
   }
-  tellMessage(ctx, ctx.store.getMessage(m.id) ?? m);
-  return { withdrawn: true, messageId: m.id, toSessionId: m.toSessionId };
+  const now = ctx.store.getMessage(m.id) ?? m;
+  tellMessage(ctx, now);
+  return now;
 }
 
 export { waitForReply, delivered, shown };

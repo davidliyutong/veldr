@@ -22,6 +22,12 @@ export interface VtMenu {
   copy?: () => void;
   paste?: () => void;
   find?: () => void;
+  /** Selects the screen and the scrollback. */
+  selectAll?: () => void;
+  /** Clears this view's screen above the cursor and its scrollback
+   * (Terminal.clearHistory); absent while a full-screen program has the
+   * alternate screen. */
+  clear?: () => void;
   /** The selection's text, when there is one (actions on it). */
   selection?: string;
 }

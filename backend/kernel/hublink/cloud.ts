@@ -263,7 +263,7 @@ export class HubCloudConnector implements HubCloudActions {
       return;
     }
 
-    const endpointsKey = JSON.stringify(directoryEndpoints(cfg.endpoints));
+    const endpointsKey = this.directoryKey(cfg.endpoints);
     if (this.published && (this.signaling.isConnected || this.signaling.hasSocket) && endpointsKey === this.publishedEndpointsKey) {
       return;
     }
@@ -437,6 +437,12 @@ export class HubCloudConnector implements HubCloudActions {
     }
   }
 
+  /** What the Cloud's directory has of the hub that settings change: its
+   * endpoints and its name (a change of either registers it again). */
+  private directoryKey(endpoints: OfferEndpoints): string {
+    return JSON.stringify([directoryEndpoints(endpoints), sanitizeHubName(this.o.hubName(), this.o.identity.hubId)]);
+  }
+
   private async registerHubOnCloud(published: boolean, endpoints: OfferEndpoints): Promise<void> {
     const { url, creds } = this.requireSignedIn();
     const candidates = directoryEndpoints(endpoints);
@@ -461,7 +467,7 @@ export class HubCloudConnector implements HubCloudActions {
       await this.registerHubOnCloud(true, endpoints);
       if (!this.signaling.isCurrent(gen) || this.closed) return;
       this.published = true;
-      this.publishedEndpointsKey = JSON.stringify(directoryEndpoints(endpoints));
+      this.publishedEndpointsKey = this.directoryKey(endpoints);
       this.lastError = undefined;
       this.o.audit.log(null, 'remote.publish', { endpoint: 'cloud', state: 'published', url: this.cloudUrl });
     } catch (e) {
@@ -480,7 +486,7 @@ export class HubCloudConnector implements HubCloudActions {
         await this.registerHubOnCloud(true, this.o.offerEndpoints());
         if (!this.signaling.isCurrent(gen) || this.closed) return;
         this.published = true;
-        this.publishedEndpointsKey = JSON.stringify(directoryEndpoints(this.o.offerEndpoints()));
+        this.publishedEndpointsKey = this.directoryKey(this.o.offerEndpoints());
       } catch (e) {
         if (!this.signaling.isCurrent(gen) || this.closed) return;
         this.handlePublishError(e);

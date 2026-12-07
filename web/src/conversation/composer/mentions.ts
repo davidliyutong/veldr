@@ -43,6 +43,17 @@ export const MAX_MENU = 50;
 /** How long after a keystroke the files that match are asked for. */
 export const SUGGEST_MS = 80;
 
+/** The names of the side question's command: `/btw`, and `/side` beside it. */
+export const SIDE_COMMANDS = ['btw', 'side'] as const;
+
+/** Parses `/btw` or `/btw <question>` (`/side` likewise): the question,
+ * empty without one. */
+export function parseSide(text: string): { question: string } | undefined {
+  const m = /^\/(?:btw|side)(?:\s+([\s\S]*))?$/i.exec(text.trim());
+  if (!m) return undefined;
+  return { question: m[1]?.trim() ?? '' };
+}
+
 /** Parses `/compact` or `/compact <instructions>`. */
 export function parseCompact(text: string): { instructions?: string } | undefined {
   const m = /^\/compact(?:\s+([\s\S]+))?$/.exec(text.trim());

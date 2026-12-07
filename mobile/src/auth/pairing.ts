@@ -8,6 +8,7 @@
 //   5. Wait for Hub operator confirmation (`GET /v1/pairing/sessions/:id`) and pin the Hub's
 //      static public key into the isolated `(accountId, hubId)` IndexedDB namespace.
 
+import { cleanHubName } from '../../../backend/shared/proto/pairing/offer.ts';
 import { base64UrlDecode, utf8Decode } from '../../../backend/shared/push/hpke.ts';
 import { PAIR_POP_DOMAIN } from '../brand.ts';
 import {
@@ -311,6 +312,11 @@ export async function waitForPairingConfirmation(opts: WaitForPairingConfirmatio
 /**
  * Finalizes a confirmed pairing session by pinning the Hub's static X25519 public key
  * into the isolated `(accountId, hubId)` namespace in IndexedDB.
+ *
+ * The QR payload names no Hub: its name is the Cloud directory's (hubName)
+ * when the Hub is published there, else none ('') until the Hub tells it on
+ * the first connection; never the Hub's id. A name the user gave the Hub
+ * on this phone stays.
  */
 export async function finalizeConfirmedPairing(input: {
   readonly store: MobileNamespaceStore;
@@ -318,6 +324,7 @@ export async function finalizeConfirmedPairing(input: {
   readonly qr: QrPairingPayload;
   readonly confirmedSession: CloudPairingSession;
   readonly deviceName: string;
+  /** The Hub's name in the Cloud directory, if it is published there. */
   readonly hubName?: string;
   readonly pushPubkey: string;
   readonly now?: number;
@@ -329,10 +336,13 @@ export async function finalizeConfirmedPairing(input: {
     throw new QrPairingError('hub_pubkey_mismatch', 'Confirmed Hub public key does not match scanned QR public key');
   }
 
+  const existing = await input.store.getPairing(input.accountId, input.qr.hubId);
+  const kept = existing?.hubPubkey === input.qr.hubPubkey ? existing : undefined;
   return input.store.savePairing({
     accountId: input.accountId,
     hubId: input.qr.hubId,
-    hubName: input.hubName?.trim() || input.qr.hubId,
+    hubName: cleanHubName(input.hubName ?? '') ?? (kept && kept.hubName !== kept.hubId ? kept.hubName : ''),
+    ...(kept?.customName ? { customName: kept.customName } : {}),
     hubPubkey: input.qr.hubPubkey,
     deviceId: input.confirmedSession.confirmedDeviceId,
     deviceName: input.deviceName.trim() || 'Mobile PWA',

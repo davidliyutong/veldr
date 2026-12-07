@@ -247,6 +247,12 @@ export class FakeChatHost {
         const hasEarlier = page.length > 0 ? (page[0]!.seq ?? 0) > first : all.some((e) => (e.seq ?? 0) <= (req.after ?? 0));
         return void (await c.write({ ok: true, events: page, first, last, hasEarlier, hasLater }));
       }
+      case chat.Op.Collab: {
+        const ch = this.chats.get(req.chat ?? '');
+        if (!ch) return void (await c.write({ error: { code: chat.Code.UnknownChat, message: 'no such chat' } }));
+        const restarted = ch.state !== chat.State.Closed && ch.state !== chat.State.Sleeping;
+        return void (await c.write({ ok: true, chat: ch, restarted }));
+      }
       case chat.Op.Trusted:
         return void (await c.write({ ok: true, trusted: [...this.trusted] }));
       case chat.Op.HostStatus:

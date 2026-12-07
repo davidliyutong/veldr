@@ -2,14 +2,19 @@
    overlays.css and dialogs.css) on a phone: a sheet at the screen's foot on
    the sidebar's grey, as a session's actions (ui/sheet.css); no shadow: the
    backdrop sets it apart. */
+/* Over the visual viewport, as the shell (styles/base.css): the sheet sits
+   right above an open keyboard; clear of the sides' safe areas. */
 .modal-backdrop {
+  top: var(--vv-top, 0px);
+  bottom: auto;
+  height: var(--vv-height, 100dvh);
   align-items: flex-end;
-  padding: 0;
+  padding: 0 var(--safe-right) 0 var(--safe-left);
 }
 .modal.dialog {
   width: 100%;
   max-width: var(--page-max);
-  max-height: 85vh;
+  max-height: 85%;
   overflow-y: auto;
   padding-bottom: var(--safe-bottom);
   border: none;

@@ -312,7 +312,13 @@ export class GUI {
     const lock = posix.join(this.env.run, 'gui-keep.lock');
     if (!(await keeperFree(lock))) return false; // one runs
     const bin = await this.helper.path();
-    const log = openSync(posix.join(this.env.host, 'gui-keep.log'), constants.O_CREAT | constants.O_WRONLY | constants.O_TRUNC, 0o600);
+    // Appended to: the node empties it in place past its bound
+    // (#machine/logbound.ts), and the keeper goes on at its start.
+    const log = openSync(
+      posix.join(this.env.host, 'gui-keep.log'),
+      constants.O_CREAT | constants.O_WRONLY | constants.O_TRUNC | constants.O_APPEND,
+      0o600,
+    );
     try {
       const args = ['gui-keep', '--socket', d.xSocket(st.display), '--pid', String(st.pid), '--xauth', d.serverAuthPath()];
       if (this.closing) return true;
@@ -475,6 +481,9 @@ export function guiMachine(o: GUIMachineOptions = {}) {
       actions: {},
       ops: { [Op.GUI]: (conn, h, ctx) => gui.serve(conn, h, ctx) },
       housekeep: (now) => gui.housekeep(now),
+      // The display servers' and the keeper's output (display/server.ts,
+      // startKeeper).
+      logs: ['xvfb.log', 'xwayland.log', 'gui-keep.log'].map((f) => posix.join(env.host, f)),
       handOver: () => gui.handOver(),
       close: () => gui.close(),
     };

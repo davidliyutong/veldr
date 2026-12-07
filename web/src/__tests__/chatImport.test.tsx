@@ -26,7 +26,8 @@ import { useStore } from '../state/store';
 import { useSettings } from '../settings';
 import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
-import { setLocale } from '../i18n';
+import { setLocale, t } from '../i18n';
+import { isItem, useMenu } from '../contextMenu';
 import * as L from '../term/layout';
 import { allPlugins, definePlugins, TerminalHeaderActions } from '../plugins/registry';
 import type { PluginDef } from '../plugins/api';
@@ -355,6 +356,34 @@ describe('the chat panel’s earlier sessions', () => {
     for (let i = 0; i < 3; i++) await act(settle);
     expect(chats.posts()).toHaveLength(1);
     expect(chatViews(model).filter((v) => v.view.chat === NEW_CHAT)).toHaveLength(1);
+  });
+
+  it('offer a session’s menu: open it, resume it in a terminal, copy its id and the command that resumes it', async () => {
+    await setup();
+    script();
+    await render(createElement(PastSessions, { m: 'm' }));
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    try {
+      await act(
+        async () =>
+          void rowOf(S1).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+      );
+      const entries = useMenu.getState().menu!.entries.filter(isItem);
+      expect(entries.map((e) => e.label)).toEqual([
+        t('chat.sessions.open'),
+        t('chat.sessions.resumeInTerminal'),
+        t('chat.copySessionId'),
+        t('chat.sessions.copyResume'),
+      ]);
+      entries[2]!.run!();
+      expect(writeText).toHaveBeenLastCalledWith(S1);
+      entries[3]!.run!();
+      expect(writeText).toHaveBeenLastCalledWith(`claude --resume ${S1}`);
+    } finally {
+      useMenu.setState({ menu: undefined });
+      vi.unstubAllGlobals();
+    }
   });
 
   it('show the chat a session is already in, without a request', async () => {

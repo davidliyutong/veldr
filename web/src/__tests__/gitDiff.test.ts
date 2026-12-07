@@ -171,6 +171,9 @@ import { MIXED_LINE_ENDINGS } from '../eol';
 import { addDiffGutterActions, createDiffEditor, type DiffGutterAction } from '../plugins/monaco';
 import { DIFF_FOLD, DIFF_INLINE, DIFF_WORD_WRAP, resetDiffPrefs } from '../plugins/git/diffPrefs';
 import { settle } from './fakeTerms';
+import { useDialog } from '../dialog';
+import { isItem } from '../contextMenu';
+import { gitPlugin } from '../plugins/git';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -362,6 +365,42 @@ describe('DiffPane', () => {
     const w = posts.find((p) => p.path.endsWith('/p/files/write'))!;
     expect(w.q!.get('mtime')).toBe('5000');
     expect(w.q!.get('size')).toBe(String('a\nB\nc\nD\n'.length));
+  });
+
+  // Reload never drops unsaved text without asking (doc 28): cancel keeps
+  // it, Don't Save reads the file again.
+  it('asks before Reload drops unsaved text', async () => {
+    await render({ mode: 'worktree' });
+    editor.model!.modified.setValue('mine\n');
+    await flush();
+    const reads = gets.length;
+    await act(async () => button(t('git.diff.reload'))!.click());
+    let req = useDialog.getState().current as { kind: string; title: string; resolve(ok: boolean, c?: boolean, alt?: boolean): void };
+    expect(req.title).toBe(t('git.diff.reloadTitle', { name: 'f.txt' }));
+    await act(async () => req.resolve(false));
+    await flush();
+    expect(editor.model!.modified.getValue()).toBe('mine\n');
+    expect(gets.length).toBe(reads);
+    await act(async () => button(t('git.diff.reload'))!.click());
+    req = useDialog.getState().current as typeof req;
+    await act(async () => req.resolve(false, false, true));
+    await flush();
+    expect(editor.model!.modified.getValue()).toBe('a\nB\nc\nD\n');
+    expect(posts.some((p) => p.path.endsWith('/p/files/write'))).toBe(false);
+  });
+
+  it('offers the file’s actions in the header’s and tab’s menu', async () => {
+    useStore.getState().setViewOnly(false);
+    const labels = (v: Record<string, unknown>) =>
+      gitPlugin.paneViews!.diff.menu!('m', { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', ...v })
+        .filter(isItem)
+        .map((e) => e.label);
+    expect(labels({ mode: 'worktree' }).slice(0, 2)).toEqual([t('git.diff.stageFile'), t('git.discard')]);
+    expect(labels({ mode: 'staged' })[0]).toBe(t('git.diff.unstageFile'));
+    expect(labels({ mode: 'commit', rev: 'abc' })).not.toContain(t('git.diff.stageFile'));
+    useStore.getState().setViewOnly(true);
+    expect(labels({ mode: 'worktree' })).not.toContain(t('git.discard'));
+    useStore.getState().setViewOnly(false);
   });
 
   // Switching files fast: the earlier file's answer comes last and is

@@ -43,6 +43,8 @@ const api = (o: Partial<ProviderView> & { id: string }): ProviderView => ({
 });
 
 beforeEach(() => {
+  // The page's tab and the provider open are remembered: each test starts afresh.
+  localStorage.clear();
   setLocale('en');
   calls = [];
   list = {
@@ -126,6 +128,22 @@ const flush = async () => {
 };
 
 describe('ModelChecklist', () => {
+  it('takes a range of boxes with Shift, from the last one clicked, on or off as the box clicked', async () => {
+    const onChange = vi.fn();
+    const models = ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id }));
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a'], onChange })));
+    const box = (id: string) => host.querySelector<HTMLInputElement>(`[data-model="${id}"] input[type=checkbox]`)!;
+    await act(async () => box('b').click());
+    expect(onChange).toHaveBeenLastCalledWith(['a', 'b']);
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a', 'b'], onChange })));
+    await act(async () => void box('d').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true })));
+    expect(onChange).toHaveBeenLastCalledWith(['a', 'b', 'c', 'd']);
+    // Unticking with Shift takes the range out.
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a', 'b', 'c', 'd'], onChange })));
+    await act(async () => void box('b').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true })));
+    expect(onChange).toHaveBeenLastCalledWith(['a']);
+  });
+
   it('shows every model with an empty list, keeps one shown as saved, and shows later models only by its switch', async () => {
     const onChange = vi.fn();
     const models = [{ id: 'a' }, { id: 'b' }];

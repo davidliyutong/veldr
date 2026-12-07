@@ -64,6 +64,8 @@ export const depsZhCN: Record<DepsMessageKey, string> = {
   'deps.override.title': '手动覆盖 {dep}',
   'deps.override.inUse': '当前使用：{version}（{source}）',
   'deps.override.rollback': '回滚',
+  'deps.override.rollbackTitle': '回滚 {dep}？',
+  'deps.override.rollbackConfirm': '将移除由 {by} 固定到 {version} 的覆盖{reason}，{dep} 回到其发布清单指定的版本。',
   'deps.override.rollingBack': '回滚中…',
   'deps.override.warning': '手动覆盖优先级高于签名发布清单，并在下一次会话立即生效。保存前请核对版本号与加密摘要。',
   'deps.override.version': '版本号',

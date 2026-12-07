@@ -527,6 +527,23 @@
   font-weight: 500;
   color: var(--fg-dim);
 }
+/* A table whose rows are selected together (table.tsx SelectableTable):
+   rows selected as the kit marks them, the bar of several above. */
+.access-table-wrap:focus {
+  outline: none;
+}
+.access-table tbody tr[data-sel-id] {
+  cursor: default;
+}
+.access-table tbody tr.picked > td {
+  background: var(--accent-soft);
+}
+.access-table tbody tr.picked > td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.access-selection {
+  padding-left: 0;
+}
 .access-actions {
   display: flex;
   align-items: center;

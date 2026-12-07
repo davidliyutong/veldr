@@ -8,7 +8,7 @@
 // (cards.tsx). An item is drawn again only when it changed (the reducer
 // replaces only the items an event changes).
 
-import { memo, useContext, useMemo, useState } from 'react';
+import { memo, useContext, useMemo } from 'react';
 import { Bot, Brain, ChevronRight, Circle, CircleCheck, CircleDot, Languages, ListTodo, MessageCircleQuestion } from 'lucide-react';
 import { t } from '../i18n';
 import { Badge } from '../ui/Badge';
@@ -33,6 +33,7 @@ import { Notice } from './NoticeItem';
 import { Blocks, formatDuration, isShortened, Shortened, TaskStopButton, TimelineActionsContext, type ItemContext } from './parts';
 import { Results, Section, StatusIcon, ToolCallView } from './ToolCall';
 import { UserMessage } from './UserMessage';
+import { useItemOpen } from './view/openItems';
 
 /** Markdown that is still arriving: its blocks apart, so that an increment
  * draws only the last; whole once it no longer streams. Delegates to the
@@ -114,6 +115,7 @@ function AgentMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
               key={act.id}
               type="button"
               className="conv-user-action"
+              data-act={`ai:${act.id}`}
               aria-label={act.label()}
               title={act.label()}
               onClick={(e) => act.onSelect({ text, role: 'agent', itemId: item.id }, e.currentTarget)}
@@ -131,7 +133,7 @@ function AgentMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
  * tokens it took, when the agent estimates them. */
 function Thought({ item, ctx }: { item: ThoughtItem; ctx: ItemContext }) {
   const text = blocksText(item.content).trim();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useItemOpen(item.id);
   const label =
     !text && item.estimatedTokens
       ? t('conversation.thoughtTokens', { tokens: formatTokens(item.estimatedTokens) })
@@ -281,7 +283,7 @@ function SubagentTaskMeta({
  * live progress, and how many items it has; opened, its prompt, its items as
  * the view draws the agent's own, and its result. */
 function SubagentView({ item, ctx }: { item: ToolItem; ctx: ItemContext }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useItemOpen(item.id);
   const status = item.status ?? 'pending';
   const tm = useMemo(() => taskMeta(item), [item]);
   const type = subagentType(item);

@@ -374,6 +374,7 @@ test('mutating routes are guarded', async () => {
     });
   const writableGET = [
     'GET /api/m/:id/auth', // starts an interactive ssh login
+    'GET /api/m/:id/auth/secret', // whether a sign-in secret is saved: the machine's management
     // Changes nothing, but only adding a machine needs the hub host's ssh
     // aliases: guarded as the changes are.
     'GET /api/ssh/hosts',
@@ -382,8 +383,12 @@ test('mutating routes are guarded', async () => {
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual([
     'DELETE /api/m/:id',
+    'DELETE /api/m/:id/auth/login',
+    'DELETE /api/m/:id/auth/secret',
     'GET /api/m/:id/auth',
+    'GET /api/m/:id/auth/secret',
     'GET /api/ssh/hosts',
+    'POST /api/m/:id/auth/login',
     'POST /api/machines',
     'PUT /api/m/:id/enabled',
     'PUT /api/m/:id/label',

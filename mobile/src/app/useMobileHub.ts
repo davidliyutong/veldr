@@ -58,7 +58,9 @@ import {
   type PendingDeepLink,
 } from './helpers.ts';
 import { PendingApprovalProbe } from './approvalProbe.ts';
+import { adoptDirectoryNames, learnHubName } from './hubNames.ts';
 import { keepUiState, restoreUiState } from './uiState.ts';
+import { navigate } from './navigation.ts';
 import { createMobileOpsClient, dispatchAgentTransitionNotification, type AgentTransitionInput } from './opsEvents.ts';
 import { useHubSync } from './useHubSync.ts';
 
@@ -339,6 +341,13 @@ export function useMobileHub({
     };
   }, [cloudResolved, cloud, loadPairings, setAccount, setPairings, setActiveHub]);
 
+  // A cloud pairing without a name of its Hub's own is named by the
+  // directory's entry of its Hub, until the Hub tells its name itself.
+  useEffect(() => {
+    if (account && directoryHubs.length > 0)
+      void adoptDirectoryNames(storage, account.id, useMobileStore.getState().pairings, directoryHubs);
+  }, [storage, account, directoryHubs]);
+
   // Keep published Cloud directory hubs in sync with the signed-in account.
   useEffect(() => {
     if (!cloud || !account || mfaPending) {
@@ -559,6 +568,8 @@ export function useMobileHub({
         opsRef.current!.attachLink(new HubOpsLink(session, { hubId: pairing.hubId }));
 
         persistConnectedSession(storage, pairing, resolvedTransportKind, leaseExpires, opsRef.current?.getUncertainActions() ?? []);
+        // The Hub's own name, as it tells it now (a pairing may have kept none).
+        void learnHubName(storage, opsRef.current!, pairing);
 
         session.onClose((reason) => {
           // A session closed on purpose was forgotten first.
@@ -684,6 +695,18 @@ export function useMobileHub({
     };
   }, [autoConnect, bootHydrated, pairings, account, cloud, mfaPending, storage, connectToHub]);
 
+  // A notification or link of a Hub that no pairing shown here has (removed,
+  // or of a Cloud account not signed in) would wait for it for ever: the
+  // Hubs page says why instead.
+  useEffect(() => {
+    if (!bootHydrated) return;
+    const deep = pendingDeepLinkRef.current;
+    if (!deep?.hubId || pairings.some((p) => p.hubId === deep.hubId)) return;
+    pendingDeepLinkRef.current = null;
+    useMobileStore.getState().setHubsNote(account ? 'notPaired' : 'signIn');
+    navigate({ page: 'menu', menu: 'hubs' });
+  }, [bootHydrated, pairings, account]);
+
   /** The page is back (shown, online, restored): a session that may have
    * died meanwhile must answer a PING in short order, else it is dropped
    * and the active Hub connected anew; without a session, connect now. */
@@ -774,9 +797,15 @@ export function useMobileHub({
     const handleTarget = (detail: PendingDeepLink) => {
       const state = useMobileStore.getState();
       if (detail.hubId && detail.hubId !== state.activeHubId) {
-        pendingDeepLinkRef.current = detail;
         const targetPairing = state.pairings.find((p) => p.hubId === detail.hubId);
-        if (targetPairing) void connectToHub(targetPairing);
+        if (!targetPairing) {
+          // A Hub this phone no longer shows: say why, where it is fixed.
+          state.setHubsNote(state.account ? 'notPaired' : 'signIn');
+          navigate({ page: 'menu', menu: 'hubs' });
+          return;
+        }
+        pendingDeepLinkRef.current = detail;
+        void connectToHub(targetPairing);
         return;
       }
       if (detail.machineId && detail.chatId) {

@@ -30,6 +30,7 @@ import { joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRo
 import { openMatch, paramsFor, RESPECT_IGNORE_SETTING, runSearch, setSearch, useSearch } from '../plugins/search/state';
 import type { SearchParams, SearchResult } from '../plugins/search/api';
 import { inPanel } from './inPanel';
+import { readPersistent } from '../lib/persistentState';
 
 definePlugins([filesPlugin, searchPlugin, vscodePlugin]);
 
@@ -100,6 +101,15 @@ describe('model', () => {
       useSettings.setState({ values: prev });
       setSearch({ noIgnore: false });
     }
+  });
+});
+
+describe('what is kept', () => {
+  it('keeps the query and its options across reloads, not the ignore files’ switch (a setting)', () => {
+    setSearch({ query: 'needle', regex: true, include: '*.go', noIgnore: true });
+    expect(readPersistent('search.panel', {})).toMatchObject({ query: 'needle', regex: true, include: '*.go' });
+    expect(readPersistent<Record<string, unknown>>('search.panel', {})).not.toHaveProperty('noIgnore');
+    setSearch({ query: '', regex: false, include: '', noIgnore: false });
   });
 });
 
@@ -303,26 +313,40 @@ describe('the panel', () => {
     await act(async () => target!.open());
     expect(document.activeElement).toBe(host.querySelector('.search-field input'));
 
-    // Right-click a file row: Open, Copy Path, Add to Exclude (no Copy Line).
+    // Right-click a file row: Open (at the file), the explorer's entries
+    // for it (its own Open aside), Add to Exclude, Dismiss (no Copy Line).
     const fileRow = host.querySelector<HTMLElement>('[data-row="file"]')!;
     await act(async () => fileRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 })));
     let items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
-    expect(items.map((i) => i.label)).toEqual([t('search.menu.open'), t('search.menu.copyPath'), t('search.menu.exclude')]);
-    await act(async () => items.find((i) => i.label === t('search.menu.copyPath'))!.run!());
+    let labels = items.map((i) => i.label);
+    expect(labels[0]).toBe(t('search.menu.open'));
+    expect(labels.filter((l) => l === t('files.open'))).toHaveLength(1);
+    for (const l of [t('files.openToSide'), t('files.copyPath'), t('files.copyRelativePath'), t('files.revealInExplorer')])
+      expect(labels).toContain(l);
+    expect(labels.slice(-2)).toEqual([t('search.menu.exclude'), t('search.menu.dismiss')]);
+    expect(labels).not.toContain(t('search.menu.copyLine'));
+    await act(async () => items.find((i) => i.label === t('files.copyPath'))!.run!());
     expect(clipboard).toHaveBeenCalledWith('/home/u/w1/src/a.go');
+    await act(async () => items.find((i) => i.label === t('files.copyRelativePath'))!.run!());
+    expect(clipboard).toHaveBeenLastCalledWith('src/a.go');
 
-    // Right-click a match row: Open, Copy Path, Copy Line, Add to Exclude.
+    // Right-click a match row: Copy Line too.
     const matchRow = host.querySelector<HTMLElement>('.search-match')!;
     await act(async () => matchRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 })));
     items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
-    expect(items.map((i) => i.label)).toEqual([
-      t('search.menu.open'),
-      t('search.menu.copyPath'),
-      t('search.menu.copyLine'),
-      t('search.menu.exclude'),
-    ]);
+    labels = items.map((i) => i.label);
+    expect(labels.slice(0, 2)).toEqual([t('search.menu.open'), t('search.menu.copyLine')]);
     await act(async () => items.find((i) => i.label === t('search.menu.copyLine'))!.run!());
     expect(clipboard).toHaveBeenLastCalledWith('func Needle() {} // needle');
+
+    // Dismiss takes the line (then the file) out of what is shown.
+    const before = useSearch.getState().result!.data;
+    await act(async () => items.find((i) => i.label === t('search.menu.dismiss'))!.run!());
+    const after = useSearch.getState().result!.data;
+    expect(after.matchCount).toBeLessThan(before.matchCount);
+    expect(after.files.find((f) => f.path === 'src/a.go')?.matches.length ?? 0).toBe(
+      before.files.find((f) => f.path === 'src/a.go')!.matches.length - 1,
+    );
 
     await act(async () => items.find((i) => i.label === t('search.menu.exclude'))!.run!());
     expect(useSearch.getState().exclude).toBe('src/a.go');

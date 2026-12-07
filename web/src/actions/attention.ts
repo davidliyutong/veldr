@@ -2,7 +2,9 @@
 
 import * as L from '../term/layout';
 import { describeView, viewFingerprint, viewSeen, viewStatus, viewUnopened } from '../plugins/registry';
-import { dismissAllAttention, dismissAttentionItem, isAttentionDismissed } from '../dismissedAttention';
+import { dismissAllAttention, dismissAttentionItem, isAttentionDismissed, restoreAttention } from '../dismissedAttention';
+import { t } from '../i18n';
+import { undoToast } from '../ui/toast';
 import { isLive, type TerminalRecord } from '../term/protocol';
 import { useTerms } from '../state/terms';
 import { useStore } from '../state/store';
@@ -111,18 +113,47 @@ export function dismissAttention(item: AttentionItem) {
   dismissAttentionItem(item);
 }
 
-/** Dismisses a batch of attention items (e.g. Inbox "Clear all") in one step. */
+/** How long a Clear all can be undone; the hub is told only afterwards. */
+export const CLEAR_UNDO_MS = 8000;
+
+/** Dismisses a batch of attention items (Inbox "Clear all", Delete on the
+ * selected ones) in one step. They leave the list at once, and a toast
+ * offers Undo: the hub is told they were seen only once the toast is gone
+ * without it, so Undo brings back exactly what was there. */
 export function dismissAllAttentionItems(items: readonly AttentionItem[]) {
   if (!items.length) return;
-  const canWrite = !useStore.getState().viewOnly;
-  if (canWrite) {
-    for (const item of items) {
+  const list = [...items];
+  dismissAllAttention(list);
+  const acknowledge = () => {
+    if (useStore.getState().viewOnly) return;
+    for (const item of list) {
       if (item.status !== 'done') continue;
       if (item.unopened) item.unopened.dismiss?.();
       else if (item.view) viewSeen(item.m, item.view, { force: true });
     }
-  }
-  dismissAllAttention(items);
+  };
+  let undone = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const id = undoToast(
+    t(list.length === 1 ? 'sidebar.inbox.cleared' : 'sidebar.inbox.clearedN', { n: list.length }),
+    () => {
+      undone = true;
+      clearTimeout(timer);
+      restoreAttention(list);
+    },
+    { ttl: CLEAR_UNDO_MS },
+  );
+  // No toast (a page that shows none): nothing to wait for.
+  if (id === undefined) return acknowledge();
+  // The toast's time stops under the pointer: acknowledge when it is gone.
+  const wait = () => {
+    timer = setTimeout(() => {
+      if (undone) return;
+      if (useStore.getState().toasts.some((x) => x.id === id)) wait();
+      else acknowledge();
+    }, CLEAR_UNDO_MS);
+  };
+  wait();
 }
 
 /** What an attention item is called first: its agent, else its pane's

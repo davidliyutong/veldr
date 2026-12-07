@@ -70,6 +70,7 @@ import { notifyMonacoEditorCreated, type MonacoEditorMount, type MonacoSurface }
 import { editorMenu } from '../plugins/monacoMenu';
 import { isItem, type MenuEntry } from '../contextMenu';
 import { t } from '../i18n';
+import { setToastSink } from '../ui/toast';
 import { AiHostBridge } from '../plugins/ai/HostBridge';
 import { changedPart, dictationComposerSent, RECORDING_ROTATE_MS, SILENCE_PAUSE_MS, spaced, useDictation } from '../plugins/ai/dictation';
 import { DictationHud } from '../plugins/ai/DictationHud';
@@ -640,6 +641,31 @@ describe('a dictation session', () => {
     expect(document.querySelector('.ai-dictation')).toBeNull();
     expect(speech.recordings[1]!.cancelled).toBe(true);
     expect(c.draft).toBe('Note. Then ship it. Context: please fix the bug and add a test');
+  });
+
+  it('says that Esc discarded text not inserted yet, and keeps it to copy', async () => {
+    const { off, target } = fakeComposer('chat-1', '');
+    offs.push(off);
+    const shown: Array<{ msg: string; action?: { label: string; run(): void } }> = [];
+    setToastSink((msg, action) => (shown.push({ msg, action }), shown.length));
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    try {
+      await act(async () => {
+        await useDictation.getState().start(target);
+      });
+      await act(async () => useDictation.getState().setBuffer('words not inserted'));
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(useDictation.getState().phase).toBe('idle');
+      expect(shown.at(-1)).toMatchObject({ msg: t('ai.speech.discarded'), action: { label: t('ai.speech.copyDiscarded') } });
+      await act(async () => shown.at(-1)!.action!.run());
+      expect(writeText).toHaveBeenCalledWith('words not inserted');
+    } finally {
+      setToastSink(undefined);
+      vi.unstubAllGlobals();
+    }
   });
 
   // How push-to-talk's key pauses is one line of the head, so the buttons

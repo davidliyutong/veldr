@@ -257,6 +257,9 @@ export const vaultApi = {
     fresh?: Fresh,
   ) => call<VaultVariable>('PUT', `/vars/${enc(name)}`, { ...body, ...fresh }),
   remove: (name: string) => call('DELETE', `/vars/${enc(name)}`),
+  /** Removes several variables in one request; names no longer there are
+   * said, not failures. */
+  removeMany: (names: string[]) => call<{ deleted: string[]; missing: string[] }>('POST', '/vars/delete', { names }),
   reveal: (name: string, fresh?: Fresh) => call<{ value: string }>('POST', `/vars/${enc(name)}/reveal`, fresh),
   createGroup: (body: { name: string; description?: string }) => call<VaultGroup>('POST', '/groups', body),
   updateGroup: (id: string, body: { name?: string; description?: string }) => call<VaultGroup>('PUT', `/groups/${enc(id)}`, body),

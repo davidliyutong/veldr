@@ -13,6 +13,7 @@ import { formatSize, listDir as defaultListDir } from '../lib/files';
 import { match, type MatchRange } from '../lib/match';
 import { join as joinPosix, normalizeDir, parentOf, relativePosix } from '../lib/paths';
 import { useStore } from '../state/store';
+import { usePersistentState } from '../lib/persistentState';
 import { PathBar, folderKey } from './PathBar';
 import { TreeRow } from './tree/TreeRow';
 
@@ -49,7 +50,8 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
   const [dir, setDir] = useState(baseRoot);
   const [dirs, setDirs] = useState<Record<string, DirCache>>({});
   const [expanded, setExpanded] = useState<Record<string, true>>({});
-  const [showHidden, setShowHidden] = useState(false);
+  // Hidden files shown or not, kept per machine in this browser.
+  const [showHidden, setShowHidden] = usePersistentState('filePicker.hidden', false, { scope: m });
   const [filter, setFilter] = useState('');
   const [checked, setChecked] = useState<Map<string, FileSuggestion>>(() => {
     const map = new Map<string, FileSuggestion>();

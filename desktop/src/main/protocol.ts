@@ -10,6 +10,7 @@ import { allowPermission, APP_PARTITION, appWindowPreferences, isExternal, isInt
 import { serveRemoteHub, windowChannelHead } from '../protocol';
 import { RemoteWindowRouter } from '../remoteRouter';
 import { DEFAULT_LOCAL_HUB_ID } from '../vscodeHost';
+import { appContextMenu } from './contextMenu';
 import type { MainState } from './state';
 
 export function openExternal(url: string): void {
@@ -57,6 +58,7 @@ export function ensureRemoteHubRouter(state: MainState, hubId: string): RemoteWi
     state.sessionOrigins.set(ses, { origin: hubOrigin, partition: part });
     serveRemoteHub(ses, router, hubOrigin, { assets: state.assets });
     installWindowPermissions(ses, hubOrigin, state.platform);
+    ses.on('will-download', (_ev, item) => state.downloads?.track(hubId, hubOrigin, item));
   }
   return router;
 }
@@ -70,6 +72,9 @@ export function installWebContentsGuard(state: MainState): void {
     // The app's own windows keep Electron's user agent (the fallback is the browser views').
     contents.setUserAgent(state.electronUserAgent);
     const info = state.sessionOrigins.get(contents.session) ?? { origin: state.origin, partition: APP_PARTITION };
+    // Where the page drew no menu of its own (a text field, selected text,
+    // an image), the shell's editing menu (main/contextMenu.ts).
+    contents.on('context-menu', (_ev, params) => appContextMenu(state, contents, params));
     contents.on('will-navigate', (event, url) => {
       if (!isInternal(url, info.origin)) {
         event.preventDefault();

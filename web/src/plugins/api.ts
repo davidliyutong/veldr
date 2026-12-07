@@ -309,6 +309,9 @@ export interface ViewStatusDef {
     target: Extract<NotificationTarget, { kind: 'chat' }>,
     o?: { workspace?: string; select?: boolean },
   ): void | Promise<string | undefined | void>;
+  /** Sets the title of a chat target (a list of another plugin that names
+   * the chats renames one in place); a failure is the plugin's to say. */
+  renameTarget?(target: Extract<NotificationTarget, { kind: 'chat' }>, title: string): void | Promise<void>;
 }
 
 /** A followed file's state (PluginDef.followFile): there or not, its size

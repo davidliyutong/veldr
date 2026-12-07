@@ -17,7 +17,13 @@ import { t } from '../i18n/index.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
 import { ChatChannel, TermChannel, type HubChannelHost } from '../ops/hubChannels.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
-import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore, generateMobileDeviceKeyBundle } from '../storage/index.ts';
+import {
+  LOCAL_ACCOUNT_ID,
+  MemoryIndexedDbDriver,
+  MobileNamespaceStore,
+  generateMobileDeviceKeyBundle,
+  generateScopedPushKey,
+} from '../storage/index.ts';
 import type { BrowserWebRtcConnectOptions, BrowserWebRtcTransport, HublinkChannel } from '../transport/index.ts';
 import { HOME_STACK } from '../app/nav.ts';
 import { navigate } from '../app/navigation.ts';
@@ -314,6 +320,26 @@ describe('connecting again with backoff', () => {
     await elapse(2_000);
     await until(() => state().statusMessage === t('status.keyMaybeChanged'));
     expect(state().connectionStatus).toBe('reconnecting');
+    // Retrying may not fix it: the notice leads to the Hub's page too.
+    const notice = container!.querySelector('[data-connection="reconnecting"]')!;
+    expect(button(notice, t('connection.retryNow'))).toBeDefined();
+    await act(async () => button(notice, t('connection.manage'))!.click());
+    expect(state().nav.at(-1)).toEqual({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId });
+  });
+
+  it('a notification of a Hub not paired here leads to the Hubs page, saying why, instead of waiting for it', async () => {
+    const lab = hubRig(cleanups);
+    const phone = await phonePairedWith([['lab', lab]]);
+    await mount(phone.store, phone.connectWss);
+    await until(() => state().connectionStatus === 'connected');
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('mobile:open-target', { detail: { hubId: 'hub_removed', machineId: 'm1', chatId: 'c1' } }));
+    });
+    expect(state().nav.at(-1)).toEqual({ page: 'menu', menu: 'hubs' });
+    expect(container!.querySelector('[data-note="signIn"]')!.textContent).toBe(t('hubs.noteSignIn'));
+    // Still on the Hub it was on.
+    expect(state().activeHubId).toBe(lab.identity.hubId);
+    expect(lab.urls).toHaveLength(1);
   });
 });
 
@@ -330,11 +356,17 @@ describe('a cloud pairing over WebRTC', () => {
     oidc_linked: false,
   };
 
-  async function cloudPhone(rig: HubRig) {
+  async function cloudPhone(rig: HubRig, opts: { readonly push?: boolean } = {}) {
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     const keys = await generateMobileDeviceKeyBundle('acc_1');
     await store.saveDeviceKeys(keys);
     const dev = rig.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Phone', user: 'owner', deviceClass: 'mobile' });
+    // Lock-screen notifications on: the Hub kept the push key the pairing carried.
+    const pushKey = opts.push ? await generateScopedPushKey('push_1', 'acc_1', rig.identity.hubId) : null;
+    if (pushKey) {
+      await store.savePushKey(pushKey);
+      rig.devices.setPushKey(dev.id, pushKey.publicKeyB64Url);
+    }
     await store.savePairing({
       accountId: 'acc_1',
       hubId: rig.identity.hubId,
@@ -344,15 +376,18 @@ describe('a cloud pairing over WebRTC', () => {
       deviceName: 'Phone',
       // Its WSS endpoint is out of reach: WebRTC it is.
       directEndpoints: [{ kind: 'wss', url: 'wss://unreachable.test/hublink', priority: 0 }],
-      pushRoutingId: null,
-      pushPubkey: null,
+      pushRoutingId: pushKey ? 'rt_phone' : null,
+      pushPubkey: pushKey?.publicKeyB64Url ?? null,
       pairedAt: 100,
       revoked: false,
     });
+    const requests: string[] = [];
     const cloud = new MobileCloudClient({
       baseUrl: 'https://cloud.example.test',
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
         const url = String(input);
+        requests.push(`${init?.method ?? 'GET'} ${new URL(url).pathname}`);
+        if (init?.method === 'DELETE' && url.includes('/v1/push/subscriptions/')) return Response.json({ ok: true });
         if (url.endsWith('/api/info')) return Response.json({ name: 'Cloud', version: '1', setup_required: false });
         if (url.endsWith('/api/auth/me')) return Response.json({ user: USER });
         if (url.endsWith('/v1/directory/hubs')) return Response.json({ hubs: [] });
@@ -386,8 +421,58 @@ describe('a cloud pairing over WebRTC', () => {
       wssCalls.push(url);
       return Promise.reject(new Error('tls_or_network_error'));
     };
-    return { store, cloud, calls, transports, connectRtc, connectWss, wssCalls };
+    return { store, cloud, calls, transports, connectRtc, connectWss, wssCalls, requests, device: dev };
   }
+
+  it('says on its notification switch when the Hub refuses the phone’s target', async () => {
+    const lab = hubRig(cleanups);
+    const phone = await cloudPhone(lab, { push: true });
+    // The Hub kept another push key than the one the phone reports.
+    lab.devices.setPushKey(phone.device.id, (await generateScopedPushKey('other', 'acc_1', lab.identity.hubId)).publicKeyB64Url);
+    await mount(phone.store, phone.connectWss, { cloud: phone.cloud, connectRtc: phone.connectRtc });
+    await until(() => state().connectionStatus === 'connected');
+    await until(() => state().pushRefusals[lab.identity.hubId] === 'push_key_mismatch');
+    act(() => navigate({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId }));
+    expect(container!.textContent).toContain(t('push.hubRefused', { reason: '' }).split('(')[0]!.trim());
+  });
+
+  it('removing it ends its lock-screen notifications: the Hub forgets the target, the Cloud the registration, the browser the subscription', async () => {
+    const lab = hubRig(cleanups);
+    const phone = await cloudPhone(lab, { push: true });
+    let unsubscribed = 0;
+    const origSw = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        getRegistration: async () => ({
+          pushManager: { getSubscription: async () => ({ unsubscribe: async () => (unsubscribed++, true) }) },
+        }),
+      },
+    });
+    cleanups.push(() => {
+      if (origSw) Object.defineProperty(navigator, 'serviceWorker', origSw);
+      else delete (navigator as unknown as { serviceWorker?: unknown }).serviceWorker;
+    });
+    await mount(phone.store, phone.connectWss, { cloud: phone.cloud, connectRtc: phone.connectRtc });
+    await until(() => state().connectionStatus === 'connected');
+    // Each session reports the target while notifications are on.
+    await until(() => lab.devices.pushOf(phone.device.id)?.routingId === 'rt_phone');
+
+    act(() => navigate({ page: 'menu', menu: 'hub', hubId: lab.identity.hubId }));
+    await act(async () => (row(container!, 'remove')!.querySelector('.ui-row-main') as HTMLButtonElement).click());
+    const dialog = document.querySelector('.modal.dialog') as HTMLElement;
+    expect(dialog.textContent).toContain(t('hubs.removeBody'));
+    expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
+    await act(async () => (dialog.querySelector('button.danger') as HTMLButtonElement).click());
+
+    await until(() => unsubscribed === 1);
+    expect(lab.devices.pushOf(phone.device.id)).toMatchObject({ routingId: null, enabled: false });
+    expect(phone.requests).toContain('DELETE /v1/push/subscriptions/rt_phone');
+    expect(await phone.store.listAllPairings()).toEqual([]);
+    expect(await phone.store.getPendingPushUnregistrations()).toEqual([]);
+    // The removal is the phone's own: the Hub still lists it until revoked there.
+    expect(lab.devices.get(phone.device.id)).toBeTruthy();
+  });
 
   it('falls back to WebRTC, and a lease that lapsed while the phone slept reconnects rather than reading as revoked', async () => {
     const lab = hubRig(cleanups);

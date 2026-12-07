@@ -96,6 +96,8 @@ export const channels = {
   browserFoundInPage: HOST_ENDPOINTS['browser.foundInPage'].channel,
   /** page → shell (main only), answered: clear and remove a deleted profile's partition. */
   profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
+  /** main page → shell, answered: clear a profile's site data ('' the Default one). */
+  profilesClearData: HOST_ENDPOINTS['profiles.clearData'].channel,
   /** page → shell, answered: refresh profile whitelist from built-in Hub /api/web-apps. */
   profilesSync: HOST_ENDPOINTS['profiles.sync'].channel,
   /** page → shell, answered: every Web App's detected icon. */
@@ -167,6 +169,13 @@ export const channels = {
   forwardsList: HOST_ENDPOINTS['forwards.list'].channel,
   /** shell → remote page: live update when remote loopback forwards change. */
   forwardsChanged: HOST_ENDPOINTS['forwards.changed'].channel,
+  /** page → shell, answered: which of these download ids the shell saw saved
+   * (and where), for the windows of the hub they came from (downloads.ts). */
+  downloadsSaved: HOST_ENDPOINTS['downloads.saved'].channel,
+  /** page → shell, answered: show a recorded download in the file manager. */
+  downloadsReveal: HOST_ENDPOINTS['downloads.reveal'].channel,
+  /** page → shell, answered: open a recorded download (never a program). */
+  downloadsOpen: HOST_ENDPOINTS['downloads.open'].channel,
   /** frame → shell, any frame of the app's, remote hub's, or VS Code's origin: a channel to
    * the hub (id, path, WebSocket subprotocols; frames.ts). */
   openChannel: 'desktop:open-channel',

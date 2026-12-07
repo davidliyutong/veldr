@@ -155,6 +155,39 @@ export function setAgentStopped(ctx: StoreContext, sessionId: string, on: boolea
   ctx.open().run('UPDATE collab_sessions SET agent_stopped = ? WHERE session_id = ?', on ? 1 : 0, sessionId);
 }
 
+/** When sessionId's agent last asked its collaboration server for its
+ * tools since it started; 0 for not yet. */
+export function mcpAttachedAt(ctx: StoreContext, sessionId: string): number {
+  const row = ctx.open().get<{ at: number }>('SELECT mcp_attached_at AS at FROM collab_sessions WHERE session_id = ?', sessionId);
+  return Number(row?.at ?? 0);
+}
+
+export function setMcpAttachedAt(ctx: StoreContext, sessionId: string, at: number): void {
+  ctx.open().run('UPDATE collab_sessions SET mcp_attached_at = ? WHERE session_id = ?', at, sessionId);
+}
+
+/** Forgets the workspace's row (its switches are the defaults again) and
+ * the objects bound to it. */
+export function deleteWorkspace(ctx: StoreContext, nodeId: string, workspaceId: string): boolean {
+  const ref = ctx.verifyWorkspace({ nodeId, workspaceId });
+  const db = ctx.open();
+  return db.update(() => {
+    db.run(
+      "DELETE FROM collab_objects WHERE hub_id = ? AND node_id = ? AND workspace_id = ? AND object_kind != 'agent'",
+      ref.hubId,
+      ref.nodeId,
+      ref.workspaceId,
+    );
+    const res = db.run(
+      'DELETE FROM collab_workspaces WHERE hub_id = ? AND node_id = ? AND workspace_id = ?',
+      ref.hubId,
+      ref.nodeId,
+      ref.workspaceId,
+    );
+    return Number(res.changes) > 0;
+  });
+}
+
 export function setSessionPermissions(
   ctx: StoreContext,
   sessionId: string,

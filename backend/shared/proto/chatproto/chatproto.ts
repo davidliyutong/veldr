@@ -163,6 +163,14 @@ export const Op = {
   /** Reads one page of stored events of Request.chat before Request.before or
    * after Request.after (Response.events, first, last, hasEarlier, hasLater). */
   Events: 'events',
+  /** Lets Request.chat, made without Request.collab, collaborate from now
+   * on: the host keeps it with the chat, and its agent gets the
+   * collaboration MCP server at each start. An agent that runs (or starts)
+   * is started again at once, its session taken up again, which ends the
+   * turn it runs; one that does not run gets the server at its next start
+   * (Response.chat; Response.restarted says which). A host of an earlier
+   * build refuses it as an unknown op (Code.BadRequest). */
+  Collab: 'collab',
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
@@ -295,8 +303,8 @@ export interface Request {
    * agent session of the chat's id, at each start; the host keeps it with
    * the chat. A host of an earlier build ignores it. */
   collab?: boolean;
-  /** The chat of Op.Attach, Op.Close, Op.Delete, Op.Archive, Op.Unarchive
-   * and Op.Seen. */
+  /** The chat of Op.Attach, Op.Close, Op.Delete, Op.Archive, Op.Unarchive,
+   * Op.Seen and Op.Collab. */
   chat?: string;
   /** The last sequence number an attaching client has: the stored events
    * after it are sent. */
@@ -331,6 +339,13 @@ export interface Request {
   refresh?: boolean;
   /** Inclusive upper sequence number bound for Op.Fork, Op.Switch and Op.Export. */
   upToSeq?: number;
+  /** Op.Fork makes a side chat (`/btw`): a fork through the chat's newest
+   * finished turn, also while a later turn runs (Request.upToSeq is then
+   * the host's to say), which the running turn neither waits for nor
+   * notices. The new chat is Chat.sideOf the forked one. Only the agent's
+   * own fork of its session makes one: without it the request is refused
+   * with Code.Unsupported, and with Code.Busy while no turn has finished. */
+  side?: boolean;
   /** Optional title of Op.Fork's or Op.New's new chat (a collaborating
    * agent's nickname, start_agent); the agent's own titles do not replace
    * it, as after CommandOp.Rename. */
@@ -379,8 +394,10 @@ export interface Response {
   agents?: AgentStatus[];
   /** Answers Op.Chats. */
   chats?: Chat[];
-  /** Answers Op.New, Op.Attach, Op.Fork and Op.Switch. */
+  /** Answers Op.New, Op.Attach, Op.Fork, Op.Switch and Op.Collab. */
   chat?: Chat;
+  /** Answers Op.Collab: whether its agent was started again (it ran). */
+  restarted?: boolean;
   /** Answers Op.Attach and Op.Events: the lowest sequence number still stored,
    * or the next one's when none is. A client whose from is lower than first-1
    * missed events. */
@@ -643,6 +660,9 @@ export interface Chat {
   /** The session went on in a terminal (Op.Handoff); what it did there is
    * brought into the log when the chat takes a prompt again. */
   handedOff?: boolean;
+  /** The chat is a side chat of that chat (Op.Fork with Request.side): a
+   * chat of its own in every other way; the chat it names may be gone. */
+  sideOf?: string;
   /** The version of the agent's program. */
   agentVersion?: string;
   /** The session's configuration options with their current values: model,
@@ -674,6 +694,7 @@ export function stateOf(c: Chat): ChatState {
     ...(c.status === Status.Done ? { unread: true } : {}),
     sessionId: c.sessionId,
     ...(c.archived ? { archived: true } : {}),
+    ...(c.sideOf ? { sideOf: c.sideOf } : {}),
   };
 }
 
@@ -695,6 +716,8 @@ export interface ChatState {
   sessionId: string;
   /** The chat was archived (Op.Archive). */
   archived?: boolean;
+  /** The chat is a side chat of that chat (Chat.sideOf). */
+  sideOf?: string;
 }
 
 /** What a chat's agent can do, for the UIs to offer. */

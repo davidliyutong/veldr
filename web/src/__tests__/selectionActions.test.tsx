@@ -221,10 +221,14 @@ describe('a chat transcript’s menu', () => {
       // Empty selection right-click on a message opens message-level Markdown & plain text copy.
       expect(rightClick(p).defaultPrevented).toBe(true);
       const emptyItems = useMenu.getState().menu!.entries;
-      expect(labels(emptyItems)).toEqual([t('conversation.menu.copyMarkdown'), t('conversation.menu.copyPlainText')]);
-      emptyItems.filter(isItem)[0]!.run!();
-      expect(writeText).toHaveBeenLastCalledWith('The **build** failed on step two in `src/app.ts:42`.\n\n```ts\nconst ok = false;\n```');
+      expect(labels(emptyItems)).toEqual([
+        t('conversation.menu.quote'),
+        t('conversation.menu.copyMarkdown'),
+        t('conversation.menu.copyPlainText'),
+      ]);
       emptyItems.filter(isItem)[1]!.run!();
+      expect(writeText).toHaveBeenLastCalledWith('The **build** failed on step two in `src/app.ts:42`.\n\n```ts\nconst ok = false;\n```');
+      emptyItems.filter(isItem)[2]!.run!();
       expect(writeText).toHaveBeenLastCalledWith('The build failed on step two in src/app.ts:42.\n\nconst ok = false;');
 
       // Right-clicking a fenced code block adds Copy Code alongside message copy actions.
@@ -243,6 +247,8 @@ describe('a chat transcript’s menu', () => {
         t('conversation.menu.openFile'),
         t('conversation.menu.openInCode'),
         t('conversation.menu.copyPath'),
+        t('conversation.menu.copyRelativePath'),
+        t('conversation.menu.quote'),
         t('conversation.menu.copyMarkdown'),
         t('conversation.menu.copyPlainText'),
       ]);
@@ -250,6 +256,8 @@ describe('a chat transcript’s menu', () => {
       expect(onOpenFile).toHaveBeenCalledWith('/proj/src/app.ts', 42);
       fileItems.filter(isItem).find((i) => i.label === t('conversation.menu.copyPath'))!.run!();
       expect(writeText).toHaveBeenLastCalledWith('/proj/src/app.ts');
+      fileItems.filter(isItem).find((i) => i.label === t('conversation.menu.copyRelativePath'))!.run!();
+      expect(writeText).toHaveBeenLastCalledWith('src/app.ts');
 
       // With text selected inside the transcript: Copy + Explain + Translate + message actions.
       select(p);
@@ -259,6 +267,7 @@ describe('a chat transcript’s menu', () => {
         t('surface.copy'),
         t('ai.menu.explain'),
         t('ai.menu.translate'),
+        t('conversation.menu.quote'),
         t('conversation.menu.copyMarkdown'),
         t('conversation.menu.copyPlainText'),
       ]);
@@ -273,11 +282,95 @@ describe('a chat transcript’s menu', () => {
       document.body.append(other);
       select(other);
       expect(rightClick(p).defaultPrevented).toBe(true);
-      expect(labels(useMenu.getState().menu!.entries)).toEqual([t('conversation.menu.copyMarkdown'), t('conversation.menu.copyPlainText')]);
+      expect(labels(useMenu.getState().menu!.entries)).toEqual([
+        t('conversation.menu.quote'),
+        t('conversation.menu.copyMarkdown'),
+        t('conversation.menu.copyPlainText'),
+      ]);
       other.remove();
     } finally {
       off();
       definePlugins([]);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('quotes into the composer, and offers a web link’s, a command’s and the message toolbar’s actions', async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const onFork = vi.fn();
+    let n = 0;
+    const evs: SourceEvent[] = [
+      { seq: (n += 256), t: 'user', content: [{ type: 'text', text: 'run the tests' }] } as ChatEvent,
+      {
+        seq: (n += 256),
+        t: 'update',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'x1',
+          title: 'Run tests',
+          kind: 'execute',
+          status: 'completed',
+          rawInput: { command: 'pnpm test' },
+          content: [{ type: 'content', content: { type: 'text', text: '\x1b[32mok\x1b[0m 3 passed\n' } }],
+        },
+      } as ChatEvent,
+      {
+        seq: (n += 256),
+        t: 'update',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'All green, see [the report](https://example.com/report).' },
+          messageId: 'm2',
+        },
+      } as ChatEvent,
+    ];
+    const src: ChatSource = { ...source, subscribe: (fn) => (evs.forEach((ev) => fn(ev)), () => {}) };
+    try {
+      await act(async () =>
+        root.render(createElement(Conversation, { source: src, kind: 'claude', base: { m: 'box', dir: '/proj' }, onFork })),
+      );
+      await vi.waitFor(() => expect(host.querySelector('.conv-agent a[href^="https://"]')).not.toBeNull(), { timeout: 5000 });
+      const pick = (label: string) =>
+        useMenu
+          .getState()
+          .menu!.entries.filter(isItem)
+          .find((i) => i.label === label)!;
+
+      // A web link: Open Link (as the browser opens it without a host's own way) and Copy Link.
+      rightClick(host.querySelector('.conv-agent a[href^="https://"]')!);
+      expect(labels(useMenu.getState().menu!.entries).slice(0, 2)).toEqual([
+        t('conversation.menu.openLink'),
+        t('conversation.menu.copyLink'),
+      ]);
+      pick(t('conversation.menu.copyLink')).run!();
+      expect(writeText).toHaveBeenLastCalledWith('https://example.com/report');
+
+      // Quote in Reply puts the message, quoted, into the composer.
+      pick(t('conversation.menu.quote')).run!();
+      await act(async () => {});
+      expect(host.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
+        '> All green, see [the report](https://example.com/report).\n\n',
+      );
+
+      // A command the agent ran: Copy Command and Copy Output (plain).
+      rightClick(host.querySelector('.conv-tool')!);
+      pick(t('conversation.menu.copyCommand')).run!();
+      expect(writeText).toHaveBeenLastCalledWith('pnpm test');
+      pick(t('conversation.menu.copyOutput')).run!();
+      expect(writeText).toHaveBeenLastCalledWith('ok 3 passed\n');
+
+      // The user's message offers what its toolbar does, by the same button.
+      rightClick(host.querySelector('.conv-user .conv-bubble')!);
+      expect(labels(useMenu.getState().menu!.entries)).toContain(t('conversation.user.forkHere'));
+      await act(async () => pick(t('conversation.user.forkHere')).run!());
+      // As its button: a fork that is not native asks first.
+      expect(host.querySelector('.conv-user-fork-lossy')).not.toBeNull();
+      expect(onFork).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
       vi.unstubAllGlobals();
     }
   });

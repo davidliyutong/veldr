@@ -4,6 +4,7 @@
 // the menu key or Shift+F10 opens its menu at the row).
 
 import { isMac } from './keys';
+import { clickSelection } from './ui/selection';
 
 /** Rows of a list carry data-nav (their id). */
 export const ROW = '[data-nav]';
@@ -13,6 +14,16 @@ export const ROW = '[data-nav]';
  * puts it on a row. A name being edited in the row keeps its presses. */
 export function keepFocus(e: React.MouseEvent) {
   if (!(e.target as HTMLElement).closest('input, textarea')) e.preventDefault();
+}
+
+/** A press on a row that can be selected with others: as keepFocus, but a
+ * press with ⌘/Ctrl or Shift, which selects, moves the keyboard to the
+ * row, so that Escape, ⌘/Ctrl+A and Delete then act on the selection
+ * and do not go to the terminal. */
+export function selectPress(e: React.MouseEvent<HTMLElement>) {
+  if ((e.target as HTMLElement).closest('input, textarea')) return;
+  e.preventDefault();
+  if (e.button === 0 && clickSelection(e) !== 'only') e.currentTarget.focus({ preventScroll: true });
 }
 
 /** Makes row the list's tab stop: the keyboard was there last. */

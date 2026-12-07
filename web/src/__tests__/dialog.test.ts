@@ -16,6 +16,7 @@ import {
 import { ApiError } from '../lib/api';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
+import { lastWorkspaceMachine, recentDirs, rememberDir } from '../state/recentDirs';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
@@ -181,6 +182,87 @@ describe('workspace dialog', () => {
     await type(host, '');
     await act(async () => create().click());
     expect(await edit).toEqual({ cwd: '', label: 'w' });
+    await unmount(root);
+  });
+
+  const machines = (...ids: string[]) =>
+    useStore
+      .getState()
+      .setMachines(
+        ids.map(
+          (id) => ({ id, label: id.toUpperCase(), kind: 'ssh', status: 'ready', info: { home: `/home/${id}` } }) as unknown as MachineState,
+        ),
+      );
+  const offered = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLElement>('.path-input-option')].map((o) => o.dataset.recent ?? o.textContent);
+
+  it('offers the folders of earlier workspaces first, removes one, and remembers the folder made', async () => {
+    localStorage.clear();
+    machines('m');
+    folders['/home/u/b'] = '/home/u/b';
+    rememberDir('m', '/home/u/a');
+    rememberDir('m', '/home/u/b');
+    rememberDir('gone', '/x');
+    const { host, root } = await mount();
+    const res = newWorkspaceDialog('m', '/home/u');
+    await act(async () => {});
+    const input = host.querySelector<HTMLInputElement>('.dialog-body input')!;
+    await act(async () => input.focus());
+    // All of them, newest first, until the field is typed in.
+    expect(offered(host)).toEqual(['/home/u/b', '/home/u/a']);
+    await act(async () => {
+      host
+        .querySelector<HTMLElement>('[data-recent="/home/u/a"] .path-input-forget')!
+        .dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    expect(recentDirs('m')).toEqual(['/home/u/b']);
+    expect(offered(host)).toEqual(['/home/u/b']);
+    await type(host, 'zz');
+    expect(offered(host)).toEqual([]);
+    await type(host, 'u/b');
+    expect(offered(host)).toEqual(['/home/u/b']);
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(input.value).toBe('/home/u/b');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => create().click());
+    expect(await res).toEqual({ cwd: '/home/u/b', label: '' });
+    expect(recentDirs('m')).toEqual(['/home/u/b']);
+    // A machine the hub no longer has keeps none.
+    expect(recentDirs('gone')).toEqual([]);
+    expect(lastWorkspaceMachine()).toBe('m');
+    await unmount(root);
+  });
+
+  it('offers the connected machines for a new workspace, the folder following the machine chosen', async () => {
+    localStorage.clear();
+    machines('m', 'n');
+    folders['/home/n'] = '/home/n';
+    const { host, root } = await mount();
+    const res = newWorkspaceDialog('m', '/home/m', (id) => `/home/${id}`);
+    await act(async () => {});
+    const select = host.querySelector<HTMLButtonElement>('.dialog-body .picker-button')!;
+    expect(select.textContent).toBe('M');
+    await act(async () => select.click());
+    const option = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((o) => o.textContent === 'N')!;
+    await act(async () => option.click());
+    expect(host.querySelector('.modal-title')?.textContent).toBe('New workspace on N');
+    expect(host.querySelector<HTMLInputElement>('.dialog-body input')!.value).toBe('/home/n');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => create().click());
+    expect(await res).toEqual({ m: 'n', cwd: '/home/n', label: '' });
+    expect(lastWorkspaceMachine()).toBe('n');
+    expect(recentDirs('n')).toEqual(['/home/n']);
+    // Without the choice (a machine's own menu) there is none.
+    const own = newWorkspaceDialog('m', '/home/m');
+    await act(async () => {});
+    expect(host.querySelector('.dialog-body .picker-button')).toBeNull();
+    useDialog.setState({ current: undefined });
+    void own;
     await unmount(root);
   });
 });

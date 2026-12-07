@@ -30,6 +30,7 @@ import {
 } from '../state/tabSelection';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
+import { answerConfirm } from './answerDialog';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
 
@@ -119,6 +120,8 @@ describe('tabSelection multi-select and batch close', () => {
     selectTabRange('m', 'ws1', 't1', 't3');
     expect(commands['tab.closeSelected'].enabled?.()).toBe(true);
     commands['tab.close'].run();
+    // From the keyboard, several terminals ending ask first.
+    expect((await answerConfirm()).title).toBe('Close 3 tabs?');
     await settle();
     expect(tabNames()).toEqual(['four']);
     expect(useMulti.getState().sel).toBeUndefined();
@@ -135,6 +138,7 @@ describe('tabSelection multi-select and batch close', () => {
     toggleTabSelection('m', 'ws1', 't4', 't1'); // adds t4 -> [t2, t4]
     expect(selectedTabKeys('m', 'ws1')).toEqual(['t2', 't4']);
     commands['tab.closeSelected'].run();
+    expect((await answerConfirm()).message).toContain('2 terminals');
     await settle();
     expect(tabNames()).toEqual(['one', 'three']);
     expect(useMulti.getState().sel).toBeUndefined();
@@ -147,7 +151,11 @@ describe('tabSelection multi-select and batch close', () => {
     const closeItem = menu.find((i) => i.label === 'Close 2 Tabs');
     expect(closeItem).toBeDefined();
 
-    expect(await closeSelectedTabs('m', 'ws1')).toBe(true);
+    // Held in the menu while terminals end; from the keyboard it asks.
+    expect(closeItem?.hold).toBe('Ends 2 terminals.');
+    const closing = closeSelectedTabs('m', 'ws1');
+    await answerConfirm();
+    expect(await closing).toBe(true);
     await settle();
     // Detached tab 'two' and unselected tab 'four' remain intact.
     expect(tabNames()).toEqual(['two', 'four']);

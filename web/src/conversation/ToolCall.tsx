@@ -5,7 +5,7 @@
 // text diff's comparison, the input as JSON) is made when it is opened, so
 // that a long conversation of closed calls costs little to draw.
 
-import { useContext, useMemo, useState, type ReactNode } from 'react';
+import { useContext, useMemo, type ReactNode } from 'react';
 import {
   ArrowRightLeft,
   Ban,
@@ -33,6 +33,7 @@ import { commandOf, exitCodeOf, formatTokens, inputText, interrupted, jsonText, 
 import { asText, isDiffV2, taskMeta, type ToolCallContent, type ToolDiff, type ToolItem, type ToolKind } from './model';
 import { Blocks, formatDuration, isShortened, TaskStopButton, TimelineActionsContext, type ItemContext } from './parts';
 import type { TaskMeta } from './source';
+import { useItemOpen } from './view/openItems';
 
 const KIND_ICONS: Record<ToolKind, typeof Wrench> = {
   read: FileText,
@@ -470,7 +471,7 @@ function buildToolCopyText(
 }
 
 export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useItemOpen(item.id);
   const kind: ToolKind = item.toolKind ?? 'other';
   const status = item.status ?? 'pending';
   const changes = useMemo(() => item.content.filter(isDiff).map(readDiff), [item.content]);

@@ -7,6 +7,7 @@ import { discard } from '#shared/lib/log.ts';
 import { Op, writeLine, type Header } from '#shared/proto/agentproto/index.ts';
 import { enableSetting } from '#kernel/feature.ts';
 import { agentDialer, checkGuarded, localSpec, running, sshSpec, TEST_ORIGIN, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { Fail } from '#kernel/fail.ts';
 import { refusal } from '#machine/dispatch.ts';
 import type { ActionContext, MachineEnv } from '#machine/feature.ts';
 import { databasesFeature, type DriverOpener } from './hub.ts';
@@ -48,6 +49,7 @@ function sqliteBackedOpener(dbPath: string): { openDriver: DriverOpener; opens: 
       insertRow: (i) => inner.insertRow(i),
       updateRow: (u) => inner.updateRow(u),
       deleteRow: (d) => inner.deleteRow(d),
+      deleteRows: (d) => inner.deleteRows(d),
       close: () => inner.close(),
     };
   };
@@ -213,6 +215,42 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
     expect(delRes.status).toBe(200);
     expect((await body(delRes)).deleted).toBe(1);
 
+    // Several rows at once: all or none, each named once, at most a page.
+    const many = (rows: unknown) =>
+      h.request('POST', `/api/p/databases/connections/${created.id}/rows/delete-many`, {
+        origin: ORIGIN,
+        body: JSON.stringify({ table: 'users', rows }),
+      });
+    const ins4 = await h.request('POST', `/api/p/databases/connections/${created.id}/rows`, {
+      origin: ORIGIN,
+      body: JSON.stringify({ table: 'users', values: { id: 4, name: 'Dan', role: 'user' } }),
+    });
+    expect(ins4.status).toBe(201);
+    const stale = await many([
+      { key: { id: 2 }, original: { id: 2, name: 'Bob', role: 'user' } },
+      { key: { id: 4 }, original: { id: 4, name: 'Stale', role: 'user' } },
+    ]);
+    expect(stale.status).toBe(409);
+    expect((await body(stale)).current).toEqual({ id: 4, name: 'Dan', role: 'user' });
+    const twice = await many([
+      { key: { id: 2 }, original: { id: 2 } },
+      { key: { id: 2 }, original: { id: 2 } },
+    ]);
+    expect(twice.status).toBe(400);
+    expect((await many([])).status).toBe(400);
+    expect((await many(Array.from({ length: 201 }, (_, i) => ({ key: { id: i + 10 }, original: { id: i + 10 } })))).status).toBe(400);
+    const left = await body<{ rows: unknown[] }>(await h.request('GET', `/api/p/databases/connections/${created.id}/rows?table=users`));
+    expect(left.rows).toHaveLength(3);
+    const ok = await many([
+      { key: { id: 2 }, original: { id: 2, name: 'Bob', role: 'user' } },
+      { key: { id: 4 }, original: { id: 4, name: 'Dan', role: 'user' } },
+    ]);
+    expect(ok.status).toBe(200);
+    expect((await body(ok)).deleted).toBe(2);
+    // The audit says how many, never which.
+    expect(h.audit.records().some((r) => r.event === 'databases.rows_delete' && r.rows === 2)).toBe(true);
+    expect(h.audit.text()).not.toContain('Dan');
+
     // Explicit session close & connection delete.
     const closeRes = await h.request('DELETE', `/api/p/databases/connections/${created.id}/session`, { origin: ORIGIN });
     expect(closeRes.status).toBe(200);
@@ -277,6 +315,31 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
       await stop();
     }
     expect(feature.hasReapTimer()).toBe(false);
+  });
+
+  test('a node of an earlier release, without the action of several rows, is said to be outdated', async () => {
+    const dial = agentDialer({
+      serve: async (h: Header, conn) => {
+        // As dispatch.ts of a node that does not know the action answers.
+        await writeLine(conn.stream, refusal(new Fail('bad_params', 400, `unknown action ${JSON.stringify(h.action)}`)));
+        conn.reader.release();
+        conn.stream.end();
+      },
+    });
+    const machines = testMachines([localSpec(), sshSpec('box')], { dial });
+    const stopHub = running(machines);
+    const h = testHub({ features: [databasesFeature()], machines, settings: { [SWITCH]: true } });
+    try {
+      await waitFor('box connected', () => machines.get('box')?.state().status === 'ready');
+      const res = await h.request('POST', '/api/m/box/p/databases/sqlite/rows/delete-many', {
+        origin: ORIGIN,
+        body: JSON.stringify({ path: '/w/a.db', table: 'kv', rows: [{ key: { k: 'a' }, original: { k: 'a' } }], allowWrite: true }),
+      });
+      expect(res.status).toBe(400);
+      expect((await body(res)).error).toBe('outdated');
+    } finally {
+      await stopHub();
+    }
   });
 
   test('machine SQLite routes bridge to databasesMachine with read-only default and 409 conflict propagation', async () => {
@@ -397,6 +460,30 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
       const confJson = await body(confRes);
       expect(confJson.error).toBe('conflict');
       expect(confJson.current).toEqual({ k: 'a', v: '1' });
+
+      // Several rows in one transaction on the machine: refused without
+      // allowWrite, all or none, then both.
+      const many = (rows: unknown, allowWrite = true) =>
+        h.request('POST', '/api/m/box/p/databases/sqlite/rows/delete-many', {
+          origin: ORIGIN,
+          body: JSON.stringify({ path: dbPath, table: 'kv', rows, allowWrite }),
+        });
+      const both = [
+        { key: { k: 'a' }, original: { k: 'a', v: '1' } },
+        { key: { k: 'b' }, original: { k: 'b', v: '2' } },
+      ];
+      const roMany = await many(both, false);
+      expect(roMany.status).toBe(403);
+      expect((await body(roMany)).error).toBe('read_only');
+      const staleMany = await many([both[0], { key: { k: 'b' }, original: { k: 'b', v: 'stale' } }]);
+      expect(staleMany.status).toBe(409);
+      expect((await body(staleMany)).current).toEqual({ k: 'b', v: '2' });
+      const left = new DatabaseSync(dbPath);
+      expect((left.prepare('SELECT COUNT(*) AS n FROM kv').get() as { n: number }).n).toBe(2);
+      left.close();
+      const okMany = await many(both);
+      expect(okMany.status).toBe(200);
+      expect((await body(okMany)).deleted).toBe(2);
 
       const closeRes = await h.request('DELETE', `/api/m/box/p/databases/sqlite/session?path=${encodeURIComponent(dbPath)}`, {
         origin: ORIGIN,

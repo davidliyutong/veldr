@@ -39,7 +39,10 @@ import {
 } from 'react';
 import type ReactMarkdown from 'react-markdown';
 import type { Components, Options } from 'react-markdown';
-import { AlertTriangle, Copy, FileText, Info, Lightbulb, MessageSquareWarning, OctagonAlert } from 'lucide-react';
+import { AlertTriangle, Copy, FileText, Image as ImageIcon, Info, Lightbulb, MessageSquareWarning, OctagonAlert } from 'lucide-react';
+import { copyImage } from '../lib/copyImage';
+import { FileExplorerService, serviceRegistry } from '../plugins/platform';
+import { copyWithFeedback } from '../ui/toast';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { findFilePaths, formatPathLocation, parseInlineFilePath } from '../terminal/links';
 import { renderMath } from '../terminal/mathRender';
@@ -345,12 +348,21 @@ function openPathContextMenu(
     { label: t('conversation.menu.openFile'), icon: <FileText />, run: () => invokeOpenPath(onOpenPath, target) },
     ...(markdownHost.pathMenuEntries?.(base, target) ?? []),
   ];
-  entries.push({
-    label: t('conversation.menu.copyPath'),
-    icon: <Copy />,
-    run: () => void navigator.clipboard?.writeText(target.path).catch(() => {}),
-  });
+  const explorer = explorerEntries(base, target.path, entries);
+  if (explorer.length) entries.push('sep', ...explorer);
+  else entries.push({ label: t('conversation.menu.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(target.path) });
   openMenu(e, entries);
+}
+
+/** The file explorer's entries for a file of the document's machine (Open
+ * to the Side, Open in Terminal, Copy Path, Copy Relative Path, Download,
+ * Reveal…) when the explorer is there, without what the menu has already
+ * (its Open File and Open in VS Code). */
+function explorerEntries(base: MarkdownBase | undefined, path: string, have: readonly MenuEntry[]): MenuEntry[] {
+  const explorer = base?.m ? serviceRegistry.peek(FileExplorerService) : undefined;
+  if (!explorer || !base) return [];
+  const taken = new Set([t('files.open'), ...have.flatMap((e) => (e === 'sep' ? [] : [e.label]))]);
+  return explorer.fileMenuEntries(base.m, [path], { root: base.dir }).filter((e) => e === 'sep' || !taken.has(e.label));
 }
 
 function linkifyProseString(
@@ -605,6 +617,14 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
       if (w.pct) style.width = w.pct;
       if (h.pct) style.height = h.pct;
     }
+    // Copy Image, and an image file's own entries (a transcript's menu is its own).
+    const onMenu = (e: MouseEvent<HTMLImageElement>) => {
+      if (e.currentTarget.closest('.conv-scroll')) return;
+      const img = e.currentTarget;
+      const entries: MenuEntry[] = [{ label: t('preview.copyImage'), icon: <ImageIcon />, run: () => void copyImage(img) }];
+      if (own !== undefined) entries.push('sep', ...explorerEntries(base, own, entries));
+      openMenu(e, entries);
+    };
     const MachineImage = markdownHost.MachineImage;
     if (base && own !== undefined && MachineImage)
       return (
@@ -617,10 +637,21 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
           height={h.attr}
           style={style}
           data-align={safeAlign}
+          onContextMenu={onMenu}
         />
       );
     return (
-      <img src={source} alt={alt ?? ''} title={title} width={w.attr} height={h.attr} style={style} data-align={safeAlign} loading="lazy" />
+      <img
+        src={source}
+        alt={alt ?? ''}
+        title={title}
+        width={w.attr}
+        height={h.attr}
+        style={style}
+        data-align={safeAlign}
+        loading="lazy"
+        onContextMenu={onMenu}
+      />
     );
   }
   const remote = typeof src === 'string' && /^https?:/i.test(src.trim()) ? safeLink(src) : undefined;

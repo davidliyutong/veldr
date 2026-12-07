@@ -2,6 +2,8 @@
 // navigation stack, and a history entry of no earlier test), and finding a
 // row or a button as the user sees them.
 import { act } from 'react';
+import { vi } from 'vitest';
+import { HOLD_MS } from '../../../web/src/ui/HoldButton.tsx';
 import { HOME, HOME_STACK, type NavEntry, type NavStack } from '../app/nav.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { currentRun, stillRunning } from './testRun.ts';
@@ -56,3 +58,20 @@ export const shownPage = (): string => {
   }
   return 'home';
 };
+
+/** Holds a button that acts only when held (the kit's HoldButton): a
+ * finger down for ms (HOLD_MS and a little), then lifted; on vitest's fake
+ * clock as on the real one. */
+export async function hold(el: HTMLElement, ms = HOLD_MS + 60): Promise<void> {
+  await act(async () => {
+    el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+  });
+  await act(async () => {
+    if (vi.isFakeTimers()) vi.advanceTimersByTime(ms);
+    else await new Promise((r) => setTimeout(r, ms));
+  });
+  await act(async () => {
+    el.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    el.click();
+  });
+}

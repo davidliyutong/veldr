@@ -14,7 +14,15 @@ import { terms } from '../state/terms';
 import * as L from '../term/layout';
 import { fileMenuEntries } from '../plugins/files/ops';
 import { useMenu, isItem } from '../contextMenu';
-import { formatCellCopy, formatRowCsv, formatRowJson } from '../plugins/databases/RowsGrid';
+import {
+  formatCellCopy,
+  formatRowCsv,
+  formatRowJson,
+  formatRowsInsert,
+  formatRowsJson,
+  formatRowsTsv,
+} from '../plugins/databases/RowsGrid';
+import { isMac } from '../keys';
 import { DatabasePane } from '../plugins/databases/DatabasePane';
 import {
   DatabaseError,
@@ -620,7 +628,7 @@ describe('DatabasePane navigation and editing', () => {
 
   /** A PostgreSQL connection with two tables, whose rows are users' unless
    * they fail (failRows), as the saved connections may (failConnections). */
-  function stubHub(opts: { failRows?: Failure; failConnections?: Failure } = {}) {
+  function stubHub(opts: { failRows?: Failure; failConnections?: Failure; rows?: Record<string, unknown>[] } = {}) {
     const calls: Array<{ method: string; url: string; body?: unknown }> = [];
     vi.stubGlobal(
       'fetch',
@@ -645,9 +653,11 @@ describe('DatabasePane navigation and editing', () => {
           });
         if (url.includes('/rows?')) {
           if (opts.failRows) return json(opts.failRows.body, opts.failRows.status);
-          const rows = [{ id: 1, name: 'Alice' }];
+          const rows = opts.rows ?? [{ id: 1, name: 'Alice' }];
           return json({ columns, rows, page: 1, pageSize: 50, total: 1, hasMore: false, primaryKeys: ['id'], readOnly: false });
         }
+        if (url.endsWith('/rows/delete-many'))
+          return json({ deleted: (JSON.parse(String(init?.body)) as { rows: unknown[] }).rows.length });
         return json({ ok: true, updated: 1, deleted: 1 });
       }),
     );
@@ -677,6 +687,8 @@ describe('DatabasePane navigation and editing', () => {
     root = createRoot(host);
     useStore.setState({ viewOnly: false, toasts: [] });
     vi.spyOn(terms, 'mutate').mockImplementation(() => true);
+    // What a pane kept of its table in its window (sessionStorage).
+    sessionStorage.clear();
   });
 
   afterEach(() => {
@@ -712,6 +724,30 @@ describe('DatabasePane navigation and editing', () => {
     await flush();
     expect(tablesRead(calls)).toEqual(['users', 'orders']);
     expect(host.querySelector('.db-title')?.textContent).toBe('public.orders');
+  });
+
+  it('shows the table, page, filters and sort it showed when the pane comes back', async () => {
+    const calls = stubHub();
+    await render();
+    const tree = host.querySelector<HTMLElement>(`[role="tree"][aria-label="${t('databases.tables')}"]`)!;
+    await act(async () => tree.focus());
+    await act(async () => void tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
+    await act(async () => void tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    await flush();
+    const cell = host.querySelectorAll<HTMLElement>('.db-grid tbody td.db-td')[1]!;
+    await act(async () => cell.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })));
+    await act(async () =>
+      (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === t('databases.rows.filterBy'))!.run!(),
+    );
+    await flush();
+    act(() => root.unmount());
+    root = createRoot(host);
+    calls.length = 0;
+    await render();
+    const read = calls.filter((c) => c.url.includes('/rows?')).map((c) => new URL(c.url, 'http://hub').searchParams);
+    expect(read[0]?.get('table')).toBe('orders');
+    expect(decodeURIComponent(read[0]!.toString())).toContain('"op":"eq","value":"Alice"');
+    useMenu.setState({ menu: undefined });
   });
 
   it('says why the rows could not be read instead of showing an empty table', async () => {
@@ -768,12 +804,49 @@ describe('DatabasePane navigation and editing', () => {
     expect(document.querySelector('.db-row-dialog')).toBeNull();
   });
 
+  it('asks before Escape or Close drops what was typed in the row dialog; its Cancel button does not', async () => {
+    stubHub();
+    await render();
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    const dialog = () => document.querySelector<HTMLElement>('.db-row-dialog');
+    const escape = () =>
+      act(async () => dialog()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    // Nothing typed: Escape closes it.
+    await escape();
+    expect(dialog()).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    const input = document.querySelector<HTMLInputElement>('#db-field-name')!;
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      set.call(input, 'Bob');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await escape();
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', title: t('databases.discardTitle') });
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(false);
+    });
+    expect(dialog()).not.toBeNull();
+    // Cancel, said on purpose, closes it.
+    await act(async () =>
+      [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t('databases.cancel'))!.click(),
+    );
+    expect(dialog()).toBeNull();
+  });
+
   it('asks with the app’s dialog before deleting a row', async () => {
     const calls = stubHub();
     await render();
     await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.delete')}"]`)!.click());
     const ask = useDialog.getState().current;
-    expect(ask).toMatchObject({ kind: 'confirm', title: t('databases.rows.delete'), danger: true });
+    expect(ask).toMatchObject({
+      kind: 'confirm',
+      title: t('databases.rows.delete'),
+      danger: true,
+      // Which row: by its key's values.
+      message: t('databases.rows.deleteConfirmKey', { key: 'id = 1', table: 'public.users' }),
+    });
     expect(calls.some((c) => c.url.endsWith('/rows/delete'))).toBe(false);
     await act(async () => {
       if (ask?.kind === 'confirm') ask.resolve(true);
@@ -781,6 +854,184 @@ describe('DatabasePane navigation and editing', () => {
     await flush();
     const del = calls.find((c) => c.url.endsWith('/rows/delete'));
     expect(del?.body).toMatchObject({ table: 'users', key: { id: 1 }, original: { id: 1, name: 'Alice' } });
+  });
+
+  describe('rows selected together', () => {
+    const three = [
+      { id: 1, name: 'Alice' },
+      { id: 2, name: 'Bob' },
+      { id: 3, name: 'Carol' },
+    ];
+    const mod = isMac ? { metaKey: true } : { ctrlKey: true };
+    const gutter = (i: number) => host.querySelectorAll<HTMLElement>('.db-grid tbody td.db-gutter')[i]!;
+    const click = (el: HTMLElement, init: MouseEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init })));
+    const picked = () => [...host.querySelectorAll('.db-grid tbody tr')].map((tr) => tr.getAttribute('aria-selected') === 'true');
+    const items = () => (useMenu.getState().menu?.entries ?? []).filter(isItem);
+
+    it('selects by the rows’ numbers: alone, a range with Shift, one more with ⌘/Ctrl; a cell’s plain click ends it', async () => {
+      stubHub({ rows: three });
+      await render();
+      await click(gutter(0));
+      expect(picked()).toEqual([true, false, false]);
+      // One row alone shows no bar: its own buttons act on it.
+      expect(host.querySelector('.db-selection')).toBeNull();
+      await click(gutter(2), { shiftKey: true });
+      expect(picked()).toEqual([true, true, true]);
+      expect(host.querySelector('.db-selection')?.textContent).toContain(t('ui.selection.count', { n: 3 }));
+      await click(gutter(1), mod);
+      expect(picked()).toEqual([true, false, true]);
+      // A cell's click with ⌘/Ctrl selects too; without, it ends the selection.
+      await click(host.querySelectorAll<HTMLElement>('.db-grid tbody tr')[1]!.querySelector<HTMLElement>('td.db-td')!, mod);
+      expect(picked()).toEqual([true, true, true]);
+      await click(host.querySelector<HTMLElement>('.db-grid tbody td.db-td')!);
+      expect(picked()).toEqual([false, false, false]);
+    });
+
+    it('takes every row of the page with ⌘/Ctrl+A and drops them with Escape', async () => {
+      stubHub({ rows: three });
+      await render();
+      const wrap = host.querySelector<HTMLElement>('.db-grid-wrap')!;
+      const key = (k: string, init: KeyboardEventInit = {}) =>
+        act(async () => void wrap.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init })));
+      await key('a', mod);
+      expect(picked()).toEqual([true, true, true]);
+      await key('Escape');
+      expect(picked()).toEqual([false, false, false]);
+    });
+
+    it('sweeps over the rows dragged down their numbers', async () => {
+      stubHub({ rows: three });
+      await render();
+      vi.stubGlobal('requestAnimationFrame', () => 1);
+      vi.stubGlobal('cancelAnimationFrame', () => {});
+      const wrap = host.querySelector<HTMLElement>('.db-grid-wrap')!;
+      Object.defineProperty(wrap, 'clientWidth', { value: 400 });
+      Object.defineProperty(wrap, 'clientHeight', { value: 400 });
+      wrap.getBoundingClientRect = () => ({ top: 0, left: 0, right: 400, bottom: 400, width: 400, height: 400, x: 0, y: 0, toJSON() {} });
+      // Rows 20 px high below a 30 px header.
+      host.querySelectorAll<HTMLElement>('.db-grid tbody tr').forEach((tr, i) => {
+        const top = 30 + i * 20;
+        tr.getBoundingClientRect = () => ({
+          top,
+          left: 0,
+          right: 400,
+          bottom: top + 20,
+          width: 400,
+          height: 20,
+          x: 0,
+          y: top,
+          toJSON() {},
+        });
+      });
+      const pointer = (el: EventTarget, type: string, y: number) =>
+        act(
+          async () => void el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: 5, clientY: y })),
+        );
+      await pointer(gutter(0), 'pointerdown', 35);
+      await pointer(window, 'pointermove', 55);
+      await pointer(window, 'pointermove', 60);
+      await pointer(window, 'pointerup', 60);
+      expect(picked()).toEqual([true, true, false]);
+    });
+
+    it('acts on all of them from a row’s menu, and deletes them after one question that names them', async () => {
+      const writeText = vi.fn(() => Promise.resolve());
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+      useMenu.setState({ menu: undefined });
+      const calls = stubHub({ rows: three });
+      await render();
+      await click(gutter(0));
+      await click(gutter(1), { shiftKey: true });
+      await act(async () =>
+        host
+          .querySelectorAll<HTMLElement>('.db-grid tbody td.db-td')[3]!
+          .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+      );
+      expect(items().map((e) => e.label)).toEqual([
+        t('databases.rows.copyCell'),
+        t('databases.rows.filterBy'),
+        t('databases.rows.filterOut'),
+        t('databases.rows.copyRowsTsv', { n: 2 }),
+        t('databases.rows.copyRowsJson', { n: 2 }),
+        t('databases.rows.copyRowsInsert', { n: 2 }),
+        t('databases.rows.deleteN', { n: 2 }),
+      ]);
+      await act(async () => items().find((e) => e.label === t('databases.rows.copyRowsTsv', { n: 2 }))!.run!());
+      expect(writeText).toHaveBeenLastCalledWith('id\tname\n1\tAlice\n2\tBob');
+      // A right click on a row outside the selection is that row's menu.
+      await act(async () =>
+        gutter(2).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+      );
+      expect(items().map((e) => e.label)).toContain(t('databases.rows.delete'));
+      expect(picked()).toEqual([false, false, true]);
+
+      await click(gutter(0), { shiftKey: true });
+      await act(async () => host.querySelector<HTMLButtonElement>('.db-selection button.danger')!.click());
+      const ask = useDialog.getState().current;
+      expect(ask).toMatchObject({
+        kind: 'confirm',
+        danger: true,
+        title: t('databases.rows.deleteManyTitle', { n: 3, table: 'public.users' }),
+        message: t('databases.rows.deleteManyMessage', { n: 3, table: 'public.users', keys: 'id = 1; id = 2; id = 3' }),
+      });
+      expect(calls.some((c) => c.url.endsWith('/rows/delete-many'))).toBe(false);
+      await act(async () => {
+        if (ask?.kind === 'confirm') ask.resolve(true);
+      });
+      await flush();
+      const del = calls.filter((c) => c.url.endsWith('/rows/delete-many'));
+      expect(del).toHaveLength(1);
+      expect(del[0]!.body).toEqual({
+        schema: 'public',
+        table: 'users',
+        rows: three.map((r) => ({ key: { id: r.id }, original: r })),
+      });
+      expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.deletedN', { n: 3 }));
+      useMenu.setState({ menu: undefined });
+    });
+
+    it('keeps a double click on a row for its editor', async () => {
+      stubHub({ rows: three });
+      await render();
+      await act(async () =>
+        host
+          .querySelectorAll('.db-grid tbody tr')[1]!
+          .querySelector('td.db-td')!
+          .dispatchEvent(new MouseEvent('dblclick', { bubbles: true })),
+      );
+      expect(document.querySelector<HTMLInputElement>('#db-field-name')?.value).toBe('Bob');
+    });
+
+    it('copies rows as tab-separated values, JSON and INSERT statements of the engine', () => {
+      const cols = [
+        { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+        { name: 'note', type: 'text', nullable: true, primaryKey: false },
+        { name: 'raw', type: 'bytea', nullable: true, primaryKey: false },
+      ];
+      const rows = [
+        { id: 1, note: 'it\'s\ta "tab"', raw: { $type: 'bytes', base64: 'AQI=' } },
+        { id: 2, note: null, raw: null },
+      ];
+      expect(formatRowsTsv(rows, cols)).toBe('id\tnote\traw\n1\t"it\'s\ta ""tab"""\tAQI=\n2\t\t');
+      expect(JSON.parse(formatRowsJson(rows, cols))).toEqual(rows);
+      expect(formatRowsInsert(rows, cols, { table: 'notes', schema: 'public', engine: 'postgres' })).toBe(
+        `INSERT INTO "public"."notes" ("id", "note", "raw") VALUES (1, 'it''s\ta "tab"', '\\x0102');\n` +
+          `INSERT INTO "public"."notes" ("id", "note", "raw") VALUES (2, NULL, NULL);`,
+      );
+      expect(formatRowsInsert([{ id: 1, note: 'a\\b', raw: null }], cols, { table: 'notes', engine: 'mysql' })).toBe(
+        "INSERT INTO `notes` (`id`, `note`, `raw`) VALUES (1, 'a\\\\b', NULL);",
+      );
+      // A SQLite table's synthetic rowid is no column an INSERT names.
+      const rowid = [
+        { name: '__rowid__', type: 'integer', nullable: false, primaryKey: true },
+        { name: 'v', type: 'boolean', nullable: true, primaryKey: false },
+      ];
+      expect(formatRowsInsert([{ __rowid__: 7, v: true }], rowid, { table: 't', engine: 'sqlite' })).toBe(
+        'INSERT INTO "t" ("v") VALUES (1);',
+      );
+      expect(formatRowsInsert(rows, cols, { table: 'c', engine: 'mongodb' })).toBeUndefined();
+    });
   });
 
   it('opens a cell context menu with Copy Cell, Copy Row (JSON) and Copy Row (CSV)', async () => {
@@ -799,21 +1050,24 @@ describe('DatabasePane navigation and editing', () => {
     const entries = (useMenu.getState().menu?.entries ?? []).filter(isItem);
     expect(entries.map((e) => e.label)).toEqual([
       t('databases.rows.copyCell'),
+      t('databases.rows.filterBy'),
+      t('databases.rows.filterOut'),
       t('databases.rows.copyRowJson'),
       t('databases.rows.copyRowCsv'),
       t('databases.rows.edit'),
       t('databases.rows.delete'),
     ]);
+    const item = (label: string) => entries.find((e) => e.label === t(label as 'databases.rows.copyCell'))!;
 
-    await act(async () => entries[0]!.run!());
+    await act(async () => item('databases.rows.copyCell').run!());
     expect(writeText).toHaveBeenLastCalledWith('Alice');
     expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.copiedCell'));
 
-    await act(async () => entries[1]!.run!());
+    await act(async () => item('databases.rows.copyRowJson').run!());
     expect(writeText).toHaveBeenLastCalledWith(JSON.stringify({ id: 1, name: 'Alice' }, null, 2));
     expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.copiedRowJson'));
 
-    await act(async () => entries[2]!.run!());
+    await act(async () => item('databases.rows.copyRowCsv').run!());
     expect(writeText).toHaveBeenLastCalledWith('1,Alice');
     expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.copiedRowCsv'));
 
@@ -838,6 +1092,13 @@ describe('DatabasePane navigation and editing', () => {
     expect(formatRowCsv(row, cols)).toBe('7,"Hello, ""world""\nline2","{""ok"":true}",aGVsbG8=,507f1f77bcf86cd799439011');
     expect(formatRowCsv({ id: 1, note: null, meta: undefined, raw: null, oid: null }, cols)).toBe('1,,,,');
     expect(JSON.parse(formatRowJson(row, cols))).toEqual(row);
+
+    // Filter by This Value: the rows are read again with that filter.
+    const calls = stubHub();
+    await act(async () => item('databases.rows.filterBy').run!());
+    await flush();
+    const read = decodeURIComponent(calls.filter((c) => c.url.includes('/rows?')).at(-1)!.url);
+    expect(read).toContain('"column":"name","op":"eq","value":"Alice"');
     useMenu.setState({ menu: undefined });
   });
 });

@@ -10,6 +10,9 @@ import { settingValue } from '../settings';
 import { mediaExt } from '../terminal/links';
 import { bridge, hasFrame, type BridgeCommand } from '../lib/bridge';
 import { reloadFrame, setStopped } from '../codeFrames';
+import { confirmDialog } from '../dialog';
+import { t } from '../i18n';
+import { codeText, failureCode, jsonBody, request } from '../lib/api';
 import { dirname, focusDom, openBeside, originOf, paneDirectory, report, whenLoaded } from './context';
 
 let lastReveal = 0;
@@ -300,11 +303,30 @@ export function createViewActions(self: ViewActionDeps) {
       reloadFrame(m, id);
     },
 
-    /** Stops a machine's code-server, which frees its memory there: this
-     * page's VS Code panes of the machine offer to start it again. */
+    /** Stops a machine's code-server after asking, which frees its memory
+     * there: it serves every window's and every client's VS Code panes of
+     * the machine, so the question names those open here and says so. This
+     * page's panes offer to start it again. A stop the hub refused is said
+     * and changes nothing here. */
     async stopCode(m: string) {
-      setStopped(m, true);
-      await fetch(`/api/m/${encodeURIComponent(m)}/code/stop`, { method: 'POST' }).catch(() => {});
+      const machine = useStore.getState().machines[m]?.label ?? m;
+      const layout = terms.layout(m);
+      const panes = (layout?.workspaces ?? []).flatMap((w) => w.tabs.flatMap((tab) => L.leavesOf(tab.root))).filter(L.isCodeLeaf).length;
+      const ok = await confirmDialog({
+        title: t('code.stopTitle', { machine }),
+        message: t(panes === 1 ? 'code.stopBodyOne' : 'code.stopBody', { n: panes }),
+        confirm: t('code.stopConfirm'),
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const res = await request(`/api/m/${encodeURIComponent(m)}/code/stop`, { method: 'POST' });
+        if (!res.ok) throw new Error(t('code.stopFailed', { machine, error: codeText(failureCode(res, await jsonBody(res))) }));
+        setStopped(m, true);
+        useStore.getState().toast(t('code.stopDone', { machine }));
+      } catch (e) {
+        report(e);
+      }
     },
   };
 }

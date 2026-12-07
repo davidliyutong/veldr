@@ -185,8 +185,16 @@ describe('the chat section of Settings', () => {
     expect(sessions[0].textContent).toContain(t('chat.manage.stopSession'));
     expect(sessions[1].textContent).not.toContain(t('chat.manage.stopSession'));
 
-    // Stop a session.
-    await act(async () => sessions[0].querySelector<HTMLButtonElement>('button.danger')!.click());
+    // Stopping a session whose agent works is held; a click that cannot be
+    // held asks, and cancelling stops nothing.
+    const stopBtn = () => qa('[data-host="m1"] [data-chat]')[0]!.querySelector<HTMLButtonElement>('button.ui-hold')!;
+    expect(stopBtn().title).toBe(t('chat.manage.stopSessionHold', { agent: 'Claude Code' }));
+    await act(async () => stopBtn().click());
+    await answer(false);
+    expect(calls.some((c) => c.url.includes('/p/chat/close'))).toBe(false);
+    // Held for the hold's time, it stops.
+    await act(async () => void stopBtn().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })));
+    await act(() => new Promise((r) => setTimeout(r, 800)));
     await act(settle);
     expect(calls.some((c) => c.method === 'POST' && c.url === `/api/m/m1/p/chat/close?chat=${A}`)).toBe(true);
 
@@ -279,6 +287,21 @@ describe('the chat section of Settings', () => {
       true,
     );
     expect(trustedRows()).toEqual(['/srv/project-b']);
+
+    // Undo trusts it again.
+    answers['POST /api/m/m1/p/chat/trust'] = () => {
+      folders = [{ cwd: '/srv/project-a', at: '2026-11-22T11:00:00Z' }, ...folders];
+      return new Response('{}', { status: 200 });
+    };
+    const toast = useStore.getState().toasts.at(-1)!;
+    expect(toast.msg).toBe(t('chat.manage.revoked', { cwd: '/srv/project-a' }));
+    expect(toast.action?.label).toBe(t('ui.undo'));
+    await act(async () => toast.action!.run());
+    await act(settle);
+    expect(calls.some((c) => c.method === 'POST' && c.url === `/api/m/m1/p/chat/trust?cwd=${encodeURIComponent('/srv/project-a')}`)).toBe(
+      true,
+    );
+    expect(trustedRows()).toEqual(['/srv/project-a', '/srv/project-b']);
 
     // Another machine's page shows its own.
     answers['GET /api/m/m2/p/chat/trusted'] = () =>

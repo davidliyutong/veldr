@@ -5,6 +5,7 @@ import { Bell } from 'lucide-react';
 import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
 import { useApp } from '../../app/context.ts';
 import { t } from '../../i18n/index.ts';
+import { hubLabel } from '../../model/hubName.ts';
 import { useMobileStore } from '../../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID } from '../../storage/index.ts';
 import { Group, Note, Rows } from '../Page.tsx';
@@ -41,7 +42,7 @@ export function NotificationsPage() {
       <Group title={t('push.lockScreen')}>
         {viaCloud.map((p) => (
           <div key={p.nsKey} className="m-push-hub">
-            <div className="m-push-hub-name">{p.hubName}</div>
+            <div className="m-push-hub-name">{hubLabel(p)}</div>
             <PushSwitch pairing={p} />
           </div>
         ))}

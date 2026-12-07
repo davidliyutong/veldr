@@ -3,7 +3,9 @@
 // connects as a session of one agent (agent.ts): the local hub as well as
 // hubs that came over ssh (`node dial`). It runs detached from its
 // clients, in a session of its own, and ends once it has had no client for
-// NodeIdle.
+// NodeIdle. Its clients are the connections on the socket and the agent's
+// sessions that came another way (a hub's session upgraded to QUIC, whose
+// connection on the socket then ends).
 //
 // One node serves an instance (run/node.lock, flock). A client of a newer
 // build (agentproto.newer) starts a node of its own build, which takes the
@@ -74,6 +76,8 @@ export interface NodeOptions {
   peerCred?: (c: Socket) => { pid: number; uid: number };
   /** The executable the vault's MCP command runs (Agent's mcpExe). */
   mcpExe?: string;
+  /** Gets the node's agent once it serves (tests). */
+  onAgent?: (agent: Agent) => void;
 }
 
 /** Serves the instance's node until it has had no client for idleMs, a
@@ -118,9 +122,19 @@ export async function runNode(o: NodeOptions): Promise<void> {
   let gone = false;
   let draining = false;
   let idle: ReturnType<typeof setTimeout> | undefined;
+  let agent: Agent | null = null;
+  /** Whether a client is there: a connection on the socket, or a session
+   * of the agent that came another way (QUIC). */
+  const busy = () => clients > 0 || (agent?.sessionCount ?? 0) > 0;
   const idleFrom = () => {
     clearTimeout(idle);
-    idle = setTimeout(() => clients === 0 && stop(), t.idleMs);
+    idle = setTimeout(() => !busy() && stop(), t.idleMs);
+  };
+  /** The last client left: a node taken over ends, another waits idleMs. */
+  const left = () => {
+    if (busy()) return;
+    if (draining) stop();
+    else idleFrom();
   };
   let server: Server | null = null;
   let ino = 0n;
@@ -142,7 +156,6 @@ export async function runNode(o: NodeOptions): Promise<void> {
     releaseLock();
   };
 
-  let agent: Agent | null = null;
   const serving = new Set<Promise<void>>();
   const accept = (c: Socket) => {
     if (gone) return void c.destroy();
@@ -152,9 +165,8 @@ export async function runNode(o: NodeOptions): Promise<void> {
       .catch((e) => log(`client: ${(e as Error).message}`))
       .finally(() => {
         serving.delete(p);
-        if (--clients > 0) return;
-        if (draining) stop();
-        else idleFrom();
+        clients--;
+        left();
       });
     serving.add(p);
   };
@@ -228,7 +240,16 @@ export async function runNode(o: NodeOptions): Promise<void> {
     // node taking leave left for this one.
     ({ server, ino } = await listenUnix(sock, accept));
     log(`serving ${sock} (build ${me.build}, version ${me.version}, pid ${me.pid ?? process.pid})`);
-    agent = new Agent({ instance: o.instance, dirs, logger: log, features: o.features, peerCred: o.peerCred, mcpExe: o.mcpExe });
+    agent = new Agent({
+      instance: o.instance,
+      dirs,
+      logger: log,
+      features: o.features,
+      peerCred: o.peerCred,
+      mcpExe: o.mcpExe,
+      onSessionEnd: left,
+    });
+    o.onAgent?.(agent);
     idleFrom();
     const build = o.build;
     // Watch the build file's directory for removal/rename so the node retires
@@ -275,7 +296,7 @@ export async function runNode(o: NodeOptions): Promise<void> {
             log(`${build} is gone; taking no new client`);
             stopBuildWatch();
             leave(true);
-            if (clients === 0) stop();
+            if (!busy()) stop();
             else draining = true;
           },
         )

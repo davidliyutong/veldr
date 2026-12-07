@@ -12,6 +12,7 @@ export function RefBadge({
   label,
   onContextMenu,
   onDoubleClick,
+  hint,
 }: {
   /** The ref (or a stash, by its name). */
   b: { kind: Ref['kind'] | 'stash'; name: string; current?: boolean };
@@ -20,6 +21,8 @@ export function RefBadge({
   label?: string;
   onContextMenu?: (e: MouseEvent<HTMLSpanElement>) => void;
   onDoubleClick?: (e: MouseEvent<HTMLSpanElement>) => void;
+  /** What a gesture on it does (a double click checks a branch out), after its name in its tooltip. */
+  hint?: string;
 }) {
   return (
     <span
@@ -27,7 +30,7 @@ export function RefBadge({
       onContextMenu={onContextMenu}
       onDoubleClick={onDoubleClick}
     >
-      <Badge className={`git-ref ${b.kind}${b.current ? ' current' : ''}`} title={b.name}>
+      <Badge className={`git-ref ${b.kind}${b.current ? ' current' : ''}`} title={hint ? `${b.name}\n${hint}` : b.name}>
         {b.kind === 'tag' && <TagIcon />}
         <span className="ellipsis">{label ?? b.name}</span>
       </Badge>

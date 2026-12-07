@@ -431,6 +431,16 @@ describe('the conversation view’s messages', () => {
     expect(opened).toEqual([['c0123456789abcdef', 'claude']]);
   });
 
+  it('links a fork’s notice to the chat it was forked from', async () => {
+    const s = new FakeSource();
+    const opened: Array<[string, string | undefined]> = [];
+    s.emit(notice(CHAT_NOTICES.forked, { fromChat: 'cfeedfacefeedface', native: true }));
+    await show(s, { onOpenChat: (id, kind) => opened.push([id, kind]) });
+    expect(q('.conv-notice-text')?.textContent).toBe(t('conversation.notice.forked'));
+    await click(q('.conv-notice .conv-link'));
+    expect(opened).toEqual([['cfeedfacefeedface', undefined]]);
+  });
+
   it('says how to start while there is no conversation, and that entries are not shown', async () => {
     const s = new FakeSource();
     await show(s);
@@ -488,6 +498,42 @@ describe('the conversation view’s tool calls', () => {
     expect(q('.conv-tool-body')?.textContent).toContain(t('conversation.tool.exitCode', { code: 1 }));
     await click(toggle('execute'));
     expect(q('.conv-term')).toBeNull();
+  });
+
+  it('keeps a tool call the user opened open when the chat is drawn again, per chat', async () => {
+    const make = (id: string) => {
+      const s = new FakeSource();
+      s.id = id;
+      s.emit(
+        call({
+          toolCallId: 'k1',
+          title: 'List',
+          kind: 'execute',
+          status: 'completed',
+          rawInput: { command: 'ls' },
+          content: [{ type: 'content', content: text('a b c\n') }],
+        }),
+      );
+      return s;
+    };
+    await show(make('chat-open-1'));
+    await click(toggle('execute'));
+    expect(toggle('execute')?.getAttribute('aria-expanded')).toBe('true');
+    // The pane goes and comes back (a new source of the same chat).
+    await act(async () => root.render(createElement('div')));
+    await show(make('chat-open-1'));
+    expect(toggle('execute')?.getAttribute('aria-expanded')).toBe('true');
+    // Another chat's item of the same id is its own.
+    await act(async () => root.render(createElement('div')));
+    await show(make('chat-open-2'));
+    expect(toggle('execute')?.getAttribute('aria-expanded')).toBe('false');
+    // Closed again, it comes back closed.
+    await act(async () => root.render(createElement('div')));
+    await show(make('chat-open-1'));
+    await click(toggle('execute'));
+    await act(async () => root.render(createElement('div')));
+    await show(make('chat-open-1'));
+    expect(toggle('execute')?.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('names what a read, a search and a fetch act on in one line, and opens a location', async () => {

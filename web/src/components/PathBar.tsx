@@ -6,7 +6,9 @@
 // a folder for the controls that show its entries; folderKey goes up and
 // into folders from a list's keys.
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
-import { ArrowUp } from 'lucide-react';
+import { ArrowUp, Copy } from 'lucide-react';
+import { openMenu } from '../contextMenu';
+import { copyWithFeedback } from '../ui/toast';
 import { t } from '../i18n';
 import { isMac } from '../keys';
 import { errorText } from '../lib/api';
@@ -63,6 +65,17 @@ export function PathBar({ path, home, onGo, up = true, label, crumb, children, c
               title={p}
               aria-current={i === list.length - 1 ? 'location' : undefined}
               onClick={() => onGo(p)}
+              // Each folder of the path can be copied (a caller's own
+              // menu, given by `crumb`, takes its place).
+              onContextMenu={(e) =>
+                openMenu(e, [
+                  {
+                    label: t('menu.copyPath'),
+                    icon: <Copy />,
+                    run: () => void copyWithFeedback(p, { done: t('pane.pathCopied', { path: p }) }),
+                  },
+                ])
+              }
               {...crumb?.(p)}
             >
               {name}

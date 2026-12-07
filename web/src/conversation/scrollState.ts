@@ -1,7 +1,8 @@
-// Per-session reading position memory for chats (in-memory LRU mirrored to
-// sessionStorage). Survives tab switches, LRU pane eviction and page reloads
-// within the current session, and clears automatically when the session ends.
-import { APP_SLUG } from '../brand';
+// Reading position memory for chats (an in-memory LRU mirrored to the
+// browser's storage). Survives tab switches, LRU pane eviction, page reloads,
+// restarts and a phone that put the app away; bounded to the
+// MAX_SAVED_SCROLLS chats read last, and forgotten with the client's scope.
+import { storage } from '../brand';
 import { inClientScope, onForgetClientScope } from '../lib/clientScope';
 
 /** Saved reading state of a chat across pane hiding, unmount/remount or reload. */
@@ -22,19 +23,19 @@ export interface SavedScrollState {
 /** The most chats whose scroll/browsing state is kept by id. */
 export const MAX_SAVED_SCROLLS = 200;
 
-const STORAGE_KEY = `${APP_SLUG}.chatScroll`;
+/** The browser storage's key (brand.ts adds the slug). */
+const STORAGE_KEY = 'chatScroll';
 const PERSIST_DEBOUNCE_MS = 250;
 
 const savedScrolls = new Map<string, SavedScrollState>();
 let loaded = false;
 let persistTimer: ReturnType<typeof setTimeout> | undefined;
 
-function readSessionStorage(): void {
+function readStored(): void {
   if (loaded) return;
   loaded = true;
   try {
-    if (typeof sessionStorage === 'undefined') return;
-    const raw = sessionStorage.getItem(STORAGE_KEY);
+    const raw = storage.get(STORAGE_KEY);
     if (!raw) return;
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return;
@@ -55,48 +56,40 @@ function readSessionStorage(): void {
       savedScrolls.set(id, st);
     }
   } catch {
-    // sessionStorage unavailable or malformed; stay in-memory only.
+    // Storage unavailable or malformed; stay in-memory only.
   }
 }
 
-function flushSessionStorage(): void {
+function flushStored(): void {
   if (persistTimer !== undefined) {
     clearTimeout(persistTimer);
     persistTimer = undefined;
   }
-  try {
-    if (typeof sessionStorage === 'undefined') return;
-    if (savedScrolls.size === 0) {
-      sessionStorage.removeItem(STORAGE_KEY);
-      return;
-    }
-    sessionStorage.setItem(STORAGE_KEY, JSON.stringify([...savedScrolls.entries()]));
-  } catch {
-    // Quota exceeded or storage unavailable.
-  }
+  if (savedScrolls.size === 0) storage.remove(STORAGE_KEY);
+  else storage.set(STORAGE_KEY, JSON.stringify([...savedScrolls.entries()]));
 }
 
 function schedulePersist(immediate = false): void {
   if (immediate) {
-    flushSessionStorage();
+    flushStored();
     return;
   }
   if (persistTimer !== undefined) return;
-  persistTimer = setTimeout(flushSessionStorage, PERSIST_DEBOUNCE_MS);
+  persistTimer = setTimeout(flushStored, PERSIST_DEBOUNCE_MS);
 }
 
 /** Non-mutating read of a chat's saved reading state (used by ChatSourceImpl
  * to pick tail vs around window on cold attach). */
 export function peekSavedScroll(id: string | undefined): SavedScrollState | undefined {
   if (!id) return undefined;
-  readSessionStorage();
+  readStored();
   return savedScrolls.get(id);
 }
 
 /** Reads and refreshes LRU position of a chat's saved reading state. */
 export function getSavedScroll(id: string | undefined): SavedScrollState | undefined {
   if (!id) return undefined;
-  readSessionStorage();
+  readStored();
   const s = savedScrolls.get(id);
   if (!s) return undefined;
   savedScrolls.delete(id);
@@ -104,10 +97,11 @@ export function getSavedScroll(id: string | undefined): SavedScrollState | undef
   return s;
 }
 
-/** Records a chat's reading state in memory and schedules sessionStorage sync. */
+/** Records a chat's reading state in memory and schedules its write to the
+ * browser's storage. */
 export function setSavedScroll(id: string | undefined, state: SavedScrollState, immediate = false): void {
   if (!id) return;
-  readSessionStorage();
+  readStored();
   savedScrolls.delete(id);
   savedScrolls.set(id, state);
   if (savedScrolls.size > MAX_SAVED_SCROLLS) savedScrolls.delete(savedScrolls.keys().next().value!);
@@ -117,7 +111,7 @@ export function setSavedScroll(id: string | undefined, state: SavedScrollState, 
 /** Drops a chat's saved reading state (e.g. after rewind / reset). */
 export function deleteSavedScroll(id: string | undefined): void {
   if (!id) return;
-  readSessionStorage();
+  readStored();
   if (!savedScrolls.delete(id)) return;
   schedulePersist(true);
 }
@@ -125,7 +119,7 @@ export function deleteSavedScroll(id: string | undefined): void {
 // The reading positions of a scope's chats and transcripts (keyed by their
 // sources' ids, in the client's scope) go with it.
 onForgetClientScope((scope) => {
-  readSessionStorage();
+  readStored();
   let changed = false;
   for (const id of [...savedScrolls.keys()]) if (inClientScope(id, scope)) changed = savedScrolls.delete(id) || changed;
   if (changed) schedulePersist(true);
@@ -139,9 +133,5 @@ export function clearSavedScrolls(): void {
   }
   savedScrolls.clear();
   loaded = false;
-  try {
-    if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(STORAGE_KEY);
-  } catch {
-    // ignore
-  }
+  storage.remove(STORAGE_KEY);
 }

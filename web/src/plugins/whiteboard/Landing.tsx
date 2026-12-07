@@ -5,12 +5,21 @@
 // pane in place of the landing. Arrow keys, Home and End move between the
 // actions; Enter or Space picks one.
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { PenTool, Plus } from 'lucide-react';
+import { ExternalLink, History, PenTool, Plus, Trash2 } from 'lucide-react';
+import { openMenu } from '../../contextMenu';
 import { relativeTime } from '../../conversation/format';
 import { locale, t } from '../../i18n';
 import { ErrorState, LoadingState } from '../../ui';
 import { whiteboardErrorText, type WhiteboardSummary } from './api';
-import { isBoundToWorkspace, loadWhiteboards, recentBoards, useWhiteboards, type RecentEntry } from './state';
+import {
+  deleteWhiteboard,
+  forgetBoardOpened,
+  isBoundToWorkspace,
+  loadWhiteboards,
+  recentBoards,
+  useWhiteboards,
+  type RecentEntry,
+} from './state';
 
 /** How many boards each group lists at first, and how many more each "Show more" adds. */
 export const LANDING_SHOWN = 12;
@@ -117,8 +126,8 @@ export function WhiteboardLanding({ m, workspace, readOnly, focused, onOpen, onC
         <div className="whiteboard-landing-empty">{t('whiteboard.boardsEmpty')}</div>
       ) : (
         <>
-          <LandingGroup label={t('whiteboard.boardsHere')} entries={here} now={now} onOpen={onOpen} />
-          <LandingGroup label={t('whiteboard.boardsOther')} entries={others} now={now} onOpen={onOpen} />
+          <LandingGroup label={t('whiteboard.boardsHere')} entries={here} now={now} readOnly={readOnly} onOpen={onOpen} />
+          <LandingGroup label={t('whiteboard.boardsOther')} entries={others} now={now} readOnly={readOnly} onOpen={onOpen} />
         </>
       )}
     </div>
@@ -129,11 +138,13 @@ function LandingGroup({
   label,
   entries,
   now,
+  readOnly,
   onOpen,
 }: {
   label: string;
   entries: readonly RecentEntry[];
   now: number;
+  readOnly: boolean;
   onOpen(boardId: string): void;
 }) {
   const [shown, setShown] = useState(LANDING_SHOWN);
@@ -154,6 +165,26 @@ function LandingGroup({
                 data-board-id={board.id}
                 title={title}
                 onClick={() => onOpen(board.id)}
+                onContextMenu={(e) =>
+                  openMenu(e, [
+                    { label: t('whiteboard.panel.open'), icon: <ExternalLink />, run: () => onOpen(board.id) },
+                    // Only what this browser opened is its own to forget.
+                    ...(opened
+                      ? [{ label: t('whiteboard.landing.forget'), icon: <History />, run: () => forgetBoardOpened(board.id) }]
+                      : []),
+                    ...(readOnly
+                      ? []
+                      : [
+                          'sep' as const,
+                          {
+                            label: t('whiteboard.deleteBoard'),
+                            icon: <Trash2 />,
+                            danger: true,
+                            run: () => void deleteWhiteboard(board.id, board.title),
+                          },
+                        ]),
+                  ])
+                }
               >
                 <PenTool className="whiteboard-landing-item-icon" aria-hidden />
                 <span className="whiteboard-landing-item-title">{title}</span>

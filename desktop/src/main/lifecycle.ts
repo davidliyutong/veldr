@@ -8,6 +8,7 @@ import {
   powerMonitor,
   safeStorage,
   session,
+  shell,
   systemPreferences,
   WebContentsView,
   type WebContentsViewConstructorOptions,
@@ -29,6 +30,8 @@ import {
   watchBackendSources,
   type DebugPortDecision,
 } from '../devMode';
+import { DownloadRecords, fileDownloadsHost } from '../downloads';
+import { browserContextMenu } from './contextMenu';
 import { enclaveFor, helperPath, helperRunner } from '../enclave';
 import { answered, unattended } from './unattended';
 import { followHub } from '../follow';
@@ -52,6 +55,7 @@ import { APP_PARTITION, blocksWebAuthn, BROWSER_PARTITION, hostResolver } from '
 import { serveApp } from '../protocol';
 import { RemoteBrowserLinks } from '../remoteBrowser';
 import { RemoteForwardsManager } from '../remoteForwards';
+import { fileRemoteForwardStore, REMOTE_FORWARDS_FILE } from '../remoteForwards/saved';
 import { RemoteVaultRouter } from '../remoteVault';
 import { startupGate } from '../startup';
 import { dirAssets } from '../uiAssets';
@@ -284,6 +288,13 @@ export async function bootApp(
   installWindowPermissions(ses, origin, platform);
 
   const userDataDir = app.getPath('userData');
+  // Where the windows' downloads were saved, for the downloads panel's Show
+  // in Finder and Open (downloads.ts); a paired hub's sessions are followed
+  // as they are set up (protocol.ts ensureRemoteHubRouter).
+  state.downloads = new DownloadRecords(fileDownloadsHost(join(userDataDir, 'downloads.json'), shell));
+  ses.on('will-download', (_ev, item) => state.downloads?.track(DEFAULT_LOCAL_HUB_ID, origin, item));
+  // A web page's right-click in the browser pane: the shell's menu.
+  state.adapters.onBrowserContextMenu = (wc, params) => browserContextMenu(state, wc, params);
   // CRITICAL (macOS lazy Keychain): keychainStep() builds the lazy migration
   // thunk without invoking safeStorage or Keychain until genuinely needed.
   const prepareKeychain = keychainStep(platform);
@@ -318,6 +329,7 @@ export async function bootApp(
     },
     onRemoved: async (hubId) => {
       state.remoteVault?.invalidate(hubId);
+      state.downloads?.forgetHub(hubId);
       state.remoteForwards?.onHubRemoved(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
       for (const entry of [...state.detachedWindows.values()]) {
@@ -363,6 +375,9 @@ export async function bootApp(
     sessions: hubsManager,
     getDeviceId: (hubId) => hubsManager.store.get(hubId)?.deviceId || hubsManager.deviceKeys.cachedPublicKeyHex(),
     onChanged: (ev) => broadcastForwardsChanged(state, ev),
+    // The manual forwards come back once their Hub is connected.
+    store: fileRemoteForwardStore(join(userDataDir, REMOTE_FORWARDS_FILE)),
+    logger: (line) => console.warn(line),
   });
   forwardsManager.startReaper();
   state.remoteForwards = forwardsManager;

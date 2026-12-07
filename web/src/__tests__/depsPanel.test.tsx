@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useDialog } from '../dialog';
 import { DependenciesPanel } from '../components/settings/DependenciesPanel';
 import { depsEn } from '../i18n/deps.en';
 import { depsZhCN } from '../i18n/deps.zh-CN';
@@ -359,6 +360,13 @@ describe('DependenciesPanel', () => {
     const rollbackBtn = host.querySelector('[data-dep-rollback-btn="code-server"]') as HTMLButtonElement;
     expect(rollbackBtn).not.toBeNull();
     await act(async () => rollbackBtn.click());
+    // It asks first, naming who pinned it.
+    const ask = useDialog.getState().current;
+    expect(ask?.kind).toBe('confirm');
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(true);
+    });
     await flush();
     expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/p/deps/override/code-server')).toBe(true);
     expect(host.querySelector('[data-dep-rollback-btn="code-server"]')).toBeNull();

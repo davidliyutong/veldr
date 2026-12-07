@@ -8,6 +8,7 @@ import * as chat from '#shared/proto/chatproto/index.ts';
 import { listenUnix } from '#machine/sockets.ts';
 import { closeQuietly, tryLock } from '#machine/sys/fs.ts';
 import type { Adapters, ClientInfo, McpServer } from '../../adapter.ts';
+import { SWEEP_TIMING } from '../../groups.ts';
 import { validOption } from '../chat.ts';
 import type { Env } from '../env.ts';
 import type { SubscriberLimits } from '../subscriber.ts';
@@ -39,6 +40,12 @@ export interface HostTiming {
   /** How long the attached connections have to take the end of their chats
    * when the host stops. */
   stopFlush: number;
+  /** How often the processes of the agents' groups are looked at for their
+   * records (#features/chat/machine/groups.ts). */
+  groupsLook: number;
+  /** How long a group that a host that was killed left has after SIGTERM
+   * before SIGKILL (groups.ts sweepGroups). */
+  groupsTerm: number;
 }
 
 export const HOST_TIMING: HostTiming = {
@@ -54,6 +61,8 @@ export const HOST_TIMING: HostTiming = {
   stopDeadline: chat.STOP_GRACE_MS,
   requestTimeout: 10_000,
   stopFlush: 2000,
+  groupsLook: 30_000,
+  groupsTerm: SWEEP_TIMING.termMs,
 };
 
 /** The connections served at a time. */

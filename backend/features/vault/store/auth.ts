@@ -54,11 +54,13 @@ import {
   MODE_PASSPHRASE,
   ownerOf,
   runes,
+  sshAdOf,
   validApp,
   validMachineID,
   type Authenticator,
   type Entry,
   type Guard,
+  type SSHEntry,
   type StoreInternal,
   type StoreVerifier,
   type Window,
@@ -237,6 +239,15 @@ async function rekey(ctx: StoreInternal, cur: Key | null, passphrase: string, w:
     entries.push({ ...e, value: await seal(nk, plain, adOf(e)) });
     plain.fill(0);
   }
+  // Saved ssh sign-in secrets follow the key; one that does not open is
+  // dropped (the machine asks again), as nothing depends on it.
+  const ssh: SSHEntry[] = [];
+  for (const e of f.ssh) {
+    const plain = cur && (await open(cur, e.value, sshAdOf(e)).catch(() => null));
+    if (!plain) continue;
+    ssh.push({ ...e, value: await seal(nk, plain, sshAdOf(e)) });
+    plain.fill(0);
+  }
   let guard: Sealed | undefined;
   if (f.guard) {
     if (!cur) throw new VaultError('corrupt', 'a value cannot be decrypted');
@@ -252,6 +263,7 @@ async function rekey(ctx: StoreInternal, cur: Key | null, passphrase: string, w:
   const win = await sealWindow(nk, w, ctx.now());
   ctx.commit({
     entries,
+    ssh,
     version: FILE_VERSION,
     mode: MODE_PASSPHRASE,
     kdf,

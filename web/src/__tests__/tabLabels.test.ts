@@ -82,7 +82,9 @@ describe('tab labels', () => {
   it('shows numbers for tabs without a name, the name otherwise, the title in the tooltip', async () => {
     await act(async () => root.render(createElement(Workspace)));
     expect(tabs().map((t) => t.querySelector('.tab-label')?.textContent)).toEqual(['1', 'server', '3']);
-    expect(tabs()[0].title).toBe('yutong@nus-ws-1:~ · double-click to rename · drag to reorder');
+    expect(tabs()[0].title).toBe(
+      'yutong@nus-ws-1:~ · double-click to rename · drag to reorder, out of the window for a new window · middle-click to close · ⌘/Ctrl- or Shift-click to select several',
+    );
     expect(tabs()[0].getAttribute('aria-label')).toBe('Tab 1: yutong@nus-ws-1:~');
     expect(tabs()[1].title).toContain('server · yutong@nus-ws-1:~');
     // A tab of two panes: a split mark, the count in the tooltip.

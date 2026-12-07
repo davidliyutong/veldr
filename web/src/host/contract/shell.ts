@@ -57,6 +57,7 @@ export interface DesktopBrowser {
 
 export interface DesktopProfiles {
   deletePartition?: CallMethod<'profiles.deletePartition'>;
+  clearData?: CallMethod<'profiles.clearData'>;
   sync: CallMethod<'profiles.sync'>;
   appIcons?: CallMethod<'profiles.appIcons'>;
   onAppIcon?: EventMethod<'profiles.appIcon'>;
@@ -110,6 +111,13 @@ export interface DesktopForwards {
   onChanged: EventMethod<'forwards.changed'>;
 }
 
+/** Files the app's windows downloaded, on this computer (contract/downloads.ts). */
+export interface DesktopDownloads {
+  saved: CallMethod<'downloads.saved'>;
+  reveal: CallMethod<'downloads.reveal'>;
+  open: CallMethod<'downloads.open'>;
+}
+
 /** Preload bridge exposed on window.desktopShell in the main window (derived
  * from HOST_ENDPOINTS). Only web/src/host/desktop/ may access this directly. */
 export interface DesktopShell {
@@ -134,6 +142,7 @@ export interface DesktopShell {
   vscode?: DesktopVscode;
   hubs?: DesktopHubs;
   forwards?: DesktopForwards;
+  downloads?: DesktopDownloads;
   metrics?: CallMethod<'metrics.sample'>;
   notifications?: DesktopNotifications;
   windows?: DesktopWindows;
@@ -159,5 +168,6 @@ export type DetachedDesktopShell = Pick<
   | 'profiles'
   | 'vscode'
   | 'forwards'
+  | 'downloads'
   | 'materials'
 >;

@@ -14,6 +14,7 @@ import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
+import { answerConfirm } from './answerDialog';
 import { actions } from '../actions';
 import {
   bindWindow,
@@ -236,7 +237,14 @@ describe('a VS Code pane', () => {
     useFrames.setState({ frames: { [frameKey('a', 'c1')]: { m: 'a', id: 'c1', folder: '/x', load: 0 } } });
     actions.reloadCode('a', 'c1');
     expect(useFrames.getState().frames[frameKey('a', 'c1')].load).toBe(1);
-    await actions.stopCode('a');
+    // It serves every window and device: it asks first, and cancelling stops nothing.
+    let stopping = actions.stopCode('a');
+    expect((await answerConfirm(false)).title).toBe('Stop VS Code on a?');
+    await stopping;
+    expect(posts).toEqual([]);
+    stopping = actions.stopCode('a');
+    await answerConfirm();
+    await stopping;
     expect(useFrames.getState().stopped).toEqual({ a: true });
     expect(posts).toEqual([{ url: '/api/m/a/code/stop', body: {} }]);
   });

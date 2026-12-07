@@ -378,6 +378,38 @@ describe('a terminal’s pane', () => {
     }
   });
 
+  // Select All and Clear act on this view's emulator: nothing reaches the
+  // program, and Clear is not offered while a full-screen program has the
+  // alternate screen.
+  it('selects all and clears its view from its menu, sending nothing to the program', async () => {
+    try {
+      const { p } = pane();
+      await loadEmulator();
+      link.handler!.output(enc(NEW_SHELL + Array.from({ length: 40 }, (_, i) => `out ${i}\r\n`).join('') + '$ '));
+      await settle(120);
+      const host = document.body.lastElementChild as HTMLElement;
+      const rightClick = () =>
+        host.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 40, clientY: 8 }));
+      const item = (label: string) => (useMenu.getState().menu?.entries ?? []).filter(isItem).find((i) => i.label === label);
+      rightClick();
+      item(t('surface.selectAll'))!.run!();
+      expect(p.selectionText()).toContain('out 0');
+      rightClick();
+      item(t('surface.clear'))!.run!();
+      await settle(20);
+      expect(p.term!.scrollbar().total).toBe(p.term!.rows);
+      expect(lines(p.term!).filter(Boolean)).toEqual(['$']);
+      expect(p.term!.hasSelection).toBe(false);
+      link.handler!.output(enc('\x1b[?1049h'));
+      await settle(20);
+      rightClick();
+      expect(item(t('surface.clear'))).toBeUndefined();
+      expect(link.written).toEqual([]);
+    } finally {
+      useMenu.setState({ menu: undefined });
+    }
+  });
+
   describe('with a prelude', () => {
     // A saved snapshot of a terminal of 80 by 24 that ran a shell: plain
     // and styled history lines, then its screen (stopping before the

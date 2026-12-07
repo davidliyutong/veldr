@@ -73,6 +73,11 @@
 .chat-rows {
   flex: none;
 }
+/* The bar of the chats selected together, above their list. */
+.chat-selection {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+}
 /* The agent's mark in a row's meta line, on the text's line. */
 .chat-row-icon {
   width: var(--ic-sm);

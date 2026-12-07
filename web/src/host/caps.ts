@@ -32,6 +32,8 @@ export interface HostCaps {
   readonly isolatedVscode: boolean;
   readonly hubs: boolean;
   readonly forwards: boolean;
+  /** Downloads can be shown in the file manager and opened. */
+  readonly downloads: boolean;
 }
 
 /** Computes a capability snapshot from a HostPorts implementation. */
@@ -62,5 +64,6 @@ export function capsOf(ports: HostPorts): HostCaps {
     isolatedVscode: ports.vscode.available,
     hubs: ports.hubs.available,
     forwards: ports.forwards.available,
+    downloads: ports.downloads.available,
   };
 }

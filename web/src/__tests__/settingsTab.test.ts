@@ -209,6 +209,28 @@ describe('settings page', () => {
     expect(q('.settings-page')).not.toBeNull();
   });
 
+  it('offers the search again after one of its results was opened', async () => {
+    await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+    const search = q<HTMLInputElement>('.settings-search input')!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      set.call(search, 'scroll');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(q('[data-settings-back]')).toBeNull();
+    // A result's page opened: the search is gone, a way back to it is not.
+    await act(async () => q<HTMLButtonElement>('.settings-section h3 button')!.click());
+    expect(useStore.getState().settingsTab?.view.query).toBe('');
+    const back = q<HTMLButtonElement>('[data-settings-back]')!;
+    expect(back.textContent).toContain('scroll');
+    await act(async () => back.click());
+    expect(useStore.getState().settingsTab?.view.query).toBe('scroll');
+    // A page chosen in the navigation ends it.
+    await act(async () => q<HTMLButtonElement>('.settings-section h3 button')!.click());
+    await act(async () => byText('.settings-nav button', 'Notifications').click());
+    expect(q('[data-settings-back]')).toBeNull();
+  });
+
   it('registers FindTarget that focuses and selects the settings search input', async () => {
     await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
     const search = q<HTMLInputElement>('.settings-search input')!;

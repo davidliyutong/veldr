@@ -10,6 +10,7 @@ import { useApp } from '../../app/context.ts';
 import { navigateBack } from '../../app/navigation.ts';
 import { CloudPairingStage, DirectPairingStage, type DirectPairingProgress } from '../../auth/index.ts';
 import { t } from '../../i18n/index.ts';
+import { hubLabel } from '../../model/hubName.ts';
 import { pairingErrorText, isPairingAborted } from '../pairingText.ts';
 import { qrScanSupported } from '../qrSupport.ts';
 import { Group, Note } from '../Page.tsx';
@@ -46,7 +47,7 @@ function progressText(progress: PairingProgress): string | null {
     case DirectPairingStage.Connecting:
       return t('pair.connecting');
     case DirectPairingStage.Approved:
-      return t('pair.paired', { hub: progress.pairing.hubName });
+      return t('pair.paired', { hub: hubLabel(progress.pairing) });
     default:
       return null;
   }
@@ -149,7 +150,11 @@ export function PairPage() {
       {progress?.stage === DirectPairingStage.Waiting && (
         <Group title={t('pair.fingerprintLabel')}>
           <div className="pair-waiting" role="status">
-            <p className="m-form-hint">{t('pair.waitingApproval', { hub: progress.hubName })}</p>
+            <p className="m-form-hint">
+              {t('pair.waitingApproval', {
+                hub: hubLabel({ hubId: progress.hubId, hubName: progress.hubName, hubPubkey: progress.hubPubkey }),
+              })}
+            </p>
             <div className="pair-fingerprint mono">{progress.fingerprint}</div>
             <p className="m-form-hint">{t('pair.fingerprintHint')}</p>
             <Countdown until={progress.decideBy} />

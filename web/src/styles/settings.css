@@ -196,6 +196,16 @@
 .settings-content {
   max-width: 56rem;
 }
+.settings-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 10px 0 0;
+}
+.settings-back svg {
+  width: 14px;
+  height: 14px;
+}
 .settings-page-title {
   margin: 14px 0 6px;
   font-size: var(--fs-xl);

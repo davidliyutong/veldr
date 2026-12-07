@@ -11,6 +11,7 @@ import { Fail } from '#shared/lib/fail.ts';
 import { Op, readLine, writeLine } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import type { MachineSession } from '#machine/feature.ts';
+import { KNOWN_SESSION } from '../protocol.ts';
 
 /** How long a hub has to take a relayed call's stream. The hub bounds a
  * call's own waits (wait_for, approvals) itself. */
@@ -39,17 +40,44 @@ export interface SocketRequest {
 }
 
 /** The answer to rpc when nothing past the node answers it: a tool call's
- * failure is its result, as the hub's are; anything else an error. */
-export function unanswered(rpc: Rpc, code: string, message: string): Rpc {
+ * failure is its result, as the hub's are; anything else an error. notSent:
+ * the request reached no hub (no node serves the socket, no hub is
+ * connected), so that asking again repeats nothing (notSentTo). */
+export function unanswered(rpc: Rpc, code: string, message: string, notSent = false): Rpc {
   const id = rpc.id ?? null;
   if (rpc.method === 'tools/call') {
     return {
       jsonrpc: '2.0',
       id,
-      result: { content: [{ type: 'text', text: JSON.stringify({ error: code, message }) }], isError: true },
+      result: {
+        content: [{ type: 'text', text: JSON.stringify({ error: code, message }) }],
+        isError: true,
+        ...(notSent ? { _meta: { [NOT_SENT]: true } } : {}),
+      },
     };
   }
-  return { jsonrpc: '2.0', id, error: { code: INTERNAL_ERROR, message: `${code}: ${message}` } };
+  return {
+    jsonrpc: '2.0',
+    id,
+    error: { code: INTERNAL_ERROR, message: `${code}: ${message}`, ...(notSent ? { data: { [NOT_SENT]: true } } : {}) },
+  };
+}
+
+/** The mark of an answer to a request that reached no hub. */
+const NOT_SENT = 'notSent';
+
+/** Whether res answers a request that reached no hub (unanswered's
+ * notSent): the request may be sent again. */
+export function notSentTo(res: Rpc): boolean {
+  const mark = res.error ? res.error.data : isObject(res.result) ? res.result._meta : undefined;
+  return isObject(mark) && mark[NOT_SENT] === true;
+}
+
+/** Whether res, a hub's answer, says the request's session is another
+ * hub's. */
+function ofAnotherHub(res: Rpc): boolean {
+  const meta = isObject(res.result) ? res.result._meta : undefined;
+  return isObject(meta) && meta[KNOWN_SESSION] === false;
 }
 
 /** Asks hub's session once, over a stream of op collab.mcp: the hub's
@@ -74,18 +102,21 @@ export async function askHub(hub: Pick<MachineSession, 'ask'>, req: SocketReques
  * lists them), newest first: a tool call until a hub has the session (a
  * node may serve several hubs, and a session is the hub's that registered
  * it), anything else (tools/list, initialize) until a hub answers it
- * without an error. A hub that refuses the stream (its collab plugin off,
- * a build without the op) or breaks it is passed over either way. */
+ * without an error, the session's own hub before another (the hub that
+ * has the session learns from the request that the agent has its server:
+ * KNOWN_SESSION). A hub that refuses the stream (its collab plugin off, a
+ * build without the op) or breaks it is passed over either way. */
 export async function relayToHubs(
   sessions: readonly Pick<MachineSession, 'ask'>[],
   req: SocketRequest,
   signal?: AbortSignal,
 ): Promise<Rpc> {
   const hubs = [...sessions].reverse();
-  if (hubs.length === 0) return unanswered(req.rpc, 'unavailable', `no ${NAME} hub is connected to this machine`);
+  if (hubs.length === 0) return unanswered(req.rpc, 'unavailable', `no ${NAME} hub is connected to this machine`, true);
   const toolCall = req.rpc.method === 'tools/call';
   let failure = '';
   let refused: Rpc | undefined;
+  let other: Rpc | undefined;
   for (const hub of hubs) {
     let res: unknown;
     try {
@@ -98,12 +129,15 @@ export async function relayToHubs(
     if (isObject(res) && res.unknownSession === true) continue;
     if (isObject(res) && res.jsonrpc === '2.0') {
       const rpc = res as unknown as Rpc;
-      if (toolCall || !rpc.error) return rpc;
-      refused ??= rpc;
+      if (toolCall) return rpc;
+      if (rpc.error) refused ??= rpc;
+      else if (ofAnotherHub(rpc)) other ??= rpc;
+      else return rpc;
       continue;
     }
     failure = 'the hub gave no answer';
   }
+  if (other) return other;
   if (refused) return refused;
   if (failure) return unanswered(req.rpc, 'unavailable', failure);
   return unanswered(req.rpc, 'session_not_found', `no hub connected to this machine has the agent session ${req.session}`);

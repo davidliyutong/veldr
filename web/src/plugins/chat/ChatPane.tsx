@@ -22,7 +22,8 @@ import { GitRepoService, serviceRegistry } from '../platform';
 import { pluginOn, usePluginList } from '../registry';
 import { compactOptionsEnabled, failureText, fullAccessAllowed, minimapEnabled, rememberModel } from './api';
 import { stateLabel, useChatKind } from './ChatHeader';
-import { agentName, brandKindIcon, forkChat, openChat, useChatUi } from './ops';
+import { agentName, brandKindIcon, chatPaneClosed, forkChat, openChat, openSideChat, useChatUi } from './ops';
+import { FINAL } from './chatSource';
 import { useChatSource } from './source';
 import { chatGone, chatTitle, follow, liveKey, useChats } from './state';
 import { chatRef } from './view';
@@ -157,6 +158,15 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     [m, chat, pane],
   );
 
+  const onSideChat = useCallback(
+    async (question: string) => {
+      await openSideChat(m, chat, { question, from: pane });
+    },
+    [m, chat, pane],
+  );
+  // The pane closed (not the page): a side chat ends what it started.
+  useEffect(() => () => chatPaneClosed(m, chat), [m, chat]);
+
   const onOpenChat = useCallback(
     (chatId: string, chatKind?: string) => {
       void openChat(m, chatId, chatKind ?? '', pane);
@@ -194,6 +204,12 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
         <div className="chat-banner error" role="alert">
           <TriangleAlert aria-hidden />
           <span>{failureText(failed, agent, 'chat.attachFailed')}</span>
+          {/* It is tried again by itself, later and later: Retry Now does it now. */}
+          {source && !FINAL.has(failed.code) && (
+            <button type="button" className="ghost sm" onClick={() => source.wake()}>
+              {t('chat.retryNow')}
+            </button>
+          )}
         </div>
       )}
       {stderr && <Stderr text={stderr} />}
@@ -238,6 +254,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             agentIcon={agentIcon}
             modelPicker={modelPicker}
             onFork={viewOnly ? undefined : onFork}
+            onSideChat={viewOnly || gone ? undefined : onSideChat}
             onOpenChat={onOpenChat}
             onOpenFile={onOpenFile}
           />

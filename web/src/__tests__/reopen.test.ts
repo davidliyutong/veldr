@@ -11,7 +11,8 @@ import type { MachineState } from '../lib/machine';
 import { actions, followShown } from '../actions';
 import { commandEnabled, runCommand } from '../keymap';
 import '../commands';
-import { resetClosed } from '../closedPanes';
+import { MAX_REOPEN, resetClosed, takeClosed } from '../closedPanes';
+import { readPersistent } from '../lib/persistentState';
 import { useDialog } from '../dialog';
 import { canGo, go, isSettingsSpot, noteFocus, recentPanes, recentSpots, resetHistory, type Place } from '../paneHistory';
 import * as L from '../term/layout';
@@ -212,6 +213,66 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     expect(commandEnabled('pane.undoClose')).toBe(false);
   });
 
+  it('reopens closed tabs’ views and the settings tab once the time to undo is over, the newest first', async () => {
+    const view = (id: string, path: string) => ({ view: { id, plugin: 'files', kind: 'editor', path } });
+    hub.model.mutate('m', (l) => ({
+      ...l,
+      workspaces: [
+        {
+          ...l.workspaces[0],
+          tabs: [
+            { root: split('horizontal', 0.5, t('t1'), view('v1', '/srv/a/x.ts')), focused: 'view:v1', name: 'mixed' },
+            { root: view('v2', '/srv/b/y.ts'), focused: 'view:v2', name: 'file' },
+            { root: t('t2'), focused: 't2', name: 'term' },
+          ],
+          selected: 2,
+        },
+      ],
+    }));
+    await tick();
+    await actions.closeTab('m', 'wwwwwwww', 0);
+    await tick(10);
+    await actions.closeTab('m', 'wwwwwwww', 0);
+    await tick(10);
+    useStore.getState().openSettings({ page: 'appearance' });
+    useStore.getState().openSettings(false);
+    await tick(350);
+    // The terminal of the first tab ended; what ended nothing can come back.
+    expect(killed()).toEqual(['t1']);
+    expect(tabs().map((x) => x.name)).toEqual(['term']);
+    expect(commandEnabled('pane.undoClose')).toBe(true);
+    runCommand('pane.undoClose');
+    expect(useStore.getState().settingsTab?.view).toEqual({ page: 'appearance' });
+    runCommand('pane.undoClose');
+    await tick();
+    expect(tabs().map((x) => x.name)).toEqual(['file', 'term']);
+    // A tab whose terminal ended comes back with its views only.
+    runCommand('pane.undoClose');
+    await tick();
+    expect(tabs()[0]).toEqual({ root: view('v1', '/srv/a/x.ts'), focused: 'view:v1', name: 'mixed' });
+    expect(commandEnabled('pane.undoClose')).toBe(false);
+    expect(killed()).toEqual(['t1']);
+  });
+
+  it('keeps the history of closed views in this window’s storage (a reload keeps it), at most MAX_REOPEN of them', async () => {
+    const many = Array.from({ length: MAX_REOPEN + 2 }, (_, i) => ({
+      root: { view: { id: `v${i}`, plugin: 'files', kind: 'editor', path: `/f${i}` } },
+      focused: `view:v${i}`,
+      name: `f${i}`,
+    }));
+    hub.model.mutate('m', (l) => ({ ...l, workspaces: [{ ...l.workspaces[0], tabs: many, selected: 0 }] }));
+    await tick();
+    for (let i = 0; i < many.length; i++) {
+      await actions.closeTab('m', 'wwwwwwww', 0);
+      await tick(1);
+    }
+    await tick(350);
+    // Their time is over: a closing taken by its group finds none, and they went into the history.
+    expect(takeClosed(Date.now(), 0).tabs).toEqual([]);
+    const kept = readPersistent<Array<{ tab: { tab: L.Tab } }>>('closedTabs', [], { backing: 'session' });
+    expect(kept.map((e) => e.tab.tab.name)).toEqual(many.slice(2).map((x) => x.name));
+  });
+
   it('closing the shown tab shows the tab seen before it', async () => {
     await setup([running('t3', '/srv/c'), running('t4', '/srv/d')]);
     hub.model.mutate('m', (l) => L.openTerminal(L.openTerminal(l, 't3', 'wwwwwwww'), 't4', 'wwwwwwww'));
@@ -376,6 +437,8 @@ describe('going back and forward through the settings tab', () => {
     vi.useFakeTimers();
     resetHistory();
     useStore.getState().openSettings(false);
+    // The page the settings showed last is kept by the browser: each test starts without one.
+    localStorage.clear();
     hub = new FakeHub();
     // Two tabs on m (t1 | t2, and t3), and a machine n focused on u1.
     hub.machine('m', [term('t1'), term('t2'), term('t3')], {

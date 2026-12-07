@@ -11,6 +11,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { MenuEntry, MenuItem } from '../contextMenu';
+import { t } from '../i18n';
 import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
@@ -124,6 +125,8 @@ describe('pane menu', () => {
       'Download a.txt',
       'Copy full path',
       '-',
+      'Copy Directory',
+      '-',
       'Download files…',
     ]);
     item(entries, 'Download a.txt').run!();
@@ -148,7 +151,7 @@ describe('pane menu', () => {
     const local = menus.surfaceMenu({ ctx: { m: 'local', cwd: '/Users/u' }, link: { kind: 'path', text: 'a.txt' } });
     expect(labels(local).filter((l) => l.startsWith('Download'))).toEqual([]);
     const remote = menus.surfaceMenu({ ctx: { m: 'gpu', cwd: '/home/u' } });
-    expect(labels(remote)).toEqual(['Copy', '-', 'Download files…']);
+    expect(labels(remote)).toEqual(['Copy', '-', 'Copy Directory', '-', 'Download files…']);
     // In remote Hub mode, the remote Hub's `local` machine is remote to this desktop.
     shell = { mode: 'remote' };
     expect(labels(menus.surfaceMenu({ ctx: { m: 'local', cwd: '/Users/u' } }))).toContain('Download files…');
@@ -467,6 +470,99 @@ describe('downloads panel', () => {
     download.downloadEvent({ id: b, state: 'unknown' });
     expect(active()).toEqual([]);
     expect(history()[0]).toMatchObject({ id: b, status: 'cancelled' });
+  });
+
+  it('in the desktop app shows a finished download in the file manager and opens it, by its id only', async () => {
+    const asked: string[][] = [];
+    const revealed: string[] = [];
+    const opened: string[] = [];
+    shell = {
+      downloads: {
+        saved: async (ids: string[]) => {
+          asked.push(ids);
+          return ids.map((x) => ({ id: x, path: `/Users/u/Downloads/${x}.txt`, open: true }));
+        },
+        reveal: async (x: string) => (revealed.push(x), 'shown'),
+        open: async (x: string) => (opened.push(x), 'program'),
+      },
+    };
+    download.startDownload('gpu', ['/srv/a.txt']);
+    const dl = id(clicked[0]);
+    download.downloadEvent({ id: dl, state: 'done', sent: 5, total: 5 });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(createElement(Downloads.DownloadsTray)));
+    act(() => host.querySelector<HTMLButtonElement>('[data-transfers]')!.click());
+    await flush();
+    expect(asked.at(-1)).toEqual([dl]);
+    act(() => host.querySelector<HTMLButtonElement>('[data-download-reveal]')!.click());
+    await flush();
+    expect(revealed).toEqual([dl]);
+    // A program is shown, not opened: the page says so.
+    act(() => host.querySelector<HTMLButtonElement>('[data-download-open]')!.click());
+    await flush();
+    expect(opened).toEqual([dl]);
+    expect(store.useStore.getState().toasts.at(-1)?.msg).toBe(t('downloads.programShown'));
+    // Its menu: the file here, its source on the machine, the row's own.
+    const { closeMenu, useMenu } = await import('../contextMenu');
+    act(() => {
+      host.querySelector('.transfer')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    expect(labels(useMenu.getState().menu!.entries)).toEqual([
+      t('downloads.open'),
+      Downloads.revealLabel(),
+      t('downloads.copySavedPath'),
+      '-',
+      t('downloads.copySourcePath'),
+      '-',
+      t('downloads.retry'),
+      t('transfers.forget'),
+    ]);
+    act(() => closeMenu(false));
+  });
+
+  it('outside the desktop app offers only the source, and guards Cancel all, Delete and Clear', async () => {
+    download.startDownload('gpu', ['/srv/a.txt']);
+    download.startDownload('gpu', ['/srv/b.txt']);
+    const [a, b] = clicked.map(id);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(createElement(Dialogs)));
+    const panel = document.createElement('div');
+    document.body.appendChild(panel);
+    const panelRoot = createRoot(panel);
+    act(() => panelRoot.render(createElement(Downloads.DownloadsTray)));
+    act(() => panel.querySelector<HTMLButtonElement>('[data-transfers]')!.click());
+    // Cancel all is held: a click alone cancels nothing.
+    const all = panel.querySelector<HTMLButtonElement>('[data-transfers-cancel-all]')!;
+    act(() => all.click());
+    expect(sent.filter((m) => (m as { t: string }).t === 'download.cancel')).toEqual([]);
+    // Delete on a running one asks first.
+    const row = panel.querySelector<HTMLElement>(`[data-nav="${a}"]`)!;
+    act(() => row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true })));
+    const req = dialog.useDialog.getState().current;
+    expect(req?.kind).toBe('confirm');
+    await act(async () => {
+      if (req?.kind === 'confirm') req.resolve(true);
+    });
+    expect(sent.at(-1)).toEqual({ t: 'download.cancel', id: a });
+    download.downloadEvent({ id: a, state: 'cancelled', sent: 0 });
+    download.downloadEvent({ id: b, state: 'done', sent: 1, total: 1 });
+    // No record of where it went: no Show or Open.
+    expect(panel.querySelector('[data-download-reveal]')).toBeNull();
+    expect(panel.querySelector('[data-download-open]')).toBeNull();
+    // Clear runs at once, with Undo.
+    act(() => download.useDownloads.getState().setPanel(true));
+    act(() => [...panel.querySelectorAll<HTMLButtonElement>('button')].find((x) => x.textContent === t('transfers.clear'))!.click());
+    expect(history()).toEqual([]);
+    const toast = store.useStore.getState().toasts.at(-1)!;
+    expect(toast.msg).toBe(t('downloads.cleared'));
+    act(() => toast.action!.run());
+    await flush();
+    expect(history().map((x) => x.id)).toEqual([b, a]);
+    act(() => panelRoot.unmount());
   });
 
   it('shows the downloads in the status bar', async () => {

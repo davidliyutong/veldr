@@ -23,6 +23,9 @@ import {
   UsageLine,
   type ComposerProps,
 } from '../conversation/Composer';
+import { DRAFT_RETENTION_MS, draftOf, flushKeptDrafts, keepDraft, MAX_KEPT_DRAFTS } from '../conversation/composer/drafts';
+import { forgetClientScope } from '../lib/clientScope';
+import { setToastSink } from '../ui/toast';
 import { inPopoverCorridor } from '../conversation/ComposerControls';
 import { HOVER_CLOSE_MS } from '../components/useHoverOpen';
 import { errorText } from '../conversation/parts';
@@ -160,6 +163,67 @@ async function until(fn: () => unknown) {
     { timeout: 3000 },
   );
 }
+
+describe('a draft kept in the browser’s storage', () => {
+  const kept = () => JSON.parse(localStorage.getItem(`${APP_SLUG}.composerDrafts`) ?? '[]') as [string, Record<string, unknown>][];
+
+  it('outlives a reload as text and file chips, never images, and goes when sent', async () => {
+    const s = new FakeSource('chat-keep');
+    s.emit(info({ capabilities: caps({ images: true }) }));
+    await show(s);
+    await paste([png('shot.png')]);
+    await until(() => qa('.conv-attachment').length === 1);
+    await type('half a thought');
+    flushKeptDrafts();
+    expect(kept()).toHaveLength(1);
+    expect(kept()[0]![0]).toBe('chat-keep');
+    expect(kept()[0]![1]).toMatchObject({ text: 'half a thought', files: [], mentions: [] });
+    expect(JSON.stringify(kept())).not.toContain('shot.png');
+
+    // A page loaded again (a fresh module) finds the text, without the image.
+    vi.resetModules();
+    const fresh = await import('../conversation/composer/drafts');
+    expect(fresh.draftOf({ id: 'chat-keep' } as ChatSource)).toEqual({
+      text: 'half a thought',
+      attachments: [],
+      attachedFiles: [],
+      mentions: [],
+    });
+
+    // Sending empties it at once: a reload right after brings nothing back.
+    await key({ key: 'Enter' });
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(kept()).toEqual([]);
+  });
+
+  it('is bounded, dropped after its retention, and forgotten with the client’s scope', async () => {
+    const old = Date.now() - DRAFT_RETENTION_MS - 1000;
+    localStorage.setItem(
+      `${APP_SLUG}.composerDrafts`,
+      JSON.stringify([
+        ['chat-stale', { text: 'long ago', files: [], mentions: [], at: old }],
+        ['hubA\u001fchat-1', { text: 'of hub A', files: [], mentions: [], at: Date.now() }],
+      ]),
+    );
+    expect(draftOf({ id: 'chat-stale' } as ChatSource).text).toBe('');
+    expect(draftOf({ id: 'hubA\u001fchat-1' } as ChatSource).text).toBe('of hub A');
+
+    for (let i = 0; i < MAX_KEPT_DRAFTS + 5; i++) {
+      keepDraft({ id: `chat-n${i}` } as ChatSource, { text: `draft ${i}`, attachments: [], attachedFiles: [], mentions: [] }, false);
+    }
+    flushKeptDrafts();
+    const ids = kept().map(([id]) => id);
+    expect(ids).toHaveLength(MAX_KEPT_DRAFTS);
+    expect(ids).not.toContain('chat-n0');
+    expect(ids).toContain(`chat-n${MAX_KEPT_DRAFTS + 4}`);
+
+    keepDraft({ id: 'hubA\u001fchat-2' } as ChatSource, { text: 'also hub A', attachments: [], attachedFiles: [], mentions: [] }, false);
+    flushKeptDrafts();
+    forgetClientScope('hubA');
+    expect(kept().some(([id]) => id.startsWith('hubA'))).toBe(false);
+    expect(draftOf({ id: 'hubA\u001fchat-2' } as ChatSource).text).toBe('');
+  });
+});
 
 describe('images', () => {
   it('are attached by pasting, dropping or picking them, shown, removable, and sent before the text', async () => {
@@ -633,6 +697,64 @@ describe('a message sent while a turn runs', () => {
     await emit(s, info({ state: 'idle', capabilities: caps({ compact: true }) }));
     await type('/compact');
     expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(false);
+  });
+});
+
+describe('what is withdrawn from the queue, or stopped by Esc', () => {
+  type Shown = { msg: string; kind?: string; action?: { label: string; run(): void } };
+  let shown: Shown[];
+  beforeEach(() => {
+    shown = [];
+    setToastSink((msg, action, _ttl, kind) => (shown.push({ msg, kind, action }), shown.length));
+  });
+  afterEach(() => setToastSink(undefined));
+  const queuedEv = (message: string, text: string): SourceEvent => ({
+    seq: next(),
+    t: 'queued',
+    message,
+    clientId: `c-${message}`,
+    state: 'queued',
+    content: [{ type: 'text', text }],
+  });
+
+  it('comes back by Undo, sent again in its order, queued while the turn runs', async () => {
+    const s = new FakeSource();
+    s.emit(
+      info({ state: 'working', capabilities: caps({ queue: true, cancelQueued: true }) }),
+      queuedEv('q1', 'one'),
+      queuedEv('q2', 'two'),
+      queuedEv('q3', 'three'),
+    );
+    await show(s);
+
+    // One withdrawn.
+    await click(qa('.conv-queued-item')[0]!.querySelector('button[data-action="withdraw"]'));
+    expect(s.cancelQueued).toHaveBeenCalledWith('q1');
+    expect(shown.at(-1)).toMatchObject({ msg: t('conversation.queued.withdrawn'), action: { label: t('ui.undo') } });
+    await act(async () => shown.at(-1)!.action!.run());
+    await settle();
+    expect(s.send.mock.calls.at(-1)!.slice(0, 1)).toEqual([[{ type: 'text', text: 'one' }]]);
+    expect(s.send.mock.calls.at(-1)![2]).toBe('queue');
+
+    // All cleared, then put back in their order.
+    s.send.mockClear();
+    await click(q('.conv-queued-clear'));
+    await settle();
+    expect(s.cancelQueued.mock.calls.map((c) => c[0])).toEqual(['q1', 'q1', 'q2', 'q3']);
+    expect(shown.at(-1)).toMatchObject({ msg: t('conversation.queued.cleared', { n: 3 }) });
+    await act(async () => shown.at(-1)!.action!.run());
+    await settle();
+    expect(s.send.mock.calls.map((c) => (c[0][0] as { text: string }).text)).toEqual(['one', 'two', 'three']);
+  });
+
+  it('Esc stops the turn and says so', async () => {
+    const s = new FakeSource();
+    s.emit(info({ state: 'working', capabilities: caps({}) }));
+    await show(s);
+    await key({ key: 'Escape' });
+    await settle();
+    expect(s.cancel).toHaveBeenCalledTimes(1);
+    expect(shown.at(-1)?.msg).toBe(t('conversation.stoppedByKey', { agent: 'Claude Code' }));
   });
 });
 

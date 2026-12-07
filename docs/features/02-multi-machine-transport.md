@@ -24,7 +24,25 @@ Once an ssh machine is ready on yamux, the hub may move the session to QUIC over
 
 ### ssh login
 
-ssh runs with `BatchMode=yes`, keepalives and a ControlMaster in a private per-instance directory under `/tmp` (`controldir.ts`). An interactive login (password, 2FA, host key) done once in the UI's authentication terminal (`GET /api/m/{id}/auth`, `ssh -t` in a PTY on the hub host) is reused by the BatchMode connections. Windows has no ControlMaster, so a Windows hub offers no login terminal (`ssh_login: false`, `501 ssh_login_unsupported`) and needs keys in the ssh agent and accepted host keys.
+ssh runs with `BatchMode=yes`, keepalives and a ControlMaster in a private per-instance directory under `/tmp` (`controldir.ts`). A machine ssh cannot authenticate without the user is *auth_required*; a sign-in done once leaves the ControlMaster the BatchMode connections reuse. Windows has no ControlMaster, so a Windows hub offers no sign-in (`ssh_login: false`, `501 ssh_login_unsupported`) and needs keys in the ssh agent and accepted host keys.
+
+There are two ways to sign in, both running the user's own ssh on the hub host:
+
+- **The prompt** (`POST /api/m/{id}/auth/login`, `backend/features/machines/sshlogin.ts`, `web/src/components/SshPrompt.tsx`), which **Sign in…** opens. The hub runs ssh without a terminal; ssh asks through `SSH_ASKPASS`, a script in the control directory that runs the executable's `ssh-askpass` command, which passes each prompt to the hub over a socket of that sign-in (`backend/kernel/machines/transport/askpass.ts`: the directory `0700`, the socket `0600` behind a token only that ssh's environment holds, removed when the sign-in ends). The page shows ssh's own words, one question at a time, titled by what ssh asks for: the account's password, a key's passphrase (an empty answer skips the key), or anything else (a one-time code). A request per answer returns the next prompt or how the sign-in ended (`denied`, `host_key`, `timeout`, `cancelled`, `failed` with ssh's last words). A prompt waits two minutes for its answer and a sign-in five in all; a new sign-in or leaving the dialog ends the one under way.
+- **The terminal** (`GET /api/m/{id}/auth`, `ssh -t` in a PTY on the hub host), which the prompt's **Use the terminal…** opens: for what a prompt does not take. A host key question is never passed to a page or answered by the hub (the sign-in ends `host_key` and points at the terminal), and a hub of an earlier release, which has no prompt, gets the terminal at once.
+
+#### Saved sign-in secrets
+
+A password or passphrase prompt has **Remember this password** (off by default). Ticked, the answer is kept once ssh has authenticated with it, never before: sealed in the [variable vault](30-variable-vault.md#saved-ssh-sign-in-secrets) with the prompt it answered, one per machine, bound to the machine's id and target. It is in no other file, log, audit record or answer; pages learn only its kind and when it was saved (`GET /api/m/{id}/auth/secret`). Answers to other prompts are never kept. The box is disabled with a hint while the vault is locked or has no passphrase, and absent while its plugin is off; an answer that could not be kept after all is said in a toast (`save_error`).
+
+When a dial ends *auth_required* (`dialWithLogin`, `Machines.storedLogin`), the hub signs in itself before the machine asks its user:
+
+- Only while the vault is unlocked and on, and no page signs that machine in; the secret is given to ssh only after its release is recorded in the vault's access log (tool `ssh`).
+- ssh's prompt the secret was saved for, word for word, is answered with it, once (`NumberOfPasswordPrompts=1`); every other prompt is refused, so ssh skips a key whose passphrase it asks first and fails at a one-time code.
+- ssh authenticated: the dial runs once more. An attempt the secret was given to and that failed removes it (`machine.ssh.secret_forgotten`): a changed password is offered once, and no retry of the machine's 30 s *auth_required* loop can lock an account. An attempt that never reached the prompt (a host key question, a network failure) leaves it, and the hub runs no ssh with it for that machine for five minutes or until a page signs the machine in.
+- A locked vault changes nothing from before: the machine is *auth_required*, the prompt says a saved sign-in waits for the vault, and the next attempt after the unlock uses it.
+
+A machine's settings page shows **Saved sign-in** (which kind, since when) with **Forget** (`DELETE /api/m/{id}/auth/secret`, asked first; no key needed). Removing a machine or replacing its target removes its secret. All of it is the machine's management: `operate` or above, category `machines` (no phone).
 
 ### Local machine
 
@@ -60,7 +78,9 @@ Connecting starts only the node. The first `/api/v1/term` subscription that is n
 
 ## Failure modes
 
-- **Authentication needed**: *auth_required* with the authentication terminal (on Windows, instructions and **Retry**).
+- **Authentication needed**: *auth_required* with the sign-in prompt and the terminal behind it (on Windows, instructions and **Retry**); with a saved sign-in secret and an unlocked vault the hub signs in itself first.
+- **Saved secret refused** (the password changed): forgotten after that one attempt; the machine asks again and offers to remember the new one.
+- **OpenSSH before 8.4 on the hub host**: ssh ignores `SSH_ASKPASS_REQUIRE`; the prompt still works where ssh uses `SSH_ASKPASS` without a terminal (the hub gives it none and sets `DISPLAY`), else the sign-in ends `denied` and the terminal signs in.
 - **Network loss**: the yamux keepalive ends the session and the hub reconnects; a control master that died silently is stopped (`ssh -O stop`) so the next attempt does not hang.
 - **Terminal core unreachable**: the machine stays *ready* with an `hc` error code; the hub retries and the menu offers start or restart.
 - **Undeployable build**: *error* with its `failure` code, which the UI explains.

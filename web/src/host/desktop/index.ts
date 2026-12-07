@@ -289,6 +289,12 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       deletePartition(profileId) {
         return shell.profiles?.deletePartition ? shell.profiles.deletePartition(profileId) : Promise.resolve(false);
       },
+      get canClearData() {
+        return typeof shell.profiles?.clearData === 'function';
+      },
+      clearData(profileId) {
+        return shell.profiles?.clearData ? shell.profiles.clearData(profileId) : Promise.resolve(false);
+      },
       syncProfiles() {
         return shell.profiles ? shell.profiles.sync() : Promise.resolve({ ok: false, profiles: [] });
       },
@@ -357,6 +363,21 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
       onStatus(fn) {
         return shell.hubs ? shell.hubs.onStatus(fn) : noop;
+      },
+    },
+
+    downloads: {
+      get available() {
+        return Boolean(shell.downloads);
+      },
+      saved(ids) {
+        return shell.downloads && ids.length ? shell.downloads.saved(ids) : Promise.resolve([]);
+      },
+      reveal(id) {
+        return shell.downloads ? shell.downloads.reveal(id) : Promise.resolve('unknown' as const);
+      },
+      open(id) {
+        return shell.downloads ? shell.downloads.open(id) : Promise.resolve('unknown' as const);
       },
     },
 

@@ -7,6 +7,7 @@ import { ListRow } from '../../../web/src/ui/ListRow.tsx';
 import { useApp } from '../app/context.ts';
 import { navigate, navigateBack } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
+import { hubLabel, shortHubFingerprint } from '../model/hubName.ts';
 import { CONNECTION_STATUS } from '../model/status.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID } from '../storage/index.ts';
@@ -35,8 +36,12 @@ export function HubSwitcher() {
                     <Server />
                   </span>
                 }
-                title={p.hubName}
-                meta={[active ? t(`status.${s}`) : null, p.accountId === LOCAL_ACCOUNT_ID ? t('hubs.direct') : t('hubs.viaCloud')]
+                title={hubLabel(p)}
+                meta={[
+                  active ? t(`status.${s}`) : null,
+                  p.accountId === LOCAL_ACCOUNT_ID ? t('hubs.direct') : t('hubs.viaCloud'),
+                  shortHubFingerprint(p.hubPubkey),
+                ]
                   .filter(Boolean)
                   .join(' · ')}
                 selected={active}

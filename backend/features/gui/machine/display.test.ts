@@ -23,9 +23,26 @@ import {
 import { createServer, type Server } from 'node:net';
 import { posix } from 'node:path';
 import { HUB_BIN } from '#shared/lib/brand.ts';
+import { GUIDisplay } from '#shared/proto/agentproto/index.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { Display, FIRST_DISPLAY, VERSION_RETENTION_MS, rootOnly } from './display.ts';
+import { launchDisplayServer, type ServerHost } from './display/server.ts';
+import type { State } from './display/types.ts';
+import { pidExists } from './display/xauth.ts';
 import { gpuNode, nvidiaGPUs, wantOf, type GPUPaths } from './gpu.ts';
-import { HelperFile, In, JOB_LEN, STAGING_RETENTION_MS, decode, encodeJobs, helperRoot, Out, pruneHelpers, videoOpen } from './helper.ts';
+import {
+  HelperFile,
+  In,
+  JOB_LEN,
+  STAGING_RETENTION_MS,
+  decode,
+  encodeJobs,
+  helperRoot,
+  Out,
+  pruneHelpers,
+  runHelper,
+  videoOpen,
+} from './helper.ts';
 
 const linux = process.platform === 'linux';
 const temps: string[] = [];
@@ -374,9 +391,109 @@ describe('GPUs', () => {
   });
 });
 
+/** Waits until pid is gone, then kills it if it is not (the test failed). */
+async function gone(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 10_000;
+  while (pidExists(pid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  const was = !pidExists(pid);
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // gone
+  }
+  return was;
+}
+
+// A display server that never comes to serve its display is ended, and
+// the lock file and socket it took (an X server's own way) go with it,
+// also when its state cannot be recorded: nothing else would end it.
+describe('a display server that does not serve', () => {
+  function serverHost(o: { writeState?: (st: State) => Promise<void> } = {}) {
+    const dir = tmp();
+    const xLock = posix.join(dir, '.X7-lock');
+    const xSocket = posix.join(dir, 'X7');
+    const bin = posix.join(dir, 'Xvfb');
+    // -help: no -terminate delay; else the display's lock and socket, then
+    // a wait in the same process.
+    writeFileSync(bin, `#!/bin/sh\n[ "$1" = -help ] && exit 0\nprintf '%10d\\n' $$ > '${xLock}'\n: > '${xSocket}'\nexec sleep 60\n`, {
+      mode: 0o755,
+    });
+    let pid = 0;
+    const host: ServerHost = {
+      home: dir,
+      host: dir,
+      environ: () => ({ PATH: '/usr/bin:/bin' }),
+      logger: () => {},
+      helper: async () => '/nonexistent',
+      root: () => posix.join(dir, 'root'),
+      serverAuthPath: () => posix.join(dir, 'auth'),
+      xSocket: () => xSocket,
+      xLock: () => xLock,
+      readState: async () => ({ display: 0 }),
+      writeState: async (st) => {
+        pid = st.pid ?? 0;
+        await o.writeState?.(st);
+      },
+      running: async () => false,
+      newCookie: async () => {},
+      gpuDisplay: async () => null,
+      findXvfb: async () => bin,
+    };
+    return { host, xLock, xSocket, pid: () => pid };
+  }
+
+  extended(
+    'one whose state cannot be recorded is ended',
+    async () => {
+      const h = serverHost({
+        writeState: async () => {
+          throw new Error('disk full');
+        },
+      });
+      await expect(launchDisplayServer(h.host, 7, GUIDisplay.Xvfb)).rejects.toThrow('disk full');
+      expect(h.pid()).toBeGreaterThan(0);
+      expect(await gone(h.pid())).toBe(true);
+    },
+    30_000,
+  );
+
+  extended(
+    'one that does not take the display in time is ended, its lock and socket removed',
+    async () => {
+      const h = serverHost();
+      await expect(launchDisplayServer(h.host, 7, GUIDisplay.Xvfb, { startMs: 500, termMs: 2000 })).rejects.toThrow(
+        'did not take display :7',
+      );
+      expect(await gone(h.pid())).toBe(true);
+      expect([existsSync(h.xLock), existsSync(h.xSocket)]).toEqual([false, false]);
+    },
+    30_000,
+  );
+});
+
 describe('the GUI helper', () => {
   const bytes = Buffer.from('#!/bin/sh\necho helper\n');
   const digest = createHash('sha256').update(bytes).digest('hex');
+
+  // A command that prints more than its bound is ended, not left blocked
+  // on the pipe nobody reads any more.
+  extended(
+    'a command that prints too much is ended',
+    async () => {
+      const dir = tmp();
+      const pidFile = posix.join(dir, 'pid');
+      await expect(
+        runHelper('/bin/sh', ['-c', `echo $$ > '${pidFile}'; exec yes`], {
+          env: { PATH: '/usr/bin:/bin' },
+          cwd: dir,
+          logger: () => {},
+          timeoutMs: 60_000,
+        }),
+      ).rejects.toThrow('printed too much');
+      expect(await gone(Number(readFileSync(pidFile, 'utf8')))).toBe(true);
+    },
+    30_000,
+  );
 
   test('it is placed as its digest says, and placed again when changed', async () => {
     const base = tmp();

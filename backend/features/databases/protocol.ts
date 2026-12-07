@@ -5,6 +5,7 @@
 import { z } from 'zod';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 import {
+  deleteRowsSchema,
   MAX_FILTERS,
   MAX_PAGE,
   MAX_PAGE_SIZE,
@@ -107,6 +108,20 @@ export const databasesProtocol = defineProtocol('databases', {
       table: z.string().min(1).max(128),
       key: rowRecordSchema,
       original: rowRecordSchema,
+      allowWrite: z.boolean(),
+    }),
+    result: z.object({
+      deleted: z.number().int(),
+    }),
+    timeoutMs: QUERY_TIMEOUT_MS,
+  },
+  /** Several rows in one transaction, every one or none. A node of an
+   * earlier release refuses the action (unknown action). */
+  deleteMany: {
+    params: z.object({
+      path: sqlitePathSchema,
+      table: z.string().min(1).max(128),
+      rows: deleteRowsSchema,
       allowWrite: z.boolean(),
     }),
     result: z.object({

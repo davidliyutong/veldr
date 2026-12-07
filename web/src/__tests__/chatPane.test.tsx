@@ -23,7 +23,7 @@ import { ChatsPanel, panelOrder } from '../plugins/chat/ChatsPanel';
 import { ChatUsageItem } from '../plugins/chat/UsageItem';
 import type { ChatState } from '../plugins/chat/protocol';
 import { dropSources } from '../plugins/chat/source';
-import { applyStates, liveKey, resetChats, useChats } from '../plugins/chat/state';
+import { applyStates, liveKey, resetChats, upsertState, useChats } from '../plugins/chat/state';
 import { machineLabel, useChatUi } from '../plugins/chat/ops';
 import { resetHostReminders, watchHosts } from '../plugins/chat/hostReminder';
 import { definePlugins } from '../plugins/registry';
@@ -31,6 +31,7 @@ import { useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { useDialog } from '../dialog';
 import { isItem, useMenu, closeMenu } from '../contextMenu';
+import { ContextMenu } from '../components/ContextMenu';
 import { LeafIcon } from '../components/PluginPane';
 import { PaneHeader } from '../components/PaneHeader';
 import { Workspace } from '../components/Workspace';
@@ -153,6 +154,34 @@ async function pane(v: L.PluginView, m = 'm') {
 }
 
 describe('the chat pane', () => {
+  it('marks a side chat with a pill that leads back to the chat it is of, and takes /btw from its composer', async () => {
+    const caps = { images: true, queue: true, fork: true };
+    chats.chat(B, { kind: 'claude', title: 'Fix the build', cwd: '/w', state: 'idle', capabilities: caps }, [
+      { seq: 1, t: 'user', content: [{ type: 'text', text: 'Why does it fail?' }] },
+      { seq: 2, t: 'update', item: 'm1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'An import.' } } },
+      { seq: 3, t: 'turn', stopReason: 'end_turn' },
+    ]);
+    chats.chat(A, { kind: 'claude', title: 'why?', cwd: '/w', state: 'idle', capabilities: caps });
+    await pane(view(A));
+    // An ordinary chat has no pill.
+    expect(q('.pane-header [data-chat-side]')).toBeNull();
+    await act(async () => {
+      upsertState('m', st(B, { title: 'Fix the build' }));
+      upsertState('m', st(A, { title: 'why?', sideOf: B }));
+    });
+    const pill = q<HTMLButtonElement>('.pane-header button[data-chat-side]')!;
+    expect(pill.textContent).toBe(t('chat.side'));
+    expect(pill.title).toBe(t('chat.sideOfHint', { title: 'Fix the build' }));
+    await act(async () => pill.click());
+    await tick();
+    // The origin's pane (a tab of the workspace) is the focused one.
+    expect(L.focusedPane(hub.layout('m')!)).toBe(L.viewKey(view(B).id));
+    // Its origin gone, the pill leads nowhere.
+    await act(async () => applyStates('m', [st(A, { title: 'why?', sideOf: B })], true));
+    expect(q('.pane-header button[data-chat-side]')).toBeNull();
+    expect(q('.pane-header span[data-chat-side]')!.title).toBe(t('chat.sideOfGone'));
+  });
+
   it('names the agent, the chat, its directory and state, and draws the conversation', async () => {
     chats.chat(A, { kind: 'claude', title: 'Fix the build', cwd: '/home/u/proj', state: 'idle', capabilities: { images: true } }, [
       { seq: 1, t: 'user', content: [{ type: 'text', text: 'Why does it fail?' }] },
@@ -619,6 +648,21 @@ describe('the chat pane', () => {
     expect(q('.chat-state')!.textContent).toBe(t('chat.state.offline'));
   });
 
+  it('says an attach failed and attaches again now on Retry Now', async () => {
+    chats.chat(A, { kind: 'codex', state: 'idle' });
+    await pane(view(A, { agent: 'codex' }));
+    const sub = chats.ops('attach').at(-1)!.sub;
+    await act(async () => chats.push({ t: 'detached', sub, error: { code: 'start_failed', message: 'host did not start' } }));
+    await settle();
+    const banner = q('.chat-banner.error')!;
+    const retry = [...banner.querySelectorAll('button')].find((b) => b.textContent === t('chat.retryNow'))!;
+    const before = chats.ops('attach').length;
+    await act(async () => retry.click());
+    await settle();
+    expect(chats.ops('attach').length).toBe(before + 1);
+    expect(q('.chat-banner.error')).toBeNull();
+  });
+
   it('says that a leaf names no chat', async () => {
     await pane(view('nope'));
     expect(q('.chat-pane')).toBeNull();
@@ -801,6 +845,164 @@ describe('the Chats panel', () => {
     await act(async () => useStore.getState().setViewOnly(true));
     expect(qa('[data-chat] .ui-row-actions')).toHaveLength(0);
     expect(q(`[aria-label="${t('chat.new')}"]`)).toBeNull();
+  });
+
+  it('selects chats with Ctrl and Shift without showing them, and acts on them all from the bar, the menu and Delete', async () => {
+    useStore.setState({ toasts: [] });
+    applyStates(
+      'm',
+      [
+        st(A, { title: 'one', updated: '2026-11-22T10:04:00Z' }),
+        st(B, { title: 'two', updated: '2026-11-22T10:03:00Z', state: 'closed' }),
+        st(C, { title: 'three', updated: '2026-11-22T10:02:00Z' }),
+        st(D, { title: 'four', updated: '2026-11-22T10:01:00Z' }),
+      ],
+      true,
+    );
+    await act(async () => root.render(createElement(Fragment, null, panel(), createElement(ContextMenu))));
+    const main = (title: string) => qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes(title))!;
+    const picked = () => qa('[data-chat].picked').map((e) => e.querySelector('.ellipsis')!.textContent);
+    const click = (el: Element, o: MouseEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+    const tabsBefore = hub.layout('m')!.workspaces[0].tabs.length;
+    // jsdom is no Mac: Ctrl toggles a row; Shift takes the rows from the last one clicked.
+    await click(main('one'), { ctrlKey: true });
+    await click(main('three'), { shiftKey: true });
+    expect(picked()).toEqual(['one', 'two', 'three']);
+    await tick();
+    expect(hub.layout('m')!.workspaces[0].tabs).toHaveLength(tabsBefore);
+    expect(q('[role="listbox"]')!.getAttribute('aria-multiselectable')).toBe('true');
+    // The bar counts them; Close counts only the chats whose agent runs.
+    const bar = q('.ui-selection-bar')!;
+    expect(bar.textContent).toContain(t('ui.selection.count', { n: 3 }));
+    const barButton = (label: string) => [...bar.querySelectorAll('button')].find((b) => b.textContent === label);
+    expect(barButton(t('chat.closeN', { n: 2 }))).toBeDefined();
+    // The rows' own buttons are the bar's while several are selected.
+    expect(qa('[data-chat].picked .ui-row-actions')).toHaveLength(0);
+    // A right click on one of them: the menu of all three.
+    await act(
+      async () =>
+        void main('two').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    const labels = () => (useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label);
+    expect(labels()).toEqual([
+      t('chat.openN', { n: 3 }),
+      t('chat.closeN', { n: 2 }),
+      t('chat.archiveN', { n: 3 }),
+      t('chat.deleteN', { n: 3 }),
+    ]);
+    closeMenu(false);
+    // A right click outside the selection: that chat's menu, and the selection ends.
+    await act(
+      async () =>
+        void main('four').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    expect(labels()).toEqual([t('chat.open'), t('chat.rename'), t('chat.export'), t('chat.close'), t('chat.archive'), t('chat.delete')]);
+    closeMenu(false);
+    expect(picked()).toEqual([]);
+    // Archiving several: no question, one toast that restores them all.
+    await click(main('three'), { ctrlKey: true });
+    await click(main('four'), { ctrlKey: true });
+    calls.length = 0;
+    await act(async () => barButton2(t('chat.archiveN', { n: 2 })).click());
+    await tick();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(calls.map((c) => c.url).sort()).toEqual([`/api/m/m/p/chat/archive?chat=${C}`, `/api/m/m/p/chat/archive?chat=${D}`]);
+    expect(rows()).toEqual(['one', 'two']);
+    const toast = useStore.getState().toasts.at(-1)!;
+    expect(toast).toMatchObject({ msg: t('chat.archivedN', { n: 2 }), action: { label: t('chat.restoreAll') }, position: 'bottom-left' });
+    calls.length = 0;
+    await act(async () => toast.action!.run());
+    await tick();
+    expect(calls.map((c) => c.url).sort()).toEqual([`/api/m/m/p/chat/unarchive?chat=${C}`, `/api/m/m/p/chat/unarchive?chat=${D}`]);
+    expect(rows()).toEqual(['one', 'two', 'three', 'four']);
+    // Deleting several asks once, naming how many and what goes.
+    await click(main('one'), { ctrlKey: true });
+    await click(main('two'), { ctrlKey: true });
+    calls.length = 0;
+    await act(async () => barButton2(t('chat.deleteN', { n: 2 })).click());
+    const asked = useDialog.getState().current!;
+    expect(asked).toMatchObject({
+      kind: 'confirm',
+      title: t('chat.deleteN.title', { n: 2 }),
+      confirm: t('chat.deleteN.confirm', { n: 2 }),
+      danger: true,
+    });
+    expect((asked as { message: string }).message).toContain('“one”');
+    expect(calls).toEqual([]);
+    await act(async () => (asked as { resolve(v: boolean): void }).resolve(true));
+    await tick();
+    expect(
+      calls
+        .filter((c) => c.method === 'DELETE')
+        .map((c) => c.url)
+        .sort(),
+    ).toEqual([`/api/m/m/p/chat/chat?chat=${A}`, `/api/m/m/p/chat/chat?chat=${B}`]);
+    expect(rows()).toEqual(['three', 'four']);
+    // Escape clears; Delete on the selection archives chats in use.
+    await click(main('three'), { ctrlKey: true });
+    await click(main('four'), { ctrlKey: true });
+    const list = q('[role="listbox"]')!;
+    await act(async () => void list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(picked()).toEqual([]);
+
+    function barButton2(label: string): HTMLButtonElement {
+      return [...q('.ui-selection-bar')!.querySelectorAll('button')].find((b) => b.textContent === label)!;
+    }
+  });
+
+  it('renames a chat in its row: a double click on the title, F2 or the menu; Escape and an emptied field cancel', async () => {
+    const renamed: string[] = [];
+    const source = await import('../plugins/chat/source');
+    const spy = vi.spyOn(source, 'withSource').mockImplementation(async (_m, _chat, run) => {
+      await run({ rename: async (title: string) => void renamed.push(title) } as never);
+      return undefined as never;
+    });
+    applyStates('m', [st(A, { title: 'one' }), st(B, { title: 'two' })], true);
+    await act(async () => root.render(panel()));
+    const title = (text: string) => qa('[data-chat] .ui-row-title .ellipsis').find((e) => e.textContent === text)!;
+    const field = () => q<HTMLInputElement>('[data-chat] input.inline-edit');
+    const type = (v: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field()!, v);
+        field()!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    const key = (el: Element, k: string, o: KeyboardEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...o })));
+    // With Shift it is two selection clicks, not a rename.
+    await act(async () => void title('one').dispatchEvent(new MouseEvent('dblclick', { bubbles: true, shiftKey: true })));
+    expect(field()).toBeNull();
+    await act(async () => void title('one').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(field()!.value).toBe('one');
+    expect(document.activeElement).toBe(field());
+    // An input method's Enter is its own.
+    await type('uno');
+    await key(field()!, 'Enter', { isComposing: true });
+    expect(field()).not.toBeNull();
+    await key(field()!, 'Enter');
+    await tick();
+    expect(field()).toBeNull();
+    expect(renamed).toEqual(['uno']);
+    // F2 on a row; Escape cancels; an emptied field keeps the title.
+    const main = qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes('two'))!;
+    await key(main, 'F2');
+    expect(field()!.value).toBe('two');
+    await type('x');
+    await key(field()!, 'Escape');
+    expect(field()).toBeNull();
+    await key(
+      qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes('two'))!,
+      'F2',
+    );
+    await type('   ');
+    await act(async () => field()!.blur());
+    await tick();
+    expect(renamed).toEqual(['uno']);
+    // Not on a read-only page.
+    await act(async () => useStore.getState().setViewOnly(true));
+    await act(async () => void title('two').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(field()).toBeNull();
+    spy.mockRestore();
   });
 
   it('says a chat host of another build, reminds of it once when no chat runs, and restarts it', async () => {

@@ -12,7 +12,7 @@ import { useStore } from '../../../state/store';
 import { terms } from '../../../state/terms';
 import * as L from '../../../term/layout';
 import type { PaneViewProps } from '../../api';
-import { keepEditor, loadRevealable, reveal } from '../ops';
+import { keepEditor, loadRevealable, openFileMenu, reveal } from '../ops';
 import { quickDiff } from '../quickDiff';
 import { SqliteNote } from '../SqliteNote';
 import { Badge, EmptyState, ErrorState, LoadingState, Segmented } from '../../../ui';
@@ -59,7 +59,7 @@ export function MediaFile({ m, pane, view, focused, shown = true }: PaneViewProp
         )}
       </EditorBar>
       <div className="preview-body">
-        <MediaView m={m} path={path} pane={pane} shown={shown} />
+        <MediaView m={m} path={path} pane={pane} shown={shown} menu={() => openFileMenu(m, path)} />
       </div>
     </div>
   );

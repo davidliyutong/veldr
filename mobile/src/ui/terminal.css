@@ -33,11 +33,14 @@
   justify-content: center;
   background: var(--bg);
 }
-/* The terminal moves in it: fingers scroll it (terminal/gestures.ts). */
+/* The terminal moves in it: fingers scroll it (terminal/gestures.ts). Clear
+   of the sides' safe areas (the notch, in landscape): its width is what
+   the terminal is measured and fitted to. */
 .m-term-view {
   position: relative;
   flex: 1;
   min-height: 0;
+  margin: 0 var(--safe-right) 0 var(--safe-left);
   overflow: hidden;
   background: var(--bg);
   touch-action: none;

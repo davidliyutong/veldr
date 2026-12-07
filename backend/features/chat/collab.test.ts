@@ -99,6 +99,49 @@ describe('collaborating chats', () => {
   });
 });
 
+describe('a chat that collaborates later', () => {
+  test('in a workspace whose collaboration is on now, by a caller who may: the host lets it, and it is registered', async () => {
+    const started: Array<Parameters<CollabChats['started']>[1]> = [];
+    const collabChats: CollabChats = {
+      enabled: (machine, ws) => machine === 'gpu' && ws === 'w_on',
+      started: (_c, made) => void started.push(made),
+      deleted: () => {},
+    };
+    const r = await start({ collabChats });
+    const id = chat.newChatID();
+    r.host.chats.set(id, testChat({ id, kind: 'codex', cwd: '/work/proj', state: chat.State.Idle }));
+
+    const [status, res] = await r.call('POST', m('collab'), JSON.stringify({ chat: id, workspace: 'w_on' }));
+    expect(status).toBe(200);
+    expect(res).toMatchObject({ chat: { id }, restarted: true });
+    expect(r.host.requests.at(-1)).toMatchObject({ op: chat.Op.Collab, chat: id });
+    expect(started).toEqual([{ machine: 'gpu', workspace: 'w_on', id, kind: 'codex', cwd: '/work/proj' }]);
+    expect(r.lastAudit()).toMatchObject({ event: 'chat.collab', chat: id, collab: true, restarted: true });
+
+    // Not where the switch is off; nothing is asked of the host.
+    const asked = r.host.requests.length;
+    const [off, offBody] = await r.call('POST', m('collab'), JSON.stringify({ chat: id, workspace: 'w_off' }));
+    expect([off, offBody.error]).toEqual([409, 'collab_mcp_disabled']);
+    expect(r.host.requests.length).toBe(asked);
+    expect((await r.call('POST', m('collab'), JSON.stringify({ chat: 'nope', workspace: 'w_on' })))[0]).toBe(400);
+
+    // A chat host of an earlier build knows no such op.
+    r.host.reqErr.set(chat.Op.Collab, { code: chat.Code.BadRequest, message: 'unknown op' });
+    const [old, oldBody] = await r.call('POST', m('collab'), JSON.stringify({ chat: id, workspace: 'w_on' }));
+    expect([old, oldBody.error]).toEqual([409, 'chat_host_outdated']);
+    expect(started).toHaveLength(1);
+  });
+
+  test('a caller who may not collaborate there is refused', async () => {
+    const collabChats: CollabChats = { enabled: () => true, started: () => {}, deleted: () => {} };
+    const r = await start({ collabChats, grants: [{ subject: '*', tag: 'machine:gpu,plugin:chat', level: 'operate' }] });
+    const id = chat.newChatID();
+    r.host.chats.set(id, testChat({ id, kind: 'claude' }));
+    const [status, body] = await r.call('POST', m('collab'), JSON.stringify({ chat: id, workspace: 'w_on' }));
+    expect([status, body.error]).toEqual([403, 'forbidden']);
+  });
+});
+
 describe("the hub's own prompts", () => {
   const ID = chat.newChatID();
   const setup = () => start({ host: (h) => h.chats.set(ID, testChat({ id: ID, kind: 'claude' })) });

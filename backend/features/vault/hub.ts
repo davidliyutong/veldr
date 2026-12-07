@@ -11,6 +11,7 @@ import { authRoutes } from './routes/auth.ts';
 import { bad, body, fresh, notFound, type VaultGate } from './routes/common.ts';
 import { dataRoutes } from './routes/data.ts';
 import { transferRoutes } from './routes/transfer.ts';
+import type { SSHSecrets } from './ops/ssh.ts';
 import { settings } from './settings.ts';
 import { Answer, For, Vault, type VaultOptions, type WorkspaceEnvResult } from './vault.ts';
 
@@ -19,6 +20,9 @@ export interface VaultFeature extends FeatureDef {
    * for injection into a new terminal or chat panel. Never exposes values
    * while disabled, locked, tampered, or when the access log fails. */
   workspaceEnv(machine: string, workspace: string, source: 'terminal' | 'chat', client: Client): Promise<WorkspaceEnvResult>;
+  /** The saved ssh sign-in secrets, which the machines feature keeps in
+   * the vault (ops/ssh.ts); undefined before the hub set the feature up. */
+  ssh(): SSHSecrets | undefined;
 }
 
 export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
@@ -118,5 +122,6 @@ export function vaultFeature(opts: VaultOptions = {}): VaultFeature {
       instance
         ? instance.workspaceEnv(machine, workspace, source, client)
         : Promise.resolve({ env: {}, names: [], presets: [], missing: [], locked: false }),
+    ssh: () => instance?.sshSecrets(),
   });
 }

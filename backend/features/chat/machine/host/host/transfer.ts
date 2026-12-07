@@ -44,16 +44,22 @@ export interface TransferHost {
 export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Response> {
   const src = h.lookup(req.chat);
   if (!src || src.deleted) return refusal(chat.Code.UnknownChat, 'no such chat');
-  if (src.starting || src.held || src.busy()) return refusal(chat.Code.Busy, 'a turn runs');
+  // A side chat forks through the newest finished turn beside a turn that
+  // runs: the events up to it are stored and no more change, so the chat
+  // is not held, and its turn goes on.
+  const side = req.side === true;
+  const beside = side && !src.starting && !src.held && src.busy();
+  if (!beside && (src.starting || src.held || src.busy())) return refusal(chat.Code.Busy, 'a turn runs');
+  if (side && src.r.turnEnd === 0) return refusal(chat.Code.Busy, 'no turn of the chat has finished');
   if (h.stopping) return refusal(chat.Code.Ended, 'the host stops');
   const reqEnv = validateEnv(req.env);
   if (reqEnv === null) return refusal(chat.Code.BadRequest, 'env: invalid environment variables');
   const found = h.spec(src.r.chat.kind);
   if ('code' in found) return { error: found };
-  src.held = true;
+  if (!beside) src.held = true;
   try {
     await src.flush();
-    const upToSeq = req.upToSeq;
+    const upToSeq = beside ? src.r.turnEnd : side ? undefined : req.upToSeq;
     if (upToSeq !== undefined && (upToSeq < 1 || upToSeq > src.r.chat.seq)) return refusal(chat.Code.BadRequest, 'upToSeq out of range');
 
     const storedAll = await h.journal.allEvents(src.id);
@@ -119,7 +125,7 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
     }
 
     const customTitle = req.title ? clip(req.title, AGENT_TITLE_RUNES).trim() : '';
-    const title = customTitle || (src.r.chat.title ? clip(`${src.r.chat.title} (fork)`, AGENT_TITLE_RUNES) : '');
+    const title = customTitle || (src.r.chat.title ? clip(`${src.r.chat.title} (${side ? 'side' : 'fork'})`, AGENT_TITLE_RUNES) : '');
 
     let nativeSessionId = '';
     const sliceBy = found.adapter.meta?.partialForkBy ?? 'any';
@@ -165,6 +171,9 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
     }
 
     const native = nativeSessionId !== '';
+    // A side chat is the agent's own fork of the session or none: a chat
+    // seeded with a digest would be another conversation.
+    if (side && !native) return refusal(chat.Code.Unsupported, 'the agent does not fork this session');
     return await h.enqueueNewTurn(async (): Promise<chat.Response> => {
       const room = await h.roomForChat();
       if (room) return { error: room };
@@ -187,6 +196,7 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
           seq: 0,
           seen: 0,
           capabilities: emptyCapabilities(),
+          ...(side ? { sideOf: src.id } : {}),
         },
         turnEnd: 0,
         options: opts,
@@ -231,7 +241,7 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
       c.emit({
         t: chat.EventType.Notice,
         method: noticeMethod(Notice.Forked),
-        params: { fromChat: src.id, native, ...(partial ? { upToSeq: resolvedUpToSeq } : {}) },
+        params: { fromChat: src.id, native, ...(side ? { side: true } : {}), ...(partial ? { upToSeq: resolvedUpToSeq } : {}) },
       });
       c.r.chat.seen = c.madeSeq();
       const st = c.beginStart();
@@ -243,7 +253,7 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
       return { ok: true, chat: view };
     });
   } finally {
-    src.held = false;
+    if (!beside) src.held = false;
   }
 }
 

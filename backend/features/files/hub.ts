@@ -645,6 +645,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
           if ('paths' in p && Array.isArray(p.paths)) targets.push(...p.paths);
           if ('to' in p && typeof p.to === 'string') targets.push(p.to);
           if ('dir' in p && typeof p.dir === 'string') targets.push(p.dir);
+          if ('dests' in p && Array.isArray(p.dests)) targets.push(...p.dests);
           assertLocalHubPathAllowed({
             machine: c.var.machine,
             level: c.var.level,
@@ -652,7 +653,16 @@ export const filesFeature = (o: FilesOptions = {}) =>
             paths: targets,
             settingsPath: ctx.settings.path,
           });
-          const r = await ctx.call(c.var.machine, filesProtocol, action, p, { signal: c.req.raw.signal });
+          let r;
+          try {
+            r = await ctx.call(c.var.machine, filesProtocol, action, p, { signal: c.req.raw.signal });
+          } catch (e) {
+            // An action a node of an earlier release does not have (untrash),
+            // until one of this build takes over.
+            if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
+              throw new Fail('outdated', 400, `the machine's node does not ${action}`);
+            throw e;
+          }
           noStore(c);
           return c.json(r);
         });

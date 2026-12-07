@@ -162,6 +162,7 @@ describe('host adapter layer', () => {
       hubs: false,
       isolatedVscode: false,
       forwards: false,
+      downloads: false,
     });
 
     // Missing preload bridges degrade safely with no-ops and empty/false answers.
@@ -281,6 +282,7 @@ describe('host adapter layer', () => {
       hubs: true,
       isolatedVscode: true,
       forwards: false,
+      downloads: false,
     });
 
     const seenCmds: string[] = [];

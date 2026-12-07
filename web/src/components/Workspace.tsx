@@ -27,7 +27,7 @@ import { StatusDot } from './StatusDot';
 import { backendText, machineCodeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
 import { t } from '../i18n';
 import { keyHint, withKey } from '../keymap';
-import { InlineEdit } from './InlineEdit';
+import { InlineRename } from '../ui/InlineRename';
 import { startTabDrag } from '../tabDrag';
 import { useSwipe } from '../swipe';
 import { TabSwitcher } from './TabSwitcher';
@@ -60,7 +60,7 @@ import {
   useMulti,
   type MultiScope,
 } from '../state/multiSelect';
-import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW } from '../rowKeys';
+import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW, selectPress } from '../rowKeys';
 
 const tabsOf = (m: string, ws: string): MultiScope => ({ kind: 'tab', m, ws });
 
@@ -365,7 +365,7 @@ const TabItem = memo(function TabItem({
         void actions.closeTab(m, wsId, index);
       }}
       // A middle click's scrolling is not started either.
-      onMouseDown={keepFocus}
+      onMouseDown={selectPress}
       onContextMenu={(e) => !editing && openMenu(e, tabMenuFor(m, wsId, index, key))}
       title={tabTip(about)}
       aria-label={tb.name ? name : t('workspace.tabNumber', { n: index + 1, title })}
@@ -376,7 +376,7 @@ const TabItem = memo(function TabItem({
       {st && <StatusDot status={st} />}
       {leafView && L.isPluginLeaf(leafView) && <TabIndicatorMark m={m} view={leafView.view} />}
       {editing ? (
-        <InlineEdit
+        <InlineRename
           value={name}
           onDone={(v) => {
             setRenaming(undefined);

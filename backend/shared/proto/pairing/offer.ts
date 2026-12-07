@@ -123,6 +123,29 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 const plainText = (v: unknown, max: number): v is string =>
   typeof v === 'string' && v.trim() !== '' && v.length <= max && !CONTROL_RE.test(v);
 
+const CONTROL_ALL_RE = /[\u0000-\u001f\u007f-\u009f]/g;
+// A UTF-16 surrogate pair, or half of one, which UTF-8 cannot carry (it
+// would arrive as U+FFFD): the halves are dropped, the pairs kept.
+const SURROGATES_RE = /[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g;
+
+/** A hub's name as its offers carry it and it tells its devices (`hub_name`
+ * of `GET /api/backend/config`): without control characters or half
+ * characters, trimmed, at most MAX_OFFER_NAME UTF-16 units, cut between
+ * characters; undefined when nothing is left. Any script is kept as it is
+ * (a host named `张三的MacBook Pro`). */
+export function cleanHubName(raw: string): string | undefined {
+  let name = raw
+    .replace(CONTROL_ALL_RE, '')
+    .replace(SURROGATES_RE, (s) => (s.length === 2 ? s : ''))
+    .trim();
+  if (name.length > MAX_OFFER_NAME) {
+    name = name.slice(0, MAX_OFFER_NAME);
+    if (/[\ud800-\udbff]$/.test(name)) name = name.slice(0, -1);
+    name = name.trim();
+  }
+  return name || undefined;
+}
+
 function checkWss(raw: unknown): PairingOfferWss[] {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_OFFER_WSS) {
     throw invalid(`wss must list 1 to ${MAX_OFFER_WSS} endpoints`);

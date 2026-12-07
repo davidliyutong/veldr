@@ -5,6 +5,7 @@
 
 import { createContext, useState } from 'react';
 import { FileText, ImageIcon, Square } from 'lucide-react';
+import { HoldButton } from '../ui/HoldButton';
 import { Spinner } from '../ui/Spinner';
 import { hasMessage, t, type MessageKey } from '../i18n';
 import type { MarkdownBase } from '../markdown/links';
@@ -272,7 +273,9 @@ export function formatDuration(ms: number): string {
   return s ? `${m}m ${s}s` : `${m}m`;
 }
 
-/** Inline button to terminate a running background task or subagent (#10). */
+/** Inline button to terminate a running background task or subagent (#10):
+ * held, since it ends a program the agent runs (docs/features/52-ui-components.md,
+ * the guards); a press let go early says to hold. */
 export function TaskStopButton({
   taskId,
   name,
@@ -289,8 +292,7 @@ export function TaskStopButton({
   const [stopping, setStopping] = useState(false);
   const [failed, setFailed] = useState<string | undefined>(undefined);
   const label = name ? t('conversation.task.stopNamed', { name }) : t('conversation.task.stop');
-  const stop = (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const stop = () => {
     if (stopping) return;
     setStopping(true);
     setFailed(undefined);
@@ -306,16 +308,22 @@ export function TaskStopButton({
     );
   };
   return (
-    <button
-      type="button"
-      className="conv-task-stop"
-      aria-label={label}
-      title={failed ?? (stopping ? t('conversation.task.stopping') : label)}
-      disabled={stopping}
-      onClick={stop}
-    >
-      {stopping ? <Spinner /> : <Square aria-hidden />}
-      <span>{stopping ? t('conversation.task.stopping') : t('conversation.task.stop')}</span>
-    </button>
+    // The row it sits in opens on a click: the button's own stay its own.
+    <span className="conv-task-stop-wrap" onClick={(e) => e.stopPropagation()}>
+      <HoldButton
+        className="conv-task-stop"
+        danger
+        label={label}
+        hint={
+          failed ??
+          (stopping ? t('conversation.task.stopping') : t('conversation.task.stopHold', { name: name || t('conversation.task.stopThis') }))
+        }
+        disabled={stopping}
+        onConfirm={stop}
+      >
+        {stopping ? <Spinner /> : <Square aria-hidden />}
+        <span>{stopping ? t('conversation.task.stopping') : t('conversation.task.stop')}</span>
+      </HoldButton>
+    </span>
   );
 }

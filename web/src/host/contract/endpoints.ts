@@ -4,6 +4,7 @@
 import { AUTH_ENDPOINTS } from './auth';
 import { BROWSER_CORE_ENDPOINTS } from './browser';
 import { BROWSER_EVENT_ENDPOINTS } from './browserEvents';
+import { DOWNLOAD_ENDPOINTS } from './downloads';
 import { FORWARD_ENDPOINTS } from './forwards';
 import { HUB_PAIR_ENDPOINTS } from './hubPairing';
 import { HUB_CORE_ENDPOINTS } from './hubs';
@@ -25,6 +26,7 @@ export const HOST_ENDPOINTS = {
   ...HUB_CORE_ENDPOINTS,
   ...HUB_PAIR_ENDPOINTS,
   ...FORWARD_ENDPOINTS,
+  ...DOWNLOAD_ENDPOINTS,
 } as const satisfies Record<string, EndpointSpec<unknown, unknown>>;
 
 export type EndpointTable = typeof HOST_ENDPOINTS;

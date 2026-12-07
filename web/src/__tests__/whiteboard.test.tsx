@@ -60,6 +60,8 @@ import {
   useWhiteboards,
 } from '../plugins/whiteboard/state';
 import { WHITEBOARD_OPEN_COMMAND } from '../plugins/whiteboard/view';
+import { isItem, useMenu } from '../contextMenu';
+import { t } from '../i18n';
 import { WhiteboardPane } from '../plugins/whiteboard/WhiteboardPane';
 import type { WhiteboardRecord, WhiteboardSummary } from '../plugins/whiteboard/api';
 
@@ -846,6 +848,31 @@ describe('whiteboard plugin', () => {
     expect(L.leafOf(next.workspaces[0].tabs[0].root, 'view:v1')).toMatchObject({ view: { id: 'v1', boardId: 'fresh' } });
     expect(openView).not.toHaveBeenCalled();
     expect(calls.filter((c) => c.method !== 'GET')).toEqual([]);
+  });
+
+  it('offers Remove from Recent on a board this browser opened, which then lists by when it changed', async () => {
+    const now = Date.now();
+    hubOf({
+      old: makeRecord({ id: 'old', title: 'Old Plan', updatedAt: now - 10 * 86_400_000 }),
+      fresh: makeRecord({ id: 'fresh', title: 'Fresh Plan', updatedAt: now - 3_600_000 }),
+    });
+    noteBoardOpened('old', now - 60_000);
+    await act(async () => root.render(pane('', { focused: true })));
+    await settle();
+    const item = (id: string) => host.querySelector<HTMLElement>(`[data-board-id="${id}"]`)!;
+    const menuOf = async (id: string) => {
+      await act(async () =>
+        item(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+      );
+      return (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    };
+    // A board only changed elsewhere has nothing of this browser's to forget.
+    expect((await menuOf('fresh')).map((e) => e.label)).not.toContain(t('whiteboard.landing.forget'));
+    const forget = (await menuOf('old')).find((e) => e.label === t('whiteboard.landing.forget'))!;
+    await act(async () => forget.run!());
+    expect(useWhiteboards.getState().opened.old).toBeUndefined();
+    expect(item('old').textContent).toMatch(/Edited/);
+    useMenu.setState({ menu: undefined });
   });
 
   it('makes a new board bound to the workspace from the landing and shows it in place', async () => {

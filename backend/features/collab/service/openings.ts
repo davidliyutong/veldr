@@ -56,6 +56,13 @@ export class Openings {
     for (const [id, o] of this.items) if (o.sessionId === sessionId) this.done(id);
   }
 
+  /** Drops the openings of terminals of nodeId that were closed: no page
+   * opens a terminal that is no more. */
+  forgetTerminals(nodeId: string, terminalIds: readonly string[]): void {
+    const gone = new Set(terminalIds);
+    for (const [id, o] of this.items) if (o.nodeId === nodeId && o.terminalId !== undefined && gone.has(o.terminalId)) this.done(id);
+  }
+
   /** Drops the openings of a node the hub forgot. */
   forgetNode(nodeId: string): void {
     for (const [id, o] of this.items) if (o.nodeId === nodeId) this.items.delete(id);

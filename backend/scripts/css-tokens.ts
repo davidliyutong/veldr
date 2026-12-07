@@ -30,6 +30,8 @@ export const STRICT_ROOTS: readonly string[] = ['mobile/src'];
 export const RUNTIME_VARS: ReadonlySet<string> = new Set([
   '--ai-zone-card-max',
   '--desktop-zoom',
+  // How long a hold-to-confirm takes (web/src/ui/HoldButton.tsx, the menu's held items).
+  '--hold-ms',
   '--panel-px',
   '--panel-w',
   '--rail-w',

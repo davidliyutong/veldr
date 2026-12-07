@@ -37,6 +37,9 @@ import { useFileSync, type FileLifecycleCallbacks } from './editor/useFileSync';
 import { useMonacoLifecycle } from './editor/useMonacoLifecycle';
 import { useQuickDiff } from './editor/useQuickDiff';
 import { resetFileCache } from './fileCache';
+import { t } from '../../i18n';
+import { undoToast } from '../../ui';
+import { sameFile } from './moved';
 import './files.css';
 
 export { isMarkdownPath, resetFileCache };
@@ -94,7 +97,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   const lifecycleRef = useRef<FileLifecycleCallbacks>({});
 
   const initialKept = keptEdit<KeptText>(m, pane);
-  const initialMatchingKept = initialKept?.path === path ? initialKept : undefined;
+  const initialMatchingKept = initialKept && sameFile(m, initialKept.path, path) ? initialKept : undefined;
 
   const file = useFileSync({
     m,
@@ -113,6 +116,21 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   });
 
   const deferredContent = useDeferredValue(file.content);
+
+  /** Load Again (and Load Theirs): the file as it is on disk, an edit undo
+   * takes back; text not saved that it replaced is offered back with Undo. */
+  const reload = async () => {
+    const wasDirty = file.dirty;
+    const r = await file.reload();
+    if (!wasDirty || r.kind !== 'text') return;
+    const name = path.slice(path.lastIndexOf('/') + 1) || path;
+    undoToast(t('files.reloadedFromDisk', { name }), () => {
+      const e = edRef.current?.editor;
+      if (!e) return;
+      e.focus();
+      e.trigger('files.reload', 'undo', null);
+    });
+  };
 
   const md = useMarkdownState({
     m,
@@ -258,7 +276,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         wordWrap={wordWrap}
         changed={changed}
         onSwitchMdMode={md.switchMdMode}
-        onReload={() => void file.reload()}
+        onReload={() => void reload()}
         onSave={() => void file.save()}
       />
       <EditorStatusBanners
@@ -271,7 +289,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         eolMode={eolMode}
         isTextReady={file.isTextReady}
         showEditor={showEditor}
-        onReload={() => void file.reload()}
+        onReload={() => void reload()}
         onOverwrite={() => void file.save(true)}
         onDismissConflict={file.dismissConflict}
       />

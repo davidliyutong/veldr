@@ -2,10 +2,10 @@
 // signs in, TLS and read-only. The password is sent once and kept
 // encrypted on the hub; an edited connection keeps it unless one is typed
 // or it is cleared.
-import type { FormEvent } from 'react';
+import { useRef, type FormEvent } from 'react';
 import { t } from '../../i18n';
 import { DEFAULT_PORTS, Engine, REMOTE_ENGINES, type RemoteEngine } from './api';
-import { DbDialog, SaveActions, SwitchField } from './Dialog';
+import { changedFrom, DbDialog, SaveActions, SwitchField } from './Dialog';
 import { Select } from '../../ui';
 import type { ConnFormState } from './model';
 
@@ -24,8 +24,16 @@ export function ConnectionDialog({
 }) {
   const title = t(form.editingId ? 'databases.editConnection' : 'databases.newConnection');
   const set = (patch: Partial<ConnFormState>) => onChange({ ...form, ...patch });
+  const start = useRef(form);
   return (
-    <DbDialog title={title} className="db-conn-dialog" formClassName="db-conn-form" onClose={onClose} onSubmit={onSubmit}>
+    <DbDialog
+      title={title}
+      className="db-conn-dialog"
+      formClassName="db-conn-form"
+      dirty={changedFrom(start.current, form)}
+      onClose={onClose}
+      onSubmit={onSubmit}
+    >
       <div className="dialog-body form">
         <div className="db-form-grid">
           <label>

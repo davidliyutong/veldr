@@ -9,6 +9,7 @@
 
 import { create } from 'zustand';
 import { APP_SLUG } from './brand';
+import type { ClosedRecord } from './closedPanes';
 import { host } from './host';
 import { t } from './i18n';
 import { useStore } from './state/store';
@@ -70,6 +71,9 @@ export interface DetachedRecord {
   panes: string[];
 }
 
+/** A closed tab's record as one window hands it to another. */
+export type ClosedTabRecord = Omit<ClosedRecord, 'group'>;
+
 export interface DetachedCurrent {
   m: string;
   wsId: string;
@@ -79,6 +83,11 @@ export interface DetachedCurrent {
 type WindowMsg =
   | { type: 'detached'; winId: string; m: string; initialPane?: string; panes: string[] }
   | { type: 'closed'; winId: string }
+  // A detached window closed its tab: the main window offers to undo it
+  // (the record of closedPanes.ts, without its group there).
+  | { type: 'tabClosed'; winId: string; record: ClosedTabRecord }
+  // Terminals of a tab a detached window closed could not be ended.
+  | { type: 'closeFailed'; winId: string; m: string; terminals: string[] }
   | { type: 'ping' }
   | { type: 'dock'; winId: string; m: string; pane: string }
   | { type: 'focus'; winId: string }
@@ -178,7 +187,13 @@ export const thisWindowId =
 
 /** Starts main-window coordination with detached tab windows: listens for
  * detached/closed/dock messages and pings any already-open detached windows. */
-export function initMainWindowSync(opts: { onDock: (m: string, pane: string) => void }): () => void {
+export function initMainWindowSync(opts: {
+  onDock: (m: string, pane: string) => void;
+  /** A detached window closed its tab; its terminals end at the record's deadline. */
+  onTabClosed?: (record: ClosedTabRecord) => void;
+  /** Terminals of a tab a detached window closed are still running. */
+  onCloseFailed?: (m: string, terminals: string[]) => void;
+}): () => void {
   const ch = openChannel();
   if (!ch) return () => {};
   const onMsg = (ev: MessageEvent<WindowMsg>) => {
@@ -204,6 +219,10 @@ export function initMainWindowSync(opts: { onDock: (m: string, pane: string) => 
         return { records: next };
       });
       opts.onDock(msg.m, msg.pane);
+    } else if (msg.type === 'tabClosed') {
+      opts.onTabClosed?.(msg.record);
+    } else if (msg.type === 'closeFailed') {
+      opts.onCloseFailed?.(msg.m, msg.terminals);
     }
   };
   ch.addEventListener('message', onMsg);
@@ -224,7 +243,14 @@ export function initDetachedWindowSync(opts: {
   getWorkspace: () => string | undefined;
   onDockAll: () => void;
   onConfirmClose?: () => Promise<boolean>;
-}): { announce: () => void; notifyClosed: () => void; notifyDock: (pane: string) => void; dispose: () => void } {
+}): {
+  announce: () => void;
+  notifyClosed: () => void;
+  notifyDock: (pane: string) => void;
+  notifyTabClosed: (record: ClosedTabRecord) => void;
+  notifyCloseFailed: (terminals: string[]) => void;
+  dispose: () => void;
+} {
   const ch = openChannel();
   const announce = () => {
     const panes = opts.getPanes();
@@ -232,6 +258,8 @@ export function initDetachedWindowSync(opts: {
   };
   const notifyClosed = () => post({ type: 'closed', winId: thisWindowId });
   const notifyDock = (pane: string) => post({ type: 'dock', winId: thisWindowId, m: opts.m, pane });
+  const notifyTabClosed = (record: ClosedTabRecord) => post({ type: 'tabClosed', winId: thisWindowId, record });
+  const notifyCloseFailed = (terminals: string[]) => post({ type: 'closeFailed', winId: thisWindowId, m: opts.m, terminals });
   const onMsg = (ev: MessageEvent<WindowMsg>) => {
     const msg = ev.data;
     if (!msg || typeof msg !== 'object') return;
@@ -254,6 +282,8 @@ export function initDetachedWindowSync(opts: {
     announce,
     notifyClosed,
     notifyDock,
+    notifyTabClosed,
+    notifyCloseFailed,
     dispose: () => {
       ch?.removeEventListener('message', onMsg);
       ch?.close();

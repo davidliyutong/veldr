@@ -44,6 +44,7 @@ import {
   unlockWith,
 } from './ops/proof.ts';
 import { PendingRequests } from './ops/requests.ts';
+import { sshSecrets, type SSHSecrets } from './ops/ssh.ts';
 import {
   LOCK_CHECK_EVERY,
   ProofError,
@@ -577,6 +578,12 @@ export class Vault {
     } finally {
       this.#fileWork = false;
     }
+  }
+
+  // ---- saved ssh sign-in secrets, for the machines feature (ops/ssh.ts)
+
+  sshSecrets(): SSHSecrets {
+    return sshSecrets(this.#host);
   }
 
   // ---- a removed machine: an id that comes back asks again

@@ -17,6 +17,7 @@ export const SSH_SETTINGS: readonly SshSetting[] = [SshSetting.Auto, SshSetting.
 
 /** The hub's settings of remote publishing (backend-owned, admin only). */
 export const RemoteSetting = {
+  Name: 'remote.name',
   Ssh: 'remote.ssh',
   WssListen: 'remote.wss.listen',
   WssCert: 'remote.wss.cert',
@@ -95,6 +96,10 @@ export interface RemoteStatus {
   pubkey: string;
   /** Its fingerprint, as devices show it (`7K3M 9QX2 …`). */
   fingerprint: string;
+  /** The Hub's name as its devices show it; '' from a Hub of an earlier release. */
+  name?: string;
+  /** The name it has while `remote.name` is empty: the computer's. */
+  defaultName?: string;
   host: string;
   user: string;
   platform: string;

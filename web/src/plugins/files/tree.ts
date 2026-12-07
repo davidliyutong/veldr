@@ -10,11 +10,21 @@
 import { create } from 'zustand';
 import { httpCode } from '../../lib/api';
 import { listDir, type RemoteStat } from '../../lib/files';
-import { baseName, crumbs, join, parentOf, relativePath, within } from '../../lib/paths';
+import { baseName, crumbs, folderProblem, join, parentOf, relativePath, within } from '../../lib/paths';
+import { readPersistent, writePersistent } from '../../lib/persistentState';
 import { loadPref, savePref } from '../../state/store';
 import { localOverridesChanged, onLocalOverridesChanged } from '../../localOverrides';
 import { settingValue, useSettings } from '../../settings';
-import { selectAll, selectOnly, selectRange, selectToggle, type NavRow } from '../../components/tree/selection';
+import {
+  clearKeepCursor,
+  selectAddRange,
+  selectAll,
+  selectOnly,
+  selectRange,
+  selectToggle,
+  type NavRow,
+  type Selection,
+} from '../../ui/selection';
 import { errorText, filesApi, FilesError, type Entry, type FindMatch } from './api';
 import { attachTreeBridge, explorerRefreshed } from './decorations';
 import { followFile, isPushed } from './gone';
@@ -423,7 +433,7 @@ export function rowIds(rows: readonly Row[]): string[] {
   return rows.filter((r) => !r.creating).map((r) => r.path);
 }
 
-/** The rows as the keyboard sees them (components/tree/selection.ts): ←
+/** The rows as the keyboard sees them (ui/selection.ts): ←
  * goes to the folder, → into a folder, type-ahead by name. */
 export function navRows(rows: readonly Row[]): NavRow[] {
   return rows.map((r) => ({
@@ -465,6 +475,76 @@ const treeMemory = new Map<string, TreeMemory>();
 const memKey = (m: string, root: string) => `${m}\u0000${root}`;
 let lastAutoRevealed: string | undefined;
 
+// ---- what the browser keeps across reloads ----
+
+/** What this browser keeps of a (machine, root)'s tree across reloads: the
+ * directories expanded below the root and the scroll position. The
+ * selection, the filter and the name being typed are the page's. */
+interface KeptTree {
+  expanded: string[];
+  scrollTop: number;
+}
+
+const KEPT_KEY = 'files.tree';
+/** At most this many expanded directories of a root are kept (the newest). */
+export const MAX_KEPT_EXPANDED = 200;
+/** How long changes wait before they are written (a scroll writes many). */
+export const KEPT_WRITE_MS = 400;
+
+/** The roots kept, the one shown last at the end (MAX_TREE_MEMORY of them);
+ * read from the browser's storage when first needed. */
+let kept: Map<string, KeptTree> | undefined;
+let keptTimer: ReturnType<typeof setTimeout> | undefined;
+
+function keptTrees(): Map<string, KeptTree> {
+  if (kept) return kept;
+  kept = new Map();
+  const raw = readPersistent<unknown>(KEPT_KEY, []);
+  for (const e of Array.isArray(raw) ? raw : []) {
+    if (!Array.isArray(e) || typeof e[0] !== 'string' || typeof e[1] !== 'object' || !e[1]) continue;
+    const v = e[1] as Partial<KeptTree>;
+    const expanded = Array.isArray(v.expanded) ? v.expanded.filter((p): p is string => typeof p === 'string') : [];
+    kept.set(e[0], { expanded: expanded.slice(-MAX_KEPT_EXPANDED), scrollTop: Math.max(0, Number(v.scrollTop) || 0) });
+  }
+  while (kept.size > MAX_TREE_MEMORY) kept.delete(kept.keys().next().value!);
+  return kept;
+}
+
+/** Writes what is kept now (a page going away; tests). */
+export function flushKeptTrees() {
+  if (keptTimer !== undefined) clearTimeout(keptTimer);
+  keptTimer = undefined;
+  if (kept) writePersistent(KEPT_KEY, [...kept]);
+}
+
+/** Forgets this page's memory of the trees as a reload does, after
+ * writing what the browser keeps (tests). */
+export function forgetPageTreeMemory() {
+  flushKeptTrees();
+  treeMemory.clear();
+  kept = undefined;
+}
+
+function keepTree(k: string, mem: TreeMemory) {
+  const all = keptTrees();
+  all.delete(k);
+  all.set(k, { expanded: Object.keys(mem.expanded).slice(-MAX_KEPT_EXPANDED), scrollTop: mem.scrollTop });
+  while (all.size > MAX_TREE_MEMORY) all.delete(all.keys().next().value!);
+  keptTimer ??= setTimeout(flushKeptTrees, KEPT_WRITE_MS);
+}
+
+/** A root's memory: this page's, else what the browser kept of it. */
+function memoryOf(k: string): TreeMemory | undefined {
+  const mem = treeMemory.get(k);
+  if (mem) return mem;
+  const k2 = keptTrees().get(k);
+  return (
+    k2 && { expanded: Object.fromEntries(k2.expanded.map((p) => [p, true as const])), selection: [], filter: '', scrollTop: k2.scrollTop }
+  );
+}
+
+if (typeof window !== 'undefined') window.addEventListener('pagehide', flushKeptTrees);
+
 export const getLastAutoRevealed = () => lastAutoRevealed;
 export const setLastAutoRevealed = (key: string | undefined) => {
   lastAutoRevealed = key;
@@ -482,11 +562,12 @@ function putMemory(m: string, root: string, mem: TreeMemory) {
   treeMemory.delete(k);
   treeMemory.set(k, mem);
   while (treeMemory.size > MAX_TREE_MEMORY) treeMemory.delete(treeMemory.keys().next().value!);
+  keepTree(k, mem);
 }
 
 function saveTreeMemory(s: TreeState) {
   if (!s.m || !s.root) return;
-  const prevScroll = treeMemory.get(memKey(s.m, s.root))?.scrollTop ?? 0;
+  const prevScroll = memoryOf(memKey(s.m, s.root))?.scrollTop ?? 0;
   putMemory(s.m, s.root, {
     expanded: Object.fromEntries(Object.entries(s.expanded).filter(([p]) => within(p, s.root!))),
     selection: [...s.selection],
@@ -499,13 +580,13 @@ function saveTreeMemory(s: TreeState) {
 }
 
 export function getScrollMemory(m: string, root: string): number {
-  return treeMemory.get(memKey(m, root))?.scrollTop ?? 0;
+  return memoryOf(memKey(m, root))?.scrollTop ?? 0;
 }
 
 export function setScrollMemory(m: string, root: string, scrollTop: number) {
   const s = useTree.getState();
   const same = s.m === m && s.root === root;
-  const prev = treeMemory.get(memKey(m, root));
+  const prev = memoryOf(memKey(m, root));
   putMemory(m, root, {
     expanded: same ? Object.fromEntries(Object.entries(s.expanded).filter(([p]) => within(p, root))) : (prev?.expanded ?? {}),
     selection: same ? [...s.selection] : (prev?.selection ?? []),
@@ -600,9 +681,15 @@ export function scheduleFilterSearch(debounced = true) {
   else void run();
 }
 
+/** Forgets what the tree remembers, in the page and in the browser's
+ * storage (the tree showing no machine again: tests). */
 export function resetTreeMemory() {
   cancelFilterSearch();
   treeMemory.clear();
+  if (keptTimer !== undefined) clearTimeout(keptTimer);
+  keptTimer = undefined;
+  kept = undefined;
+  writePersistent(KEPT_KEY, undefined);
   lastAutoRevealed = undefined;
   useReveal.setState({ path: undefined, seq: 0 });
 }
@@ -610,6 +697,10 @@ export function resetTreeMemory() {
 useTree.subscribe((st, prev) => {
   if (st.m === undefined && st.root === undefined && (prev.m !== undefined || prev.root !== undefined)) {
     resetTreeMemory();
+  } else if (st.expanded !== prev.expanded && st.m === prev.m && st.root === prev.root) {
+    // A folder expanded or collapsed under the root shown: remembered at
+    // once, and kept across reloads.
+    saveTreeMemory(st);
   }
 });
 
@@ -650,8 +741,9 @@ function pruned(s: TreeState, root: string): Pick<TreeState, 'dirs' | 'mtimes' |
 /** Shows machine m's tree rooted at root, taken for its workspace ws (the
  * one recorded before on the same machine when not given); another machine
  * starts afresh unless visited before. UI state (expanded directories,
- * selection, cursor, anchor, filter, scroll) is persisted per (m, root)
- * across switches. */
+ * selection, cursor, anchor, filter, scroll) is remembered per (m, root)
+ * across switches, the expanded directories and the scroll also across
+ * reloads (KeptTree). */
 export function showRoot(m: string, root: string, ws?: string) {
   const s = useTree.getState();
   const place = ws ?? (s.m === m ? s.ws : undefined);
@@ -660,12 +752,10 @@ export function showRoot(m: string, root: string, ws?: string) {
     return;
   }
   saveTreeMemory(s);
-  const mem = treeMemory.get(memKey(m, root));
-  if (mem) {
-    // Refresh LRU order.
-    treeMemory.delete(memKey(m, root));
-    treeMemory.set(memKey(m, root), mem);
-  }
+  // This page's memory of the root, else what the browser kept of it
+  // (after a reload).
+  const mem = memoryOf(memKey(m, root));
+  if (mem) putMemory(m, root, mem);
   if (s.m !== m) {
     generation++;
     set({
@@ -737,7 +827,11 @@ export function revealVisiblePath(path: string): boolean {
  * with the error beside them (shownError), and forgets the time recorded
  * for it: the next poll lists it again, whatever started this listing.
  * mtime is the modification time a poll saw, recorded once the listing
- * succeeds. A listing of a directory no longer below the root is dropped. */
+ * succeeds. A listing of a directory no longer below the root is dropped.
+ * Expanded folders that are no longer there (gone from the listing, or
+ * whose own listing finds no folder) are forgotten with what is below
+ * them, so what the browser keeps of the tree (KeptTree) holds no paths
+ * that went. */
 export async function loadDir(path: string, mtime?: number) {
   const { m } = useTree.getState();
   if (!m) return;
@@ -749,18 +843,32 @@ export async function loadDir(path: string, mtime?: number) {
     set((s) => {
       if (!wanted(s)) return {};
       const dirs = { ...s.dirs, [path]: { entries } };
-      return mtime === undefined ? { dirs } : { dirs, mtimes: { ...s.mtimes, [path]: mtime } };
+      const folders = new Set(entries.filter((e) => e.is_dir || (e as { is_link?: boolean }).is_link).map((e) => e.name));
+      const gone = Object.keys(s.expanded).filter((p) => p !== path && parentOf(p) === path && !folders.has(baseName(p)));
+      const expanded = gone.length ? forget(s.expanded, gone) : s.expanded;
+      return mtime === undefined ? { dirs, expanded } : { dirs, expanded, mtimes: { ...s.mtimes, [path]: mtime } };
     });
   } catch (e) {
     const error = errorText(e);
+    const problem = folderProblem(e);
     set((s) => {
       if (!wanted(s)) return {};
+      if ((problem === 'missing' || problem === 'file') && path !== s.root && s.expanded[path]) {
+        const dirs = { ...s.dirs };
+        delete dirs[path];
+        return { dirs, expanded: forget(s.expanded, [path]) };
+      }
       const was = s.dirs[path];
       const mtimes = { ...s.mtimes };
       delete mtimes[path];
       return { dirs: { ...s.dirs, [path]: { entries: was?.entries, error, failures: (was?.failures ?? 0) + 1 } }, mtimes };
     });
   }
+}
+
+/** The expanded folders without these and those below them. */
+function forget(expanded: Record<string, true>, gone: readonly string[]): Record<string, true> {
+  return Object.fromEntries(Object.entries(expanded).filter(([p]) => !gone.some((g) => within(p, g))));
 }
 
 /** Follows the shown directories (gone.ts followFile): what changes in one
@@ -861,9 +969,29 @@ export function setFilterRegex(filterRegex: boolean) {
   scheduleFilterSearch(false);
 }
 
-/** Selects path alone (or adds it, or a range from the anchor). */
-export function select(path: string, how: 'only' | 'toggle' | 'range' = 'only', rows: readonly Row[] = []) {
-  set((s) => (how === 'toggle' ? selectToggle(s, path) : how === 'range' ? selectRange(s, rowIds(rows), path) : selectOnly(path)));
+/** Selects path alone (or adds it, a range from the anchor, or with
+ * 'addRange' that range added to what is selected). */
+export function select(path: string, how: 'only' | 'toggle' | 'range' | 'addRange' = 'only', rows: readonly Row[] = []) {
+  set((s) =>
+    how === 'toggle'
+      ? selectToggle(s, path)
+      : how === 'range'
+        ? selectRange(s, rowIds(rows), path)
+        : how === 'addRange'
+          ? selectAddRange(s, rowIds(rows), path)
+          : selectOnly(path),
+  );
+}
+
+/** The selection as a whole (a band dragged over the rows). */
+export function setSelection(sel: Selection) {
+  set({ selection: sel.selection, cursor: sel.cursor, anchor: sel.anchor });
+}
+
+/** Nothing selected (Escape, a click on the tree's empty space); the
+ * keyboard's row stays. */
+export function clearSelection() {
+  set((s) => (s.selection.length ? clearKeepCursor(s) : s));
 }
 
 /** Selects every row shown (⌘/Ctrl+A). */

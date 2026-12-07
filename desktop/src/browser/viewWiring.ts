@@ -240,7 +240,10 @@ export function wireBrowserWebContents(ctx: BrowserViewWiringContext, entry: Bro
   });
 
   wc.on('destroyed', () => {
-    if (entry.tearingDown) return;
+    // Electron reports a WebContents the host closed (an unload, a tab
+    // closed) some time after `close()` returns: the entry no longer has it
+    // then, and may already show another one, which stays.
+    if (entry.tearingDown || entry.view?.webContents !== wc) return;
     // Guest closed itself (e.g. popup calling window.close()): remove from
     // registry, notify host window to close the tab, and refocus opener.
     const ownerWindowId = entry.windowId;

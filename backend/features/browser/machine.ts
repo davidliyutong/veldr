@@ -29,6 +29,10 @@ export interface BrowserMachineOptions {
   probeConcurrency?: number;
   /** Clock function for the machine-side listening cache (tests). */
   now?: () => number;
+  /** Sends SIGTERM to a process (tests). */
+  terminate?: (pid: number) => void;
+  /** The node's own process and its parent, never stopped (tests). */
+  own?: number[];
 }
 
 /** Connects to port of host within timeoutMs. */
@@ -137,6 +141,31 @@ export function browserMachine(o: BrowserMachineOptions = {}) {
             concurrency: o.probeConcurrency,
           });
           return { results };
+        },
+        // Ends the program listening on a port, asked for by the user in the
+        // Ports panel: only the process a new look finds on that port, the
+        // one the page named, and never the node or what started it.
+        stop: async (p, ctx) => {
+          listeningCache.invalidate('listening');
+          const listed = await listeningCache.get('listening', { signal: ctx.signal, timeoutMs: o.listeningMs ?? 10_000 }, async (signal) =>
+            tidy(await (o.listPorts ?? listening)(signal)),
+          );
+          const found = listed.find((x) => x.port === p.port);
+          if (!found?.pid) throw new Fail('not_found', 404, `no program of the user listens on port ${p.port}`);
+          if (found.pid !== p.pid) throw new Fail('stale', 409, `another process listens on port ${p.port} now`);
+          if ((o.own ?? [process.pid, process.ppid]).includes(found.pid))
+            throw new Fail('invalid_pid', 400, 'refusing to stop the node or the program that runs it');
+          try {
+            (o.terminate ?? ((pid: number) => void process.kill(pid, 'SIGTERM')))(found.pid);
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            if (code === 'ESRCH') throw new Fail('not_found', 404, `process ${found.pid} is gone`);
+            if (code === 'EPERM') throw new Fail('permission_denied', 403, `not allowed to stop process ${found.pid}`);
+            const said = (e as Error).message;
+            throw new Fail('failed', 500, `stopping process ${found.pid}: ${said}`, { detail: said });
+          }
+          listeningCache.invalidate('listening');
+          return { pid: found.pid, ...(found.process ? { process: found.process } : {}) };
         },
       },
     };

@@ -249,6 +249,20 @@ button.danger:not(.primary):not(:disabled),
 .ui-row-title > .ellipsis {
   min-width: 0;
 }
+/* Rows selected together (ui/useSelection.ts): the accent's tint, as the
+   sidebar's and the tab bar's. */
+.ui-row.picked,
+.ui-list.flush > .ui-row.picked {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.ui-list[role='listbox']:focus {
+  outline: none;
+}
+.ui-list[role='listbox']:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
 /* Actions under the pointer and on keyboard focus; always on touch. */
 .ui-row.hover-actions .ui-row-actions {
   opacity: 0;
@@ -317,6 +331,62 @@ button.danger:not(.primary):not(:disabled),
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+/* A button that acts when held (HoldButton): it fills from its start edge
+   for the time of the hold, and says how when let go early. */
+.ui-hold {
+  position: relative;
+  overflow: visible;
+  isolation: isolate;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.ui-hold::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--accent);
+  opacity: 0.35;
+  transform: scaleX(0);
+  transform-origin: left center;
+  pointer-events: none;
+}
+.ui-hold.danger::before {
+  background: var(--error);
+}
+.ui-hold[data-holding]::before {
+  animation: ui-hold-fill var(--hold-ms, 700ms) linear forwards;
+}
+@keyframes ui-hold-fill {
+  to {
+    transform: scaleX(1);
+  }
+}
+.ui-hold-hint {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 5;
+  padding: 3px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: var(--fg);
+  font-size: var(--fs-sm);
+  font-weight: normal;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px var(--shadow);
+  pointer-events: none;
+}
+/* Without motion the fill goes in three steps, a countdown. */
+@media (prefers-reduced-motion: reduce) {
+  .ui-hold[data-holding]::before {
+    animation-timing-function: steps(3, jump-end);
+  }
 }
 
 /* ---- controls moved here from settings.css and controls.css ---- */
@@ -502,4 +572,74 @@ button.danger-text:not(:disabled) {
     background: var(--accent);
     filter: brightness(1.08);
   }
+}
+
+/* ---- selection ---- */
+/* The bar of a list's selection (SelectionBar): the count, the actions on
+   the rows selected, Clear. */
+.ui-selection-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  min-height: var(--h-row);
+  padding: 2px 8px;
+  font-size: var(--fs-sm);
+}
+.ui-selection-count {
+  color: var(--fg-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ui-selection-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+/* The band dragged over a list's rows (useMarquee). */
+.ui-marquee {
+  position: absolute;
+  z-index: 2;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  pointer-events: none;
+}
+.ui-marquee-host {
+  position: relative;
+}
+.ui-marquee-active {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ---- inline rename ---- */
+/* The field in a label's place while it is renamed (InlineRename). */
+.inline-edit {
+  min-width: 0;
+  padding: 0 4px;
+  border-color: var(--accent);
+  outline: none;
+}
+.inline-edit[aria-invalid='true'] {
+  border-color: var(--error);
+}
+.inline-edit[aria-busy='true'] {
+  opacity: 0.6;
+}
+.inline-edit-error {
+  flex: none;
+  max-width: 50%;
+  overflow: hidden;
+  color: var(--error);
+  font-size: var(--fs-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-row > .inline-edit {
+  flex: 1;
+  margin: 4px 0 4px 6px;
 }

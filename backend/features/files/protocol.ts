@@ -185,6 +185,11 @@ export const filesProtocol = defineProtocol('files', {
   trash: { params: z.object({ paths }), result, timeoutMs: CHANGE_MS },
   /** Removes paths for good; stops when the hub closes the stream. */
   remove: { params: z.object({ paths }), result, timeoutMs: CHANGE_MS },
+  /** Puts back what trash moved (the explorer's Undo): each of paths, a
+   * path in the trash as trash answered it, back to the path of the same
+   * index of dests, replacing nothing; a freedesktop.org trash's info file
+   * for it goes too. A node of an earlier release refuses the action. */
+  untrash: { params: z.object({ paths, dests: paths }), result, timeoutMs: CHANGE_MS },
   /** Saves an editor's text (at most MAX_WRITE bytes) into path, which must
    * be as the editor loaded it (expect; none: the file must not exist)
    * unless force. A file changed since fails with conflict, whose message
@@ -211,5 +216,5 @@ export const filesProtocol = defineProtocol('files', {
 });
 
 /** The actions that change paths and take their parameters as JSON. */
-export const CHANGES = ['mkdir', 'mkdirs', 'create', 'rename', 'move', 'copy', 'trash', 'remove'] as const;
+export const CHANGES = ['mkdir', 'mkdirs', 'create', 'rename', 'move', 'copy', 'trash', 'untrash', 'remove'] as const;
 export type Change = (typeof CHANGES)[number];

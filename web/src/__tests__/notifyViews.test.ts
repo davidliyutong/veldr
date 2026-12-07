@@ -125,7 +125,12 @@ describe("a plugin's pane's notification", () => {
     const toast = vi.spyOn(useStore.getState(), 'toast');
     notifyAgent('m', chat('blocked'), false);
     expect(shown).toEqual([]);
-    expect(toast).toHaveBeenCalledWith('Claude Code needs your input · gpu · api · 2');
+    expect(toast).toHaveBeenCalledWith(
+      'Claude Code needs your input · gpu · api · 2',
+      expect.objectContaining({ label: 'Show' }),
+      undefined,
+      undefined,
+    );
   });
 
   it('plays the done sound unless the user looks at the pane', async () => {

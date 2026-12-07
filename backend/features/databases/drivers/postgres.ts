@@ -28,6 +28,7 @@ import {
   type DbSchemaResult,
   type DeleteRowInput,
   type DeleteRowResult,
+  type DeleteRowsInput,
   type InsertRowInput,
   type InsertRowResult,
   type QueryRowsInput,
@@ -350,36 +351,49 @@ export class PostgresDriver implements DbDriver {
   }
 
   async deleteRow(input: DeleteRowInput): Promise<DeleteRowResult> {
+    return this.deleteRows({ schema: input.schema, table: input.table, rows: [{ key: input.key, original: input.original }] });
+  }
+
+  /** Every row in one transaction: rolled back at the first row that changed,
+   * went, or whose key matched more than one row. */
+  async deleteRows(input: DeleteRowsInput): Promise<DeleteRowResult> {
     this.#assertOpen();
     this.#assertWritable();
     let client: PgClientLike | undefined;
     try {
       const meta = await this.#introspectTable(input.schema, input.table);
       if (meta.kind === 'view') throw new Fail('read_only', 403, 'cannot delete from a view');
-      const built = buildDeleteQuery('postgres', {
-        schema: meta.schema,
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        primaryKeys: meta.primaryKeys,
-        key: input.key,
-        original: input.original,
-      });
-      const byKey = buildSelectByKeyQuery('postgres', {
-        schema: meta.schema,
-        table: meta.name,
-        knownColumns: meta.knownColumns,
-        key: input.key,
-      });
+      // Every row's statements first: a bad key refuses them all before any runs.
+      const queries = input.rows.map((row) => ({
+        del: buildDeleteQuery('postgres', {
+          schema: meta.schema,
+          table: meta.name,
+          knownColumns: meta.knownColumns,
+          primaryKeys: meta.primaryKeys,
+          key: row.key,
+          original: row.original,
+        }),
+        byKey: buildSelectByKeyQuery('postgres', {
+          schema: meta.schema,
+          table: meta.name,
+          knownColumns: meta.knownColumns,
+          key: row.key,
+        }),
+      }));
       client = await this.#pool.connect();
       await client.query('BEGIN');
-      const res = await client.query(built.sql, built.params);
-      const deleted = res.rowCount ?? 0;
-      if (deleted === 0) {
-        const cur = await client.query(byKey.sql, byKey.params);
-        await client.query('ROLLBACK');
-        throw new ConflictFail(cur.rows[0] ? normalizeRow(cur.rows[0]) : null);
+      let deleted = 0;
+      for (const { del, byKey } of queries) {
+        const res = await client.query(del.sql, del.params);
+        const n = res.rowCount ?? 0;
+        if (n === 0) {
+          const cur = await client.query(byKey.sql, byKey.params);
+          await client.query('ROLLBACK');
+          throw new ConflictFail(cur.rows[0] ? normalizeRow(cur.rows[0]) : null);
+        }
+        if (n > 1) throw ambiguousRowFail(n);
+        deleted += n;
       }
-      if (deleted > 1) throw ambiguousRowFail(deleted);
       await client.query('COMMIT');
       return { deleted };
     } catch (e) {

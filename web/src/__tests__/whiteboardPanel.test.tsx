@@ -141,7 +141,8 @@ describe('whiteboards panel', () => {
 
   it('lists every board, the latest changed first, with when and the workspaces it belongs to', async () => {
     await render();
-    expect(host.querySelector('[role="list"]')?.getAttribute('aria-label')).toBe('Whiteboards');
+    // Its rows can be selected together: a listbox.
+    expect(host.querySelector('[role="listbox"]')?.getAttribute('aria-label')).toBe('Whiteboards');
     expect(titles()).toEqual(['Alpha', 'Beta', 'Untitled Whiteboard']);
     const metas = rows().map((r) => r.querySelector('.ui-row-meta')?.textContent);
     expect(metas[0]).toMatch(/minute.*· Frontend$/);
@@ -257,6 +258,43 @@ describe('whiteboards panel', () => {
     await settle();
     expect(calls.filter((c) => c.method === 'DELETE')).toEqual([{ method: 'DELETE', url: '/api/p/whiteboard/boards/gamma' }]);
     expect(titles()).toEqual(['Alpha', 'Beta']);
+  });
+
+  it('selects boards with Ctrl and Shift without opening them, and deletes them after one question', async () => {
+    await render();
+    const main = (id: string) => rowOf(id).querySelector<HTMLButtonElement>('.ui-row-main')!;
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:x');
+    const opened = openView.mock.calls.length;
+    const click = (el: Element, o: MouseEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+    // jsdom is no Mac: Ctrl toggles; Shift takes the rows from the last one clicked.
+    await click(main('alpha'), { ctrlKey: true });
+    await click(main('gamma'), { shiftKey: true });
+    expect(openView.mock.calls).toHaveLength(opened);
+    expect([...host.querySelectorAll('.ui-row.picked')]).toHaveLength(3);
+    await click(main('beta'), { ctrlKey: true });
+    const bar = host.querySelector('.ui-selection-bar')!;
+    expect(bar.textContent).toContain('2 selected');
+    await act(async () => [...bar.querySelectorAll('button')].find((b) => b.textContent === 'Delete 2 Whiteboards…')!.click());
+    const req = useDialog.getState().current as { kind: string; title: string; message: string; resolve(ok: boolean): void };
+    expect(req).toMatchObject({ kind: 'confirm', title: 'Delete 2 whiteboards?', danger: true });
+    expect(req.message).toContain('“Alpha”');
+    expect(req.message).toContain('“Untitled Whiteboard”');
+    await act(async () => req.resolve(true));
+    await settle();
+    expect(
+      calls
+        .filter((c) => c.method === 'DELETE')
+        .map((c) => c.url)
+        .sort(),
+    ).toEqual(['/api/p/whiteboard/boards/alpha', '/api/p/whiteboard/boards/gamma']);
+    expect(titles()).toEqual(['Beta']);
+    // A double click on the title's text renames; with Shift it does not.
+    const title = rowOf('beta').querySelector<HTMLElement>('.ui-row-title .ellipsis')!;
+    await act(async () => void title.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, shiftKey: true })));
+    expect(host.querySelector('.whiteboard-row-rename')).toBeNull();
+    await act(async () => void title.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(host.querySelector<HTMLInputElement>('.whiteboard-row-rename')!.value).toBe('Beta');
   });
 
   it('follows the hub’s broadcasts: renames, deletions, new boards', async () => {

@@ -29,6 +29,7 @@ import type { Audit } from '../audit.ts';
 import { REMOTE, RemoteKey, SshMode } from '../config/remote.ts';
 import type { Settings } from '../config/settings/index.ts';
 import { PairedDevices, type HubIdentity } from '../devices/index.ts';
+import { hubName, macComputerName } from './hubname.ts';
 import { HubCloudConnector, type HubCloudConnectorOptions } from './cloud.ts';
 import { advertisedUrl, isWildcardHost, MAX_ADVERTISED, MAX_ADVERTISED_URL, parseListenAddress, urlHost, wssUrl } from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints, type RemoteStatus } from './remote-types.ts';
@@ -76,6 +77,8 @@ export interface PublisherSystem {
   env: NodeJS.ProcessEnv;
   interfaces: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
   hostname: () => string;
+  /** macOS's ComputerName ('' for none), the default of the hub's name. */
+  computerName: () => string;
   username: () => string;
   /** client.sock's path ('' on Windows). */
   socketPath: string;
@@ -210,6 +213,7 @@ export class HubPublisher {
       env: process.env,
       interfaces: networkInterfaces,
       hostname,
+      computerName: macComputerName,
       username: () => userInfo().username,
       socketPath: platform === 'win32' ? '' : clientSocketPath(o.host.nodeInstance),
       certCheckMs: CERT_CHECK_MS,
@@ -225,7 +229,7 @@ export class HubPublisher {
       logger: o.logger,
       credentialsFile: o.host.cloudFile ?? '',
       rtcBin: o.host.rtcBin,
-      hubName: () => this.safe(this.sys.hostname) ?? o.identity.hubId,
+      hubName: () => this.hubName() ?? o.identity.hubId,
       offerEndpoints: () => this.offerEndpoints(),
       onStateChange: () => o.access.notify('remote'),
       platform: this.sys.platform,
@@ -280,6 +284,18 @@ export class HubPublisher {
 
   private schedule(): void {
     this.reconcile().catch((e) => this.o.logger(`remote publishing: ${(e as Error).message}`));
+  }
+
+  /** The hub's name as its devices show it (hubname.ts): the remote.name
+   * setting, else the computer's; undefined when there is none. */
+  hubName(): string | undefined {
+    return this.safe(() =>
+      hubName(this.settings.get(RemoteKey.Name), {
+        platform: this.sys.platform,
+        hostname: this.sys.hostname,
+        computerName: this.sys.computerName,
+      }),
+    );
   }
 
   private desired(): Desired {
@@ -580,6 +596,10 @@ export class HubPublisher {
       hubId: identity.hubId,
       pubkey: identity.publicKeyHex,
       fingerprint: keyFingerprint(identity.staticKeyPair.publicKey),
+      name: this.hubName() ?? '',
+      defaultName:
+        this.safe(() => hubName('', { platform: this.sys.platform, hostname: this.sys.hostname, computerName: this.sys.computerName })) ??
+        '',
       host: this.safe(this.sys.hostname) ?? '',
       user: this.safe(this.sys.username) ?? '',
       platform: this.sys.platform,

@@ -4,14 +4,51 @@
 // whole in their tooltip; a row's edit and delete show over its number.
 // Below it, the status row: which rows of how many, how long they took,
 // and the pages.
-import { ArrowDown, ArrowUp, Braces, ChevronLeft, ChevronRight, Copy, FileSpreadsheet, Pencil, Table2, Trash2 } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Braces,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  FileSpreadsheet,
+  Filter,
+  FilterX,
+  Pencil,
+  Table2,
+  Trash2,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef } from 'react';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { locale, t } from '../../i18n';
+import { isMac } from '../../keys';
 import { useStore } from '../../state/store';
-import { formatCellValue, isBytesValue, isObjectIdValue, SortDir, type DbColumn, type QueryRowsResult, type RowSort } from './api';
+import {
+  Engine,
+  formatCellValue,
+  isBytesValue,
+  isObjectIdValue,
+  SortDir,
+  type DbColumn,
+  type DbEngine,
+  type QueryRowsResult,
+  type RowSort,
+} from './api';
 import { CellKind, cellKind, isNumericType, pageCount, rowRange } from './model';
 import { KeyIcon, ToolLabel } from './parts';
-import { EmptyState, ErrorState, LoadingState, Select, Spinner } from '../../ui';
+import {
+  bandRows,
+  copyWithFeedback,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  Select,
+  SelectionBar,
+  Spinner,
+  useMarquee,
+  useSelection,
+} from '../../ui';
+import { clickSelection, selectBand, type Selection } from '../../ui/selection';
 
 /** Serializes a single cell value for clipboard copy. */
 export function formatCellCopy(v: unknown): string {
@@ -28,8 +65,8 @@ export function escapeCsvCell(raw: string): string {
   return raw;
 }
 
-/** Formats a row as pretty-printed JSON ordered by the grid's columns. */
-export function formatRowJson(row: Record<string, unknown>, columns: readonly DbColumn[]): string {
+/** A row's values in the grid's column order, then any others. */
+function orderRow(row: Record<string, unknown>, columns: readonly DbColumn[]): Record<string, unknown> {
   const ordered: Record<string, unknown> = {};
   for (const col of columns) {
     if (Object.prototype.hasOwnProperty.call(row, col.name)) ordered[col.name] = row[col.name];
@@ -37,7 +74,119 @@ export function formatRowJson(row: Record<string, unknown>, columns: readonly Db
   for (const k of Object.keys(row)) {
     if (!Object.prototype.hasOwnProperty.call(ordered, k)) ordered[k] = row[k];
   }
-  return JSON.stringify(ordered, null, 2);
+  return ordered;
+}
+
+/** Formats a row as pretty-printed JSON ordered by the grid's columns. */
+export function formatRowJson(row: Record<string, unknown>, columns: readonly DbColumn[]): string {
+  return JSON.stringify(orderRow(row, columns), null, 2);
+}
+
+/** Formats rows as a pretty-printed JSON array, each ordered by the grid's columns. */
+export function formatRowsJson(rows: readonly Record<string, unknown>[], columns: readonly DbColumn[]): string {
+  return JSON.stringify(
+    rows.map((r) => orderRow(r, columns)),
+    null,
+    2,
+  );
+}
+
+/** A value as text, as the clipboard carries it: documents as JSON, binary
+ * data as base64, NULL as nothing. */
+function plainValue(v: unknown): string {
+  if (v === null || v === undefined) return '';
+  if (isObjectIdValue(v)) return v.$oid;
+  if (isBytesValue(v)) return v.base64;
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
+/** One field of tab-separated values: quoted (doubling its quotes) when it
+ * holds a tab, a line break or a quote, as spreadsheets read it. */
+function tsvField(raw: string): string {
+  return /[\t\r\n"]/.test(raw) ? `"${raw.replace(/"/g, '""')}"` : raw;
+}
+
+/** Formats rows as tab-separated values with the columns' names first: what
+ * a spreadsheet takes when pasted. */
+export function formatRowsTsv(rows: readonly Record<string, unknown>[], columns: readonly DbColumn[]): string {
+  return [
+    columns.map((c) => tsvField(c.name)).join('\t'),
+    ...rows.map((r) => columns.map((c) => tsvField(plainValue(r[c.name]))).join('\t')),
+  ].join('\n');
+}
+
+/** The synthetic column of a SQLite table's rowid (the hub's
+ * SQLITE_ROWID_COL): not a column an INSERT can name. */
+const SQLITE_ROWID_COL = '__rowid__';
+
+const hexOf = (base64: string): string => Array.from(atob(base64), (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+
+/** Formats rows as INSERT statements of the table in the engine's SQL;
+ * undefined for MongoDB, which has none. */
+export function formatRowsInsert(
+  rows: readonly Record<string, unknown>[],
+  columns: readonly DbColumn[],
+  target: { table: string; schema?: string; engine: DbEngine },
+): string | undefined {
+  const { engine } = target;
+  if (engine === Engine.MongoDB) return undefined;
+  const mysql = engine === Engine.MySQL;
+  const ident = (id: string) => (mysql ? `\`${id.replace(/`/g, '``')}\`` : `"${id.replace(/"/g, '""')}"`);
+  const literal = (v: unknown): string => {
+    if (v === null || v === undefined) return 'NULL';
+    if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';
+    if (typeof v === 'boolean') return engine === Engine.Postgres ? String(v).toUpperCase() : v ? '1' : '0';
+    if (isBytesValue(v)) return engine === Engine.Postgres ? `'\\x${hexOf(v.base64)}'` : `X'${hexOf(v.base64)}'`;
+    const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    // MySQL reads a backslash in a string as an escape.
+    return `'${(mysql ? s.replace(/\\/g, '\\\\') : s).replace(/'/g, "''")}'`;
+  };
+  const cols = columns.filter((c) => c.name !== SQLITE_ROWID_COL);
+  const table = `${target.schema ? `${ident(target.schema)}.` : ''}${ident(target.table)}`;
+  const names = cols.map((c) => ident(c.name)).join(', ');
+  return rows.map((r) => `INSERT INTO ${table} (${names}) VALUES (${cols.map((c) => literal(r[c.name])).join(', ')});`).join('\n');
+}
+
+/** The items of a menu on several rows: copy them three ways, delete them. */
+export function rowsMenu(opts: {
+  rows: readonly Record<string, unknown>[];
+  columns: readonly DbColumn[];
+  target: { table: string; schema?: string; engine: DbEngine };
+  canMutate: boolean;
+  mutating: boolean;
+  onDelete(rows: Record<string, unknown>[]): void;
+}): MenuEntry[] {
+  const n = opts.rows.length;
+  const copied = t('databases.rows.copiedRows', { n });
+  const insert = formatRowsInsert(opts.rows, opts.columns, opts.target);
+  const items: MenuEntry[] = [
+    {
+      label: t('databases.rows.copyRowsTsv', { n }),
+      icon: <FileSpreadsheet />,
+      run: () => void copyWithFeedback(formatRowsTsv(opts.rows, opts.columns), { done: copied }),
+    },
+    {
+      label: t('databases.rows.copyRowsJson', { n }),
+      icon: <Braces />,
+      run: () => void copyWithFeedback(formatRowsJson(opts.rows, opts.columns), { done: copied }),
+    },
+  ];
+  if (insert !== undefined)
+    items.push({
+      label: t('databases.rows.copyRowsInsert', { n }),
+      icon: <Copy />,
+      run: () => void copyWithFeedback(insert, { done: copied }),
+    });
+  if (opts.canMutate)
+    items.push('sep', {
+      label: t('databases.rows.deleteN', { n }),
+      icon: <Trash2 />,
+      danger: true,
+      disabled: opts.mutating,
+      run: () => opts.onDelete([...opts.rows]),
+    });
+  return items;
 }
 
 /** Formats a row as a single RFC 4180 CSV line ordered by the grid's columns. */
@@ -64,6 +213,26 @@ function copyWithToast(text: string, message: string) {
   }
 }
 
+/** A cell's own items: copy its value, and filter the rows by it (a value
+ * a filter can compare: not a document or binary data). */
+function cellItems(value: unknown, onFilter?: (exclude: boolean) => void): MenuEntry[] {
+  const items: MenuEntry[] = [
+    {
+      label: t('databases.rows.copyCell'),
+      icon: <Copy />,
+      run: () => copyWithToast(formatCellCopy(value), t('databases.rows.copiedCell')),
+    },
+  ];
+  const comparable = value === null || ['string', 'number', 'boolean'].includes(typeof value);
+  if (onFilter && comparable)
+    items.push(
+      { label: t('databases.rows.filterBy'), icon: <Filter />, run: () => onFilter(false) },
+      { label: t('databases.rows.filterOut'), icon: <FilterX />, run: () => onFilter(true) },
+      'sep',
+    );
+  return items;
+}
+
 /** Builds the right-click context menu for a grid cell or row. */
 export function rowCellMenu(opts: {
   row: Record<string, unknown>;
@@ -74,15 +243,11 @@ export function rowCellMenu(opts: {
   mutating: boolean;
   onEdit(row: Record<string, unknown>): void;
   onDelete(row: Record<string, unknown>): void;
+  /** The rows whose cell of this column holds this one's value (or, with
+   * exclude, any other): a cell's Filter by This Value. */
+  onFilter?(exclude: boolean): void;
 }): MenuEntry[] {
-  const items: MenuEntry[] = [];
-  if (opts.hasCell) {
-    items.push({
-      label: t('databases.rows.copyCell'),
-      icon: <Copy />,
-      run: () => copyWithToast(formatCellCopy(opts.cellValue), t('databases.rows.copiedCell')),
-    });
-  }
+  const items: MenuEntry[] = opts.hasCell ? cellItems(opts.cellValue, opts.onFilter) : [];
   items.push(
     {
       label: t('databases.rows.copyRowJson'),
@@ -126,6 +291,8 @@ const SORT_ICONS = { [SortDir.Asc]: ArrowUp, [SortDir.Desc]: ArrowDown } as cons
 
 export const PAGE_SIZES = [25, 50, 100, 200] as const;
 
+const NO_ROWS: readonly Record<string, unknown>[] = [];
+
 export function RowsGrid({
   result,
   columns,
@@ -137,11 +304,19 @@ export function RowsGrid({
   canMutate,
   mutating,
   onSort,
+  onSortDir,
+  onFilter,
   onEdit,
   onDelete,
+  onDeleteRows,
+  target,
 }: {
   result: QueryRowsResult | null;
   columns: readonly DbColumn[];
+  /** The table shown and its engine (the INSERT statements of a copy). */
+  target: { table: string; schema?: string; engine: DbEngine };
+  /** Deletes several rows of the page together (one question, one request). */
+  onDeleteRows?(rows: Record<string, unknown>[]): void;
   loading: boolean;
   /** Why the page could not be read (when none is shown). */
   error: string | null;
@@ -152,9 +327,70 @@ export function RowsGrid({
   canMutate: boolean;
   mutating: boolean;
   onSort(column: string): void;
+  /** Sorts by column in dir, or not by it (undefined). */
+  onSortDir?(column: string, dir: SortDir | undefined): void;
+  /** Filters the rows by a cell's value (exclude: those without it). */
+  onFilter?(column: DbColumn, value: unknown, exclude: boolean): void;
   onEdit(row: Record<string, unknown>): void;
   onDelete(row: Record<string, unknown>): void;
 }) {
+  // Rows of the page selected together by their numbers (ui/useSelection.ts):
+  // a click on a number selects its row, ⌘/Ctrl adds or removes one, Shift
+  // takes the rows between, ⌘/Ctrl+A every row of the page, and a press
+  // dragged down the numbers sweeps over rows. A new page (another table,
+  // page, filter or sort, or the same read again) starts with none.
+  const rows = result?.rows ?? NO_ROWS;
+  const ids = useMemo(() => rows.map((_, i) => String(i)), [rows]);
+  const rowsOf = (picked: readonly string[]) => picked.map((id) => rows[Number(id)]).filter((r): r is Record<string, unknown> => !!r);
+  const deleteRows = canMutate && onDeleteRows ? onDeleteRows : undefined;
+  const sel = useSelection({ ids, selectOnClick: true, onDelete: deleteRows && ((picked) => deleteRows(rowsOf(picked))) });
+  const { set: setSelection } = sel;
+  useEffect(() => setSelection({ selection: [] }), [result, setSelection]);
+  const wrap = sel.listProps.ref;
+  const bandBase = useRef<Selection>({ selection: [] });
+  const marquee = useMarquee({
+    scroller: wrap,
+    sweep: true,
+    rowsIn: (top, bottom) => (wrap.current ? bandRows(wrap.current, top, bottom) : []),
+    onStart: () => {
+      bandBase.current = sel.state;
+      wrap.current?.focus({ preventScroll: true });
+    },
+    onBand: (band, additive) => sel.set(selectBand(bandBase.current, band, additive)),
+    onCancel: () => sel.set(bandBase.current),
+  });
+  /** A right click on a row: its own menu, or with several selected and it
+   * among them, the menu of them all. */
+  const menuOf = (r: number, cell?: { value: unknown; col: DbColumn }): MenuEntry[] => {
+    const row = rows[r]!;
+    const picked = sel.menu(String(r));
+    const filter = cell && onFilter && ((exclude: boolean) => onFilter(cell.col, cell.value, exclude));
+    if (picked.length < 2)
+      return rowCellMenu({
+        row,
+        columns,
+        hasCell: !!cell,
+        cellValue: cell?.value,
+        canMutate,
+        mutating,
+        onEdit,
+        onDelete,
+        onFilter: filter,
+      });
+    // The cell's own items (Copy Cell, filters) stay above what acts on all.
+    const own = cell ? cellItems(cell.value, filter) : [];
+    if (own.length && own.at(-1) !== 'sep') own.push('sep');
+    return [
+      ...own,
+      ...rowsMenu({ rows: rowsOf(picked), columns, target, canMutate: !!deleteRows, mutating, onDelete: (rs) => deleteRows?.(rs) }),
+    ];
+  };
+  /** A press on a row's number: selects; with ⌘/Ctrl or Shift, several. */
+  const pickRow = (ev: React.MouseEvent, r: number) => {
+    if ((ev.target as HTMLElement).closest('button')) return;
+    sel.click(ev, String(r));
+  };
+
   if (!result || !result.rows.length) {
     return (
       <div className="db-grid-wrap">
@@ -171,97 +407,175 @@ export function RowsGrid({
   // A column of numbers is aligned to the right, its header too.
   const numeric = columns.map((c) => (isNumericType(c.type) ? ' num' : ''));
   const first = (result.page - 1) * result.pageSize + 1;
+  const count = sel.count;
+  const pickedRows = () => rowsOf(sel.selected);
   return (
-    <div className={`db-grid-wrap${loading ? ' busy' : ''}`} tabIndex={0} data-autofocus aria-busy={loading}>
-      <table className="db-grid">
-        <thead>
-          <tr>
-            <th className="db-th db-gutter" scope="col" title={t('databases.rows.number')} aria-label={t('databases.rows.number')}>
-              #
-            </th>
-            {columns.map((col, i) => {
-              const dir = sort.find((s) => s.column === col.name)?.dir;
-              const SortIcon = dir && SORT_ICONS[dir];
-              return (
-                <th key={col.name} className={`db-th${numeric[i]}`} scope="col" aria-sort={dir && ARIA_SORT[dir]}>
-                  <button
-                    type="button"
-                    className="db-th-btn"
-                    title={t('databases.sortBy', { column: col.name })}
-                    onClick={() => onSort(col.name)}
-                  >
-                    <span className="db-th-name">
-                      {col.primaryKey && <KeyIcon labelled />}
-                      <span className="ellipsis">{col.name}</span>
-                      {SortIcon && <SortIcon className="db-sort" />}
-                    </span>
-                    <span className="db-th-type ellipsis">{col.type}</span>
-                  </button>
-                </th>
-              );
-            })}
-            <th className="db-th db-fill" aria-hidden />
-          </tr>
-        </thead>
-        <tbody>
-          {result.rows.map((row, r) => (
-            <tr key={r} onDoubleClick={canMutate ? () => onEdit(row) : undefined}>
-              <td
-                className="db-gutter"
-                onContextMenu={(e) => openMenu(e, rowCellMenu({ row, columns, hasCell: false, canMutate, mutating, onEdit, onDelete }))}
-              >
-                <span>{n(first + r)}</span>
-                {canMutate && (
-                  <span className="db-row-actions">
-                    <button
-                      type="button"
-                      className="icon sm"
-                      title={t('databases.rows.edit')}
-                      aria-label={t('databases.rows.edit')}
-                      onClick={() => onEdit(row)}
-                    >
-                      <Pencil />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon sm danger"
-                      title={t('databases.rows.delete')}
-                      aria-label={t('databases.rows.delete')}
-                      disabled={mutating}
-                      onClick={() => onDelete(row)}
-                    >
-                      <Trash2 />
-                    </button>
-                  </span>
-                )}
-              </td>
+    <>
+      {count > 1 && (
+        <SelectionBar count={count} onClear={sel.clear} className="db-selection">
+          <button
+            type="button"
+            className="sm"
+            onClick={(e) => openMenu(e, rowsMenu({ rows: pickedRows(), columns, target, canMutate: false, mutating, onDelete: () => {} }))}
+          >
+            <Copy />
+            <span>{t('databases.rows.copyN', { n: count })}</span>
+          </button>
+          {deleteRows && (
+            <button type="button" className="sm danger" disabled={mutating} onClick={() => deleteRows(pickedRows())}>
+              <Trash2 />
+              <span>{t('databases.rows.deleteN', { n: count })}</span>
+            </button>
+          )}
+        </SelectionBar>
+      )}
+      <div
+        ref={wrap}
+        className={`db-grid-wrap${loading ? ' busy' : ''}`}
+        tabIndex={0}
+        data-autofocus
+        aria-busy={loading}
+        onKeyDown={sel.listProps.onKeyDown}
+        onMouseDown={sel.listProps.onMouseDown}
+        onPointerDown={(e) => {
+          // A press on a row's number sweeps when dragged; its buttons are its own.
+          const el = e.target as HTMLElement;
+          if (el.closest('td.db-gutter') && !el.closest('button')) marquee.onPointerDown(e);
+        }}
+      >
+        <table className="db-grid" role="grid" aria-multiselectable>
+          <thead>
+            <tr>
+              <th className="db-th db-gutter" scope="col" title={t('databases.rows.number')} aria-label={t('databases.rows.number')}>
+                #
+              </th>
               {columns.map((col, i) => {
-                const v = row[col.name];
-                const kind = cellKind(v);
-                const text = formatCellValue(v).text;
+                const dir = sort.find((s) => s.column === col.name)?.dir;
+                const SortIcon = dir && SORT_ICONS[dir];
                 return (
-                  <td
+                  <th
                     key={col.name}
-                    className={`db-td ${kind}${numeric[i]}`}
+                    className={`db-th${numeric[i]}`}
+                    scope="col"
+                    aria-sort={dir && ARIA_SORT[dir]}
                     onContextMenu={(e) =>
-                      openMenu(e, rowCellMenu({ row, columns, hasCell: true, cellValue: v, canMutate, mutating, onEdit, onDelete }))
+                      openMenu(e, [
+                        ...(onSortDir
+                          ? [
+                              {
+                                label: t('databases.sortAsc'),
+                                icon: <ArrowUp />,
+                                disabled: dir === SortDir.Asc,
+                                run: () => onSortDir(col.name, SortDir.Asc),
+                              },
+                              {
+                                label: t('databases.sortDesc'),
+                                icon: <ArrowDown />,
+                                disabled: dir === SortDir.Desc,
+                                run: () => onSortDir(col.name, SortDir.Desc),
+                              },
+                              { label: t('databases.sortNone'), disabled: !dir, run: () => onSortDir(col.name, undefined) },
+                              'sep' as const,
+                            ]
+                          : []),
+                        {
+                          label: t('databases.copyColumnName'),
+                          icon: <Copy />,
+                          run: () => copyWithToast(col.name, t('databases.copiedName')),
+                        },
+                      ])
                     }
                   >
-                    <div className="db-cell" title={kind === CellKind.Null ? undefined : text}>
-                      {text}
-                    </div>
-                  </td>
+                    <button
+                      type="button"
+                      className="db-th-btn"
+                      title={t('databases.sortBy', { column: col.name })}
+                      onClick={() => onSort(col.name)}
+                    >
+                      <span className="db-th-name">
+                        {col.primaryKey && <KeyIcon labelled />}
+                        <span className="ellipsis">{col.name}</span>
+                        {SortIcon && <SortIcon className="db-sort" />}
+                      </span>
+                      <span className="db-th-type ellipsis">{col.type}</span>
+                    </button>
+                  </th>
                 );
               })}
-              <td
-                className="db-fill"
-                onContextMenu={(e) => openMenu(e, rowCellMenu({ row, columns, hasCell: false, canMutate, mutating, onEdit, onDelete }))}
-              />
+              <th className="db-th db-fill" aria-hidden />
             </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody>
+            {result.rows.map((row, r) => (
+              <tr
+                key={r}
+                data-sel-id={String(r)}
+                aria-selected={sel.isSelected(String(r))}
+                className={sel.isSelected(String(r)) ? 'picked' : undefined}
+                onDoubleClick={canMutate ? () => onEdit(row) : undefined}
+                // Shift on a row selects rows, not the text between.
+                onMouseDown={(e) => e.shiftKey && e.preventDefault()}
+                onClick={(e) => {
+                  const el = e.target as HTMLElement;
+                  // A number selects; a cell does with ⌘/Ctrl or Shift, else ends the selection.
+                  if (el.closest('td.db-gutter') || clickSelection(e) !== 'only') pickRow(e, r);
+                  else if (sel.count) sel.clear();
+                }}
+              >
+                <td
+                  className="db-gutter"
+                  tabIndex={-1}
+                  title={t('databases.rows.selectHint', { mod: isMac ? '⌘' : 'Ctrl' })}
+                  onContextMenu={(e) => openMenu(e, menuOf(r))}
+                >
+                  <span>{n(first + r)}</span>
+                  {canMutate && (
+                    <span className="db-row-actions">
+                      <button
+                        type="button"
+                        className="icon sm"
+                        title={t('databases.rows.edit')}
+                        aria-label={t('databases.rows.edit')}
+                        onClick={() => onEdit(row)}
+                      >
+                        <Pencil />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon sm danger"
+                        title={t('databases.rows.delete')}
+                        aria-label={t('databases.rows.delete')}
+                        disabled={mutating}
+                        onClick={() => onDelete(row)}
+                      >
+                        <Trash2 />
+                      </button>
+                    </span>
+                  )}
+                </td>
+                {columns.map((col, i) => {
+                  const v = row[col.name];
+                  const kind = cellKind(v);
+                  const text = formatCellValue(v).text;
+                  return (
+                    <td
+                      key={col.name}
+                      className={`db-td ${kind}${numeric[i]}`}
+                      onContextMenu={(e) => openMenu(e, menuOf(r, { value: v, col }))}
+                    >
+                      <div className="db-cell" title={kind === CellKind.Null ? undefined : text}>
+                        {text}
+                      </div>
+                    </td>
+                  );
+                })}
+                <td className="db-fill" onContextMenu={(e) => openMenu(e, menuOf(r))} />
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }
 

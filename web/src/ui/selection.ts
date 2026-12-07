@@ -5,7 +5,7 @@
 // state stays the caller's (the file explorer keeps it in its store);
 // these functions return the next one.
 
-import { isMac } from '../../keys';
+import { isMac } from '../keys';
 
 export interface Selection {
   /** The selected ids, in the order they were selected. */
@@ -52,6 +52,60 @@ export function selectAll(s: Selection, ids: readonly string[]): Selection {
 export function clickSelection(ev: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }, mac = isMac): 'only' | 'toggle' | 'range' {
   if (ev.shiftKey) return 'range';
   return (mac ? ev.metaKey : ev.ctrlKey) ? 'toggle' : 'only';
+}
+
+/** Whether a click with these modifiers adds to what is selected: Shift
+ * with ⌘ (Ctrl elsewhere) adds the range instead of replacing with it. */
+export function clickAdds(ev: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }, mac = isMac): boolean {
+  return ev.shiftKey && (mac ? ev.metaKey : ev.ctrlKey);
+}
+
+/** The rows from the anchor to id added to the selection (Shift with
+ * ⌘/Ctrl): what was selected stays. */
+export function selectAddRange(s: Selection, ids: readonly string[], id: string): Selection {
+  if (!s.anchor) return selectOnly(id);
+  const range = rangeOf(ids, s.anchor, id);
+  return { selection: [...s.selection, ...range.filter((x) => !s.selection.includes(x))], cursor: id, anchor: s.anchor };
+}
+
+/** The selection without the rows no longer shown (closed, removed, or
+ * hidden by a filter or a fold): nothing acts on a row out of sight. The
+ * same object when nothing went. */
+export function prune(s: Selection, ids: readonly string[]): Selection {
+  const shown = new Set(ids);
+  const selection = s.selection.filter((id) => shown.has(id));
+  const cursor = s.cursor !== undefined && shown.has(s.cursor) ? s.cursor : undefined;
+  const anchor = s.anchor !== undefined && shown.has(s.anchor) ? s.anchor : undefined;
+  if (selection.length === s.selection.length && cursor === s.cursor && anchor === s.anchor) return s;
+  return { selection, cursor, anchor };
+}
+
+/** The rows a menu, a drag or a key on the row id acts on: the selection,
+ * in the rows' order, when id is one of several selected; else id alone. */
+export function targetsOf(s: Selection, id: string, ids: readonly string[]): string[] {
+  if (s.selection.length < 2 || !s.selection.includes(id)) return [id];
+  const picked = new Set(s.selection);
+  return ids.filter((x) => picked.has(x));
+}
+
+/** A right click on id: a row of the selection keeps it (the menu acts on
+ * all of it), any other row becomes the selection. */
+export function selectForMenu(s: Selection, id: string): Selection {
+  return s.selection.length > 1 && s.selection.includes(id) ? { ...s, cursor: id } : selectOnly(id);
+}
+
+/** Nothing selected; the keyboard stays on its row. */
+export function clearKeepCursor(s: Selection): Selection {
+  return { selection: [], cursor: s.cursor, anchor: s.cursor };
+}
+
+/** What a band dragged over the rows band selects: those rows alone, or
+ * with additive (Shift or ⌘/Ctrl held when it began) what was selected
+ * before (base) and them. */
+export function selectBand(base: Selection, band: readonly string[], additive: boolean): Selection {
+  const selection = additive ? [...base.selection, ...band.filter((id) => !base.selection.includes(id))] : [...band];
+  const last = band[band.length - 1];
+  return { selection, cursor: last ?? base.cursor, anchor: band[0] ?? base.anchor };
 }
 
 /** The id delta rows from cursor, kept within the rows; the first (going

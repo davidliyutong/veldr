@@ -14,6 +14,7 @@ import {
   ChevronsUpDown,
   Copy,
   Ellipsis,
+  Eraser,
   ExternalLink,
   Eye,
   EyeOff,
@@ -37,9 +38,9 @@ import { TreeRow } from '../../components/tree/TreeRow';
 import { FileIcon } from '../../fileIcons';
 import { PathInput } from '../../components/PathInput';
 import { FileExplorerService, serviceRegistry } from '../platform';
-import { EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
+import { copyWithFeedback, EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
 import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
-import { cancelSearch, openMatch, runSearch, setSearch, useSearch } from './state';
+import { cancelSearch, dismissResult, openMatch, runSearch, setSearch, useSearch } from './state';
 import './search.css';
 
 /** How long typing pauses before the search runs. */
@@ -196,13 +197,26 @@ export function SearchPanel() {
     if (!result) return;
     setSearch({ cursor: row.id });
     const fullPath = joinPath(result.dir, row.file.path);
-    const copy = (value: string) => void navigator.clipboard?.writeText(value).catch(() => {});
+    const copy = (value: string) => void copyWithFeedback(value);
+    // The explorer's entries for the file (Open to the Side, Open in VS
+    // Code, Copy Relative Path, Download, Reveal…), its Open aside: this
+    // one opens at the line.
+    const explorer = serviceRegistry.peek(FileExplorerService);
+    const fileItems = (explorer?.fileMenuEntries(m, [fullPath], { root: result.dir }) ?? []).filter(
+      (e) => e === 'sep' || e.label !== t('files.open'),
+    );
     const entries: MenuEntry[] = [
       { label: t('search.menu.open'), icon: <ExternalLink />, run: () => open(row) },
-      { label: t('search.menu.copyPath'), icon: <Copy />, run: () => copy(fullPath) },
       ...(row.kind === 'match' ? [{ label: t('search.menu.copyLine'), icon: <Copy />, run: () => copy(row.match.preview) }] : []),
       'sep',
+      ...(fileItems.length ? fileItems : [{ label: t('search.menu.copyPath'), icon: <Copy />, run: () => copy(fullPath) }]),
+      'sep',
       { label: t('search.menu.exclude'), icon: <EyeOff />, run: () => addExclude(row.file.path) },
+      {
+        label: t('search.menu.dismiss'),
+        icon: <X />,
+        run: () => dismissResult(row.file.path, row.kind === 'match' ? row.index : undefined),
+      },
     ];
     openMenu(ev, entries);
   };
@@ -287,6 +301,18 @@ export function SearchPanel() {
           onClick={collapseAll}
         >
           {allCollapsed ? <ChevronsUpDown /> : <ChevronsDownUp />}
+        </button>
+        <button
+          className="icon"
+          title={t('search.clear')}
+          aria-label={t('search.clear')}
+          disabled={!s.query}
+          onClick={() => {
+            setSearch({ query: '' });
+            input.current?.focus();
+          }}
+        >
+          <Eraser />
         </button>
       </PanelActions>
       <div className={`search-field ${s.error ? 'error' : ''}`}>

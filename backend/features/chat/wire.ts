@@ -265,6 +265,7 @@ export const chatState = z.object({
   stale: flag,
   sessionId: str,
   archived: flag,
+  sideOf: str,
 });
 
 /** A chat's state with chatproto's members in their order, those that are
@@ -284,5 +285,6 @@ export function stateOf(s: z.output<typeof chatState> | chat.ChatState): chat.Ch
     ...(s.stale ? { stale: true } : {}),
     sessionId: s.sessionId,
     ...(s.archived ? { archived: true } : {}),
+    ...(s.sideOf ? { sideOf: s.sideOf } : {}),
   };
 }

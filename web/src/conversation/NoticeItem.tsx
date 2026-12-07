@@ -6,6 +6,7 @@ import { plainOutput } from './format';
 import { agentKind } from './kinds';
 import { asText, CHAT_NOTICES, NOTICES, STOPPED, type NoticeItem } from './model';
 import { errorText, type ItemContext } from './parts';
+import { useItemOpen } from './view/openItems';
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown): string | undefined => asText(v)?.trim() || undefined;
@@ -20,7 +21,7 @@ interface Trusting {
 }
 
 export function Notice({ item, ctx }: { item: NoticeItem; ctx: ItemContext }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useItemOpen(item.id);
   const [trusting, setTrusting] = useState<Trusting>({ trusted: false });
   const p = isObject(item.params) ? item.params : {};
   let text: string;
@@ -70,9 +71,13 @@ export function Notice({ item, ctx }: { item: NoticeItem; ctx: ItemContext }) {
     case CHAT_NOTICES.fullAccessOff:
       text = t('conversation.notice.fullAccessOff');
       break;
-    case CHAT_NOTICES.forked:
+    case CHAT_NOTICES.forked: {
       text = t(p.native === false ? 'conversation.notice.forkedLossy' : 'conversation.notice.forked');
+      // A fork names the chat it came from: a link to it, as a switch's.
+      const fromChat = str(p.fromChat);
+      if (fromChat) sourceChat = { id: fromChat };
       break;
+    }
     case CHAT_NOTICES.switched: {
       const fromKind = str(p.fromKind);
       const fromChat = str(p.fromChat);

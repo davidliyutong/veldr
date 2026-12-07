@@ -4,7 +4,7 @@
 // directory shows that path in the same pane.
 
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, Search } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, Image as ImageIcon, Search } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import { registerPane } from '../state/panes';
@@ -30,6 +30,9 @@ import { highlightDomMatches } from './domFind';
 import { FileBack, useFollowFile } from './PluginPane';
 import { PdfView, type PdfViewProps } from './PdfView';
 import { useMedia } from '../lib/mediaCache';
+import { copyImage } from '../lib/copyImage';
+import { copyWithFeedback } from '../ui/toast';
+import { usePersistentState } from '../lib/persistentState';
 import { docViewState } from '../lib/docViewState';
 import { applyElementScroll, readElementScroll } from '../lib/viewScroll';
 import { PathBar } from './PathBar';
@@ -70,6 +73,7 @@ export function MediaView({
   src,
   reload = 0,
   pdf,
+  menu,
 }: {
   m: string;
   path: string;
@@ -78,6 +82,9 @@ export function MediaView({
   src?: string;
   reload?: number;
   pdf?: Pick<PdfViewProps, 'scroll' | 'storageKey'>;
+  /** The file's entries of its context menu (Download, Copy Path,
+   * Reveal…), after an image's Copy Image. */
+  menu?: () => MenuEntry[];
 }) {
   const [videoError, setVideoError] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -124,6 +131,14 @@ export function MediaView({
   }, [m, path, streamed, shown, follow]);
   const url = src ?? fileUrl(m, path);
   const failed = media?.status === 'error' && <div className="error pad">{media.error}</div>;
+  // The file's menu on the media itself; an image copies its picture too.
+  const onMenu = (e: React.MouseEvent<HTMLElement>) => {
+    const img = e.currentTarget instanceof HTMLImageElement ? e.currentTarget : undefined;
+    openMenu(e, [
+      ...(img ? [{ label: t('preview.copyImage'), icon: <ImageIcon />, run: () => void copyImage(img) }, 'sep' as const] : []),
+      ...(menu?.() ?? []),
+    ]);
+  };
   return (
     <>
       {imageExt.test(path) &&
@@ -132,9 +147,9 @@ export function MediaView({
           (media.status === 'loading' ? (
             <div className="pad muted">{t('preview.loading')}</div>
           ) : media.status === 'direct' ? (
-            <img src={`${url}&v=${encodeURIComponent(media.version ?? '')}`} alt={path} />
+            <img src={`${url}&v=${encodeURIComponent(media.version ?? '')}`} alt={path} onContextMenu={onMenu} />
           ) : (
-            <img src={media.url} alt={path} />
+            <img src={media.url} alt={path} onContextMenu={onMenu} />
           )))}
       {videoExt.test(path) &&
         (videoError ? (
@@ -151,9 +166,10 @@ export function MediaView({
             muted
             playsInline
             onError={() => setVideoError(true)}
+            onContextMenu={menu && onMenu}
           />
         ))}
-      {audioExt.test(path) && <audio key={reloadKey} ref={audioRef} src={url} controls autoPlay={shown} />}
+      {audioExt.test(path) && <audio key={reloadKey} ref={audioRef} src={url} controls autoPlay={shown} onContextMenu={menu && onMenu} />}
       {/\.pdf$/i.test(path) &&
         media &&
         (failed || (
@@ -164,6 +180,7 @@ export function MediaView({
             title={path}
             {...pdf}
             storageKey={pdfStorageKey}
+            menu={menu}
           />
         ))}
     </>
@@ -192,7 +209,8 @@ function keepShown(key: string, shown: Shown) {
   }
 }
 
-const copyText = (value: string) => void navigator.clipboard?.writeText(value).catch(() => {});
+/** Copies, saying that it did or why it could not. */
+const copyText = (value: string) => void copyWithFeedback(value);
 
 export function PreviewPane({
   m,
@@ -216,8 +234,8 @@ export function PreviewPane({
   const [dirEntries, setDirEntries] = useState<RemoteStat[] | undefined>(() => init?.dirEntries);
   const [error, setError] = useState<string>();
   const [text, setText] = useState<string | undefined>(() => init?.text);
-  // Whether a Markdown file shows rendered (per pane, not kept).
-  const [rendered, setRendered] = useState(true);
+  // Whether a Markdown file shows rendered: per file, kept in this window.
+  const [rendered, setRendered] = usePersistentState('preview.rendered', true, { backing: 'session', scope: `${m}:${path}` });
   const containerRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const mdRef = useRef<HTMLDivElement>(null);
@@ -518,11 +536,19 @@ export function PreviewPane({
     const entries: MenuEntry[] = [];
     if (rawSel) entries.push({ label: t('surface.copy'), icon: <Copy />, run: () => copyText(rawSel) });
     if (canFindText) entries.push({ label: t('preview.find'), hint: keyHint('find.open'), icon: <Search />, run: () => openFind(seed) });
-    entries.push('sep');
-    entries.push({ label: t('preview.copyPath'), icon: <Copy />, run: () => copyText(path) });
-    if (canDownload(m)) entries.push({ label: t('preview.download'), icon: <Download />, run: () => startDownload(m, [path]) });
+    entries.push('sep', ...fileItems());
     openMenu(e, entries);
   };
+
+  /** What the shown file offers in its menus: Open in VS Code, Copy Path,
+   * Download. */
+  const fileItems = (): MenuEntry[] => [
+    ...(!viewOnly && code
+      ? [{ label: t('preview.openInCode'), icon: <CodeIcon />, run: () => void actions.openInCode(m, path, 1, undefined, pane) }]
+      : []),
+    { label: t('preview.copyPath'), icon: <Copy />, run: () => copyText(path) },
+    ...(canDownload(m) ? [{ label: t('preview.download'), icon: <Download />, run: () => void startDownload(m, [path]) }] : []),
+  ];
 
   const renderPlainHighlighted = () => {
     if (text === undefined) return null;
@@ -615,7 +641,7 @@ export function PreviewPane({
       )}
       <div className="preview-body" ref={bodyRef} {...selectScope} onScroll={onBodyScroll} onContextMenu={onBodyContextMenu}>
         {error && <div className="error pad">{error}</div>}
-        {isMedia && <MediaView m={m} path={path} pane={pane} shown={shown} />}
+        {isMedia && <MediaView m={m} path={path} pane={pane} shown={shown} menu={fileItems} />}
         {text !== undefined &&
           (isMarkdown && rendered ? (
             <div className="markdown-preview" ref={mdRef} key={`${path}:md:${text.length}`}>

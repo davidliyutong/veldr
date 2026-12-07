@@ -5,7 +5,7 @@ import { detachedRecordForPane, focusDetachedRecord, isDetachedWindow, shownTabs
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
 import { go, isSettingsSpot } from '../paneHistory';
-import { current, focusDom, focusPaneInLayout, moveTo, paneDirectory, placeOpen, showLayoutTab, tabName } from './context';
+import { current, focusDom, focusPaneInLayout, moveTo, paneDirectory, placeOpen, showLayoutTab, tabName, whenLoaded } from './context';
 
 export interface NavigationActionDeps {
   selectWorkspace(m: string, ws: string): void;
@@ -65,6 +65,18 @@ export function createNavigationActions(self: NavigationActionDeps) {
         terms.mutate(m, (l) => focusPaneInLayout(l, pane));
         focusDom(m, pane);
       });
+    },
+
+    /** Shows a terminal of a machine (the one a program window came from):
+     * its pane, focused; one in no pane opens in a tab of its own once the
+     * machine's layout is there. */
+    async showTerminal(m: string, terminal: string) {
+      useStore.getState().selectMachine(m);
+      terms.subscribe(m);
+      await whenLoaded(m);
+      const layout = terms.layout(m);
+      if (layout && !L.locate(layout, terminal)) terms.mutate(m, (l) => L.openTerminal(l, terminal));
+      self.focusPane(m, terminal);
     },
 
     focusDirection(dir: L.Direction) {

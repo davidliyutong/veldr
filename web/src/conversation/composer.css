@@ -701,3 +701,23 @@
     row-gap: 4px;
   }
 }
+
+/* ---- A side chat's draft (`/btw`): the pill above the field ---- */
+.conv-side-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 0;
+  color: var(--fg-mute);
+  font-size: var(--fs-xs);
+}
+.conv-side-pill > .ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.conv-side-pill > .ui-badge > .lucide {
+  width: 12px;
+  height: 12px;
+}

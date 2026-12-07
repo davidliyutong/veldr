@@ -68,6 +68,9 @@ export const depsEn = {
   'deps.override.title': 'Override {dep}',
   'deps.override.inUse': 'In use: {version} ({source})',
   'deps.override.rollback': 'Rollback',
+  'deps.override.rollbackTitle': 'Roll back {dep}?',
+  'deps.override.rollbackConfirm':
+    'The override pinning {version}, made by {by}{reason}, is removed, and {dep} goes back to the version its release manifest names.',
   'deps.override.rollingBack': 'Rolling back…',
   'deps.override.warning':
     'Manual overrides supersede signed release manifests and take effect immediately on the next session. Verify version and cryptographic digests before saving.',

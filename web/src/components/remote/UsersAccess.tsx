@@ -5,7 +5,7 @@
 // beside), each table filters and sorts by its columns, and tags are typed
 // as chips.
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Pencil, Trash2 } from 'lucide-react';
+import { Copy, Pencil, Trash2, UserCheck, UserX } from 'lucide-react';
 import type { Level, ResourceKind } from '../../access';
 import {
   accessErrorText,
@@ -20,15 +20,16 @@ import {
   type AccessUser,
 } from '../../accessApi';
 import { t, type MessageKey } from '../../i18n';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
 import { usePluginList } from '../../plugins/registry';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import { workspaceTitle } from '../../term/layout';
-import { EmptyState, Segmented, Select, TabPanel, Tabs, type SelectItem } from '../../ui';
+import { copyWithFeedback, EmptyState, InlineRename, Segmented, Select, TabPanel, Tabs, useSelection, type SelectItem } from '../../ui';
 import { AccessSummary } from './AccessSummary';
 import { EVERYONE, LEVELS, levelLabel, levelRank, userItems, userName } from './labels';
-import { NoMatch, SortHeader, TableFilter, useTableView } from './table';
+import { eachAccess, namesOf, NoMatch, SelectableTable, selectableRow, SortHeader, TableFilter, useTableView } from './table';
 import { TagChips, useChips } from './TagChips';
 
 /** The sub-tabs of Users & Access. */
@@ -91,7 +92,7 @@ export function UsersAccess({
             <p className="muted small">{t('access.loading')}</p>
           )
         ) : tab === AccessTab.Users ? (
-          <UsersTab users={snapshot.users} readOnly={snapshot.readOnly} {...changed} />
+          <UsersTab users={snapshot.users} readOnly={snapshot.readOnly} onShowGrants={() => onTab(AccessTab.Grants)} {...changed} />
         ) : tab === AccessTab.Grants ? (
           <GrantsTab grants={snapshot.grants} users={snapshot.users} readOnly={snapshot.readOnly} {...changed} />
         ) : (
@@ -102,12 +103,55 @@ export function UsersAccess({
   );
 }
 
-function UsersTab({ users, readOnly, ...changed }: { users: readonly AccessUser[]; readOnly: boolean } & Changed) {
+function UsersTab({
+  users,
+  readOnly,
+  onShowGrants,
+  ...changed
+}: { users: readonly AccessUser[]; readOnly: boolean; onShowGrants(): void } & Changed) {
   const [id, setId] = useState('');
   const [name, setName] = useState('');
   const [defaultLevel, setDefaultLevel] = useState<LevelChoice>(NO_LEVEL);
   const [busy, setBusy] = useState(false);
+  // The user whose name is being edited in place (double-click, or Rename).
+  const [renaming, setRenaming] = useState<string>();
+  const toggleDisabled = async (u: AccessUser) => {
+    if (
+      !u.disabled &&
+      !(await confirmDialog({
+        title: t('access.users.disableTitle', { user: u.name || u.id }),
+        message: t('access.users.disableMessage'),
+        confirm: t('access.users.disable'),
+        danger: true,
+      }))
+    )
+      return;
+    done(await updateAccessUser(u.id, { disabled: !u.disabled }), changed);
+  };
+  const remove = async (u: AccessUser) => {
+    if (
+      await confirmDialog({
+        title: t('access.users.deleteTitle', { user: u.name || u.id }),
+        message: t('access.users.deleteMessage'),
+        confirm: t('access.users.delete'),
+        danger: true,
+      })
+    )
+      done(await deleteAccessUser(u.id), changed);
+  };
+  /** A user's menu: rename, the id, the devices and grants, disable, delete. */
+  const oneUserMenu = (u: AccessUser): MenuEntry[] => [
+    { label: t('access.users.rename'), icon: <Pencil />, disabled: readOnly, run: () => setRenaming(u.id) },
+    { label: t('access.users.copyId'), icon: <Copy />, run: () => void copyWithFeedback(u.id) },
+    'sep',
+    { label: t('access.users.showDevices'), run: () => useStore.getState().openSettings({ page: 'remote', row: 'devices' }) },
+    { label: t('access.users.showGrants'), run: onShowGrants },
+    'sep',
+    { label: u.disabled ? t('access.users.enable') : t('access.users.disable'), disabled: readOnly, run: () => void toggleDisabled(u) },
+    { label: t('access.users.delete'), icon: <Trash2 />, danger: true, disabled: readOnly, run: () => void remove(u) },
+  ];
   const view = useTableView(
+    'users',
     users,
     { key: 'name', dir: 'asc' },
     (u) => [u.name, u.id, levelLabel(u.defaultLevel), u.disabled ? t('access.users.disabled') : t('access.users.active')].join(' '),
@@ -117,6 +161,95 @@ function UsersTab({ users, readOnly, ...changed }: { users: readonly AccessUser[
       status: (u) => (u.disabled ? 1 : 0),
     },
   );
+
+  // Users selected together (table.tsx): disabled, enabled or deleted after
+  // at most one question that names them.
+  const shownKey = view.shown.map((u) => u.id).join('\n');
+  const ids = useMemo(() => (shownKey ? shownKey.split('\n') : []), [shownKey]);
+  const usersOf = (picked: readonly string[]) => view.shown.filter((u) => picked.includes(u.id));
+  const sel = useSelection({
+    ids,
+    selectOnClick: true,
+    onDelete: readOnly ? undefined : (picked) => void removeMany(usersOf(picked)),
+    onRename: readOnly ? undefined : (id) => setRenaming(id),
+  });
+  const named = (list: readonly AccessUser[]) => namesOf(list.map((u) => u.name || u.id));
+
+  const disableMany = async (list: AccessUser[]) => {
+    const targets = list.filter((u) => !u.disabled);
+    if (!targets.length) return;
+    if (targets.length === 1) return toggleDisabled(targets[0]!);
+    const n = targets.length;
+    if (
+      await confirmDialog({
+        title: t('access.users.disableNTitle', { n }),
+        message: t('access.users.disableNMessage', { n, names: named(targets) }),
+        confirm: t('access.users.disableNConfirm', { n }),
+        danger: true,
+      })
+    )
+      await eachAccess(targets, (u) => updateAccessUser(u.id, { disabled: true }), changed);
+  };
+  // Enabling gives back what the users had: it asks nothing, as for one.
+  const enableMany = (list: AccessUser[]) =>
+    eachAccess(
+      list.filter((u) => u.disabled),
+      (u) => updateAccessUser(u.id, { disabled: false }),
+      changed,
+    );
+  const removeMany = async (list: AccessUser[]) => {
+    if (!list.length) return;
+    if (list.length === 1) return remove(list[0]!);
+    const n = list.length;
+    if (
+      await confirmDialog({
+        title: t('access.users.deleteNTitle', { n }),
+        message: t('access.users.deleteNMessage', { n, names: named(list) }),
+        confirm: t('access.users.deleteNConfirm', { n }),
+        danger: true,
+      })
+    ) {
+      await eachAccess(list, (u) => deleteAccessUser(u.id), changed);
+      sel.clear();
+    }
+  };
+  // An action that applies to one of the users selected says so without a count.
+  const disableLabel = (n: number) => (n === 1 ? t('access.users.disable') : t('access.users.disableN', { n }));
+  const enableLabel = (n: number) => (n === 1 ? t('access.users.enable') : t('access.users.enableN', { n }));
+  /** What acts on several users, counting those each applies to. */
+  const manyActions = (list: AccessUser[]) => {
+    const enabled = list.filter((u) => !u.disabled).length;
+    const disabled = list.length - enabled;
+    return { enabled, disabled };
+  };
+  /** A user's menu; on one of several selected, the menu of them all. */
+  const userMenu = (u: AccessUser): MenuEntry[] => {
+    const picked = sel.menu(u.id);
+    if (picked.length < 2) return oneUserMenu(u);
+    const list = usersOf(picked);
+    const { enabled, disabled } = manyActions(list);
+    const out: MenuEntry[] = [];
+    if (enabled) out.push({ label: disableLabel(enabled), icon: <UserX />, disabled: readOnly, run: () => void disableMany(list) });
+    if (disabled) out.push({ label: enableLabel(disabled), icon: <UserCheck />, disabled: readOnly, run: () => void enableMany(list) });
+    out.push(
+      {
+        label: t('access.users.copyIdsN', { n: list.length }),
+        icon: <Copy />,
+        run: () => void copyWithFeedback(list.map((x) => x.id).join('\n')),
+      },
+      'sep',
+      {
+        label: t('access.users.deleteN', { n: list.length }),
+        icon: <Trash2 />,
+        danger: true,
+        disabled: readOnly,
+        run: () => void removeMany(list),
+      },
+    );
+    return out;
+  };
+  const pickedUsers = usersOf(sel.selected);
+  const pickedCounts = manyActions(pickedUsers);
 
   const onCreate = async (e: FormEvent) => {
     e.preventDefault();
@@ -187,88 +320,111 @@ function UsersTab({ users, readOnly, ...changed }: { users: readonly AccessUser[
           {view.shown.length === 0 ? (
             <NoMatch query={view.query} />
           ) : (
-            <table className="access-table" data-table="users">
-              <thead>
-                <tr>
-                  <SortHeader column="name" label={t('access.users.user')} sort={view.sort} onSort={view.toggle} />
-                  <SortHeader column="level" label={t('access.users.defaultLevel')} sort={view.sort} onSort={view.toggle} />
-                  <SortHeader column="status" label={t('access.users.status')} sort={view.sort} onSort={view.toggle} />
-                  <th>{t('access.actions')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {view.shown.map((u) => (
-                  <tr key={u.id} data-user-row={u.id}>
-                    <td>
-                      <div className="access-who">
-                        <span className="access-who-name">{u.name || u.id}</span>
-                        {u.name && u.name !== u.id && <span className="muted small remote-mono">{u.id}</span>}
-                      </div>
-                    </td>
-                    <td>
-                      <Select
-                        items={defaultLevelItems()}
-                        value={(u.defaultLevel ?? NO_LEVEL) as LevelChoice}
-                        disabled={readOnly}
-                        aria-label={t('access.users.defaultLevelOf', { user: u.name || u.id })}
-                        onChange={(v) => void updateAccessUser(u.id, { defaultLevel: v || null }).then((r) => done(r, changed))}
-                      />
-                    </td>
-                    <td>
-                      <span className={`access-badge ${u.disabled ? 'level-disabled' : 'level-operate'}`}>
-                        {u.disabled ? t('access.users.disabled') : t('access.users.active')}
-                      </span>
-                    </td>
-                    <td>
-                      <div className="access-actions">
-                        <button
-                          type="button"
-                          className="sm"
-                          data-action="toggle-disabled"
-                          disabled={readOnly}
-                          onClick={async () => {
-                            if (
-                              !u.disabled &&
-                              !(await confirmDialog({
-                                title: t('access.users.disableTitle', { user: u.name || u.id }),
-                                message: t('access.users.disableMessage'),
-                                confirm: t('access.users.disable'),
-                                danger: true,
-                              }))
-                            )
-                              return;
-                            done(await updateAccessUser(u.id, { disabled: !u.disabled }), changed);
-                          }}
-                        >
-                          {u.disabled ? t('access.users.enable') : t('access.users.disable')}
-                        </button>
-                        <button
-                          type="button"
-                          className="icon danger"
-                          data-action="delete"
-                          title={t('access.users.delete')}
-                          aria-label={t('access.users.delete')}
-                          disabled={readOnly}
-                          onClick={async () => {
-                            if (
-                              await confirmDialog({
-                                title: t('access.users.deleteTitle', { user: u.name || u.id }),
-                                message: t('access.users.deleteMessage'),
-                                confirm: t('access.users.delete'),
-                                danger: true,
-                              })
-                            )
-                              done(await deleteAccessUser(u.id), changed);
-                          }}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                    </td>
+            <SelectableTable
+              sel={sel}
+              actions={
+                !readOnly && (
+                  <>
+                    {pickedCounts.enabled > 0 && (
+                      <button type="button" className="sm" onClick={() => void disableMany(pickedUsers)}>
+                        {disableLabel(pickedCounts.enabled)}
+                      </button>
+                    )}
+                    {pickedCounts.disabled > 0 && (
+                      <button type="button" className="sm" onClick={() => void enableMany(pickedUsers)}>
+                        {enableLabel(pickedCounts.disabled)}
+                      </button>
+                    )}
+                    <button type="button" className="sm danger" onClick={() => void removeMany(pickedUsers)}>
+                      <Trash2 aria-hidden /> {t('access.users.deleteN', { n: pickedUsers.length })}
+                    </button>
+                  </>
+                )
+              }
+            >
+              <table className="access-table" data-table="users" role="grid" aria-multiselectable>
+                <thead>
+                  <tr>
+                    <SortHeader column="name" label={t('access.users.user')} sort={view.sort} onSort={view.toggle} />
+                    <SortHeader column="level" label={t('access.users.defaultLevel')} sort={view.sort} onSort={view.toggle} />
+                    <SortHeader column="status" label={t('access.users.status')} sort={view.sort} onSort={view.toggle} />
+                    <th>{t('access.actions')}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {view.shown.map((u) => (
+                    <tr key={u.id} data-user-row={u.id} {...selectableRow(sel, u.id)} onContextMenu={(e) => openMenu(e, userMenu(u))}>
+                      <td>
+                        <div className="access-who">
+                          {renaming === u.id ? (
+                            <InlineRename
+                              value={u.name || ''}
+                              label={t('access.users.rename')}
+                              placeholder={u.id}
+                              unchanged="cancel"
+                              maxLength={128}
+                              commit={async (next) => {
+                                const res = await updateAccessUser(u.id, { name: next });
+                                if (!res.ok) throw new Error(accessErrorText(res.error));
+                                changed.onChanged();
+                              }}
+                              onDone={() => setRenaming(undefined)}
+                            />
+                          ) : (
+                            <span
+                              className="access-who-name"
+                              title={readOnly ? undefined : t('access.users.renameHint')}
+                              onDoubleClick={() => !readOnly && setRenaming(u.id)}
+                            >
+                              {u.name || u.id}
+                            </span>
+                          )}
+                          {u.name && u.name !== u.id && <span className="muted small remote-mono">{u.id}</span>}
+                        </div>
+                      </td>
+                      <td>
+                        <Select
+                          items={defaultLevelItems()}
+                          value={(u.defaultLevel ?? NO_LEVEL) as LevelChoice}
+                          disabled={readOnly}
+                          aria-label={t('access.users.defaultLevelOf', { user: u.name || u.id })}
+                          onChange={(v) => void updateAccessUser(u.id, { defaultLevel: v || null }).then((r) => done(r, changed))}
+                        />
+                      </td>
+                      <td>
+                        <span className={`access-badge ${u.disabled ? 'level-disabled' : 'level-operate'}`}>
+                          {u.disabled ? t('access.users.disabled') : t('access.users.active')}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="access-actions">
+                          <button
+                            type="button"
+                            className="sm"
+                            data-action="toggle-disabled"
+                            disabled={readOnly}
+                            onClick={() => void toggleDisabled(u)}
+                          >
+                            {u.disabled ? t('access.users.enable') : t('access.users.disable')}
+                          </button>
+                          <button
+                            type="button"
+                            className="icon danger"
+                            data-action="delete"
+                            title={t('access.users.delete')}
+                            aria-label={t('access.users.delete')}
+                            disabled={readOnly}
+                            onClick={() => void remove(u)}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </SelectableTable>
           )}
         </>
       )}
@@ -321,6 +477,7 @@ function GrantsTab({
     ];
   }, [users, grants]);
   const view = useTableView(
+    'grants',
     grants,
     { key: 'subject', dir: 'asc' },
     (g) => [userName(g.subject, users), g.subject, g.tag, levelLabel(g.level)].join(' '),
@@ -331,6 +488,68 @@ function GrantsTab({
       level: (g) => levelRank(g.level),
     },
   );
+
+  // Grants selected together (table.tsx): deleted after one question that
+  // names them.
+  const keyOf = (g: AccessGrant) => `${g.subject}\0${g.tag}`;
+  const shownKey = view.shown.map(keyOf).join('\n');
+  const ids = useMemo(() => (shownKey ? shownKey.split('\n') : []), [shownKey]);
+  const grantsOf = (picked: readonly string[]) => view.shown.filter((g) => picked.includes(keyOf(g)));
+  const sel = useSelection({ ids, selectOnClick: true, onDelete: readOnly ? undefined : (picked) => void removeGrants(grantsOf(picked)) });
+  /** Deletes grants after one question: what each subject loses. */
+  const removeGrants = async (list: AccessGrant[]) => {
+    if (!list.length) return;
+    if (list.length === 1) {
+      const g = list[0]!;
+      if (
+        await confirmDialog({
+          title: t('access.grants.deleteTitle'),
+          message: t('access.grants.deleteMessage', { subject: userName(g.subject, users), tag: g.tag, level: levelLabel(g.level) }),
+          confirm: t('access.grants.delete'),
+          danger: true,
+        })
+      )
+        done(await deleteAccessGrant(g.subject, g.tag), changed);
+      return;
+    }
+    const n = list.length;
+    const names = namesOf(
+      list.map((g) => t('access.grants.named', { subject: userName(g.subject, users), tag: g.tag, level: levelLabel(g.level) })),
+      4,
+    );
+    if (
+      await confirmDialog({
+        title: t('access.grants.deleteNTitle', { n }),
+        message: t('access.grants.deleteNMessage', { n, names }),
+        confirm: t('access.grants.deleteNConfirm', { n }),
+        danger: true,
+      })
+    ) {
+      await eachAccess(list, (g) => deleteAccessGrant(g.subject, g.tag), changed);
+      sel.clear();
+    }
+  };
+  /** A grant's menu; on one of several selected, the menu of them all. */
+  const grantMenu = (g: AccessGrant): MenuEntry[] => {
+    const picked = sel.menu(keyOf(g));
+    if (picked.length > 1) {
+      const list = grantsOf(picked);
+      return [
+        {
+          label: t('access.grants.deleteN', { n: list.length }),
+          icon: <Trash2 />,
+          danger: true,
+          disabled: readOnly,
+          run: () => void removeGrants(list),
+        },
+      ];
+    }
+    return [
+      { label: t('access.grants.copyTag'), icon: <Copy />, run: () => void copyWithFeedback(g.tag) },
+      'sep',
+      { label: t('access.grants.delete'), icon: <Trash2 />, danger: true, disabled: readOnly, run: () => void removeGrants([g]) },
+    ];
+  };
 
   const onSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -396,61 +615,63 @@ function GrantsTab({
           {view.shown.length === 0 ? (
             <NoMatch query={view.query} />
           ) : (
-            <table className="access-table" data-table="grants">
-              <thead>
-                <tr>
-                  <SortHeader column="subject" label={t('access.grants.subject')} sort={view.sort} onSort={view.toggle} />
-                  <SortHeader column="tag" label={t('access.grants.tag')} sort={view.sort} onSort={view.toggle} />
-                  <SortHeader column="level" label={t('access.grants.level')} sort={view.sort} onSort={view.toggle} />
-                  <th>{t('access.actions')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {view.shown.map((g) => (
-                  <tr key={`${g.subject}\0${g.tag}`} data-grant-row={`${g.subject}:${g.tag}`}>
-                    <td>
-                      <div className="access-who">
-                        <span className="access-who-name">{userName(g.subject, users)}</span>
-                        {userName(g.subject, users) !== g.subject && <span className="muted small remote-mono">{g.subject}</span>}
-                      </div>
-                    </td>
-                    <td>
-                      <SelectorTags tag={g.tag} />
-                    </td>
-                    <td>
-                      <span className={`access-badge level-${g.level}`}>{levelLabel(g.level)}</span>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="icon danger"
-                        data-action="delete"
-                        title={t('access.grants.delete')}
-                        aria-label={t('access.grants.delete')}
-                        disabled={readOnly}
-                        onClick={async () => {
-                          if (
-                            await confirmDialog({
-                              title: t('access.grants.deleteTitle'),
-                              message: t('access.grants.deleteMessage', {
-                                subject: userName(g.subject, users),
-                                tag: g.tag,
-                                level: levelLabel(g.level),
-                              }),
-                              confirm: t('access.grants.delete'),
-                              danger: true,
-                            })
-                          )
-                            done(await deleteAccessGrant(g.subject, g.tag), changed);
-                        }}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </td>
+            <SelectableTable
+              sel={sel}
+              actions={
+                !readOnly && (
+                  <button type="button" className="sm danger" onClick={() => void removeGrants(grantsOf(sel.selected))}>
+                    <Trash2 aria-hidden /> {t('access.grants.deleteN', { n: sel.count })}
+                  </button>
+                )
+              }
+            >
+              <table className="access-table" data-table="grants" role="grid" aria-multiselectable>
+                <thead>
+                  <tr>
+                    <SortHeader column="subject" label={t('access.grants.subject')} sort={view.sort} onSort={view.toggle} />
+                    <SortHeader column="tag" label={t('access.grants.tag')} sort={view.sort} onSort={view.toggle} />
+                    <SortHeader column="level" label={t('access.grants.level')} sort={view.sort} onSort={view.toggle} />
+                    <th>{t('access.actions')}</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {view.shown.map((g) => (
+                    <tr
+                      key={keyOf(g)}
+                      data-grant-row={`${g.subject}:${g.tag}`}
+                      {...selectableRow(sel, keyOf(g))}
+                      onContextMenu={(e) => openMenu(e, grantMenu(g))}
+                    >
+                      <td>
+                        <div className="access-who">
+                          <span className="access-who-name">{userName(g.subject, users)}</span>
+                          {userName(g.subject, users) !== g.subject && <span className="muted small remote-mono">{g.subject}</span>}
+                        </div>
+                      </td>
+                      <td>
+                        <SelectorTags tag={g.tag} />
+                      </td>
+                      <td>
+                        <span className={`access-badge level-${g.level}`}>{levelLabel(g.level)}</span>
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="icon danger"
+                          data-action="delete"
+                          title={t('access.grants.delete')}
+                          aria-label={t('access.grants.delete')}
+                          disabled={readOnly}
+                          onClick={() => void removeGrants([g])}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </SelectableTable>
           )}
         </>
       )}
@@ -521,6 +742,7 @@ function ResourceTagsTab({ snapshot, readOnly, ...changed }: { snapshot: AccessA
   }, [kind, resourceId, shownTags]);
 
   const view = useTableView(
+    'tags',
     rows,
     { key: 'resource', dir: 'asc' },
     (r) => [kindLabel(r.kind), resourceName(r.kind, r.resourceId), r.resourceId, ...r.tags].join(' '),

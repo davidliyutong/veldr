@@ -79,7 +79,9 @@ async function workspaceTerminal(
   await capture(app, remoteClient.desktop, 'search', async () => {
     const panel = await showPanel(app, 'search');
     await panel.locator('.search-input').first().fill('learning_rate');
-    await panel.locator('.search-scope button').last().click();
+    // The panel keeps its options: the details stay open for the second language.
+    const details = panel.locator('.search-scope button[aria-expanded]');
+    if ((await details.getAttribute('aria-expanded')) !== 'true') await details.click();
     await panel.locator('.search-details input').first().fill('*.py');
     await panel.locator('.search-input').first().press('Enter');
     await expect(panel.locator('.search-results')).toContainText('train.py');

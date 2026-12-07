@@ -6,7 +6,10 @@ import { useEffect, useState } from 'react';
 import { Copy as CopyIcon, Server } from 'lucide-react';
 import { actions } from '../../actions';
 import { t } from '../../i18n';
+import { errorText } from '../../lib/api';
 import { conn } from '../../lib/conn';
+import { forgetSecret, secretStatus, type SecretStatus } from '../../lib/sshLogin';
+import { confirmDialog } from '../../dialog';
 import {
   coreVersion,
   failureText,
@@ -21,7 +24,7 @@ import { useStore } from '../../state/store';
 import { hostDetail, loadHosts, matchHosts, type SSHHost } from '../AddMachineDialog';
 import { DeployProgress } from '../DeployProgress';
 import { effectiveValue, stopEscape } from './helpers';
-import { Badge, StatusBadge } from '../../ui';
+import { Badge, since, StatusBadge } from '../../ui';
 import { MachinesLinks } from './MachinesArea';
 
 export interface MachineSettingsOverviewProps {
@@ -277,6 +280,7 @@ export function MachineSettingsOverview({ m, viewOnly, onReplaced }: MachineSett
         {m.failure && <div className="setting-desc">{failureText(m.failure)}</div>}
         {m.error && <div className="setting-desc">{m.error}</div>}
       </div>
+      {m.kind === 'ssh' && !viewOnly && !m.code && sshLogin && <SecretRow m={m} />}
       {m.hc?.kind && <CoreRow m={m} />}
       {!m.code && (
         <>
@@ -297,7 +301,82 @@ export function MachineSettingsOverview({ m, viewOnly, onReplaced }: MachineSett
           </div>
         </>
       )}
+      {/* An ssh machine is removed here too, as from its menu (which asks first). */}
+      {!viewOnly && !m.code && m.kind === 'ssh' && (
+        <div className="setting" data-machine-remove="">
+          <div className="setting-desc">{t('settings.machine.removeDesc')}</div>
+          <div className="setting-control row-gap">
+            <button className="danger-text" onClick={() => void actions.removeMachine(m.id)}>
+              {t('menu.removeMachine')}
+            </button>
+          </div>
+        </div>
+      )}
     </section>
+  );
+}
+
+/** The ssh sign-in the user had the hub remember for the machine (kept
+ * sealed in the Variable Vault, never shown): which kind and since when,
+ * with Forget; and why the hub does not use it now when the vault is
+ * locked or off. Read again whenever the machine's connection changes
+ * (a sign-in saves one, a refused one is forgotten). */
+function SecretRow({ m }: { m: MachineState }) {
+  const [st, setSt] = useState<SecretStatus>();
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void secretStatus(m.id).then(
+      (s) => live && setSt(s),
+      () => live && setSt(undefined),
+    );
+    return () => {
+      live = false;
+    };
+  }, [m.id, m.status]);
+  if (!st) return null;
+  const forget = async () => {
+    const machine = m.label;
+    const ok = await confirmDialog({
+      title: t('settings.machine.secret.forgetTitle', { machine }),
+      message: t('settings.machine.secret.forgetMessage'),
+      confirm: t('settings.machine.secret.forget'),
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await forgetSecret(m.id);
+      setSt((cur) => cur && { ...cur, saved: null });
+      useStore.getState().toast(t('settings.machine.secret.forgotten', { machine }));
+    } catch (e) {
+      useStore.getState().toast(errorText(e), undefined, undefined, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const at = st.saved ? Date.parse(st.saved.updated) : NaN;
+  return (
+    <div className="setting" data-row="ssh-secret" data-saved={st.saved ? st.saved.kind : ''}>
+      <div className="setting-head">
+        <span className="setting-title">{t('settings.machine.secret')}</span>
+      </div>
+      {st.saved ? (
+        <>
+          <div className="setting-control row-gap">
+            <Badge tone="neutral">{t(`settings.machine.secret.${st.saved.kind}`)}</Badge>
+            {Number.isFinite(at) && <span className="muted small">{since(at)}</span>}
+            <button className="danger-text" disabled={busy} onClick={() => void forget()}>
+              {t('settings.machine.secret.forget')}
+            </button>
+          </div>
+          {st.vault === 'locked' && <div className="setting-desc">{t('settings.machine.secret.locked')}</div>}
+          {(st.vault === 'off' || st.vault === 'unavailable') && <div className="setting-desc">{t('settings.machine.secret.off')}</div>}
+        </>
+      ) : (
+        <div className="setting-desc">{t('settings.machine.secret.none')}</div>
+      )}
+    </div>
   );
 }
 
@@ -325,7 +404,19 @@ function CoreRow({ m }: { m: MachineState }) {
         {hc.version && <span className="muted small">{coreVersion(hc.version)}</span>}
         <StatusBadge status={status}>{t(`core.state.${hc.state}`)}</StatusBadge>
       </div>
-      {pending && <div className="setting-desc">{t('core.pending')}</div>}
+      {pending && (
+        <div className="setting-desc">
+          {t('core.pending')} {/* The setting that asks for it, one click away. */}
+          <button
+            type="button"
+            className="link"
+            data-core-setting=""
+            onClick={() => useStore.getState().openSettings({ page: 'machines', machine: m.id, row: TERMINAL_CORE })}
+          >
+            {t('core.pendingSetting')}
+          </button>
+        </div>
+      )}
       {kind === 'herdr-core' && <div className="setting-desc">{t('core.fallbackNote')}</div>}
     </div>
   );

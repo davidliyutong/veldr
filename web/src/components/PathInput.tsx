@@ -2,15 +2,19 @@
 // folder, the search's scope, the folder a file is saved in): "~" is the
 // home; the folders that complete what is typed are offered under the field
 // as it is typed (↓ ↑ choose one, Tab or Enter take it, so does a click;
-// Enter without one chosen is onEnter's; Escape hides them). What the
-// machine says of the typed folder, the folder it resolves to or why it
-// cannot be used, is useFolderCheck's, shown by FolderCheckNote under the
-// field; resolveFolder answers the same for a submit.
+// Enter without one chosen is onEnter's; Escape hides them). Folders used
+// before (`recent`, newest first) are offered above them: all of them until
+// the field is typed in, then those holding what is typed; each has a
+// button that removes it (`onForgetRecent`), as Shift+Delete does on the
+// one chosen. What the machine says of the typed folder, the folder it
+// resolves to or why it cannot be used, is useFolderCheck's, shown by
+// FolderCheckNote under the field; resolveFolder answers the same for a
+// submit.
 import { useEffect, useState, type InputHTMLAttributes } from 'react';
-import { Folder } from 'lucide-react';
+import { Folder, History, X } from 'lucide-react';
 import { t, type MessageKey } from '../i18n';
 import { listDir } from '../lib/files';
-import { completionParts, expandPath, folderProblem, type FolderProblem } from '../lib/paths';
+import { completionParts, expandPath, folderProblem, tildePath, type FolderProblem } from '../lib/paths';
 import { useStore } from '../state/store';
 
 /** How long typing pauses before the machine is asked. */
@@ -98,12 +102,35 @@ export interface PathInputProps extends Omit<InputHTMLAttributes<HTMLInputElemen
   onEnter?(): void;
   /** The field's own class, besides path-input-field. */
   inputClassName?: string;
+  /** Folders used before (absolute), newest first, offered above the
+   * completions. */
+  recent?: readonly string[];
+  /** Removes a folder from those used before. */
+  onForgetRecent?(dir: string): void;
 }
 
-export function PathInput({ m, value, onChange, onEnter, className, inputClassName, onKeyDown, ...rest }: PathInputProps) {
+/** A folder offered: one used before (its path), or one that completes
+ * what is typed (its name). */
+type Offer = { recent: string } | { name: string };
+
+export function PathInput({
+  m,
+  value,
+  onChange,
+  onEnter,
+  className,
+  inputClassName,
+  onKeyDown,
+  recent,
+  onForgetRecent,
+  ...rest
+}: PathInputProps) {
   const [dirs, setDirs] = useState<string[]>([]);
   const [sel, setSel] = useState(-1);
   const [open, setOpen] = useState(true);
+  // Typed in since it was shown: the folders used before are filtered.
+  const [edited, setEdited] = useState(false);
+  const home = useStore((s) => s.machines[m]?.info?.home);
 
   // The folders that complete what is typed, listed on the machine.
   useEffect(() => {
@@ -129,12 +156,29 @@ export function PathInput({ m, value, onChange, onEnter, className, inputClassNa
     };
   }, [value, m]);
 
-  const complete = (name: string) => {
+  /** Takes a folder offered: one used before as it is (the list closes),
+   * a completion with a slash after it (its folders are offered next). */
+  const take = (o: Offer) => {
+    if ('recent' in o) {
+      onChange(o.recent);
+      setEdited(false);
+      setOpen(false);
+      return;
+    }
     const [dir] = completionParts(value);
-    onChange(`${dir === '/' ? '' : dir}/${name}/`);
+    onChange(`${dir === '/' ? '' : dir}/${o.name}/`);
     setOpen(true);
   };
-  const offered = open ? dirs : [];
+  const typed = typedFolder(value);
+  const q = typed.toLowerCase();
+  const used = (recent ?? [])
+    .filter((d) => d !== typed && (!edited || !q || d.toLowerCase().includes(q) || tildePath(d, home).toLowerCase().includes(q)))
+    .slice(0, OFFERED);
+  const offered: Offer[] = open ? [...used.map((d) => ({ recent: d })), ...dirs.map((name) => ({ name }))] : [];
+  const forget = (dir: string) => {
+    onForgetRecent?.(dir);
+    setSel(-1);
+  };
   return (
     <div className={`path-input${className ? ` ${className}` : ''}`}>
       <input
@@ -148,6 +192,7 @@ export function PathInput({ m, value, onChange, onEnter, className, inputClassNa
         aria-autocomplete="list"
         onChange={(e) => {
           setOpen(true);
+          setEdited(true);
           onChange(e.target.value);
         }}
         onBlur={() => setOpen(false)}
@@ -155,6 +200,7 @@ export function PathInput({ m, value, onChange, onEnter, className, inputClassNa
         onKeyDown={(e) => {
           onKeyDown?.(e);
           if (e.defaultPrevented || e.nativeEvent.isComposing) return;
+          const chosen = sel >= 0 ? offered[sel] : undefined;
           if (e.key === 'ArrowDown' && offered.length) {
             e.preventDefault();
             setSel((sel + 1) % offered.length);
@@ -162,8 +208,12 @@ export function PathInput({ m, value, onChange, onEnter, className, inputClassNa
             e.preventDefault();
             setSel((sel - 1 + offered.length) % offered.length);
           } else if (e.key === 'Tab' && offered.length && !e.shiftKey) {
+            // Typed in, Tab completes the folder typed before it takes one used before.
             e.preventDefault();
-            complete(offered[Math.max(sel, 0)]);
+            take(chosen ?? (edited && dirs.length ? { name: dirs[0] } : offered[0]));
+          } else if (e.key === 'Delete' && e.shiftKey && chosen && 'recent' in chosen && onForgetRecent) {
+            e.preventDefault();
+            forget(chosen.recent);
           } else if (e.key === 'Escape' && offered.length) {
             // The offers go first; the dialog closes with the next Escape.
             e.preventDefault();
@@ -171,24 +221,54 @@ export function PathInput({ m, value, onChange, onEnter, className, inputClassNa
             setOpen(false);
           } else if (e.key === 'Enter') {
             e.preventDefault();
-            if (sel >= 0 && offered[sel]) complete(offered[sel]);
+            if (chosen) take(chosen);
             else onEnter?.();
           }
         }}
       />
       {offered.length > 0 && (
         <div className="path-input-menu" data-float="" role="listbox">
-          {offered.map((d, i) => (
-            <div
-              key={d}
-              role="option"
-              aria-selected={i === sel}
-              className={`path-input-option${i === sel ? ' sel' : ''}`}
-              onMouseDown={(e) => (e.preventDefault(), complete(d))}
-            >
-              <Folder /> <span className="ellipsis">{d}</span>
-            </div>
-          ))}
+          {offered.map((o, i) =>
+            'recent' in o ? (
+              <div
+                key={`recent:${o.recent}`}
+                role="option"
+                aria-selected={i === sel}
+                data-recent={o.recent}
+                title={o.recent}
+                className={`path-input-option${i === sel ? ' sel' : ''}`}
+                onMouseDown={(e) => (e.preventDefault(), take(o))}
+              >
+                <History /> <span className="ellipsis">{tildePath(o.recent, home)}</span>
+                {onForgetRecent && (
+                  <button
+                    type="button"
+                    className="icon sm path-input-forget"
+                    tabIndex={-1}
+                    title={t('pathInput.forgetRecent')}
+                    aria-label={t('pathInput.forgetRecent')}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      forget(o.recent);
+                    }}
+                  >
+                    <X />
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div
+                key={o.name}
+                role="option"
+                aria-selected={i === sel}
+                className={`path-input-option${i === sel ? ' sel' : ''}`}
+                onMouseDown={(e) => (e.preventDefault(), take(o))}
+              >
+                <Folder /> <span className="ellipsis">{o.name}</span>
+              </div>
+            ),
+          )}
         </div>
       )}
     </div>

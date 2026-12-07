@@ -19,7 +19,7 @@ import { saveHandlers } from '../saveKey';
 import { APP_SLUG } from '../../brand';
 import { ArrowDown, ArrowUp, Columns2, FileText, FoldVertical, Minus, Plus, RefreshCw, Rows2, Save, Undo2, WrapText } from 'lucide-react';
 import { useStore } from '../../state/store';
-import { confirmDialog } from '../../dialog';
+import { confirmDialog, saveChangesDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { keyLabel } from '../../keys';
 import { mediaType } from '../../lib/mediaCache';
@@ -454,9 +454,10 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         return true;
       } catch (e) {
         if (explorer.isConflictError?.(e)) {
-          useStore
-            .getState()
-            .toast(t('git.diff.conflict', { name: baseName(d.path) }), { label: t('git.diff.reload'), run: () => void show() });
+          useStore.getState().toast(t('git.diff.conflict', { name: baseName(d.path) }), {
+            label: t('git.diff.reload'),
+            run: () => void reloadRef.current(),
+          });
         } else {
           // A write that stopped partway changed the file: saving again
           // overwrites it, whatever it holds now.
@@ -474,6 +475,23 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   );
   const saveRef = useRef(save);
   saveRef.current = save;
+  /** Reload: the sides read again. Unsaved text is never dropped without
+   * asking (docs/features/28-file-explorer.md): it is saved first, given up
+   * when the user says so, or the reload does not happen. */
+  const reload = async () => {
+    if (dirty) {
+      const name = baseName(d.path);
+      const answer = await saveChangesDialog({
+        title: t('git.diff.reloadTitle', { name }),
+        message: t('git.diff.reloadUnsaved', { name }),
+      });
+      if (answer === 'cancel') return;
+      if (answer === 'save' && !(await saveRef.current())) return;
+    }
+    await show(false, true);
+  };
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
   const gutterRef = useRef<(what: GutterAction, arg: DiffGutterArg, selection: boolean) => void>(() => {});
   const saveKeys = useMemo(() => saveHandlers(() => saveRef.current()), []);
   // Closing the pane with changes not saved asks first (unsaved.ts).
@@ -708,7 +726,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       if (dirty) {
         useStore
           .getState()
-          .toast(t('git.diff.changedUnsaved', { name }), { label: t('git.diff.reload'), run: () => void show(false, true) });
+          .toast(t('git.diff.changedUnsaved', { name }), { label: t('git.diff.reload'), run: () => void reloadRef.current() });
       } else {
         await show(false, !prefetchedRight, prefetchedRight ? { right: prefetchedRight } : undefined);
         useStore.getState().toast(t('git.diff.changedReloaded', { name }));
@@ -955,7 +973,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
             </button>
           </>
         )}
-        <button className="icon" title={t('git.diff.reload')} aria-label={t('git.diff.reload')} onClick={() => void show(false, true)}>
+        <button className="icon" title={t('git.diff.reload')} aria-label={t('git.diff.reload')} onClick={() => void reload()}>
           <RefreshCw />
         </button>
         {d.mode === 'worktree' && (
@@ -1021,7 +1039,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         </div>
       )}
       {status.kind === 'media' && <MediaDiff m={m} repo={d.repo} sides={status.sides} inline={inline} reload={mediaReload} />}
-      {status.kind === 'binary' && <BinaryNote name={name} sides={status.sides} />}
+      {status.kind === 'binary' && <BinaryNote m={m} repo={d.repo} name={name} sides={status.sides} />}
       {status.kind === 'tooLarge' && <EmptyState>{t('git.diff.tooLarge', { name })}</EmptyState>}
       {status.kind === 'error' && <ErrorState onRetry={() => void show(false, true)}>{status.message}</ErrorState>}
       {status.kind === 'loading' && <LoadingState>{t('git.loading')}</LoadingState>}

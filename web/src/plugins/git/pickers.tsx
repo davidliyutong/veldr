@@ -9,7 +9,19 @@
 // setting git.confirmSync asks; and the rows of the panel's list of
 // repositories.
 
-import { Cloud, FolderGit2, GitBranch, GitBranchPlus, GitCommitHorizontal, GitFork, Package, Plus, Tag as TagIcon } from 'lucide-react';
+import {
+  Cloud,
+  FolderGit2,
+  GitBranch,
+  GitBranchPlus,
+  GitCommitHorizontal,
+  GitFork,
+  Package,
+  Pencil,
+  Plus,
+  Tag as TagIcon,
+  Trash2,
+} from 'lucide-react';
 import { confirmDialog } from '../../dialog';
 import { settingValue } from '../../settings';
 import { pick, type PickAnchor, type PickerItem } from '../../components/Picker';
@@ -17,7 +29,7 @@ import { useStore } from '../../state/store';
 import { t } from '../../i18n';
 import { gitApi, errorText, type Branch, type NestedKind, type RepoInfo, type Tag, type WorktreeInfo } from './api';
 import { ago } from './shared';
-import { baseName, checkoutRemote, createBranch, short } from './ops';
+import { baseName, checkoutRemote, createBranch, deleteBranch, renameBranch, short } from './ops';
 import { badRefName } from './prompt';
 import { runGit } from './state';
 
@@ -168,7 +180,8 @@ const refName = (v: string) => v.slice(2);
 /** The panel's branch picker: check out a local branch, a remote branch
  * (its local branch, or a new one that tracks it), a tag (detached), or
  * create a branch named by what is typed; Create Branch…, Create Branch
- * From… and Checkout Detached… first. */
+ * From…, Checkout Detached…, Rename Branch… (the current one) and Delete
+ * Branch… (one chosen, after asking) first. */
 export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o: { current?: string; remotes: readonly string[] }) {
   const r = await refs(m, repo);
   if (!r) return;
@@ -176,6 +189,8 @@ export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o:
     { value: 'a:create', label: t('git.branch.create'), icon: <Plus /> },
     { value: 'a:createFrom', label: t('git.branch.createFrom'), icon: <GitBranchPlus /> },
     { value: 'a:detach', label: t('git.branch.checkoutDetached'), icon: <GitCommitHorizontal /> },
+    ...(o.current ? [{ value: 'a:rename', label: t('git.branch.rename'), icon: <Pencil /> }] : []),
+    { value: 'a:delete', label: t('git.branch.deleteItem'), icon: <Trash2 /> },
     ...refItems(r.branches, r.tags, o.remotes),
   ];
   const chosen = await pick(anchor, {
@@ -204,6 +219,8 @@ export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o:
       return;
   }
   if (chosen === 'a:create') return createBranch(m, repo);
+  if (chosen === 'a:rename') return o.current ? renameBranch(m, repo, o.current) : undefined;
+  if (chosen === 'a:delete') return pickBranchToDelete(m, repo, anchor, { ...o, branches: r.branches });
   const ref = await pickRef(m, repo, anchor, {
     remotes: o.remotes,
     placeholder: t(chosen === 'a:detach' ? 'git.pick.detach' : 'git.pick.from'),
@@ -212,6 +229,31 @@ export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o:
   if (!ref) return;
   if (chosen === 'a:detach') await runGit(m, repo, 'checkout', { rev: ref });
   else await createBranch(m, repo, ref);
+}
+
+/** Delete Branch…: a local branch other than the current one, or a remote
+ * one, deleted after asking (deleteBranch). */
+export async function pickBranchToDelete(
+  m: string,
+  repo: string,
+  anchor: PickAnchor,
+  o: { current?: string; remotes: readonly string[]; branches?: readonly Branch[] },
+) {
+  const branches = o.branches ?? (await refs(m, repo))?.branches;
+  if (!branches) return;
+  const items = refItems(
+    branches.filter((b) => b.remote || b.name !== o.current),
+    [],
+    o.remotes,
+  ).filter((i) => !i.value.endsWith('/HEAD'));
+  const chosen = await pick(anchor, { items, placeholder: t('git.pick.delete'), label: t('git.pick.delete') });
+  if (!chosen || typeof chosen === 'object') return;
+  const name = refName(chosen);
+  if (chosen.startsWith('r:')) {
+    const remote = remoteOf(name, o.remotes);
+    return deleteBranch(m, repo, name.slice(remote.length + 1), remote);
+  }
+  return deleteBranch(m, repo, name);
 }
 
 /** A branch, remote branch or tag (or a commit's hash typed): its name. */
@@ -244,6 +286,18 @@ export async function confirmSync(kind: 'pull' | 'push' | 'sync', target: string
     title: t(`git.${kind}` as 'git.pull'),
     message: t(`git.confirm.${kind}` as 'git.confirm.pull', { target }),
     confirm: t(`git.${kind}` as 'git.pull'),
+  });
+}
+
+/** Asks, always, before a force push (with lease) to target: it replaces
+ * the remote branch with the local one, so commits pushed there that the
+ * local branch does not have are lost. Cancel has the keyboard. */
+export function confirmForcePush(target: string): Promise<boolean> {
+  return confirmDialog({
+    title: t('git.confirm.forcePushTitle', { target }),
+    message: t('git.confirm.forcePush', { target }),
+    confirm: t('git.forcePush'),
+    danger: true,
   });
 }
 

@@ -4,7 +4,7 @@ import { t } from '../i18n';
 import { usePrefs } from '../prefs';
 import { useStore } from '../state/store';
 import type { GuiCaps } from './clipboard';
-import { announceCollapsed, announceShown } from './collapsed';
+import { announceCollapsed, announceShown, onCloseAsked } from './collapsed';
 import { GuiKeyboard } from './GuiKeyboard';
 import { GuiToolbar } from './GuiToolbar';
 import { loadGuiImeMode, type GuiImeMode } from './ime';
@@ -82,6 +82,10 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
       session?.dispose();
     };
   }, [m, id]);
+
+  // Close Window in the app's lists: this browser window closes, and its
+  // closing asks the hub to close the program window (session.ts).
+  useEffect(() => onCloseAsked((n) => n.m === m && n.id === id && window.close()), [m, id]);
 
   useEffect(() => {
     if (status !== 'gone') return;

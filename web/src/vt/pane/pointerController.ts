@@ -26,6 +26,8 @@ export interface PanePointerHost {
   copySelection(): void;
   pasteClipboard(): void;
   openFind(): void;
+  selectAll(): void;
+  clearHistory(): void;
   linkAt(col: number, row: number): { link: { kind: 'url' | 'path'; text: string } } | undefined;
   schedule(): void;
 }
@@ -277,6 +279,8 @@ export class PanePointerController {
           : undefined,
       paste: this.h.o.viewOnly() || !navigator.clipboard?.readText ? undefined : () => this.h.pasteClipboard(),
       find: () => this.h.openFind(),
+      selectAll: () => this.h.selectAll(),
+      clear: term.altScreen ? undefined : () => this.h.clearHistory(),
       selection: selected || undefined,
     });
   };

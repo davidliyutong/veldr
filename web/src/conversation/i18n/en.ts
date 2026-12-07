@@ -17,4 +17,10 @@ export const en = {
   'conversation.menu.openFile': 'Open File',
   'conversation.menu.openInCode': 'Open in VS Code',
   'conversation.menu.copyPath': 'Copy Path',
+  'conversation.menu.copyRelativePath': 'Copy Relative Path',
+  'conversation.menu.openLink': 'Open Link',
+  'conversation.menu.copyLink': 'Copy Link',
+  'conversation.menu.quote': 'Quote in Reply',
+  'conversation.menu.copyCommand': 'Copy Command',
+  'conversation.menu.copyOutput': 'Copy Output',
 } as const;

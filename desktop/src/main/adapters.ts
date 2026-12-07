@@ -1,6 +1,6 @@
 // Electron WebContents, Session, BrowserWindow, and WebContentsView adapters
 // bridging native Electron instances to BrowserHost and VscodeHost interfaces.
-import type { BrowserWindow, Session, WebContents, WebContentsView } from 'electron';
+import type { BrowserWindow, ContextMenuParams, Session, WebContents, WebContentsView } from 'electron';
 import type { BrowserHostWindowLike, BrowserSessionLike, BrowserWebContentsLike, BrowserWebContentsViewLike } from '../browserHost';
 import type { VscodeHostWindowLike, VscodeSessionLike, VscodeWebContentsLike, VscodeWebContentsViewLike } from '../vscodeHost';
 import { MAIN_WINDOW_ID, type MainState } from './state';
@@ -14,6 +14,8 @@ export class ElectronAdapters {
   private readonly vscodeSessionAdapters = new WeakMap<Session, VscodeSessionLike>();
   private readonly browserContentsAdapters = new WeakMap<WebContents, BrowserWebContentsLike>();
   private readonly vscodeContentsAdapters = new WeakMap<WebContents, VscodeWebContentsLike>();
+  /** A right-click in a browser view's page (main/contextMenu.ts). */
+  onBrowserContextMenu?: (wc: WebContents, params: ContextMenuParams) => void;
 
   isManagedGuestSession(ses: Session): boolean {
     return this.managedBrowserSessions.has(ses) || this.managedVscodeSessions.has(ses);
@@ -114,6 +116,8 @@ export class ElectronAdapters {
         },
       };
       this.browserContentsAdapters.set(wc, adapted);
+      // Once per page: the shell's menu for its right-clicks.
+      wc.on('context-menu', (_ev, params) => this.onBrowserContextMenu?.(wc, params));
     }
     return adapted;
   }

@@ -16,4 +16,10 @@ export const zhCN: Record<keyof typeof en, string> = {
   'conversation.menu.openFile': '打开文件',
   'conversation.menu.openInCode': '在 VS Code 中打开',
   'conversation.menu.copyPath': '复制路径',
+  'conversation.menu.copyRelativePath': '复制相对路径',
+  'conversation.menu.openLink': '打开链接',
+  'conversation.menu.copyLink': '复制链接',
+  'conversation.menu.quote': '引用到回复',
+  'conversation.menu.copyCommand': '复制命令',
+  'conversation.menu.copyOutput': '复制输出',
 };

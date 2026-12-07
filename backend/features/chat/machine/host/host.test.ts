@@ -1924,6 +1924,41 @@ describe('collaborating chats', () => {
     b.close();
   });
 
+  test('a chat made without it collaborates from Op.Collab on: an agent that runs starts again with the server, a closed one at its next start', async () => {
+    const h = await host((t) => (t.o.collabMcp = server));
+    const { chat: c } = await h.newChat();
+    expect(h.fake.starts.at(-1)!.mcpServers).toBeUndefined();
+    const a = await h.attach(c.id, 0);
+    await a.until((e) => e.t === chat.EventType.State && e.state === chat.State.Idle);
+    a.close();
+    const starts = h.fake.starts.length;
+    expect(await h.request({ op: chat.Op.Collab, chat: c.id })).toMatchObject({ ok: true, restarted: true, chat: { id: c.id } });
+    await eventually('the agent to start again', () => h.fake.starts.length > starts);
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(c.id)]);
+    // Once is enough: nothing starts again.
+    expect(await h.request({ op: chat.Op.Collab, chat: c.id })).toMatchObject({ ok: true, restarted: false });
+    expect(h.fake.starts.length).toBe(starts + 1);
+
+    // A closed chat stays closed, and gets the server at its next start,
+    // after the host started again too.
+    const { chat: d } = await h.newChat();
+    const ad = await h.attach(d.id, 0);
+    await ad.until((e) => e.t === chat.EventType.State && e.state === chat.State.Idle);
+    ad.close();
+    expect((await h.request({ op: chat.Op.Close, chat: d.id })).ok).toBe(true);
+    const before = h.fake.starts.length;
+    expect(await h.request({ op: chat.Op.Collab, chat: d.id })).toMatchObject({ ok: true, restarted: false });
+    expect(h.fake.starts.length).toBe(before);
+    await h.restart();
+    const b = await h.attach(d.id);
+    expect(await b.command({ op: chat.CommandOp.Prompt, content: text('go') })).toBeUndefined();
+    await eventually('the agent to start', () => h.fake.starts.length > before);
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(d.id)]);
+    b.close();
+
+    expect((await h.request({ op: chat.Op.Collab, chat: chat.newChatID() })).error?.code).toBe(chat.Code.UnknownChat);
+  });
+
   test('a host with no collaboration server gives a collaborating chat none', async () => {
     const h = await host();
     await h.newChat({ collab: true });

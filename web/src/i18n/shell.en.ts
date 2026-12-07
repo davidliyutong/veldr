@@ -38,6 +38,15 @@ export const shellEn = {
   'desktop.menu.zoomWindow': 'Zoom',
   'desktop.menu.front': 'Bring All to Front',
   'desktop.menu.togglefullscreen': 'Toggle Full Screen',
+  // The shell's right-click menus (desktop/src/contextMenu.ts).
+  'desktop.context.back': 'Back',
+  'desktop.context.forward': 'Forward',
+  'desktop.context.reload': 'Reload',
+  'desktop.context.openLinkExternal': 'Open Link in System Browser',
+  'desktop.context.copyLink': 'Copy Link',
+  'desktop.context.copyImage': 'Copy Image',
+  'desktop.context.copyImageAddress': 'Copy Image Address',
+  'desktop.context.inspect': 'Inspect',
   // The system's prompt for the variable vault (desktop/src/verify.ts). On
   // macOS the system shows "<App> is trying to <text>."
   'desktop.verify.session': 'open the variable vault',

@@ -248,6 +248,40 @@ describe('Terminal', () => {
     expect(frameOf(t).lines[0].link[0]).toBe(1);
     t.dispose();
   });
+
+  it('clears the scrollback and the rows above the cursor (Clear), sends nothing, and leaves the alternate screen alone', () => {
+    const replies: string[] = [];
+    const t = term(20, 5, { reply: (d) => replies.push(str(d)) });
+    for (let i = 0; i < 12; i++) t.writeText(`line ${i}\r\n`);
+    t.writeText('$ ab');
+    t.scroll(-3);
+    expect(t.cursorRow).toBe(4);
+    expect(t.clearHistory()).toBe(true);
+    let f = frameOf(t);
+    // The prompt's row is the first, the cursor still after it, nothing kept above.
+    expect(f.lines.map((r) => rowText(r).trimEnd())).toEqual(['$ ab', '', '', '', '']);
+    expect(f.cursor).toMatchObject({ x: 4, y: 0 });
+    expect(t.scrollbar()).toEqual({ total: 5, offset: 0, len: 5 });
+    t.writeText('c\r\nnext');
+    f = frameOf(t);
+    expect(f.lines.slice(0, 2).map((r) => rowText(r).trimEnd())).toEqual(['$ abc', 'next']);
+    expect(replies).toEqual([]);
+    // A full-screen program's screen is its own.
+    t.writeText('\x1b[?1049h\x1b[3;1Hmenu');
+    expect(t.clearHistory()).toBe(false);
+    expect(rowText(frameOf(t).lines[2]).trimEnd()).toBe('menu');
+    t.dispose();
+  });
+
+  it('selects the screen and the scrollback (Select All)', () => {
+    const t = term(20, 3);
+    for (let i = 0; i < 6; i++) t.writeText(`row ${i}\r\n`);
+    t.selectAll();
+    expect(t.hasSelection).toBe(true);
+    expect(t.selectionText()).toContain('row 0');
+    expect(t.selectionText()).toContain('row 5');
+    t.dispose();
+  });
 });
 
 describe('encoders', () => {

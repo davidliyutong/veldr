@@ -1,4 +1,5 @@
 // Shared runtime state and window/hub lookup helpers for the desktop main process.
+import type { DownloadRecords } from '../downloads';
 import type { BaseWindow, BrowserWindow, Session, WebContents } from 'electron';
 import registry from '../../../spec/generated/registry.json';
 import tokens from '../../../spec/tokens.json';
@@ -76,6 +77,8 @@ export interface MainState {
   remoteForwards?: RemoteForwardsManager;
   remoteVault?: RemoteVaultRouter;
   verify?: Verifier;
+  /** Where the app's windows saved their downloads (downloads.ts). */
+  downloads?: DownloadRecords;
   /** The UI's static files the shell serves every window (uiAssets.ts;
    * the Vite proxy in development). */
   assets?: ShellAssets;

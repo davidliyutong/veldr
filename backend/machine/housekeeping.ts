@@ -1,7 +1,10 @@
 // Bounds the disk the agent uses on a machine (AGENTS.md rule 6,
 // docs/deployment.md#remote-resources): old uploads go, other hosts'
-// directories unused for long go, installs that did not finish go, and
-// this agent's build and this host's directories are touched,
+// directories unused for long go, installs that did not finish go, what a
+// node that ended midway left (uploads' temporary files beside their
+// targets, pending.ts; sockets bound but not yet renamed into place,
+// sockets.ts) goes, and this agent's build and this host's directories are
+// touched,
 // so that other hubs' and hosts' cleanups keep them (an upload removes
 // builds unused for 14 days, transport/ssh.ts). Every call is
 // asynchronous: the node's thread never waits for the file system. A link
@@ -10,6 +13,8 @@ import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
 import { AGENT_DIR, DATA_DIR_NAME, SLUG } from '#shared/lib/brand.ts';
 import * as hostid from '#shared/host/hostid.ts';
+import { sweepPending } from './pending.ts';
+import { pruneTempSockets } from './sockets.ts';
 import { buildFile } from './self.ts';
 import { HOSTS_DIR } from '#shared/host/hostdirs.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -101,14 +106,18 @@ export async function housekeepOnce(base: string, host: string, logger: Logger, 
   await pruneOlder(posix.join(host, 'cs-data', 'logs'), now.getTime() - UPLOAD_RETENTION_MS, logger);
   await pruneHosts(posix.join(base, HOSTS_DIR), posix.basename(host), now, logger);
   await pruneTermcoreDBs(base, hostid.id(), now, logger);
+  // Uploads' temporary files a node that ended left beside their targets.
+  await sweepPending(host, logger, now.getTime());
   await pruneStaged([posix.join(home, AGENT_DIR)], now.getTime() - STAGING_RETENTION_MS, logger);
 }
 
-/** Other hosts' directories in dir; mine is this host's. An entry that is
- * not a directory itself (a link to one) is left alone. */
+/** Other hosts' directories in dir; mine is this host's, and those this
+ * machine made under another name stay too (hostid.ofThisMachine: only
+ * their user removes what the host did not adopt). An entry that is not a
+ * directory itself (a link to one) is left alone. */
 export async function pruneHosts(dir: string, mine: string, now: Date, logger: Logger): Promise<void> {
   for (const name of await entries(dir)) {
-    if (name === mine) continue;
+    if (name === mine || hostid.ofThisMachine(name)) continue;
     const p = posix.join(dir, name);
     let st;
     try {
@@ -186,6 +195,8 @@ export async function pruneStaged(dirs: string[], cutoff: number, logger: Logger
 export async function housekeep(o: {
   base: string;
   host: string;
+  /** The run directory, whose sockets listenUnix left go. */
+  run?: string;
   logger: Logger;
   signal: AbortSignal;
   everyMs?: number;
@@ -194,6 +205,7 @@ export async function housekeep(o: {
   while (!o.signal.aborted) {
     const now = new Date();
     await housekeepOnce(o.base, o.host, o.logger, now);
+    if (o.run) await pruneTempSockets(o.run, now.getTime(), o.logger);
     for (const f of o.extra ?? [])
       try {
         await f(now);

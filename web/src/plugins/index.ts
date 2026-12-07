@@ -406,7 +406,7 @@ const collabPlugin = lazyPlugin(
     title: 'plugins.collab.title',
     description: 'plugins.collab.description',
     icon: Handshake,
-    activationEvents: ['onStartupFinished'],
+    activationEvents: ['onStartupFinished', 'onService:collab.link'],
     settings: { section: 'collab' },
     panels: [{ id: COLLAB_PLUGIN, title: 'plugins.collab.title', icon: Handshake, command: COLLAB_PANEL_COMMAND }],
     overlays: [{ id: 'collab.overlays' }],

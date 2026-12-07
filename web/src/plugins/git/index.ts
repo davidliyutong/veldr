@@ -13,6 +13,7 @@ import { gitApi, gitRepoApi, errorText } from './api';
 import { gitDecorations } from './decorations';
 import './follow';
 import { DiffPane, diffOf, diffTitle } from './DiffPane';
+import { diffMenu } from './diffMenu';
 import { GitPanel, gitFollowedDir, gitRecentDir } from './GitPanel';
 import { GraphPane } from './GraphPane';
 import { baseName, join, openGraph } from './ops';
@@ -89,6 +90,8 @@ export const gitPlugin: PluginDef = {
         const d = diffOf(v);
         return d.repo && d.path ? parent(join(d.repo, d.path)) : undefined;
       },
+      // The file's actions, as its row in the Git panel has them.
+      menu: (m, v) => diffMenu(m, v, diffOf(v)),
       component: DiffPane,
     },
   },

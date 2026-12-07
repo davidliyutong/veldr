@@ -12,7 +12,7 @@ import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { resetSetting, setSetting, useSettings, type SettingDef, type SettingValue } from '../../settings';
 import { useStore } from '../../state/store';
-import { EmptyState, Section } from '../../ui';
+import { EmptyState, Section, undoToast } from '../../ui';
 import { pickMany } from '../Picker';
 import { machineScoped, settingLabel, valueLabel } from './helpers';
 import { MACHINE_DIFF_PAGE, MachinesLinks } from './MachinesArea';
@@ -132,7 +132,16 @@ export function MachineDiffPage({ viewOnly }: { viewOnly: boolean }) {
                             className="icon sm"
                             title={t('settings.followUser')}
                             aria-label={t('settings.followUser')}
-                            onClick={async () => report(await resetSetting(d.key, m.id))}
+                            onClick={async () => {
+                              // At once, with Undo that sets the machine's value again.
+                              const err = await resetSetting(d.key, m.id);
+                              report(err);
+                              if (!err)
+                                undoToast(t('settings.diff.followed', { setting: settingLabel(d.key), machine: m.label }), async () => {
+                                  const again = await setSetting(d.key, own, m.id);
+                                  if (again) throw new Error(again);
+                                });
+                            }}
                           >
                             <X />
                           </button>

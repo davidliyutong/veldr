@@ -13,6 +13,7 @@ import { Database, Lock, LockOpen, PanelLeftClose, PanelLeftOpen, Plus, RefreshC
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { loadPref, savePref, useStore } from '../../state/store';
+import { readPersistent, writePersistent } from '../../lib/persistentState';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import type { PaneViewProps } from '../api';
@@ -22,6 +23,7 @@ import {
   databasesApi,
   dbErrorText,
   Engine,
+  FilterOp,
   ObjectKind,
   parseCellInput,
   SortDir,
@@ -43,6 +45,7 @@ import {
   emptyForm,
   extractKey,
   formFromSummary,
+  qualifiedName,
   sameObject,
   type ConflictState,
   type ConnFormState,
@@ -53,7 +56,7 @@ import {
 } from './model';
 import { Navigator } from './Navigator';
 import { ErrorNote, KindIcon, ToolLabel } from './parts';
-import { Badge, EmptyState, ErrorState, LoadingState } from '../../ui';
+import { Badge, EmptyState, ErrorState, LoadingState, usePersistentState } from '../../ui';
 import { RowEditorDialog } from './RowEditorDialog';
 import { RowsGrid, StatusRow } from './RowsGrid';
 import { connIdOf, sqlitePathOf } from './view';
@@ -61,6 +64,29 @@ import './databases.css';
 
 /** Whether the sidebar is shown, kept per browser. */
 const SIDEBAR_PREF = 'databases.sidebar';
+
+/** What a pane showed of its source (a connection's id, a SQLite file's
+ * path), kept in its window (sessionStorage) while it stays open. */
+const GRID_KEPT = 'databases.grid';
+interface KeptGrid {
+  source: string;
+  obj: ObjectRef;
+  page: number;
+  filters: RowFilter[];
+  sort: RowSort[];
+}
+
+/** How many rows a question about deleting several names by their keys. */
+const NAMED_KEYS = 5;
+
+/** A row by its key's values, as the grid shows them ("id = 1"), cut to a
+ * length a question can show. */
+function keyText(key: Record<string, unknown>): string {
+  const named = Object.entries(key)
+    .map(([k, v]) => `${k} = ${v === null ? 'NULL' : typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+    .join(', ');
+  return named.length > 200 ? named.slice(0, 199) + '…' : named;
+}
 
 /** A badge of the toolbar, hidden where the pane is narrow. */
 const ToolBadge = ({ title, children }: { title?: string; children: ReactNode }) => (
@@ -90,16 +116,29 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
   const [schema, setSchema] = useState<DbSchemaResult | null>(null);
   const [schemaLoading, setSchemaLoading] = useState(false);
   const [schemaError, setSchemaError] = useState<string | null>(null);
-  const [selectedObj, setSelectedObj] = useState<ObjectRef | null>(null);
+  // What the pane showed (its table, page, filters and sort), kept in this
+  // window while it stays open; the rows' page size in this browser.
+  const [kept] = useState(() => {
+    const k = readPersistent<KeptGrid | undefined>(GRID_KEPT, undefined, { backing: 'session', scope: pane });
+    return k && k.source === (sqlitePath || initialConnId) ? k : undefined;
+  });
+  const [selectedObj, setSelectedObj] = useState<ObjectRef | null>(kept?.obj ?? null);
 
   const [rowsResult, setRowsResult] = useState<QueryRowsResult | null>(null);
   const [rowsLoading, setRowsLoading] = useState(false);
   const [rowsError, setRowsError] = useState<string | null>(null);
   const [elapsed, setElapsed] = useState<number | null>(null);
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
-  const [filters, setFilters] = useState<RowFilter[]>([]);
-  const [sort, setSort] = useState<RowSort[]>([]);
+  const [page, setPage] = useState(kept?.page ?? 1);
+  const [pageSize, setPageSize] = usePersistentState('databases.pageSize', 50);
+  const [filters, setFilters] = useState<RowFilter[]>(kept?.filters ?? []);
+  const [sort, setSort] = useState<RowSort[]>(kept?.sort ?? []);
+  useEffect(() => {
+    const source = sqlitePath || selectedConnId;
+    writePersistent(GRID_KEPT, source && selectedObj ? ({ source, obj: selectedObj, page, filters, sort } satisfies KeptGrid) : undefined, {
+      backing: 'session',
+      scope: pane,
+    });
+  }, [pane, sqlitePath, selectedConnId, selectedObj, page, filters, sort]);
 
   // Row editor & conflict state
   const [rowEditor, setRowEditor] = useState<RowEditorState | null>(null);
@@ -309,13 +348,14 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
     }
   };
 
-  const handleDisconnect = async () => {
+  const handleDisconnect = async (connId = selectedConnId) => {
     try {
       if (isSqlite) {
         await databasesApi.sqliteClose(m, sqlitePath);
-      } else if (selectedConnId) {
-        await databasesApi.closeSession(selectedConnId);
+      } else if (connId) {
+        await databasesApi.closeSession(connId);
       }
+      toast(t('databases.disconnected'));
     } catch (e) {
       failed(e);
     }
@@ -433,16 +473,19 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
 
   const handleDeleteRow = async (row: Record<string, unknown>) => {
     if (!selectedObj || !rowsResult || mutatingRow) return;
+    const key = extractKey(row, rowsResult.primaryKeys);
     const ok = await confirmDialog({
       title: t('databases.rows.delete'),
-      message: t('databases.rows.deleteConfirm'),
+      message: t('databases.rows.deleteConfirmKey', {
+        key: keyText(key),
+        table: qualifiedName(selectedObj),
+      }),
       confirm: t('databases.delete'),
       danger: true,
     });
     if (!ok) return;
     setMutatingRow(true);
     setConflict(null);
-    const key = extractKey(row, rowsResult.primaryKeys);
     try {
       if (isSqlite) {
         await databasesApi.sqliteDeleteRow(m, {
@@ -463,6 +506,45 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
       reload();
     } catch (e) {
       changeFailed(e);
+    } finally {
+      setMutatingRow(false);
+    }
+  };
+
+  /** Deletes rows of the page together after one question that says how
+   * many, of which table, and names the first by their keys; the hub
+   * deletes them in one transaction, all or none. */
+  const handleDeleteRows = async (rows: Record<string, unknown>[]) => {
+    if (!selectedObj || !rowsResult || mutatingRow || !rows.length) return;
+    if (rows.length === 1) return handleDeleteRow(rows[0]!);
+    const refs = rows.map((row) => ({ key: extractKey(row, rowsResult.primaryKeys), original: row }));
+    const n = refs.length;
+    const table = qualifiedName(selectedObj);
+    const named = refs.slice(0, NAMED_KEYS).map((r) => keyText(r.key));
+    const keys = n > NAMED_KEYS ? t('databases.rows.andMore', { list: named.join('; '), n: n - NAMED_KEYS }) : named.join('; ');
+    const ok = await confirmDialog({
+      title: t('databases.rows.deleteManyTitle', { n, table }),
+      message: t('databases.rows.deleteManyMessage', { n, table, keys }),
+      confirm: t('databases.rows.deleteNConfirm', { n }),
+      danger: true,
+    });
+    if (!ok) return;
+    setMutatingRow(true);
+    setConflict(null);
+    try {
+      const res = isSqlite
+        ? await databasesApi.sqliteDeleteRows(m, { path: sqlitePath, table: selectedObj.name, rows: refs, allowWrite: sqliteAllowWrite })
+        : await databasesApi.deleteRows(selectedConnId, {
+            ...(selectedObj.schema ? { schema: selectedObj.schema } : {}),
+            table: selectedObj.name,
+            rows: refs,
+          });
+      // MongoDB keeps a document changed between its check and the delete.
+      toast(res.deleted < n ? t('databases.rows.deletedSome', { done: res.deleted, n }) : t('databases.rows.deletedN', { n: res.deleted }));
+      reload();
+    } catch (e) {
+      if (e instanceof DatabaseError && e.code === CONFLICT) setConflict({ current: e.current ?? null, rows: n });
+      else failed(e);
     } finally {
       setMutatingRow(false);
     }
@@ -499,6 +581,10 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
           onEditConnection={(c) => setConnForm(formFromSummary(c))}
           onDeleteConnection={(c) => void handleDeleteConnection(c)}
           onTestConnection={(id) => void handleTestConnection(id)}
+          onDuplicateConnection={(c) =>
+            setConnForm({ ...formFromSummary(c), editingId: undefined, hasPassword: false, name: t('databases.copyOf', { name: c.name }) })
+          }
+          onDisconnectConnection={(c) => void handleDisconnect(c.id)}
           schema={schema}
           schemaLoading={schemaLoading}
           schemaError={selectedObj ? schemaError : null}
@@ -643,8 +729,26 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
                 canMutate={canMutateTable}
                 mutating={mutatingRow}
                 onSort={toggleSort}
+                onSortDir={(column, dir) => {
+                  setSort(dir ? [{ column, dir }] : []);
+                  setPage(1);
+                }}
+                onFilter={(col, v, exclude) => {
+                  const f: RowFilter =
+                    v === null || v === undefined
+                      ? { column: col.name, op: exclude ? FilterOp.IsNotNull : FilterOp.IsNull }
+                      : {
+                          column: col.name,
+                          op: exclude ? FilterOp.Neq : FilterOp.Eq,
+                          value: parseCellInput(valueToInput(v), col.type, false, activeEngine),
+                        };
+                  setFilters((prev) => [...prev, f]);
+                  setPage(1);
+                }}
                 onEdit={openEditEditor}
                 onDelete={(row) => void handleDeleteRow(row)}
+                onDeleteRows={(rows) => void handleDeleteRows(rows)}
+                target={{ table: selectedObj.name, ...(selectedObj.schema ? { schema: selectedObj.schema } : {}), engine: activeEngine }}
               />
               <StatusRow
                 result={rowsResult}

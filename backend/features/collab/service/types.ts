@@ -1,4 +1,5 @@
 // Shared types, context interface, and validation helpers for CollabService submodules.
+import type { McpLinks } from './mcplink.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Client } from '#kernel/http/env.ts';
 import type { ManagedConfigRepo } from '../managedConfig.ts';
@@ -37,6 +38,9 @@ export interface CollabServiceOptions {
   /** Additional Hub origins refused for browser navigation/automation. */
   forbiddenBrowserOrigins?: readonly string[];
   listNodes?: () => NodeSummary[];
+  /** How long an agent that runs has to ask for its collaboration
+   * server's tools before it is told without it (tests). */
+  mcpAttachGraceMs?: number;
   /** Pushes an activated config bundle to a node via collabProtocol.activateConfig. */
   pushConfigToNode?: (
     nodeId: string,
@@ -48,6 +52,12 @@ export interface CollabServiceOptions {
     },
     signal?: AbortSignal,
   ) => Promise<{ activeVersion: string; activePath: string; retainedVersions: string[] }>;
+  /** Stops a node injecting its active config version via
+   * collabProtocol.deactivateConfig. */
+  deactivateOnNode?: (
+    nodeId: string,
+    signal?: AbortSignal,
+  ) => Promise<{ activeVersion: string | null; activePath: string | null; retainedVersions: string[] }>;
   /** Resolves session-only config env from a node via collabProtocol.sessionConfigEnv. */
   fetchSessionConfigEnv?: (
     nodeId: string,
@@ -123,6 +133,8 @@ export interface ServiceContext {
   readonly stopping: Set<string>;
   /** Ends an agent session: its deliveries and approvals cancelled, the pages told. */
   readonly endSession: (sessionId: string) => boolean;
+  /** Whether each chat's agent has its collaboration server. */
+  readonly mcp: McpLinks;
 }
 
 const KEY_SEQUENCES: Readonly<Record<string, string>> = {

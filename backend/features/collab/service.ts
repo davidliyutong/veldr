@@ -3,7 +3,7 @@
 // browser extractor bridge, and Git-backed managed config distribution (§9.4).
 import { Fail } from '#kernel/fail.ts';
 import { defaultBrowserCdpBridge, defaultBrowserExtractorBridge } from './browser.ts';
-import { ManagedConfigRepo, type PublishInput, type PublishResult } from './managedConfig.ts';
+import { ManagedConfigRepo, type PublishInput, type PublishResult, type SaveResult, type WorkingTree } from './managedConfig.ts';
 import { ApprovalManager, QuestionManager } from './policy.ts';
 import type { CollabStore } from './store.ts';
 import {
@@ -15,16 +15,19 @@ import {
   type BrowserExtractorBridge,
   type BrowserTakeoverStatus,
   type ChatBridge,
+  type CollabMessage,
   type CollabOpening,
   type CollabSession,
   type CrossWorkspaceMode,
   type ManagedConfigRelease,
   type NodeConfigActivation,
+  nodePrincipal,
   type PermissionTier,
   type TerminalBridge,
   type UserQuestionRecord,
   type WorkspaceState,
   validCollabId,
+  workspaceKey,
 } from './types.ts';
 import { DeliveryQueue, type DeliveryEvent } from './delivery.ts';
 import { enforcePolicy, requireActiveSession } from './service/approvals.ts';
@@ -44,11 +47,13 @@ import {
   toolOutbox,
   toolReply,
   toolWithdrawMessage,
+  withdraw,
 } from './service/messages.ts';
 import { toolDeleteAgent, toolHandoff, toolStartAgent, toolStopAgent } from './service/team.ts';
 import { Openings } from './service/openings.ts';
 import { Activity, deliveryOf, subjectOf, WAKE_ACTIVITY, type ActivityEntry } from './service/activity.ts';
-import { agentView, isChatSession, type AgentView } from './service/agents.ts';
+import { agentView, isChatSession, RUNNING_STATES, type AgentView } from './service/agents.ts';
+import { McpLinks } from './service/mcplink.ts';
 
 /** A chat's session is ended for its chat missing from all of its node's
  * chats only once registered this long: a listing read before the chat
@@ -78,6 +83,9 @@ import type { CollabServiceOptions, NodeSummary, ServiceContext, ToolCallContext
 
 export { encodeTerminalKeys, type CollabServiceOptions, type NodeSummary, type ToolCallContext } from './service/types.ts';
 
+/** What of an agent's view the pages were last told (agent_state). */
+const toldKey = (v: AgentView): string => `${v.state}\0${v.nickname ?? ''}\0${v.mcp?.status ?? ''}`;
+
 export class CollabService {
   readonly store: CollabStore;
   readonly approvals: ApprovalManager;
@@ -91,6 +99,7 @@ export class CollabService {
   private readonly forbiddenBrowserOrigins: readonly string[];
   private readonly listNodesFn: () => NodeSummary[];
   private readonly pushConfigToNode?: CollabServiceOptions['pushConfigToNode'];
+  private readonly deactivateOnNode?: CollabServiceOptions['deactivateOnNode'];
   private readonly fetchSessionConfigEnv?: CollabServiceOptions['fetchSessionConfigEnv'];
   private readonly isPluginEnabled: () => boolean;
   private readonly defaultMcpEnabled: () => boolean;
@@ -103,6 +112,10 @@ export class CollabService {
 
   /** Active in-flight MCP waits/calls per workspaceKey so disabling MCP cancels them immediately. */
   private readonly activeCalls = new Map<string, Set<AbortController>>();
+  /** The managed config repository's writes, one at a time: a save from a
+   * page and one the hub makes as a file is saved would both commit what
+   * changed, the second an empty version. */
+  private configQueue: Promise<unknown> = Promise.resolve();
   private readonly waiters = new MessageWaiters();
   /** What agents made that the pages put in tabs. */
   readonly openings: Openings;
@@ -112,6 +125,8 @@ export class CollabService {
   private readonly toldStates = new Map<string, string>();
   private readonly stopStates: () => void;
   private readonly browserRuntime: BrowserAutomationRuntime;
+  /** Whether each chat's agent has its collaboration server. */
+  private readonly mcp: McpLinks;
   private readonly ctx: ServiceContext;
 
   constructor(opts: CollabServiceOptions) {
@@ -124,6 +139,7 @@ export class CollabService {
     this.forbiddenBrowserOrigins = opts.forbiddenBrowserOrigins ?? [];
     this.listNodesFn = opts.listNodes ?? (() => []);
     this.pushConfigToNode = opts.pushConfigToNode;
+    this.deactivateOnNode = opts.deactivateOnNode;
     this.fetchSessionConfigEnv = opts.fetchSessionConfigEnv;
     this.isPluginEnabled = opts.isPluginEnabled ?? (() => true);
     this.defaultMcpEnabled = opts.defaultMcpEnabled ?? (() => false);
@@ -169,6 +185,13 @@ export class CollabService {
       () => this.now(),
       (data, machine) => this.emit(data, machine),
     );
+    this.mcp = new McpLinks({
+      store: this.store,
+      now: this.now,
+      isWorkspaceMcpEnabled: (nodeId, workspaceId) => this.isWorkspaceMcpEnabled(nodeId, workspaceId),
+      onChange: (sessionId) => this.tellSession(sessionId),
+      graceMs: opts.mcpAttachGraceMs,
+    });
     this.stopStates = this.chats?.onStates?.((nodeId, states, o) => this.chatStates(nodeId, states, o)) ?? (() => {});
     this.ctx = {
       store: this.store,
@@ -194,6 +217,7 @@ export class CollabService {
       openings: this.openings,
       stopping: new Set(),
       endSession: (sessionId) => this.endSession(sessionId),
+      mcp: this.mcp,
     };
     this.browserRuntime = new BrowserAutomationRuntime(this.ctx);
   }
@@ -305,7 +329,130 @@ export class CollabService {
       },
       nodeId,
     );
+    // Its agents' servers answer, or refuse, from now on.
+    if (before.mcpEnabled !== after.mcpEnabled) {
+      for (const s of this.store.listSessions({ nodeId, workspaceId })) this.tellSession(s.sessionId);
+    }
     return { workspace: after, cancelledApprovals, cancelledDeliveries, cancelledQuestions };
+  }
+
+  /** Tells the pages a session as it is now (session_updated). */
+  private tellSession(sessionId: string): void {
+    const s = this.store.getSession(sessionId);
+    if (!s || s.status === 'closed') return;
+    const v = agentView(this.ctx, s);
+    if (this.toldStates.has(sessionId)) this.toldStates.set(sessionId, toldKey(v));
+    this.emit({ kind: 'session_updated', session: v }, s.nodeId);
+  }
+
+  /** A node relayed a request of the agent session sessionId (its tools,
+   * a call): that agent has its collaboration server. False when the
+   * session is not this hub's. */
+  agentAsked(nodeId: string, sessionId: string): boolean {
+    return this.mcp.seen(nodeId, sessionId);
+  }
+
+  /** Stops collaboration in a workspace and ends what it started there:
+   * Collaboration MCP off (calls refused, deliveries, approvals, questions
+   * and waits cancelled), the agents other agents started there stopped
+   * (their chats stay, closed, and are the user's to resume), and the
+   * terminals agents ran there closed. The chats the user made stay as
+   * they are, without collaboration. What could not be ended is told in
+   * failed, and stays for the user to end. */
+  async stopWorkspace(
+    nodeId: string,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    workspace: WorkspaceState;
+    stoppedAgents: string[];
+    closedTerminals: string[];
+    failed: Array<{ kind: 'agent' | 'terminal'; id: string; error: string }>;
+  }> {
+    const { workspace } = this.setWorkspace(nodeId, workspaceId, { mcpEnabled: false });
+    const stoppedAgents: string[] = [];
+    const closedTerminals: string[] = [];
+    const failed: Array<{ kind: 'agent' | 'terminal'; id: string; error: string }> = [];
+    const codeOf = (e: unknown) => (e instanceof Fail ? e.code : 'failed');
+    const ending: Promise<void>[] = [];
+    for (const s of this.store.listSessions({ nodeId, workspaceId })) {
+      const v = agentView(this.ctx, s);
+      if (!v.chat || !v.startedBy || !v.running || !this.chats) continue;
+      ending.push(
+        this.chats.stopAgent({ nodeId, sessionId: s.sessionId, signal }).then(
+          () => {
+            // The user's stop: no message resumes it.
+            this.store.setAgentStopped(s.sessionId, false);
+            stoppedAgents.push(s.sessionId);
+          },
+          (e) => void failed.push({ kind: 'agent', id: s.sessionId, error: codeOf(e) }),
+        ),
+      );
+    }
+    for (const o of this.store.listObjects({ nodeId, workspaceId, objectKind: 'terminal' })) {
+      if (o.owner !== 'agent') continue;
+      if (!this.terminals) {
+        failed.push({ kind: 'terminal', id: o.objectId, error: 'terminals_unavailable' });
+        continue;
+      }
+      ending.push(
+        this.terminals.close(nodeId, o.objectId, signal).then(
+          () => {
+            this.store.removeObject(o.objectId);
+            closedTerminals.push(o.objectId);
+          },
+          (e) => {
+            // One closed already is ended.
+            if (codeOf(e) === 'not_found') this.store.removeObject(o.objectId);
+            else failed.push({ kind: 'terminal', id: o.objectId, error: codeOf(e) });
+          },
+        ),
+      );
+    }
+    await Promise.all(ending);
+    this.openings.forgetTerminals(nodeId, closedTerminals);
+    return { workspace, stoppedAgents, closedTerminals, failed };
+  }
+
+  /** Removes a workspace's collaboration: stopped as stopWorkspace does,
+   * then its agent sessions ended and its switches forgotten (the
+   * defaults' again). Nothing is removed while something it started could
+   * not be ended (409 workspace_busy with what is left), so nothing is
+   * left running without an owner the user sees. */
+  async removeWorkspace(
+    nodeId: string,
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<{ removed: true; stoppedAgents: string[]; closedTerminals: string[]; endedSessions: string[] }> {
+    const ref = this.store.verifyWorkspace({ nodeId, workspaceId });
+    const stopped = await this.stopWorkspace(nodeId, workspaceId, signal);
+    if (stopped.failed.length > 0) {
+      throw new Fail('workspace_busy', 409, 'some agents or terminals of the workspace could not be ended', {
+        detail: stopped.failed.map((f) => `${f.kind} ${f.id}: ${f.error}`).join(', '),
+      });
+    }
+    const endedSessions: string[] = [];
+    for (const s of this.store.listSessions({ nodeId, workspaceId })) {
+      if (this.endSession(s.sessionId)) endedSessions.push(s.sessionId);
+    }
+    this.store.deleteWorkspace(nodeId, workspaceId);
+    this.emit({ kind: 'workspace_removed', nodeId, workspaceId, workspaceKey: workspaceKey(ref) }, nodeId);
+    return { removed: true, stoppedAgents: stopped.stoppedAgents, closedTerminals: stopped.closedTerminals, endedSessions };
+  }
+
+  /** A machine the user removed: its agent sessions end, and its
+   * workspaces' collaboration setups, the objects agents made there and its
+   * config activations are forgotten (the pages told each workspace's
+   * removal), so an id that comes back later inherits nothing. */
+  forgetNode(nodeId: string): void {
+    for (const s of this.store.listSessions({ nodeId })) this.endSession(s.sessionId);
+    this.openings.forgetNode(nodeId);
+    for (const w of this.store.listWorkspaces()) {
+      if (w.nodeId !== nodeId || !this.store.deleteWorkspace(nodeId, w.workspaceId)) continue;
+      // To every page: the machine is no more, so none is told as its.
+      this.emit({ kind: 'workspace_removed', nodeId, workspaceId: w.workspaceId, workspaceKey: w.workspaceKey });
+    }
+    this.store.forgetNode(nodeId);
   }
 
   /** Immediately cancels all deliveries, approvals, and questions, and aborts
@@ -330,6 +477,7 @@ export class CollabService {
   /** Stops following the chats' states (the hub stops). */
   dispose(): void {
     this.stopStates();
+    this.mcp.dispose();
   }
 
   /** The agents of the chats of node nodeId whose states the hub read: a
@@ -357,12 +505,23 @@ export class CollabService {
       // closed again, it is the user who closed it.
       if (st.state !== 'closed' && !o.stale && !this.ctx.stopping.has(st.id) && this.store.agentStopped(st.id))
         this.store.setAgentStopped(st.id, false);
+      // An agent that stopped has its collaboration server no more; one
+      // that runs is given time to ask for its tools. Stale states say
+      // nothing of either.
+      if (!o.stale) this.mcp.state(s, RUNNING_STATES.has(st.archived ? 'archived' : st.state));
       const v = agentView(this.ctx, s);
-      const told = `${v.state}\0${v.nickname ?? ''}`;
+      const told = toldKey(v);
       if (this.toldStates.get(st.id) === told) continue;
       this.toldStates.set(st.id, told);
       this.emit(
-        { kind: 'agent_state', sessionId: st.id, state: v.state, running: v.running, ...(v.nickname ? { nickname: v.nickname } : {}) },
+        {
+          kind: 'agent_state',
+          sessionId: st.id,
+          state: v.state,
+          running: v.running,
+          ...(v.nickname ? { nickname: v.nickname } : {}),
+          ...(v.mcp ? { mcp: v.mcp } : {}),
+        },
         nodeId,
       );
     }
@@ -429,6 +588,9 @@ export class CollabService {
     const ws = this.getWorkspace(input.nodeId, input.workspaceId);
     const cross = input.crossWorkspace ?? ws.crossWorkspaceMode;
     const session = this.store.registerSession({ ...input, crossWorkspace: cross });
+    // A chat's agent may have asked for its tools before its session was
+    // registered.
+    if (input.principal === nodePrincipal(session.nodeId)) this.mcp.registered(session);
     this.store.bindObject({
       objectId: session.sessionId,
       objectKind: 'agent',
@@ -447,12 +609,21 @@ export class CollabService {
     if (ok) {
       this.store.pruneClosedSessions();
       this.toldStates.delete(sessionId);
+      this.mcp.forget(sessionId);
       this.openings.forgetSession(sessionId);
       this.delivery.cancelSession(sessionId);
       this.approvals.cancelSession(sessionId);
       this.emit({ kind: 'session_ended', sessionId });
     }
     return ok;
+  }
+
+  /** The user takes back a message still queued for its receiver (the
+   * panel's Withdraw): as its sender's withdraw_message does. */
+  withdrawMessage(messageId: string): CollabMessage {
+    const m = validCollabId(messageId) ? this.store.getMessage(messageId) : undefined;
+    if (!m) throw new Fail('message_not_found', 404, 'no such message');
+    return withdraw(this.ctx, m);
   }
 
   setSessionWake(sessionId: string, enabled: boolean): CollabSession {
@@ -472,13 +643,56 @@ export class CollabService {
 
   /** Publishes a new managed config bundle into the Git repo and records metadata. */
   async publishConfig(input: PublishInput): Promise<PublishResult> {
-    if (!this.configRepo) throw new Fail('config_repo_unavailable', 503, 'managed config repository is not configured');
-    const result = await this.configRepo.publish(input);
+    const repo = this.configRepo;
+    if (!repo) throw new Fail('config_repo_unavailable', 503, 'managed config repository is not configured');
+    const result = await this.inConfigQueue(() => repo.publish(input));
     if (result.status === 'published') {
       this.store.recordConfigRelease(result.release);
       this.emit({ kind: 'config_published', release: result.release });
     }
     return result;
+  }
+
+  /** The managed config's folders as they are on disk against the latest
+   * version (what the user edits as files). */
+  async configWorking(): Promise<WorkingTree | null> {
+    return this.configRepo ? this.configRepo.working() : null;
+  }
+
+  /** Makes a version of the managed config's folders as they are on disk,
+   * once the user saved a file there: none while a file has a problem. */
+  async saveConfig(input: Omit<PublishInput, 'files'>): Promise<SaveResult> {
+    const repo = this.configRepo;
+    if (!repo) throw new Fail('config_repo_unavailable', 503, 'managed config repository is not configured');
+    const result = await this.inConfigQueue(() => repo.save(input));
+    if (result.status === 'published') {
+      this.store.recordConfigRelease(result.release);
+      this.emit({ kind: 'config_published', release: result.release });
+    }
+    if (result.status !== 'confirmation_required') this.emit({ kind: 'config_working', working: result.working });
+    return result;
+  }
+
+  /** A file of the managed config's folders changed on disk (the hub
+   * follows them: configWatch.ts): a version is made of them as a save from
+   * the panel makes one, by no one in particular (publisher ''). Nothing
+   * changed or a file with a problem makes none, and the pages are told
+   * the folders' state either way; an executable MCP server added or
+   * changed is not confirmed here: the pages are told it waits for an
+   * administrator (config_working with confirm), whose panel asks. */
+  async configChanged(): Promise<SaveResult['status']> {
+    const result = await this.saveConfig({ publisher: '' });
+    if (result.status === 'confirmation_required') {
+      const working = await this.configWorking();
+      if (working) this.emit({ kind: 'config_working', working, confirm: true });
+    }
+    return result.status;
+  }
+
+  private inConfigQueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.configQueue.then(fn, fn);
+    this.configQueue = run.catch(() => {});
+    return run;
   }
 
   /** Pushes and atomically activates a published config version on target nodes. */
@@ -503,6 +717,29 @@ export class CollabService {
       this.emit({ kind: 'config_activated', activation: act }, nodeId);
     }
     return activations;
+  }
+
+  /** Stops target nodes injecting their active config version: chat
+   * sessions started from then on get no managed config there until a
+   * version is activated again; the versions a node retains stay. */
+  async deactivateConfig(input: { nodeIds: string[] }, signal?: AbortSignal): Promise<NodeConfigActivation[]> {
+    const out: NodeConfigActivation[] = [];
+    for (const nodeId of input.nodeIds) {
+      if (!validCollabId(nodeId)) throw new Fail('invalid_node', 400, `invalid nodeId: ${nodeId}`);
+      if (!this.deactivateOnNode) throw new Fail('node_push_unavailable', 503, 'node activation transport unavailable');
+      const res = await this.deactivateOnNode(nodeId, signal);
+      const act: NodeConfigActivation = {
+        nodeId,
+        activeVersion: res.activeVersion,
+        activePath: res.activePath,
+        retainedVersions: res.retainedVersions,
+        updatedAt: this.now(),
+      };
+      this.store.recordNodeActivation(act);
+      out.push(act);
+      this.emit({ kind: 'config_activated', activation: act }, nodeId);
+    }
+    return out;
   }
 
   snapshot(): {

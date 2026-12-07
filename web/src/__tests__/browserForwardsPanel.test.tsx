@@ -1,16 +1,24 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
-// Port Forwards right-hand panel (`ForwardsPanel.tsx`):
-// - Defaults to current machine with toggle to All machines.
-// - Row display: machine:remotePort -> localhost:localPort, label, auto/manual
-//   badge, machine online status.
-// - Actions: copy URL, change local port (incl. 409 port_in_use), rename,
-//   convert auto -> manual, stop, plus Open in Browser / Open in OS Browser
-//   for probed http(s) ports only.
-// - Adding a forward grants that port on the client; its machine is chosen in
-//   the app's searchable list (components/Picker.tsx), not a native select.
-// - Read-only banner and disabled mutations when `available === false`.
+// The Ports right-hand panel (`ForwardsPanel.tsx`, `ports.ts`,
+// `ForwardDialog.tsx`):
+// - rows in groups: Forwarded, Listening on the machine shown, Other
+//   machines; each with its port, label or program, state and address;
+// - a row's actions: Open (pane; with Ctrl/⌘ the system browser), Forward
+//   and Stop forwarding (no question; Forward gives back what it had), Copy
+//   address, and the context menu with the copy variants;
+// - a forward that fails stays listed with why and Retry; a port that
+//   answers on another number here says so;
+// - the label renamed in place (Enter saves, Escape and an empty field do
+//   not, an input method's Enter is its own);
+// - several rows selected and stopped together, counted;
+// - ending a program asks first, naming it;
+// - the empty state's action, the delayed spinner, the read-only view and
+//   remote Hub mode;
+// - the forwards kept across a restart: one the hub could not make again
+//   is a row with why and the local port it had, Retry (on that port),
+//   Change Local Port… and Remove, on the hub and in remote Hub mode.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
@@ -19,14 +27,18 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { t } from '../i18n';
+import { actions } from '../actions';
+import { isItem, useMenu, type MenuItem } from '../contextMenu';
 import { createDesktopHost, setHostForTest, type RemoteForward, type RemoteForwardsChangedEvent } from '../host';
-import { machineStatusLabel, type MachineState } from '../lib/machine';
+import type { MachineState } from '../lib/machine';
 import { useStore } from '../state/store';
 import { useDialog } from '../dialog';
 import { inPanel } from './inPanel';
-import { ForwardsPanel, groupForwardsByHub } from '../plugins/browser/ForwardsPanel';
-import { forwardGranted, resetGrants, useForwards, type Forward } from '../plugins/browser/api';
+import { ForwardsPanel } from '../plugins/browser/ForwardsPanel';
+import { forwardGranted, resetGrants, useForwards, type Forward, type ListeningPort, type Unrestored } from '../plugins/browser/api';
 import { resetFrames } from '../plugins/browser/frames';
+import { portRows, portStatus, remapOf, resetPorts, rowId } from '../plugins/browser/ports';
+import { SPINNER_DELAY_MS } from '../plugins/browser/useDelayed';
 import { click, fakeBrowserApi, flush, json } from './browserHarness';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -43,18 +55,13 @@ async function mountPanel() {
   return hostEl;
 }
 
-/** The add form's machine: the app's picker button, and the list it opens. */
-const machineButton = (el: HTMLElement) => el.querySelector<HTMLButtonElement>('[data-testid="forwards-add-form"] .picker-button')!;
-const machineRows = () =>
-  [...document.body.querySelectorAll<HTMLElement>('.picker .picker-row')].map((r) => ({
-    label: r.querySelector('.picker-label')?.textContent,
-    description: r.querySelector('.picker-description')?.textContent,
-    status: r.querySelector('.mstatus')?.className,
-  }));
-const keyOn = (target: Element | null, key: string) =>
-  act(async () => {
-    target?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
-  });
+const rowOf = (el: HTMLElement, m: string, port: number) => el.querySelector<HTMLElement>(`[data-testid="port-row-${m}-${port}"]`);
+const groupOf = (row: Element | null) => row?.closest('[data-group]')?.getAttribute('data-group');
+const action = (row: Element | null, key: Parameters<typeof t>[0]) =>
+  row?.querySelector<HTMLButtonElement>(`.ui-row-actions [aria-label="${t(key)}"]`);
+const stateOf = (row: Element | null) => row?.querySelector('.ports-state')?.textContent;
+const dialogEl = () => document.body.querySelector<HTMLFormElement>('[data-testid="forward-dialog"]');
+const field = (key: Parameters<typeof t>[0]) => dialogEl()!.querySelector<HTMLInputElement>(`input[aria-label="${t(key)}"]`)!;
 
 function setInput(el: HTMLInputElement, value: string) {
   act(() => {
@@ -64,11 +71,43 @@ function setInput(el: HTMLInputElement, value: string) {
     el.dispatchEvent(new Event('change', { bubbles: true }));
   });
 }
+const submit = async (form: HTMLFormElement | null) => {
+  await act(async () => {
+    form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  await flush();
+};
+const mouse = (el: Element | null | undefined, type: string, init: MouseEventInit = {}) =>
+  act(async () => {
+    el!.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init }));
+  });
+const key = (el: Element | null, k: string, init: KeyboardEventInit = {}) =>
+  act(async () => {
+    el!.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init }));
+  });
+/** The context menu a right click on el opened: its items. */
+async function menuOn(el: Element | null): Promise<MenuItem[]> {
+  await mouse(el, 'contextmenu');
+  return (useMenu.getState().menu?.entries ?? []).filter(isItem);
+}
+const pick = (items: MenuItem[], label: string) => items.find((i) => i.label === label);
+
+const fwd = (m: string, port: number, o: Partial<Forward> = {}): Forward => ({
+  m,
+  port,
+  local: port,
+  created: '',
+  connections: 0,
+  mode: 'manual',
+  ...o,
+});
 
 beforeEach(() => {
   resetFrames();
   resetGrants();
-  useForwards.setState({ forwards: [], available: undefined, rev: 0 });
+  resetPorts();
+  useMenu.setState({ menu: undefined });
+  useForwards.setState({ forwards: [], unrestored: [], available: undefined, rev: 0 });
   const s = useStore.getState();
   s.setViewOnly(false);
   s.setMachines([
@@ -84,45 +123,82 @@ afterEach(() => {
   root = undefined;
   hostEl = undefined;
   setHostForTest(undefined);
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
-describe('Port Forwards right panel', () => {
-  it('defaults to current machine and switches cleanly to All machines', async () => {
-    const forwards: Forward[] = [
-      { m: 'a', port: 3000, local: 3000, created: '', connections: 1, mode: 'auto', label: 'Web UI' },
-      { m: 'b', port: 5432, local: 15432, created: '', connections: 0, mode: 'manual', label: 'Postgres' },
-    ];
-    fakeBrowserApi({ forwards: () => json({ forwards, available: true, rev: 1 }) });
-
-    const el = await mountPanel();
-    expect(el.querySelector('[data-testid="forward-row-a-3000"]')).not.toBeNull();
-    expect(el.querySelector('[data-testid="forward-row-b-5432"]')).toBeNull();
-    expect(el.textContent).toContain('Box A:3000 → localhost:3000');
-    expect(el.textContent).toContain('Web UI');
-    expect(el.textContent).toContain(t('browser.forwardsPanel.modeAuto'));
-
-    await click(el.querySelector('[role="radio"][data-value="all"]'));
-    expect(el.querySelector('[data-testid="forward-row-a-3000"]')).not.toBeNull();
-    expect(el.querySelector('[data-testid="forward-row-b-5432"]')).not.toBeNull();
-    expect(el.textContent).toContain('Box B:5432 → localhost:15432');
-    expect(el.textContent).toContain(t('browser.forwardsPanel.modeManual'));
-    expect(el.querySelector('[data-testid="forward-row-a-3000"] .ms-ready')).not.toBeNull();
-    expect(el.querySelector('[data-testid="forward-row-b-5432"] .ms-offline')).not.toBeNull();
-  });
-
-  it('shows Open in Browser and Open in OS Browser only for probed http(s) ports, and copies URL', async () => {
-    const forwards: Forward[] = [
-      { m: 'a', port: 3000, local: 41000, created: '', connections: 0, mode: 'auto' },
-      { m: 'a', port: 5432, local: 5432, created: '', connections: 0, mode: 'manual' },
+describe('Ports panel', () => {
+  it('lists the ports in groups, each with its label or program, its state and where it answers', async () => {
+    const forwards = [
+      fwd('a', 3000, { local: 41000, label: 'Web UI', connections: 2 }),
+      fwd('b', 5432, { local: 15432, label: 'Postgres', mode: 'auto' }),
     ];
     fakeBrowserApi({
       forwards: () => json({ forwards, available: true, rev: 1 }),
       listening: () =>
         json({
           ports: [
-            { port: 3000, process: 'vite', protocol: 'http' },
+            { port: 3000, process: 'vite', pid: 4242, protocol: 'http' },
+            { port: 5432, process: 'postgres', pid: 77, protocol: 'other' },
+            { port: 8080, process: 'python3', pid: 90, protocol: 'http' },
+          ],
+        }),
+    });
+    const el = await mountPanel();
+
+    expect([...el.querySelectorAll('[data-group]')].map((g) => g.getAttribute('data-group'))).toEqual(['forwarded', 'detected', 'other']);
+    expect(el.querySelector('[data-group="detected"] .ports-group-head')?.textContent).toContain(
+      t('browser.portsListening', { machine: 'Box A' }),
+    );
+
+    // Forwarded: label, state, the local address, the program and its process as evidence.
+    const web = rowOf(el, 'a', 3000);
+    expect(groupOf(web)).toBe('forwarded');
+    expect(web!.querySelector('.ports-port')?.textContent).toBe('3000');
+    expect(web!.querySelector('[data-testid="port-name"]')?.textContent).toBe('Web UI');
+    expect(stateOf(web)).toBe(t('browser.forwardsPanel.state.forwarded'));
+    expect(web!.getAttribute('data-state')).toBe('running');
+    const meta = web!.querySelector('.ui-row-meta')!.textContent!;
+    for (const part of [
+      'localhost:41000',
+      'vite',
+      t('browser.forwardsPanel.pid', { pid: 4242 }),
+      'HTTP',
+      t('browser.forwardsPanel.connections', { n: 2 }),
+    ])
+      expect(meta).toContain(part);
+
+    // Listening: web servers first, named by their program, not forwarded.
+    const detected = [...el.querySelectorAll('[data-group="detected"] [data-testid^="port-row-"]')].map((r) =>
+      r.getAttribute('data-testid'),
+    );
+    expect(detected).toEqual(['port-row-a-8080', 'port-row-a-5432']);
+    expect(rowOf(el, 'a', 8080)!.querySelector('[data-testid="port-name"]')?.textContent).toBe('python3');
+    expect(stateOf(rowOf(el, 'a', 8080))).toBe(t('browser.forwardsPanel.state.notForwarded'));
+    expect(rowOf(el, 'a', 8080)!.getAttribute('data-state')).toBe('off');
+
+    // Other machines: whose it is, and that its machine is away.
+    const other = rowOf(el, 'b', 5432);
+    expect(groupOf(other)).toBe('other');
+    expect(other!.querySelector('.ui-row-meta')?.textContent).toContain('Box B');
+    expect(other!.querySelector('.ui-row-meta')?.textContent).toContain(t('browser.forwardsPanel.modeAuto'));
+    expect(stateOf(other)).toBe(t('browser.forwardsPanel.state.offline'));
+    expect(other!.getAttribute('data-state')).toBe('offline');
+
+    // A group folds; its rows are then no rows.
+    await click(el.querySelector('[data-group="detected"] .ports-group-head'));
+    expect(rowOf(el, 'a', 8080)).toBeNull();
+    expect(el.querySelector('[data-group="detected"] .ports-group-head')?.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('opens in a pane with a press, in the system browser with Ctrl, and copies the address', async () => {
+    fakeBrowserApi({
+      forwards: () => json({ forwards: [fwd('a', 3000, { local: 41000 }), fwd('a', 5432)], available: true, rev: 1 }),
+      listening: () =>
+        json({
+          ports: [
+            { port: 3000, process: 'vite', protocol: 'https' },
             { port: 5432, process: 'postgres', protocol: 'other' },
           ],
         }),
@@ -130,303 +206,550 @@ describe('Port Forwards right panel', () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('pane');
 
     const el = await mountPanel();
-    const httpRow = el.querySelector('[data-testid="forward-row-a-3000"]')!;
-    const tcpRow = el.querySelector('[data-testid="forward-row-a-5432"]')!;
+    const web = rowOf(el, 'a', 3000)!;
+    const db = rowOf(el, 'a', 5432)!;
 
-    expect(httpRow.querySelector(`[aria-label="${t('browser.forwardsPanel.openBrowser')}"]`)).not.toBeNull();
-    expect(httpRow.querySelector(`[aria-label="${t('browser.forwardsPanel.openOsBrowser')}"]`)).not.toBeNull();
-    expect(tcpRow.querySelector(`[aria-label="${t('browser.forwardsPanel.openBrowser')}"]`)).toBeNull();
-    expect(tcpRow.querySelector(`[aria-label="${t('browser.forwardsPanel.openOsBrowser')}"]`)).toBeNull();
+    // The tooltip names the modifier; a port that is no web server has no Open.
+    expect(action(web, 'browser.forwardsPanel.openBrowser')?.title).toBe(t('browser.forwardsPanel.openHint', { mod: 'Ctrl' }));
+    expect(action(db, 'browser.forwardsPanel.openBrowser')).toBeFalsy();
+    expect(db.querySelector('.ui-row-main')).toBeNull();
 
-    await click(httpRow.querySelector(`[aria-label="${t('browser.forwardsPanel.copyUrl')}"]`));
-    expect(writeText).toHaveBeenCalledWith('http://localhost:41000');
+    await click(action(web, 'browser.forwardsPanel.openBrowser'));
+    expect(openView).toHaveBeenCalledTimes(1);
+    expect(openView.mock.calls[0][1]).toMatchObject({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
+    expect(open).not.toHaveBeenCalled();
 
-    await click(httpRow.querySelector(`[aria-label="${t('browser.forwardsPanel.openOsBrowser')}"]`));
-    expect(open).toHaveBeenCalledWith('http://localhost:41000/', '_blank', 'noopener,noreferrer');
+    await mouse(action(web, 'browser.forwardsPanel.openBrowser'), 'click', { ctrlKey: true });
+    expect(open).toHaveBeenCalledWith('https://localhost:41000/', '_blank', 'noopener,noreferrer');
+    expect(openView).toHaveBeenCalledTimes(1);
+
+    // The row itself is its primary action.
+    await click(web.querySelector('.ui-row-main'));
+    expect(openView).toHaveBeenCalledTimes(2);
+
+    await click(action(web, 'browser.forwardsPanel.copyAddress'));
+    expect(writeText).toHaveBeenCalledWith('localhost:41000');
+
+    // The context menu has the same actions and the copy variants.
+    const items = await menuOn(web);
+    expect(items.map((i) => i.label)).toEqual([
+      t('browser.forwardsPanel.openBrowser'),
+      t('browser.forwardsPanel.openOsBrowser'),
+      t('browser.forwardsPanel.changeLocal'),
+      t('browser.forwardsPanel.rename'),
+      t('browser.forwardsPanel.copyAddress'),
+      t('browser.forwardsPanel.copyUrl'),
+      t('browser.forwardsPanel.copyDetails'),
+      t('browser.forwardsPanel.stop'),
+    ]);
+    pick(items, t('browser.forwardsPanel.copyUrl'))!.run!();
+    expect(writeText).toHaveBeenLastCalledWith('https://localhost:41000/');
+    pick(items, t('browser.forwardsPanel.copyDetails'))!.run!();
+    expect(writeText.mock.lastCall![0]).toBe(
+      [
+        t('browser.forwardsPanel.details.port', { port: 3000, machine: 'Box A' }),
+        t('browser.forwardsPanel.details.address', { address: 'localhost:41000' }),
+        t('browser.forwardsPanel.details.process', { process: 'vite' }),
+        t('browser.forwardsPanel.details.protocol', { protocol: 'HTTPS' }),
+      ].join('\n'),
+    );
   });
 
-  it('supports change local port (with 409 port_in_use handling), rename, convert to manual, and stop', async () => {
-    let forwards: Forward[] = [{ m: 'a', port: 3000, local: 3000, created: '', connections: 0, mode: 'auto' }];
+  it('forwards a listening port; one that fails stays listed with why and Retry', async () => {
+    let forwards: Forward[] = [];
+    let fail = true;
     const calls = fakeBrowserApi({
       forwards: () => json({ forwards, available: true, rev: 1 }),
+      listening: () => json({ ports: [{ port: 5432, process: 'postgres', pid: 77, protocol: 'other' }] }),
       setForward: (port, body) => {
-        if (body.local === 9999) {
-          return json({ error: 'port_in_use', message: 'busy' }, 409);
-        }
-        forwards = forwards.map((f) =>
-          f.port === port
-            ? {
-                ...f,
-                local: typeof body.local === 'number' ? body.local : f.local,
-                label: body.label === null ? undefined : typeof body.label === 'string' ? body.label : f.label,
-                mode: (body.mode as 'auto' | 'manual' | undefined) ?? f.mode,
-              }
-            : f,
-        );
-        return json(forwards.find((f) => f.port === port));
+        if (fail) return json({ error: 'too_many', message: 'at most 32 forwards' }, 400);
+        const f = fwd('a', port, { mode: body.mode as 'manual' });
+        forwards = [f];
+        return json(f);
       },
+    });
+    const el = await mountPanel();
+    const row = () => rowOf(el, 'a', 5432);
+    expect(groupOf(row())).toBe('detected');
+
+    await click(action(row(), 'browser.forwardsPanel.forward'));
+    await flush();
+    // Not silent: the row stays, among the forwards, failed, with the reason.
+    expect(groupOf(row())).toBe('forwarded');
+    expect(row()!.getAttribute('data-state')).toBe('error');
+    expect(stateOf(row())).toBe(t('browser.forwardsPanel.state.failed'));
+    const alert = el.querySelector('[data-testid="port-error"]')!;
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(alert.textContent).toContain(t('browser.error.too_many'));
+    expect(forwardGranted('a', 5432)).toBe(false);
+
+    fail = false;
+    await click([...alert.querySelectorAll('button')].find((b) => b.textContent === t('browser.forwardsPanel.retry')));
+    await flush();
+    expect(el.querySelector('[data-testid="port-error"]')).toBeNull();
+    expect(row()!.getAttribute('data-state')).toBe('running');
+    expect(forwardGranted('a', 5432)).toBe(true);
+    expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([{ mode: 'manual' }, { mode: 'manual' }]);
+  });
+
+  it('stops a forward without asking, and forwarding the port again gives back what it had', async () => {
+    let forwards = [fwd('a', 3000, { local: 41000, label: 'Web UI', connections: 3 })];
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards, available: true, rev: 1 }),
+      listening: () => json({ ports: [{ port: 3000, process: 'vite', protocol: 'http' }] }),
       stop: (port) => {
         forwards = forwards.filter((f) => f.port !== port);
         return json({ ok: true });
       },
+      setForward: (port, body) => {
+        // The local port it had was taken meanwhile.
+        if (body.local === 41000) return json({ error: 'port_in_use', message: 'busy' }, 409);
+        const f = fwd('a', port, { local: 41001, label: body.label as string });
+        forwards = [f];
+        return json(f);
+      },
     });
-
     const el = await mountPanel();
-    const row = () => el.querySelector('[data-testid="forward-row-a-3000"]')!;
+    const row = () => rowOf(el, 'a', 3000);
 
-    // 1. Change local port -> 409 port_in_use shows inline alert and keeps old port 3000.
-    await click(row().querySelector(`[aria-label="${t('browser.forwardsPanel.changeLocal')}"]`));
-    setInput(row().querySelector<HTMLInputElement>('input')!, '9999');
-    await act(async () => {
-      row()
-        .querySelector('form')!
-        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
+    await click(action(row(), 'browser.forwardsPanel.stop'));
     await flush();
-    expect(el.querySelector('[data-testid="forwards-error"]')?.textContent).toBe(t('browser.error.port_in_use', { port: 9999 }));
-    expect(row().textContent).toContain('localhost:3000');
-
-    // 2. Change local port -> free port 4123 succeeds.
-    setInput(row().querySelector<HTMLInputElement>('input')!, '4123');
-    await act(async () => {
-      row()
-        .querySelector('form')!
-        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-    await flush();
-    expect(el.querySelector('[data-testid="forwards-error"]')).toBeNull();
-    expect(row().textContent).toContain('localhost:4123');
-
-    // 3. Rename label.
-    await click(row().querySelector(`[aria-label="${t('browser.forwardsPanel.rename')}"]`));
-    setInput(row().querySelector<HTMLInputElement>('input')!, 'API Server');
-    await act(async () => {
-      row()
-        .querySelector('form')!
-        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-    await flush();
-    expect(row().textContent).toContain('API Server');
-
-    // 4. Convert auto -> manual.
-    await click(row().querySelector(`[aria-label="${t('browser.forwardsPanel.toManual')}"]`));
-    await flush();
-    expect(row().textContent).toContain(t('browser.forwardsPanel.modeManual'));
-    expect(row().querySelector(`[aria-label="${t('browser.forwardsPanel.toManual')}"]`)).toBeNull();
-
-    // 5. Stop forward: a kept one asks first.
-    await click(row().querySelector(`[aria-label="${t('browser.forwardsPanel.stop')}"]`));
-    const ask = useDialog.getState().current as { kind: string; message: string; resolve(ok: boolean): void };
-    expect(ask.kind).toBe('confirm');
-    expect(ask.message).toContain('localhost:4123');
-    await act(async () => ask.resolve(true));
-    await flush();
+    // Cheap and undone with one press: no dialog, though it had a label and connections.
+    expect(useDialog.getState().current).toBeUndefined();
     expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/m/a/p/browser/forwards/3000')).toBe(true);
     expect(forwardGranted('a', 3000)).toBe(false);
-    expect(el.querySelector('[data-testid="forward-row-a-3000"]')).toBeNull();
+    expect(groupOf(row())).toBe('detected');
+
+    const items = await menuOn(row());
+    pick(items, t('browser.forwardsPanel.forward'))!.run!();
+    await flush();
+    await flush();
+    expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([
+      { mode: 'manual', label: 'Web UI', local: 41000 },
+      { mode: 'manual', label: 'Web UI' },
+    ]);
+    expect(groupOf(row())).toBe('forwarded');
+    expect(row()!.querySelector('[data-testid="port-name"]')?.textContent).toBe('Web UI');
+    expect(el.querySelector('[data-testid="port-error"]')).toBeNull();
   });
 
-  it('adds a manual forward from the panel and grants that port only after the hub accepts it', async () => {
+  it('says why a forward answers on another port here: a privileged port, a port taken', async () => {
+    fakeBrowserApi({
+      forwards: () =>
+        json({ forwards: [fwd('a', 80, { local: 10080 }), fwd('a', 3000, { local: 41000 }), fwd('a', 9000)], available: true, rev: 1 }),
+    });
+    const el = await mountPanel();
+    expect([...el.querySelectorAll('[data-testid="port-remap"]')].map((n) => n.textContent)).toEqual([
+      t('browser.forwardsPanel.remapPrivileged', { port: 80, local: 10080 }),
+      t('browser.forwardsPanel.remapInUse', { port: 3000, local: 41000 }),
+    ]);
+    expect(remapOf(fwd('a', 9000))).toBeUndefined();
+  });
+
+  it('renames the label in place: Enter saves, Escape and an empty field do not, a composing Enter is the input method’s', async () => {
+    let forwards = [fwd('a', 3000, { label: 'Web UI' })];
+    let refuse = false;
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards, available: true, rev: 1 }),
+      setForward: (port, body) => {
+        if (refuse) return json({ error: 'offline', message: 'not connected' }, 409);
+        forwards = forwards.map((f) => (f.port === port ? { ...f, label: body.label as string } : f));
+        return json(forwards[0]);
+      },
+    });
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('pane');
+    const el = await mountPanel();
+    const row = () => rowOf(el, 'a', 3000)!;
+    const name = () => row().querySelector<HTMLElement>('[data-testid="port-name"]');
+    const input = () => row().querySelector<HTMLInputElement>('input.inline-edit');
+    const puts = () => calls.filter((c) => c.method === 'PUT');
+    const start = async () => {
+      await mouse(name(), 'click');
+      await mouse(name(), 'click');
+      await mouse(name(), 'dblclick');
+    };
+
+    // The label is not the row's button: its clicks open nothing.
+    await start();
+    expect(openView).not.toHaveBeenCalled();
+    expect(input()!.value).toBe('Web UI');
+    expect(document.activeElement).toBe(input());
+    expect([input()!.selectionStart, input()!.selectionEnd]).toEqual([0, 6]);
+
+    // Escape cancels.
+    setInput(input()!, 'Other');
+    await key(input(), 'Escape');
+    expect(input()).toBeNull();
+    expect(name()?.textContent).toBe('Web UI');
+
+    // An emptied field reverts.
+    await start();
+    setInput(input()!, '   ');
+    await key(input(), 'Enter');
+    await flush();
+    expect(input()).toBeNull();
+    expect(puts()).toEqual([]);
+
+    // Enter while an input method composes is the input method's; then Enter saves.
+    await start();
+    setInput(input()!, 'API 服务');
+    await key(input(), 'Enter', { isComposing: true });
+    expect(input()).not.toBeNull();
+    expect(puts()).toEqual([]);
+    await key(input(), 'Enter');
+    await flush();
+    expect(puts().map((c) => c.body)).toEqual([{ label: 'API 服务' }]);
+    expect(input()).toBeNull();
+    expect(name()?.textContent).toBe('API 服务');
+
+    // Leaving the field saves; a refusal keeps the field, with why.
+    refuse = true;
+    await start();
+    setInput(input()!, 'Again');
+    await act(async () => input()!.blur());
+    await flush();
+    expect(puts()).toHaveLength(2);
+    expect(row().querySelector('.inline-edit-error')?.textContent).toBe(t('browser.error.offline', { machine: 'Box A', port: 3000 }));
+  });
+
+  it('forwards a port by its number in a dialog, granting it only once the hub made the forward', async () => {
     let failAdd = true;
     const calls = fakeBrowserApi({
       forwards: () => json({ forwards: [], available: true, rev: 1 }),
       setForward: (port, body) =>
         failAdd
           ? json({ error: 'port_in_use', message: 'busy' }, 409)
-          : json({
-              m: 'a',
-              port,
-              local: (body.local as number | undefined) ?? port,
-              mode: 'manual',
-              label: body.label,
-              created: '',
-              connections: 0,
-            }),
+          : json(fwd('a', port, { local: (body.local as number | undefined) ?? port, label: body.label as string })),
     });
     const el = await mountPanel();
 
-    expect(forwardGranted('a', 8080)).toBe(false);
-    const form = el.querySelector<HTMLFormElement>('[data-testid="forwards-add-form"]')!;
-    setInput(form.querySelector<HTMLInputElement>(`[aria-label="${t('browser.forwardsPanel.remotePort')}"]`)!, '8080');
-    setInput(form.querySelector<HTMLInputElement>(`[aria-label="${t('browser.forwardsPanel.localPort')}"]`)!, '18080');
-    setInput(form.querySelector<HTMLInputElement>(`[aria-label="${t('browser.forwardsPanel.label')}"]`)!, 'Dashboard');
-    await act(async () => {
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-    await flush();
+    // Nothing listens and nothing is forwarded: the empty state offers the way out.
+    expect(el.querySelector('.empty-note')?.textContent).toContain(t('browser.forwardsPanel.empty', { machine: 'Box A' }));
+    await click(el.querySelector('[data-testid="ports-add"]'));
+    expect(dialogEl()).not.toBeNull();
+    expect(dialogEl()!.querySelector('select')).toBeNull();
+    expect(dialogEl()!.querySelector('.picker-button')?.textContent).toBe('Box A');
+    expect(field('browser.forwardsPanel.localPort').placeholder).toBe(t('browser.forwardsPanel.localPortSame'));
 
-    // Failed forward must NOT prematurely grant the port.
-    expect(forwardGranted('a', 8080)).toBe(false);
-    expect(el.querySelector('[data-testid="forwards-add-error"]')?.textContent).toBe(t('browser.error.port_in_use', { port: 18080 }));
+    // What is no port is said before the hub is asked.
+    setInput(field('browser.forwardsPanel.remotePort'), '70000');
+    await submit(dialogEl());
+    expect(dialogEl()!.querySelector('[role="alert"]')?.textContent).toBe(t('browser.forwardsPanel.invalidPort'));
+    expect(calls.filter((c) => c.method === 'PUT')).toEqual([]);
 
-    // Once accepted by the hub, the port is granted and shown.
+    // A privileged port says where it will answer.
+    setInput(field('browser.forwardsPanel.remotePort'), '80');
+    expect(dialogEl()!.querySelector('[data-testid="forward-dialog-privileged"]')?.textContent).toBe(
+      t('browser.forwardsPanel.privilegedHint', { port: 80, local: 10080 }),
+    );
+
+    setInput(field('browser.forwardsPanel.remotePort'), '8080');
+    setInput(field('browser.forwardsPanel.localPort'), '18080');
+    setInput(field('browser.forwardsPanel.label'), 'Dashboard');
+    await submit(dialogEl());
+    // The local port is taken: said in the dialog, which stays, and no grant.
+    expect(dialogEl()!.querySelector('[data-testid="forward-dialog-error"]')?.textContent).toBe(
+      t('browser.error.port_in_use', { port: 18080 }),
+    );
+    expect(field('browser.forwardsPanel.label').value).toBe('Dashboard');
+    expect(forwardGranted('a', 8080)).toBe(false);
+
     failAdd = false;
-    await act(async () => {
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-    await flush();
-
+    await submit(dialogEl());
+    expect(dialogEl()).toBeNull();
     expect(forwardGranted('a', 8080)).toBe(true);
-    expect(calls.some((c) => c.method === 'PUT' && c.url === '/api/m/a/p/browser/forwards/8080')).toBe(true);
-    expect(el.querySelector('[data-testid="forward-row-a-8080"]')?.textContent).toContain('localhost:18080');
+    expect(calls.filter((c) => c.method === 'PUT').at(-1)).toMatchObject({
+      url: '/api/m/a/p/browser/forwards/8080',
+      body: { mode: 'manual', local: 18080, label: 'Dashboard' },
+    });
+    expect(rowOf(el, 'a', 8080)?.querySelector('.ui-row-meta')?.textContent).toContain('localhost:18080');
   });
 
-  it('keeps the machine the user chose in the add form while the main view shows another remote machine', async () => {
+  it('changes a forward’s local port from its menu, keeping the forward when the port is taken', async () => {
+    let forwards = [fwd('a', 3000, { mode: 'auto' })];
     const calls = fakeBrowserApi({
-      forwards: () => json({ forwards: [], available: true, rev: 1 }),
-      setForward: (port) => json({ m: 'b', port, local: port, mode: 'manual', created: '', connections: 0 }),
+      forwards: () => json({ forwards, available: true, rev: 1 }),
+      setForward: (port, body) => {
+        if (body.local === 9999) return json({ error: 'port_in_use', message: 'busy' }, 409);
+        forwards = forwards.map((f) => (f.port === port ? { ...f, ...(body as Partial<Forward>) } : f));
+        return json(forwards[0]);
+      },
     });
     const el = await mountPanel();
-    const chosen = () => machineButton(el).textContent;
-    expect(el.querySelector('select')).toBeNull();
-    expect(machineButton(el).getAttribute('aria-label')).toBe(t('browser.forwardsPanel.machine'));
+    const row = () => rowOf(el, 'a', 3000)!;
 
-    // Until the user chooses, the form follows the main view's machine.
-    expect(chosen()).toBe('Box A');
-    act(() => useStore.getState().selectMachine('b'));
-    await flush();
-    expect(chosen()).toBe('Box B');
-    act(() => useStore.getState().selectMachine('a'));
-    await flush();
-    expect(chosen()).toBe('Box A');
+    let items = await menuOn(row());
+    act(() => pick(items, t('browser.forwardsPanel.changeLocal'))!.run!());
+    expect(dialogEl()!.getAttribute('aria-label')).toBe(t('browser.forwardsPanel.editTitle', { port: 3000 }));
+    expect(field('browser.forwardsPanel.localPort').value).toBe('3000');
+    setInput(field('browser.forwardsPanel.localPort'), '9999');
+    await submit(dialogEl());
+    expect(dialogEl()!.querySelector('[role="alert"]')?.textContent).toBe(t('browser.error.port_in_use', { port: 9999 }));
+    expect(row().querySelector('.ui-row-meta')?.textContent).toContain('localhost:3000');
 
-    // Chosen with the keyboard: an arrow opens the list at the machine shown,
-    // each machine with its status, and Enter chooses.
-    machineButton(el).focus();
-    await keyOn(machineButton(el), 'ArrowDown');
-    expect(machineButton(el).getAttribute('aria-expanded')).toBe('true');
-    expect(machineRows()).toEqual([
-      { label: 'Box A', description: t('machine.ready'), status: 'mstatus ms-ready' },
-      { label: 'Box B', description: machineStatusLabel(useStore.getState().machines.b), status: 'mstatus ms-offline' },
-    ]);
-    expect(document.body.querySelector('.picker-row.active .picker-label')?.textContent).toBe('Box A');
-    await keyOn(document.activeElement, 'ArrowDown');
-    await keyOn(document.activeElement, 'Enter');
-    expect(document.body.querySelector('.picker')).toBeNull();
-    expect(document.activeElement).toBe(machineButton(el));
+    setInput(field('browser.forwardsPanel.localPort'), '4123');
+    await submit(dialogEl());
+    expect(dialogEl()).toBeNull();
+    expect(row().querySelector('.ui-row-meta')?.textContent).toContain('localhost:4123');
+    expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([{ local: 9999 }, { local: 4123 }]);
 
-    // The user's choice stays, also when the main view's state changes.
-    expect(chosen()).toBe('Box B');
-    act(() => useStore.getState().selectMachine('a'));
+    // An automatic forward can be kept.
+    items = await menuOn(row());
+    pick(items, t('browser.forwardsPanel.keep'))!.run!();
     await flush();
-    expect(chosen()).toBe('Box B');
-
-    const form = el.querySelector<HTMLFormElement>('[data-testid="forwards-add-form"]')!;
-    setInput(form.querySelector<HTMLInputElement>(`[aria-label="${t('browser.forwardsPanel.remotePort')}"]`)!, '9000');
-    await act(async () => {
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-    await flush();
-    expect(calls.some((c) => c.method === 'PUT' && c.url === '/api/m/b/p/browser/forwards/9000')).toBe(true);
-    expect(forwardGranted('b', 9000)).toBe(true);
-    expect(chosen()).toBe('Box B');
+    expect(calls.filter((c) => c.method === 'PUT').at(-1)?.body).toEqual({ mode: 'manual' });
+    expect((await menuOn(row())).some((i) => i.label === t('browser.forwardsPanel.keep'))).toBe(false);
   });
 
-  it('shows a read-only view and hides mutating actions when forwards are unavailable (non-same-host client)', async () => {
+  it('selects rows with Ctrl and Shift and stops them together, counted; a plain click is the row’s own', async () => {
+    let forwards = [fwd('a', 3000), fwd('a', 4000), fwd('a', 5000)];
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards, available: true, rev: 1 }),
+      listening: () => json({ ports: [{ port: 8080, process: 'python3', protocol: 'other' }] }),
+      stop: (port) => {
+        forwards = forwards.filter((f) => f.port !== port);
+        return json({ ok: true });
+      },
+    });
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('pane');
+    const el = await mountPanel();
+    const main = (port: number) => rowOf(el, 'a', port)!.querySelector('.ui-row-main');
+    const picked = () => [...el.querySelectorAll('.ui-row.picked')].map((r) => r.getAttribute('data-testid'));
+
+    await mouse(main(3000), 'click', { ctrlKey: true });
+    await mouse(main(8080), 'click', { shiftKey: true });
+    // The range follows the rows shown, across the groups; nothing opened.
+    expect(picked()).toEqual(['port-row-a-3000', 'port-row-a-4000', 'port-row-a-5000', 'port-row-a-8080']);
+    expect(openView).not.toHaveBeenCalled();
+    await mouse(main(4000), 'click', { ctrlKey: true });
+    expect(picked()).toEqual(['port-row-a-3000', 'port-row-a-5000', 'port-row-a-8080']);
+
+    // The bar counts what each action takes: two forwards to stop, one port to forward.
+    const bar = el.querySelector('.ui-selection-bar')!;
+    expect([...bar.querySelectorAll('button')].map((b) => b.textContent).filter(Boolean)).toEqual([
+      t('browser.forwardsPanel.forwardN', { n: 1 }),
+      t('browser.forwardsPanel.stopN', { n: 2 }),
+    ]);
+    // A right click on one of them acts on all of them.
+    const items = await menuOn(rowOf(el, 'a', 5000));
+    expect(items.map((i) => i.label)).toEqual([
+      t('browser.forwardsPanel.forwardN', { n: 1 }),
+      t('browser.forwardsPanel.stopN', { n: 2 }),
+      t('browser.forwardsPanel.copyAddressN', { n: 2 }),
+      t('browser.forwardsPanel.copyDetailsN', { n: 3 }),
+    ]);
+
+    await click([...bar.querySelectorAll('button')].find((b) => b.textContent === t('browser.forwardsPanel.stopN', { n: 2 })));
+    await flush();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.url)).toEqual([
+      '/api/m/a/p/browser/forwards/3000',
+      '/api/m/a/p/browser/forwards/5000',
+    ]);
+    expect(rowOf(el, 'a', 4000)).not.toBeNull();
+    expect(rowOf(el, 'a', 3000)).toBeNull();
+    expect(el.querySelector('.ui-selection-bar')).toBeNull();
+
+    // A plain click clears and does what the row does.
+    await mouse(main(4000), 'click', { ctrlKey: true });
+    await click(main(4000));
+    expect(picked()).toEqual([]);
+    expect(openView).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends the program on the machine only after asking, naming it, and says why it could not', async () => {
+    let listed: ListeningPort[] = [
+      { port: 3000, process: 'vite', pid: 4242, protocol: 'http' },
+      { port: 9000, protocol: 'other' },
+    ];
+    let refuse = false;
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards: [fwd('a', 3000)], available: true, rev: 1 }),
+      listening: () => json({ ports: listed }),
+      stopProcess: () => {
+        if (refuse) return json({ error: 'stale', message: 'another process' }, 409);
+        listed = listed.filter((p) => p.port !== 3000);
+        return json({ ok: true, pid: 4242, process: 'vite' });
+      },
+    });
+    const el = await mountPanel();
+    const label = t('browser.forwardsPanel.stopProcessNamed', { process: 'vite' });
+
+    // Only where the process is known.
+    expect(pick(await menuOn(rowOf(el, 'a', 9000)), t('browser.forwardsPanel.stopProcessNamed', { process: 'undefined' }))).toBeUndefined();
+    expect((await menuOn(rowOf(el, 'a', 9000))).some((i) => i.danger)).toBe(false);
+
+    const item = pick(await menuOn(rowOf(el, 'a', 3000)), label)!;
+    expect(item.danger).toBe(true);
+    act(() => item.run!());
+    const ask = useDialog.getState().current as {
+      kind: string;
+      title: string;
+      message: string;
+      danger?: boolean;
+      resolve(ok: boolean): void;
+    };
+    expect(ask.kind).toBe('confirm');
+    expect(ask.danger).toBe(true);
+    expect(ask.title).toBe(t('browser.forwardsPanel.stopProcessTitle', { process: 'vite', machine: 'Box A' }));
+    expect(ask.message).toBe(
+      t('browser.forwardsPanel.stopProcessMessageForward', { process: 'vite', pid: 4242, port: 3000, machine: 'Box A' }),
+    );
+    // Cancelled: nothing is asked of the hub.
+    await act(async () => ask.resolve(false));
+    expect(calls.some((c) => c.url.endsWith('/stop'))).toBe(false);
+
+    refuse = true;
+    act(() => item.run!());
+    await act(async () => (useDialog.getState().current as typeof ask).resolve(true));
+    await flush();
+    expect(calls.find((c) => c.url.endsWith('/stop'))).toMatchObject({
+      method: 'POST',
+      url: '/api/m/a/p/browser/listening/3000/stop',
+      body: { pid: 4242 },
+    });
+    expect(el.querySelector('[data-testid="port-error"]')?.textContent).toContain(t('browser.forwardsPanel.stopProcessError.stale'));
+
+    refuse = false;
+    act(() => item.run!());
+    await act(async () => (useDialog.getState().current as typeof ask).resolve(true));
+    await flush();
+    // The forward stays; its program is gone from the row.
+    expect(rowOf(el, 'a', 3000)!.querySelector('.ui-row-meta')?.textContent ?? '').not.toContain('vite');
+    expect(el.querySelector('[data-testid="port-error"]')).toBeNull();
+  });
+
+  it('shows a spinner only once reading the ports has lasted, and a failed read with Try Again', async () => {
+    vi.useFakeTimers();
+    let answer: ((r: Response) => void) | undefined;
+    let fail = false;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (String(url).includes('/listening')) {
+        if (fail) return json({ error: 'failed', message: 'boom' }, 500);
+        return new Promise<Response>((resolve) => (answer = resolve));
+      }
+      return json({ forwards: [], available: true, rev: 1 });
+    });
+    hostEl = document.createElement('div');
+    document.body.append(hostEl);
+    root = createRoot(hostEl);
+    await act(async () => root!.render(inPanel(ForwardsPanel)));
+    await act(async () => void (await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS - 50)));
+    expect(hostEl.querySelector('.ui-loading')).toBeNull();
+    expect(hostEl.querySelector('.empty-note')).toBeNull();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(60)));
+    expect(hostEl.querySelector('.ui-loading')?.textContent).toContain(t('browser.portsLoading'));
+
+    await act(async () => {
+      answer!(json({ ports: [{ port: 3000, process: 'vite', protocol: 'http' }] }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(hostEl.querySelector('.ui-loading')).toBeNull();
+    expect(rowOf(hostEl, 'a', 3000)).not.toBeNull();
+
+    // A read that fails keeps the ports read before, and says so.
+    fail = true;
+    await act(async () => {
+      hostEl!.querySelector<HTMLButtonElement>(`[data-panel-actions] [aria-label="${t('ui.refresh')}"]`)!.click();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(rowOf(hostEl, 'a', 3000)).not.toBeNull();
+    expect(hostEl.querySelector('.ui-error')?.textContent).toContain(t('browser.portsFailed'));
+    expect(hostEl.querySelector('.ui-error button')?.textContent).toBe(t('ui.retry'));
+  });
+
+  it('is read-only where forwards cannot be used: no forwarding, stopping, renaming or ending programs', async () => {
     fakeBrowserApi({
-      forwards: () =>
-        json({ forwards: [{ m: 'a', port: 3000, local: 3000, created: '', connections: 0, mode: 'manual' }], available: false, rev: 1 }),
+      forwards: () => json({ forwards: [fwd('a', 3000)], available: false, rev: 1 }),
+      listening: () => json({ ports: [{ port: 8080, process: 'python3', pid: 9, protocol: 'http' }] }),
     });
     const el = await mountPanel();
 
     expect(el.querySelector('[data-testid="forwards-readonly"]')?.textContent).toBe(t('browser.forwardsPanel.readOnly'));
-    expect(el.querySelector('[data-testid="forwards-add-form"]')).toBeNull();
-    const row = el.querySelector('[data-testid="forward-row-a-3000"]')!;
-    expect(row.querySelector(`[aria-label="${t('browser.forwardsPanel.copyUrl')}"]`)).not.toBeNull();
-    expect(row.querySelector(`[aria-label="${t('browser.forwardsPanel.stop')}"]`)).toBeNull();
-    expect(row.querySelector(`[aria-label="${t('browser.forwardsPanel.changeLocal')}"]`)).toBeNull();
+    expect(el.querySelector(`[data-panel-actions] [aria-label="${t('browser.forwardsPanel.addTitle')}"]`)).toBeNull();
+    const row = rowOf(el, 'a', 3000)!;
+    expect(action(row, 'browser.forwardsPanel.copyAddress')).not.toBeNull();
+    expect(action(row, 'browser.forwardsPanel.stop')).toBeFalsy();
+    expect(action(rowOf(el, 'a', 8080), 'browser.forwardsPanel.forward')).toBeFalsy();
+    expect(action(rowOf(el, 'a', 8080), 'browser.forwardsPanel.openBrowser')).toBeFalsy();
+    expect((await menuOn(rowOf(el, 'a', 8080))).map((i) => i.label)).toEqual([t('browser.forwardsPanel.copyDetails')]);
   });
 
-  it('groups forwards by Hub with local first, sorted hub labels, and sorted machine/port rows', () => {
-    const groups = groupForwardsByHub(
-      [
-        { hubId: 'hub-z', m: 'b', port: 4000, local: 4000, created: '', connections: 0 },
-        { hubId: 'hub-a', m: 'local', port: 8080, local: 18080, created: '', connections: 0 },
-        { hubId: 'hub-a', m: 'local', port: 3000, local: 13000, created: '', connections: 0 },
-        { m: 'b', port: 4000, local: 4000, created: '', connections: 0 },
-        { m: 'a', port: 3000, local: 3000, created: '', connections: 0 },
-      ],
-      { 'hub-a': 'Alpha Lab', 'hub-z': 'Zeta GPU' },
-    );
-    expect(groups.map((g) => ({ hubId: g.hubId, hubLabel: g.hubLabel }))).toEqual([
-      { hubId: 'local', hubLabel: undefined },
-      { hubId: 'hub-a', hubLabel: 'Alpha Lab' },
-      { hubId: 'hub-z', hubLabel: 'Zeta GPU' },
-    ]);
-    expect(groups[0].forwards.map((f) => `${f.m}:${f.port}`)).toEqual(['a:3000', 'b:4000']);
-    expect(groups[1].forwards.map((f) => `${f.m}:${f.port}`)).toEqual(['local:3000', 'local:8080']);
-    expect(groups[2].forwards.map((f) => `${f.m}:${f.port}`)).toEqual(['b:4000']);
-  });
-
-  it('delegates to host().forwards and renders named Hub group headings in remote mode', async () => {
-    const remoteForwards = [
-      { hubId: 'hub-lab', m: 'local', port: 3000, local: 13000, mode: 'manual' as const, created: '', connections: 1 },
-      { hubId: 'hub-gpu', m: 'b', port: 8888, local: 18888, mode: 'auto' as const, created: '', connections: 0 },
-    ];
-    setHostForTest(
-      createDesktopHost({
-        mode: 'remote',
-        hubs: {
-          list: async () => ({
-            activeHubId: 'hub-lab',
-            devicePubkey: 'aa'.repeat(32),
-            hubs: [
-              {
-                id: 'hub-lab',
-                name: 'Lab Server',
-                address: { kind: 'ssh', target: 'lab' },
-                pubkey: 'bb'.repeat(32),
-                notifications: true,
-                supportedAddress: true,
-                state: 'connected',
-              },
-              {
-                id: 'hub-gpu',
-                name: 'GPU Cluster',
-                address: { kind: 'ssh', target: 'gpu' },
-                pubkey: 'cc'.repeat(32),
-                notifications: true,
-                supportedAddress: true,
-                state: 'connected',
-              },
-            ],
-          }),
-          pairSsh: async () => ({ ok: false, error: 'unavailable' }),
-          remove: async () => true,
-          switchWindowHub: async () => true,
-          reconnect: async () => true,
-          setNotifications: async () => true,
-          onStatus: () => () => {},
-        },
-        forwards: {
-          open: async () => ({ ok: true, forward: remoteForwards[0] }),
-          set: async () => ({ ok: true, forward: remoteForwards[0] }),
-          stop: async () => true,
-          list: async () => ({ ok: true, available: true, rev: 2, forwards: remoteForwards }),
-          onChanged: () => () => {},
-        },
-      }),
-    );
+  it('reaches the local machine’s ports without a forward and hides the hub’s own listeners', async () => {
     const s = useStore.getState();
     s.setMachines([
-      { id: 'local', label: 'Lab Host', kind: 'local', status: 'ready' } as unknown as MachineState,
-      { id: 'b', label: 'GPU Node', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+      { id: 'local', label: 'This Mac', kind: 'local', status: 'ready' } as unknown as MachineState,
+      { id: 'a', label: 'Box A', kind: 'ssh', status: 'ready' } as unknown as MachineState,
     ]);
     s.selectMachine('local');
-
+    fakeBrowserApi({
+      forwards: () => json({ forwards: [fwd('a', 3000, { local: 41000 })], available: true, rev: 1 }),
+      listening: (_probe, url) =>
+        url.includes('/m/local/')
+          ? json({
+              ports: [
+                { port: 5173, process: 'vite', pid: 5, protocol: 'http' },
+                { port: 41000, process: 'veldr', pid: 6, protocol: 'http' },
+              ],
+            })
+          : json({ ports: [] }),
+    });
     const el = await mountPanel();
-    await click(el.querySelector('[role="radio"][data-value="all"]'));
-    const headings = [...el.querySelectorAll('.forwards-group-head')].map((n) => n.textContent);
-    expect(headings).toEqual(['GPU Cluster', 'Lab Server']);
-    // Remote mode allows selecting the remote Hub's own `local` machine in Add Forward form.
-    await click(machineButton(el));
-    expect(machineRows().map((r) => r.label)).toEqual(['Lab Host', 'GPU Node']);
-    await keyOn(document.activeElement, 'Escape');
+    const row = rowOf(el, 'local', 5173)!;
+    expect(stateOf(row)).toBe(t('browser.forwardsPanel.state.local'));
+    expect(row.getAttribute('data-state')).toBe('ready');
+    expect(row.querySelector('.ui-row-meta')?.textContent).toContain('localhost:5173');
+    expect(action(row, 'browser.forwardsPanel.forward')).toBeFalsy();
+    // The forward of Box A listens on 41000 of this computer: the hub's own.
+    expect(rowOf(el, 'local', 41000)).toBeNull();
+    expect(groupOf(rowOf(el, 'a', 3000))).toBe('other');
   });
 
-  it('routes browserApi.{forwards,ensure,set,stop} through host().forwards in remote mode for local and ssh machines and updates on onChanged', async () => {
+  it('sorts rows into groups and maps their states (ports.ts)', () => {
+    const rows = portRows({
+      machineId: 'a',
+      activeHubId: 'hub-lab',
+      forwards: [
+        { hubId: 'hub-gpu', m: 'a', port: 4000, local: 4000, created: '', connections: 0 },
+        { hubId: 'hub-lab', m: 'a', port: 3000, local: 13000, created: '', connections: 0, suspended: true },
+        { hubId: 'hub-lab', m: 'b', port: 8080, local: 18080, created: '', connections: 0 },
+      ],
+      scans: {
+        a: { ports: [{ port: 3000, process: 'vite' }, { port: 9000 }, { port: 22, protocol: 'other' }, { port: 80, protocol: 'http' }] },
+      },
+      failures: {
+        [rowId('a', 9000)]: { code: 'too_many', text: 'x' },
+        [rowId('a', 7000)]: { code: 'listen', text: 'y' },
+        [rowId('b', 1)]: { code: 'z', text: 'z' },
+      },
+      remote: () => true,
+    });
+    expect(rows.forwarded.map((r) => [r.port, !!r.forward, !!r.failure])).toEqual([
+      [3000, true, false],
+      [7000, false, true],
+      [9000, false, true],
+    ]);
+    expect(rows.detected.map((r) => r.port)).toEqual([80, 22]);
+    // Another Hub's machine "a" is not this Hub's: among the others, without this machine's program.
+    expect(rows.other.map((r) => [r.hubId, r.m, r.port, r.listening])).toEqual([
+      ['hub-gpu', 'a', 4000, undefined],
+      ['hub-lab', 'b', 8080, undefined],
+    ]);
+    expect(new Set(Object.values(rows).flatMap((g) => g.map((r) => r.id))).size).toBe(7);
+
+    const st = (i: number, o: { busy?: boolean; machineReady?: boolean } = {}) =>
+      portStatus(rows.forwarded[i], { machineReady: true, ...o }).status;
+    expect(st(0)).toBe('busy'); // suspended: reconnecting
+    expect(st(1)).toBe('error');
+    expect(portStatus(rows.detected[0], { machineReady: true, busy: true }).status).toBe('busy');
+    expect(portStatus(rows.detected[0], { machineReady: true }).status).toBe('off');
+    expect(portStatus(rows.other[1], { machineReady: false }).status).toBe('offline');
+  });
+
+  it('in remote Hub mode goes through host().forwards, names the other Hub, and does not change its forwards', async () => {
     const openCalls: Array<{ m: string; port: number; label?: string; mode?: string }> = [];
     const setCalls: Array<{ m: string; port: number; label?: string | null; mode?: string }> = [];
     const stopCalls: Array<{ m: string; port: number }> = [];
@@ -451,19 +774,48 @@ describe('Port Forwards right panel', () => {
       mode: 'manual',
       label: 'Jupyter',
     };
+    const gpuFwd: RemoteForward = {
+      hubId: 'hub-gpu',
+      m: 'b',
+      port: 6006,
+      local: 16006,
+      created: '2026-01-01T00:00:00Z',
+      connections: 0,
+      mode: 'manual',
+    };
 
     const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.includes('/forwards')) {
-        throw new Error(`remote mode forwards must not hit Hub HTTP: ${url}`);
-      }
+      if (url.includes('/forwards')) throw new Error(`remote mode forwards must not hit Hub HTTP: ${url}`);
       return new Response(JSON.stringify({ ports: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     });
     vi.stubGlobal('fetch', fetchSpy);
 
+    const hub = (id: string, name: string) => ({
+      id,
+      name,
+      address: { kind: 'ssh' as const, target: id },
+      pubkey: 'bb'.repeat(32),
+      notifications: true,
+      supportedAddress: true,
+      state: 'connected' as const,
+    });
     setHostForTest(
       createDesktopHost({
         mode: 'remote',
+        hubs: {
+          list: async () => ({
+            activeHubId: 'hub-lab',
+            devicePubkey: 'aa'.repeat(32),
+            hubs: [hub('hub-lab', 'Lab Server'), hub('hub-gpu', 'GPU Cluster')],
+          }),
+          pairSsh: async () => ({ ok: false, error: 'unavailable' }),
+          remove: async () => true,
+          switchWindowHub: async () => true,
+          reconnect: async () => true,
+          setNotifications: async () => true,
+          onStatus: () => () => {},
+        },
         forwards: {
           open: async (args) => {
             openCalls.push(args);
@@ -477,7 +829,7 @@ describe('Port Forwards right panel', () => {
             stopCalls.push(args);
             return true;
           },
-          list: async () => ({ ok: true, available: true, rev: 1, forwards: [localFwd, sshFwd] }),
+          list: async () => ({ ok: true, available: true, rev: 1, forwards: [localFwd, sshFwd, gpuFwd] }),
           onChanged: (fn) => {
             onChangedCb = fn;
             return () => {
@@ -495,20 +847,16 @@ describe('Port Forwards right panel', () => {
     ]);
     s.selectMachine('local');
 
-    // Both the remote Hub's `local` machine and `ssh` machine require local loopback forwarding.
+    // On a remote Hub its own host's ports need a forward too.
     const { browserApi, forwardGranted, grantForward, isRemote, pageView } = await import('../plugins/browser/api');
     expect(isRemote('local')).toBe(true);
     expect(isRemote('b')).toBe(true);
-    expect(pageView('local', 'http://localhost:3000/app')).toEqual({
-      url: 'http://localhost:3000/app',
-      m: 'local',
-      port: 3000,
-    });
+    expect(pageView('local', 'http://localhost:3000/app')).toEqual({ url: 'http://localhost:3000/app', m: 'local', port: 3000 });
 
     // All browserApi forward calls go through host().forwards, never HTTP fetch.
     const listed = await browserApi.forwards();
     expect(listed.available).toBe(true);
-    expect(listed.forwards).toHaveLength(2);
+    expect(listed.forwards).toHaveLength(3);
     expect((await browserApi.ensure('local', 3000)).local).toBe(13000);
     expect((await browserApi.ensure('b', 8888, { mode: 'manual', label: 'Jupyter' })).local).toBe(18888);
     expect((await browserApi.set('b', 8888, { label: 'Updated' })).label).toBe('Updated');
@@ -516,11 +864,31 @@ describe('Port Forwards right panel', () => {
     expect(openCalls).toHaveLength(2);
     expect(setCalls).toEqual([{ m: 'b', port: 8888, label: 'Updated' }]);
     expect(stopCalls).toEqual([{ m: 'local', port: 3000 }]);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fetchSpy.mock.calls.some(([u]) => String(u).includes('/forwards'))).toBe(false);
 
-    // Mounting ForwardsPanel subscribes to host().forwards.onChanged and handles `stopped`.
     grantForward('local', 3000);
-    await mountPanel();
+    const el = await mountPanel();
+    // This Hub's host among the forwards; the other machine and the other Hub among the others, the Hub named.
+    expect(groupOf(rowOf(el, 'local', 3000))).toBe('forwarded');
+    const others = [...el.querySelectorAll('[data-group="other"] .ui-row')];
+    expect(others.map((r) => r.querySelector('.ui-row-meta')?.textContent?.split(' · ').slice(0, 2).join(' · '))).toEqual([
+      'GPU Cluster · GPU Node',
+      'Lab Server · GPU Node',
+    ]);
+    // Another Hub's forward is shown, not changed from this window.
+    expect(action(others[0], 'browser.forwardsPanel.stop')).toBeFalsy();
+    expect(action(others[0], 'browser.forwardsPanel.copyAddress')).not.toBeNull();
+    expect(action(others[1], 'browser.forwardsPanel.stop')).not.toBeNull();
+    // The dialog offers the remote Hub's own host too.
+    await click(el.querySelector(`[data-panel-actions] [aria-label="${t('browser.forwardsPanel.addTitle')}"]`));
+    await click(dialogEl()!.querySelector('.picker-button'));
+    expect([...document.body.querySelectorAll('.picker .picker-row .picker-label')].map((r) => r.textContent)).toEqual([
+      'Lab Host',
+      'GPU Node',
+    ]);
+    await key(document.activeElement, 'Escape');
+
+    // The host's change events are applied, an explicit stop revoking the grant.
     expect(onChangedCb).toBeDefined();
     await act(async () => {
       onChangedCb!({ hubId: 'hub-lab', rev: 2, forwards: [sshFwd], stopped: [{ m: 'local', port: 3000 }] });
@@ -528,5 +896,240 @@ describe('Port Forwards right panel', () => {
     expect(useForwards.getState().forwards).toEqual([sshFwd]);
     expect(useForwards.getState().rev).toBe(2);
     expect(forwardGranted('local', 3000)).toBe(false);
+  });
+
+  const kept = (m: string, port: number, o: Partial<Unrestored> = {}): Unrestored => ({
+    m,
+    port,
+    local: port,
+    created: '2026-01-02T03:04:05Z',
+    mode: 'manual',
+    error: 'port_in_use',
+    attempts: 7,
+    retrying: false,
+    ...o,
+  });
+
+  it('lists a kept forward the hub could not make again, with why and the port it had; Retry is on that port', async () => {
+    let unrestored = [kept('a', 3000, { local: 41000, label: 'Web UI' }), kept('b', 5432, { error: 'machine_changed' })];
+    let forwards: Forward[] = [fwd('a', 8080)];
+    let refuse = true;
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards, unrestored, available: true, rev: 1 }),
+      listening: () => json({ ports: [{ port: 3000, process: 'vite', pid: 1, protocol: 'http' }] }),
+      setForward: (port, body) => {
+        if (refuse) return json({ error: 'port_in_use', code: 'port_in_use' }, 409);
+        const f = fwd('a', port, { local: (body?.local as number | undefined) ?? 41000, label: 'Web UI' });
+        forwards = [...forwards, f];
+        unrestored = unrestored.filter((u) => !(u.m === 'a' && u.port === port));
+        return json(f);
+      },
+    });
+    const el = await mountPanel();
+
+    // In Forwarded, not among the listening ports: not restored, with why.
+    const row = rowOf(el, 'a', 3000);
+    expect(groupOf(row)).toBe('forwarded');
+    expect(el.querySelectorAll('[data-testid="port-row-a-3000"]').length).toBe(1);
+    expect(stateOf(row)).toBe(t('browser.forwardsPanel.state.notRestored'));
+    expect(row!.getAttribute('data-state')).toBe('error');
+    expect(row!.querySelector('[data-testid="port-name"]')?.textContent).toBe('Web UI');
+    expect(row!.querySelector('.ui-row-meta')?.textContent).toContain(t('browser.forwardsPanel.savedLocal', { local: 41000 }));
+    const note = row!.parentElement!.querySelector('[data-testid="port-error"]')!;
+    expect(note.textContent).toContain(t('browser.forwardsPanel.unrestored.port_in_use', { local: 41000, port: 3000, machine: 'Box A' }));
+    // No address to copy or open: nothing answers here.
+    expect(action(row, 'browser.forwardsPanel.copyAddress')).toBeFalsy();
+
+    // Another machine's: among the others, with its own reason.
+    const other = rowOf(el, 'b', 5432);
+    expect(groupOf(other)).toBe('other');
+    expect(el.textContent).toContain(t('browser.forwardsPanel.unrestored.machine_changed', { local: 5432, port: 5432, machine: 'Box B' }));
+
+    // Retry asks for the forward as it is kept: no other local port is named.
+    const retry = [...note.querySelectorAll('button')].find((b) => b.textContent === t('browser.forwardsPanel.retry'));
+    await click(retry);
+    await flush();
+    const puts = () => calls.filter((c) => c.method === 'PUT');
+    expect(puts().map((c) => [c.url.split('/').pop(), c.body])).toEqual([['3000', {}]]);
+    expect(stateOf(rowOf(el, 'a', 3000))).toBe(t('browser.forwardsPanel.state.notRestored'));
+    expect(forwardGranted('a', 3000)).toBe(false);
+
+    // The port is free again: Retry makes it where it was.
+    refuse = false;
+    await click([...note.querySelectorAll('button')].find((b) => b.textContent === t('browser.forwardsPanel.retry')));
+    await flush();
+    expect(puts().length).toBe(2);
+    expect(puts()[1]!.body).toEqual({});
+    expect(stateOf(rowOf(el, 'a', 3000))).toBe(t('browser.forwardsPanel.state.forwarded'));
+    expect(rowOf(el, 'a', 3000)!.querySelector('.ui-row-meta')?.textContent).toContain('localhost:41000');
+    expect(forwardGranted('a', 3000)).toBe(true);
+  });
+
+  it('removes a kept forward that was not restored, and changes its local port from its menu', async () => {
+    let unrestored = [kept('a', 3000, { local: 41000 }), kept('a', 4000)];
+    let forwards: Forward[] = [];
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards, unrestored, available: true, rev: 1 }),
+      stop: (port) => {
+        unrestored = unrestored.filter((u) => u.port !== port);
+        return json({ ok: true });
+      },
+      setForward: (port, body) => {
+        const f = fwd('a', port, { local: body?.local as number });
+        forwards = [f];
+        unrestored = unrestored.filter((u) => u.port !== port);
+        return json(f);
+      },
+    });
+    const el = await mountPanel();
+
+    // Remove forgets it at the hub: the row goes.
+    const note = rowOf(el, 'a', 4000)!.parentElement!.querySelectorAll('[data-testid="port-error"]');
+    const remove = [...note]
+      .flatMap((n) => [...n.querySelectorAll('button')])
+      .filter((b) => b.textContent === t('browser.forwardsPanel.remove'));
+    expect(remove.length).toBe(2);
+    await click(remove[1]);
+    await flush();
+    expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.url.split('/').pop())).toEqual(['4000']);
+    expect(rowOf(el, 'a', 4000)).toBeNull();
+    expect(rowOf(el, 'a', 3000)).not.toBeNull();
+
+    // Its menu: Retry, Change Local Port…, Remove; nothing that needs a forward.
+    const items = await menuOn(rowOf(el, 'a', 3000));
+    expect(pick(items, t('browser.forwardsPanel.retry'))).toBeTruthy();
+    expect(pick(items, t('browser.forwardsPanel.remove'))).toBeTruthy();
+    expect(pick(items, t('browser.forwardsPanel.stop'))).toBeUndefined();
+    expect(pick(items, t('browser.forwardsPanel.rename'))).toBeUndefined();
+    await act(async () => pick(items, t('browser.forwardsPanel.changeLocal'))!.run?.());
+    expect(field('browser.forwardsPanel.localPort').value).toBe('41000');
+    setInput(field('browser.forwardsPanel.localPort'), '41001');
+    await submit(dialogEl());
+    expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([{ local: 41001 }]);
+    expect(rowOf(el, 'a', 3000)!.querySelector('.ui-row-meta')?.textContent).toContain('localhost:41001');
+  });
+
+  it('shows a kept forward as being restored while the hub tries it again, and offers nothing to a read-only client', async () => {
+    fakeBrowserApi({
+      forwards: () =>
+        json({
+          forwards: [],
+          unrestored: [kept('a', 3000, { retrying: true, attempts: 1 }), kept('a', 4000, { error: '', retrying: true, attempts: 0 })],
+          available: false,
+          rev: 1,
+        }),
+    });
+    const el = await mountPanel();
+    expect(stateOf(rowOf(el, 'a', 3000))).toBe(t('browser.forwardsPanel.state.restoring'));
+    expect(rowOf(el, 'a', 3000)!.getAttribute('data-state')).toBe('busy');
+    // Before the first try ended there is no reason to give.
+    expect(el.querySelectorAll('[data-testid="port-error"]').length).toBe(1);
+    expect(el.querySelector('[data-testid="port-error"]')?.getAttribute('role')).toBe('status');
+    expect([...el.querySelectorAll('[data-testid="port-error"] button')]).toEqual([]);
+    const items = await menuOn(rowOf(el, 'a', 3000));
+    expect(pick(items, t('browser.forwardsPanel.retry'))).toBeUndefined();
+    expect(pick(items, t('browser.forwardsPanel.remove'))).toBeUndefined();
+  });
+
+  it('sorts the kept forwards that were not restored into the groups (ports.ts)', () => {
+    const rows = portRows({
+      machineId: 'a',
+      activeHubId: 'hub-lab',
+      forwards: [fwd('a', 3000)],
+      unrestored: [
+        kept('a', 3000),
+        kept('a', 4000, { hubId: 'hub-lab' }),
+        kept('a', 4000, { hubId: 'hub-gpu', error: 'disconnected', retrying: true }),
+      ],
+      scans: { a: { ports: [{ port: 4000, process: 'node' }] } },
+      failures: {},
+      remote: () => true,
+    });
+    // One that is made is its forward's row; the listening port is the kept one's.
+    expect(rows.forwarded.map((r) => [r.port, !!r.forward, !!r.saved, r.listening?.process])).toEqual([
+      [3000, true, false, undefined],
+      [4000, false, true, 'node'],
+    ]);
+    expect(rows.detected).toEqual([]);
+    expect(rows.other.map((r) => [r.id, r.saved?.error])).toEqual([[rowId('a', 4000, 'hub-gpu'), 'disconnected']]);
+    expect(portStatus(rows.forwarded[1]!, { machineReady: true })).toEqual({
+      status: 'error',
+      label: 'browser.forwardsPanel.state.notRestored',
+    });
+    expect(portStatus(rows.forwarded[1]!, { busy: true, machineReady: true }).label).toBe('browser.forwardsPanel.state.restoring');
+    expect(portStatus(rows.other[0]!, { machineReady: true })).toEqual({
+      status: 'busy',
+      label: 'browser.forwardsPanel.state.reconnecting',
+    });
+  });
+
+  it('in remote Hub mode lists the forwards the app keeps and could not make again, and removes one through the host', async () => {
+    const stopCalls: Array<{ m: string; port: number }> = [];
+    const setCalls: unknown[] = [];
+    let onChangedCb: ((ev: RemoteForwardsChangedEvent) => void) | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes('/forwards')) throw new Error('remote mode forwards must not hit Hub HTTP');
+        return new Response(JSON.stringify({ ports: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }),
+    );
+    const waiting = {
+      hubId: 'hub-lab',
+      m: 'a',
+      port: 8888,
+      local: 18888,
+      mode: 'manual' as const,
+      label: 'Jupyter',
+      created: '2026-01-01T00:00:00Z',
+      error: 'port_in_use' as const,
+      attempts: 7,
+      retrying: false,
+    };
+    setHostForTest(
+      createDesktopHost({
+        mode: 'remote',
+        forwards: {
+          open: async () => ({ ok: false, error: 'port_in_use' }),
+          set: async (args) => {
+            setCalls.push(args);
+            return { ok: false, error: 'port_in_use', message: 'local port 18888 is already in use' };
+          },
+          stop: async (args) => {
+            stopCalls.push(args);
+            return true;
+          },
+          list: async () => ({ ok: true, available: true, rev: 1, forwards: [], unrestored: stopCalls.length ? [] : [waiting] }),
+          onChanged: (fn) => {
+            onChangedCb = fn;
+            return () => {};
+          },
+        },
+      }),
+    );
+    const el = await mountPanel();
+    const row = rowOf(el, 'a', 8888);
+    expect(groupOf(row)).toBe('forwarded');
+    expect(stateOf(row)).toBe(t('browser.forwardsPanel.state.notRestored'));
+    expect(row!.querySelector('[data-testid="port-name"]')?.textContent).toBe('Jupyter');
+
+    // Waiting for the Hub's connection is said so, not as a failure.
+    await act(async () =>
+      onChangedCb!({ hubId: 'hub-lab', rev: 2, forwards: [], unrestored: [{ ...waiting, error: 'disconnected', retrying: true }] }),
+    );
+    expect(stateOf(rowOf(el, 'a', 8888))).toBe(t('browser.forwardsPanel.state.reconnecting'));
+    expect(el.textContent).toContain(t('browser.forwardsPanel.unrestored.disconnected', { local: 18888, port: 8888, machine: 'Box A' }));
+    await act(async () => onChangedCb!({ hubId: 'hub-lab', rev: 3, forwards: [], unrestored: [waiting] }));
+
+    const buttons = () => [
+      ...rowOf(el, 'a', 8888)!.parentElement!.querySelectorAll<HTMLButtonElement>('[data-testid="port-error"] button'),
+    ];
+    await click(buttons().find((b) => b.textContent === t('browser.forwardsPanel.retry')));
+    await flush();
+    expect(setCalls).toEqual([{ m: 'a', port: 8888 }]);
+    await click(buttons().find((b) => b.textContent === t('browser.forwardsPanel.remove')));
+    await flush();
+    expect(stopCalls).toEqual([{ m: 'a', port: 8888 }]);
+    expect(rowOf(el, 'a', 8888)).toBeNull();
   });
 });

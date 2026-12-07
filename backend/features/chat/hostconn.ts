@@ -60,6 +60,7 @@ const response = z.object({
   fetchedAt: z.string().nullish(),
   markdown: z.string().nullish(),
   data: object.nullish(),
+  restarted: z.boolean().nullish(),
 });
 export type Response = z.output<typeof response>;
 

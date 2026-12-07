@@ -160,6 +160,8 @@ describe('the status', () => {
       hubId: r.identity.hubId,
       pubkey: r.identity.publicKeyHex,
       fingerprint: keyFingerprint(r.identity.staticKeyPair.publicKey),
+      name: 'hub.example',
+      defaultName: 'hub.example',
       host: 'hub.example',
       user: 'ann',
       platform: 'linux',

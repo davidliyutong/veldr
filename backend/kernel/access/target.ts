@@ -42,9 +42,11 @@ const PLUGIN_OPS: Record<string, Operation> = {
 /** The routes of a plugin below /api/m/:id/p/<plugin>/<sub> whose category
  * is not the plugin's: the chat host's lifecycle (stopping it ends every
  * chat's agent on the machine) is the machine's management, as the terminal
- * core's is. */
+ * core's is; letting a chat join its workspace's collaboration is
+ * collaboration's, which phones do not reach. */
 const PLUGIN_SUB_OPS: Record<string, Operation> = {
   'chat/host': 'machines',
+  'chat/collab': 'collab',
 };
 
 /** The operation category of a plugin's routes (of sub's, below a

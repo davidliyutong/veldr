@@ -51,6 +51,13 @@
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
+/* An item run lately, listed first while nothing is typed. */
+.palette-recent {
+  flex: none;
+  width: var(--ic);
+  height: var(--ic);
+  opacity: 0.7;
+}
 .palette-item.sel {
   background: var(--accent);
   color: var(--on-accent);

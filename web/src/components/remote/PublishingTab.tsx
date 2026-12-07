@@ -4,6 +4,7 @@
 // key to it) and the WSS direct endpoint, each with its settings
 // (remote.*, written like any setting) and what the hub reports of it
 // (GET /api/remote).
+import { confirmDialog } from '../../dialog';
 import { Segmented, Switch } from '../../ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ExternalLink, Lock, X } from 'lucide-react';
@@ -123,7 +124,7 @@ export function PublishingTab({ status, error, onChanged }: { status: RemoteStat
     );
   return (
     <div className="remote-tab">
-      <IdentityCard status={status} />
+      <IdentityCard status={status} onChanged={onChanged} />
       <SshCard status={status} onChanged={onChanged} />
       <WssCard status={status} onChanged={onChanged} />
       {status.cloud && <CloudCard status={status} onChanged={onChanged} />}
@@ -168,10 +169,35 @@ function useSave(onChanged: () => void): [string | undefined, (key: RemoteSettin
   return [err, save];
 }
 
-function IdentityCard({ status }: { status: RemoteStatus }) {
+/** The longest name a Hub has (the backend's MAX_OFFER_NAME). */
+const MAX_HUB_NAME = 64;
+
+function IdentityCard({ status, onChanged }: { status: RemoteStatus; onChanged(): void }) {
+  const [err, save] = useSave(onChanged);
+  const name = useRemoteValue<string>(RemoteSetting.Name, '');
   return (
     <Card title={t('remote.identity.title')} desc={t('remote.identity.desc')} testId="remote-identity">
       <div className="remote-fields">
+        <label className="remote-label" htmlFor="remote-name">
+          {t('remote.identity.name')}
+        </label>
+        <div className="remote-field">
+          <DraftInput
+            id="remote-name"
+            value={name.value}
+            label={t('remote.identity.name')}
+            placeholder={status.defaultName ?? ''}
+            disabled={name.locked}
+            validate={(v) => (v.length > MAX_HUB_NAME ? t('remote.identity.nameTooLong', { max: MAX_HUB_NAME }) : undefined)}
+            onSave={(v) => void save(RemoteSetting.Name, v)}
+          />
+          <span className="setting-desc">{t('remote.identity.nameDesc')}</span>
+          {err && (
+            <span className="error small" role="alert">
+              {err}
+            </span>
+          )}
+        </div>
         <span className="remote-label">{t('remote.identity.hubId')}</span>
         <CopyValue value={status.hubId} />
         <span className="remote-label">{t('remote.identity.fingerprint')}</span>
@@ -581,8 +607,21 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
     }
   };
 
+  // What ends phones' sessions asks first, naming them (the guards of
+  // docs/features/52-ui-components.md): signing out, clearing the address
+  // of a Cloud signed in to, turning publishing off while sessions run.
+  const live = cloud.activeSessions > 0;
+  const ask = (what: 'signOut' | 'clearUrl' | 'unpublish') =>
+    confirmDialog({
+      title: t(`remote.cloud.${what}Title`),
+      message: t(`remote.cloud.${what}Confirm`, { url: configuredUrl || cloud.url, n: cloud.activeSessions }),
+      confirm: t(`remote.cloud.${what}Yes`),
+      danger: true,
+    });
+
   const clearUrl = async () => {
     if (!canClearUrl) return;
+    if (cloud.signedIn && configuredUrl !== '' && (cloud.published || live) && !(await ask('clearUrl'))) return;
     setActionErr(undefined);
     setUrlDraft('');
     setLocalPending(undefined);
@@ -632,6 +671,7 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
 
   const doLogout = async () => {
     if (busy) return;
+    if ((cloud.published || live) && !(await ask('signOut'))) return;
     setActionErr(undefined);
     setBusy(true);
     try {
@@ -649,6 +689,7 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
 
   const togglePublish = async () => {
     if (publishState?.locked === true || busy) return;
+    if (publishOn && live && !(await ask('unpublish'))) return;
     setActionErr(undefined);
     setBusy(true);
     try {

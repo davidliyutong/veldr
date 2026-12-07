@@ -34,8 +34,15 @@ export class GitFail extends Fail {
   }
 }
 
+/** A credential found in a file: what kind (a code: credential_field and
+ * credential_assignment with the key that holds a value, else the name of
+ * the value's pattern, private_key_pem…), and the same in words for the
+ * logs. Never the value. */
 export interface CredentialFinding {
   path: string;
+  kind: string;
+  /** The field or variable that holds a value (from the user's own file). */
+  key?: string;
   reason: string;
 }
 
@@ -97,10 +104,10 @@ function scanJsonObject(path: string, obj: unknown, findings: CredentialFinding[
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
     if (typeof v === 'string') {
       if (SENSITIVE_KEY_RE.test(k) && !isPlaceholder(v)) {
-        findings.push({ path, reason: `credential field '${k}'` });
+        findings.push({ path, kind: 'credential_field', key: k, reason: `credential field '${k}'` });
       }
       for (const p of SECRET_VALUE_PATTERNS) {
-        if (p.re.test(v)) findings.push({ path, reason: p.name });
+        if (p.re.test(v)) findings.push({ path, kind: p.name, reason: p.name });
       }
     } else if (v && typeof v === 'object') {
       scanJsonObject(path, v, findings);
@@ -114,13 +121,13 @@ export function scanCredentials(files: readonly ManagedConfigFile[]): Credential
   const findings: CredentialFinding[] = [];
   for (const f of files) {
     for (const p of SECRET_VALUE_PATTERNS) {
-      if (p.re.test(f.content)) findings.push({ path: f.path, reason: p.name });
+      if (p.re.test(f.content)) findings.push({ path: f.path, kind: p.name, reason: p.name });
     }
     for (const m of f.content.matchAll(KEY_VALUE_ASSIGN_RE)) {
       const key = m[1]!;
       const val = m[2]!;
       if (SENSITIVE_KEY_RE.test(key) && !isPlaceholder(val)) {
-        findings.push({ path: f.path, reason: `credential assignment '${key}'` });
+        findings.push({ path: f.path, kind: 'credential_assignment', key, reason: `credential assignment '${key}'` });
       }
     }
     if (f.path.endsWith('.json')) {
@@ -172,20 +179,28 @@ export function scrubCredentials(files: readonly ManagedConfigFile[]): ManagedCo
   });
 }
 
+/** What is wrong with an MCP configuration's JSON, by a code
+ * (ConfigProblem.reason): not JSON, or no JSON object; undefined for an
+ * object. */
+function mcpJsonProblem(content: string): 'invalid_json' | 'not_object' | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return 'invalid_json';
+  }
+  return !parsed || typeof parsed !== 'object' || Array.isArray(parsed) ? 'not_object' : undefined;
+}
+
 /** Extracts executable MCP server definitions (stdio commands) from `mcp/*.json`. */
 export function detectExecutableMcp(files: readonly ManagedConfigFile[]): ExecutableMcpEntry[] {
   const found: ExecutableMcpEntry[] = [];
   for (const f of files) {
     if (!f.path.startsWith('mcp/') || !f.path.endsWith('.json')) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(f.content);
-    } catch {
-      throw new Fail('invalid_mcp_json', 400, `invalid JSON in ${f.path}`);
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Fail('invalid_mcp_json', 400, `${f.path} must be a JSON object`);
-    }
+    const wrong = mcpJsonProblem(f.content);
+    if (wrong)
+      throw new Fail('invalid_mcp_json', 400, wrong === 'invalid_json' ? `invalid JSON in ${f.path}` : `${f.path} must be a JSON object`);
+    const parsed: unknown = JSON.parse(f.content);
     const obj = parsed as Record<string, unknown>;
     const serversMap =
       (obj.mcpServers && typeof obj.mcpServers === 'object' && !Array.isArray(obj.mcpServers)
@@ -283,6 +298,49 @@ export type PublishResult =
       release: ManagedConfigRelease;
       files: StampedConfigFile[];
     };
+
+/** What is wrong with a file of the repository's folders as they are on
+ * disk, by codes the UI says in words: what is wrong (code, the failure's
+ * code a publication of the file would get) and, where there is more to
+ * say, why (reason: not_regular_file, mcp_not_json, bad_name, invalid_json,
+ * not_object, credential_field, credential_assignment, or the name of a
+ * secret's pattern such as private_key_pem); key is the field or variable
+ * of the user's own file that holds a credential. Never a secret's value,
+ * never prose. */
+export interface ConfigProblem {
+  path: string;
+  code: string;
+  reason?: string;
+  key?: string;
+}
+
+/** A file of the repository's folders on disk, against the latest version:
+ * the same, changed, or new. */
+export interface WorkingFile {
+  path: string;
+  state: 'same' | 'modified' | 'added';
+}
+
+/** The repository's folders as they are on disk (what the user edits),
+ * against the latest version. */
+export interface WorkingTree {
+  files: WorkingFile[];
+  /** Files of the latest version that are no more. */
+  removed: string[];
+  problems: ConfigProblem[];
+  /** Whether saving would make a version: something changed, and nothing
+   * is wrong. */
+  dirty: boolean;
+}
+
+export type SaveResult =
+  | { status: 'unchanged'; working: WorkingTree }
+  | { status: 'invalid'; working: WorkingTree }
+  | Extract<PublishResult, { status: 'confirmation_required' }>
+  | (Extract<PublishResult, { status: 'published' }> & { working: WorkingTree });
+
+/** What a new file of each folder starts with: the least that is valid. */
+const NEW_FILE_TEXT: Readonly<Record<string, string>> = { mcp: '{\n  "mcpServers": {}\n}\n' };
 
 export interface BundleSnapshot {
   version: string;
@@ -410,6 +468,152 @@ export class ManagedConfigRepo {
   /** Validates, checks credentials and executable MCP confirmation, and commits a
    * new versioned release in Git. */
   async publish(input: PublishInput): Promise<PublishResult> {
+    return this.commit(input, true);
+  }
+
+  /** The files of the four folders as they are on disk, each with what is
+   * wrong with it: a file that is no text (invalid_config_encoding), a
+   * link or anything that is no file (invalid_config_path), too many files
+   * or bytes. */
+  private readDisk(): { files: ManagedConfigFile[]; problems: ConfigProblem[] } {
+    const files: ManagedConfigFile[] = [];
+    const problems: ConfigProblem[] = [];
+    let total = 0;
+    const walk = (rel: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(join(this.repoDir, ...rel.split('/')), { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        const path = `${rel}/${e.name}`;
+        if (e.isDirectory()) {
+          if (e.name !== '.git') walk(path);
+          continue;
+        }
+        // What editors and file managers leave beside the files.
+        if (e.name === '.DS_Store' || e.name.endsWith('~') || e.name.endsWith('.swp')) continue;
+        if (!e.isFile()) {
+          problems.push({ path, code: 'invalid_config_path', reason: 'not_regular_file' });
+          continue;
+        }
+        if (files.length >= MAX_CONFIG_FILES) {
+          if (!problems.some((x) => x.code === 'config_too_many_files')) problems.push({ path, code: 'config_too_many_files' });
+          continue;
+        }
+        const abs = join(this.repoDir, ...path.split('/'));
+        const size = fs.statSync(abs).size;
+        if (size > MAX_CONFIG_FILE_BYTES) {
+          problems.push({ path, code: 'config_file_too_large' });
+          continue;
+        }
+        total += size;
+        if (total > MAX_CONFIG_BUNDLE_BYTES) {
+          if (!problems.some((x) => x.code === 'config_bundle_too_large')) problems.push({ path, code: 'config_bundle_too_large' });
+          continue;
+        }
+        const bytes = fs.readFileSync(abs);
+        const content = bytes.toString('utf8');
+        if (bytes.includes(0) || !Buffer.from(content, 'utf8').equals(bytes)) {
+          problems.push({ path, code: 'invalid_config_encoding' });
+          continue;
+        }
+        files.push({ path, content });
+      }
+    };
+    for (const root of ALLOWED_CONFIG_CATEGORIES) walk(root);
+    return { files, problems };
+  }
+
+  /** What is wrong with files, one by one: the checks of publish, which
+   * refuses the whole at the first. */
+  private problemsOf(files: readonly ManagedConfigFile[]): ConfigProblem[] {
+    const problems: ConfigProblem[] = [];
+    for (const f of files) {
+      try {
+        validateConfigPath(f.path);
+      } catch {
+        // Its folders are the four: under mcp/ a file that is no JSON, else
+        // a name no path of the configuration has.
+        const reason = f.path.startsWith('mcp/') && !f.path.endsWith('.json') ? 'mcp_not_json' : 'bad_name';
+        problems.push({ path: f.path, code: 'invalid_config_path', reason });
+        continue;
+      }
+      for (const c of scanCredentials([f])) {
+        problems.push({ path: f.path, code: 'credentials_forbidden', reason: c.kind, ...(c.key ? { key: c.key } : {}) });
+      }
+      const wrong = f.path.startsWith('mcp/') ? mcpJsonProblem(f.content) : undefined;
+      if (wrong) problems.push({ path: f.path, code: 'invalid_mcp_json', reason: wrong });
+    }
+    return problems;
+  }
+
+  /** The repository's folders as they are on disk against the latest
+   * version. */
+  async working(): Promise<WorkingTree> {
+    await this.ensureInit();
+    return (await this.diskState()).working;
+  }
+
+  private async diskState(): Promise<{ files: ManagedConfigFile[]; working: WorkingTree }> {
+    const disk = this.readDisk();
+    const head = new Map((await this.readFiles('HEAD')).map((f) => [f.path, f.sha256]));
+    const files: WorkingFile[] = disk.files.map((f) => {
+      const was = head.get(f.path);
+      return { path: f.path, state: was === undefined ? 'added' : was === sha256Hex(f.content) ? 'same' : 'modified' };
+    });
+    const there = new Set(disk.files.map((f) => f.path));
+    // A file with a problem that keeps it out (too large, no text) is not
+    // removed: it is there.
+    for (const p of disk.problems) there.add(p.path);
+    const removed = [...head.keys()].filter((p) => !there.has(p));
+    const problems = [...disk.problems, ...this.problemsOf(disk.files)];
+    const changed = removed.length > 0 || files.some((f) => f.state !== 'same');
+    return { files: disk.files, working: { files, removed, problems, dirty: changed && problems.length === 0 } };
+  }
+
+  /** Makes a version of the repository's folders as they are on disk (the
+   * user edited them): nothing when nothing changed, and none while a file
+   * has a problem, which the answer tells file by file. The files stay as
+   * they are, so an editor that shows one sees no change of it. */
+  async save(input: Omit<PublishInput, 'files'>): Promise<SaveResult> {
+    await this.ensureInit();
+    const { files, working } = await this.diskState();
+    if (working.problems.length > 0) return { status: 'invalid', working };
+    if (!working.dirty) return { status: 'unchanged', working };
+    const changed = [...working.files.filter((f) => f.state !== 'same').map((f) => f.path), ...working.removed];
+    const res = await this.commit({ ...input, files, summary: input.summary?.trim() || changed.slice(0, 3).join(', ') }, false);
+    if (res.status !== 'published') return res;
+    return { ...res, working: (await this.diskState()).working };
+  }
+
+  /** Makes an empty file of the repository's folders for the user to
+   * edit (a new one only: 409 config_file_exists); its absolute path. */
+  async createFile(rawPath: string): Promise<{ path: string; file: string }> {
+    await this.ensureInit();
+    const path = validateConfigPath(rawPath);
+    const abs = join(this.repoDir, ...path.split('/'));
+    fs.mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
+    try {
+      fs.writeFileSync(abs, NEW_FILE_TEXT[path.split('/')[0]!] ?? '', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new Fail('config_file_exists', 409, `${path} exists`);
+      throw e;
+    }
+    return { path, file: abs };
+  }
+
+  /** The folders a version is made of, on disk, made when absent: where
+   * the user edits. */
+  async ensureFolders(): Promise<void> {
+    await this.ensureInit();
+    for (const root of ALLOWED_CONFIG_CATEGORIES) fs.mkdirSync(join(this.repoDir, root), { recursive: true, mode: 0o700 });
+  }
+
+  /** publish; write false leaves the folders on disk as they are (they are
+   * what is committed: save). */
+  private async commit(input: PublishInput, write: boolean): Promise<PublishResult> {
     await this.ensureInit();
     if (input.files.length > MAX_CONFIG_FILES) {
       throw new Fail('config_too_many_files', 400, `at most ${MAX_CONFIG_FILES} files allowed`);
@@ -462,20 +666,28 @@ export class ManagedConfigRepo {
     }
 
     // 3. Write clean working tree across the 4 managed category directories.
-    for (const root of ALLOWED_CONFIG_CATEGORIES) {
-      fs.rmSync(join(this.repoDir, root), { recursive: true, force: true });
-    }
-    for (const f of normalized) {
-      const abs = join(this.repoDir, ...f.path.split('/'));
-      fs.mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(abs, f.content, { encoding: 'utf8', mode: 0o600 });
+    if (write) {
+      for (const root of ALLOWED_CONFIG_CATEGORIES) {
+        fs.rmSync(join(this.repoDir, root), { recursive: true, force: true });
+      }
+      for (const f of normalized) {
+        const abs = join(this.repoDir, ...f.path.split('/'));
+        fs.mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(abs, f.content, { encoding: 'utf8', mode: 0o600 });
+      }
     }
 
     // The publisher's summary, or none: the UI says a release without one
     // in its own words. The commit needs a message, which is the
     // repository's only.
     const summary = (input.summary?.trim() ?? '').slice(0, 200);
-    await this.git(['add', '-A']);
+    if (write) await this.git(['add', '-A']);
+    else {
+      // The files of the version and those it removes, nothing else of the
+      // folders on disk (what an editor leaves beside them).
+      const paths = new Set([...normalized.map((f) => f.path), ...prevFiles.map((f) => f.path)]);
+      if (paths.size > 0) await this.git(['add', '-A', '--', ...paths]);
+    }
     await this.git(['commit', '--allow-empty', '-m', summary || COMMIT_MESSAGE]);
     const commitSha = (await this.git(['rev-parse', 'HEAD'])).trim();
     this.versionSeq++;

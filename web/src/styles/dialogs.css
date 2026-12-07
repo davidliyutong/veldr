@@ -183,6 +183,24 @@ button.download-name {
 .dialog-actions .dialog-extra {
   margin-right: auto;
 }
+/* The ssh sign-in prompt: ssh's own words over the field, the box that
+   remembers the answer under it. */
+.ssh-prompt .dialog-body.form label.dialog-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin-top: 0;
+}
+.ssh-prompt .dialog-body.form label.dialog-check input {
+  height: auto;
+  margin: 0;
+  padding: 0;
+}
+.ssh-prompt-text,
+.ssh-prompt-failed {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 button.primary,
 .btn.primary {
   background: var(--accent);

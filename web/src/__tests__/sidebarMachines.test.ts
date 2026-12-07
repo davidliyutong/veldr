@@ -27,6 +27,8 @@ describe('Sidebar machines', () => {
   );
 
   beforeEach(async () => {
+    // A machine's fold is kept by the browser: each test starts without one.
+    localStorage.clear();
     vi.stubGlobal('fetch', fetchMock);
     fetchMock.mockClear();
     connMock.retry.mockClear();
@@ -170,7 +172,9 @@ describe('Sidebar machines', () => {
     expect(items().map((e) => e.querySelector('.ws-name')?.textContent)).toEqual(['website', '~', 'notes']);
     // No tab count in the row; the tooltip has it with the directory.
     expect(items()[0].textContent).toBe('1website');
-    expect(items()[0].title).toBe('website · ~/src/website · 2 tabs · double-click to rename · drag to reorder');
+    expect(items()[0].title).toBe(
+      'website · ~/src/website · 2 tabs · double-click to rename · drag to reorder · ⌘/Ctrl- or Shift-click to select several',
+    );
     expect(items()[1].title).toContain('~ · 1 tab ·');
     // Renamed in place: the field starts with the name shown and has no
     // placeholder; an emptied name gives the folder's back.

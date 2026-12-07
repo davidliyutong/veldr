@@ -55,6 +55,7 @@ export function vscodeMachine(o: VscodeMachineOptions = {}) {
         const p = await cs.readPid();
         await pruneReleases(l, p && validVersion(p.version) ? posix.basename(releaseDir(l, p.version)) : '', now, env.logger);
       },
+      logs: [l.log],
       handOver: (next) => void cs.handOver(next.pid ?? 0).catch(() => {}),
       async close() {
         await bridge;

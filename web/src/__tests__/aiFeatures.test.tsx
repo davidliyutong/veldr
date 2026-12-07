@@ -58,6 +58,7 @@ import { markTerminalDictationActive, registerTerminalDictationTarget, useTermin
 import { useSettings, builtinDefaults, type SettingDef } from '../settings';
 import { t } from '../i18n';
 import { useDialog } from '../dialog';
+import { HOLD_MS } from '../ui/HoldButton';
 import { AiAgentPanel } from '../plugins/ai/AgentPanel';
 import { useStore } from '../state/store';
 import { useGitAiHooks } from '../plugins/git/aiHooks';
@@ -1474,6 +1475,35 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     }
   });
 
+  it('asks before removing a local model, naming its size and the purposes set to it', async () => {
+    const calls: Array<{ method: string; url: string }> = [];
+    const installed = { ...fullStatus.models[0], state: 'installed' as const };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      calls.push({ method: init?.method ?? 'GET', url: String(input) });
+      return new Response(JSON.stringify({ ...fullStatus, models: [installed] }), { status: 200 });
+    });
+    useAi.setState({ status: { ...fullStatus, models: [installed] } as never });
+    useSettings.setState((st) => ({
+      values: { ...st.values, 'purpose.ai.complete': { value: 'local/qwen2.5-coder-1.5b-fim', source: 'user' } } as never,
+    }));
+    await act(async () => {
+      root.render(createElement(LocalModelsPanel, { provider: { id: 'local' } as never, viewOnly: false }));
+    });
+    await flush();
+    const remove = [...host.querySelectorAll<HTMLButtonElement>('[data-model] button')].find((b) => b.textContent?.includes('Remove'))!;
+    await act(async () => remove.click());
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', danger: true, title: t('ai.models.removeTitle', { model: 'Qwen2.5-Coder 1.5B FIM' }) });
+    expect(ask?.kind === 'confirm' && ask.message).toContain(t('settings.purpose.ai.complete'));
+    // Cancelled, nothing is removed.
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      if (ask?.kind === 'confirm') ask.resolve(false);
+    });
+    await flush();
+    expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/models/'))).toBe(false);
+  });
+
   it('renders Hub AI-Runtime install, live WS progress/cancel, remove, bundled, and viewOnly states in LocalModelsPanel and AiSettingsPage', async () => {
     const calls: Array<{ method: string; url: string }> = [];
     let currentRuntime: NonNullable<typeof fullStatus & { runtime?: Record<string, unknown> }>['runtime'] = {
@@ -1573,9 +1603,20 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     expect(runtimeCard().textContent).toContain('6.00 MiB');
     const cancelBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Cancel'))!;
     expect(cancelBtn).toBeTruthy();
+    // A click alone cancels nothing: the download so far would be lost.
     await act(async () => {
       cancelBtn.click();
     });
+    await flush();
+    expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/p/ai/runtime/install')).toBe(false);
+    expect(cancelBtn.title).toBe(t('ai.download.cancelHold'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => void cancelBtn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })));
+      await act(async () => void vi.advanceTimersByTime(HOLD_MS + 10));
+    } finally {
+      vi.useRealTimers();
+    }
     await flush();
     expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/p/ai/runtime/install')).toBe(true);
 
@@ -1594,8 +1635,16 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     });
     const removeBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Remove'))!;
     expect(removeBtn).toBeTruthy();
+    // Removing asks first, naming the size to download again.
     await act(async () => {
       removeBtn.click();
+    });
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', danger: true, title: t('ai.runtime.removeTitle') });
+    expect(ask?.kind === 'confirm' && ask.message).toBe(t('ai.runtime.removeBody', { size: '12.00 MiB' }));
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      if (ask?.kind === 'confirm') ask.resolve(true);
     });
     await flush();
     expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/p/ai/runtime')).toBe(true);

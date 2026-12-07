@@ -252,11 +252,21 @@ describe('the Git panel', () => {
     expect(host.querySelector<HTMLElement>('.git-groups')!.scrollTop).toBe(40);
     expect(host.querySelector<HTMLElement>('.git-history-list')!.scrollTop).toBe(20);
 
+    // A reload: the message and Amend come back from the browser.
+    await act(async () => root.unmount());
+    forgetPanels(true);
+    await mount();
+    expect([box().value, amend().checked]).toEqual(['wip', true]);
+
     // A commit clears the message and Amend, also for the next time.
     await act(async () => button(t('git.commit.amendButton'))!.click());
     await flush();
     expect([box().value, amend().checked]).toEqual(['', false]);
     await act(async () => root.unmount());
+    await mount();
+    expect([box().value, amend().checked]).toEqual(['', false]);
+    await act(async () => root.unmount());
+    forgetPanels(true);
     await mount();
     expect([box().value, amend().checked]).toEqual(['', false]);
     // The stashes closed again (kept per browser).

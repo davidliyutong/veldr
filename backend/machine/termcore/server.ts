@@ -18,6 +18,7 @@ import { inode, listenUnix } from '../sockets.ts';
 import { peerCred, socketFd } from '../sys/proc.ts';
 import * as wire from './events.ts';
 import {
+  attachPtyHolder,
   discoverAndAttachHolders,
   execInHolder,
   PTY_ALLOWED_SIGNALS,
@@ -32,6 +33,13 @@ import * as db from './store.ts';
 import { VtTracker, processCwd, resolveForeground, sameForeground } from './vt.ts';
 
 const DEFAULT_FG_POLL_MS = 1000;
+/** A finished terminal's record is kept this long (a kept one that comes
+ * back as a new shell when the core runs again stays until it is removed). */
+export const FINISHED_RETENTION_MS = 24 * 60 * 60_000;
+const PRUNE_FINISHED_MS = 60 * 60_000;
+/** Waits between the tries to attach again to a holder that closed the
+ * connection but still listens. */
+const REATTACH_WAITS_MS = [0, 500, 2000];
 const ALLOWED_SIGNALS_SET: ReadonlySet<string> = new Set(PTY_ALLOWED_SIGNALS);
 
 export interface InternalCoreServerOptions {
@@ -48,6 +56,8 @@ export interface InternalCoreServerOptions {
   foregroundPollMs?: number;
   exitGraceMs?: number;
   ringBytes?: number;
+  /** The time (tests). */
+  now?: () => number;
 }
 
 interface ManagedTerminal {
@@ -55,6 +65,8 @@ interface ManagedTerminal {
   autoRm: boolean;
   foreground: Foreground | null;
   killRequested: boolean;
+  /** The holder was told to stop: its closing is the terminal's end. */
+  stopRequested: boolean;
   holder: PtyHolderClient | null;
   lastSeq: bigint;
   readonly vt: VtTracker;
@@ -67,6 +79,7 @@ const makeManaged = (meta: db.PersistedTerminal, autoRm = false): ManagedTermina
   autoRm,
   foreground: null,
   killRequested: false,
+  stopRequested: false,
   holder: null,
   lastSeq: 0n,
   vt: new VtTracker(meta.cols, meta.rows, { title: meta.title, cwd: meta.cwd }),
@@ -107,6 +120,7 @@ export class InternalCoreServer {
   private readonly clients = new Set<wire.HcClientSession>();
   private readonly bus: wire.EventBus;
   private fgTimer: ReturnType<typeof setInterval> | undefined;
+  private pruneTimer: ReturnType<typeof setInterval> | undefined;
   private started = false;
   private stopping = false;
 
@@ -147,6 +161,9 @@ export class InternalCoreServer {
       this.sockIno = ino;
       this.started = true;
       this.syncFgPoller();
+      this.pruneFinished();
+      this.pruneTimer = setInterval(() => this.pruneFinished(), PRUNE_FINISHED_MS);
+      this.pruneTimer.unref?.();
     } catch (e) {
       for (const term of this.terminals.values()) {
         term.holder?.disconnect();
@@ -166,6 +183,8 @@ export class InternalCoreServer {
     const killTerminals = opts.killTerminals === true;
     if (this.fgTimer !== undefined) clearInterval(this.fgTimer);
     this.fgTimer = undefined;
+    if (this.pruneTimer !== undefined) clearInterval(this.pruneTimer);
+    this.pruneTimer = undefined;
     const srv = this.server;
     this.server = null;
     // No new connections; the server's close completes only once the
@@ -200,7 +219,7 @@ export class InternalCoreServer {
         if (term.meta.keep && !term.autoRm) this.store?.upsertTerminal(toPersisted(term));
         else this.store?.deleteTerminal(term.meta.address);
       }
-      await stopHoldersAndOrphans(live, this.ptyDir);
+      await stopHoldersAndOrphans(live, this.ptyDir, this.execDir);
     } else
       for (const term of this.terminals.values()) {
         term.holder?.disconnect();
@@ -211,6 +230,29 @@ export class InternalCoreServer {
     this.store?.close();
     this.store = null;
     this.started = false;
+  }
+
+  private get execDir(): string {
+    return join(this.opts.dirs.run, 'pty-exec');
+  }
+
+  /** Removes the records of terminals finished longer ago than
+   * FINISHED_RETENTION_MS, with what the node keeps of their screens. A kept
+   * terminal that gets a new shell when the core runs again stays. */
+  pruneFinished(): number {
+    const cutoff = (this.opts.now?.() ?? Date.now()) - FINISHED_RETENTION_MS;
+    let n = 0;
+    for (const term of [...this.terminals.values()]) {
+      const m = term.meta;
+      if (m.state !== 'finished' || (m.finished_ms ?? 0) > cutoff) continue;
+      if (m.keep && (m.reason === 'server_stop' || m.reason === 'holder_lost')) continue;
+      const rec = toRecord(term);
+      this.terminals.delete(m.address);
+      this.store?.deleteTerminal(m.address);
+      this.bus.emit({ type: 'removed', terminal: m.address, data: {}, record: rec });
+      n++;
+    }
+    return n;
   }
 
   private async adoptHolders(store: db.TermcoreStore): Promise<void> {
@@ -315,8 +357,40 @@ export class InternalCoreServer {
     client.onExit((exit) => this.handleHolderExit(term, exit));
     client.onClose(() => {
       if (this.stopping || term.holder !== client || term.meta.state !== 'live') return;
-      this.finishTerminal(term, { reason: term.killRequested ? 'killed' : 'holder_lost', exit_code: null, signal: null });
+      if (term.stopRequested) return this.finishTerminal(term, { reason: 'killed', exit_code: null, signal: null });
+      void this.reattach(term, client);
     });
+  }
+
+  /** A holder closed the connection without its program's exit: it drops a
+   * client that made no progress (a node whose loop stood still, a machine
+   * that slept), and its program runs on. The terminal is lost only when
+   * nothing listens on its socket any more; else the node attaches again
+   * and continues after the last byte it has. */
+  private async reattach(term: ManagedTerminal, closed: PtyHolderClient): Promise<void> {
+    const sockPath = term.meta.sock_path ?? closed.sockPath;
+    const current = () => !this.stopping && term.holder === closed && term.meta.state === 'live';
+    let why = 'nothing listens';
+    for (const wait of REATTACH_WAITS_MS) {
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      if (!current()) return;
+      let client: PtyHolderClient;
+      try {
+        client = await attachPtyHolder(sockPath, { timeoutMs: 3000 });
+      } catch (e) {
+        why = (e as Error).message;
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === 'ECONNREFUSED' || code === 'ENOENT') break;
+        continue;
+      }
+      if (!current()) return client.disconnect();
+      this.bindHolder(term, client);
+      await client.replay(term.lastSeq).catch(() => {});
+      return;
+    }
+    if (!current()) return;
+    this.logger(`termcore: lost the holder of ${term.meta.address}: ${why}`);
+    this.finishTerminal(term, { reason: term.killRequested ? 'killed' : 'holder_lost', exit_code: null, signal: null });
   }
 
   private handleHolderData(term: ManagedTerminal, raw: Uint8Array, seq: bigint): void {
@@ -592,7 +666,7 @@ export class InternalCoreServer {
           id,
           await execInHolder(this.opts.ptyHolderBin, p.argv, {
             cwd: this.opts.dirs.home,
-            execDir: join(this.opts.dirs.run, 'pty-exec'),
+            execDir: this.execDir,
             timeoutSec: typeof p.timeout === 'number' ? p.timeout : 10,
           }),
         );
@@ -632,6 +706,12 @@ export class InternalCoreServer {
     } catch (e) {
       return cli.fail(id, 'spawn_failed', (e as Error).message);
     }
+    // The core stopped while the holder started: nothing would own it.
+    const store = this.store;
+    if (this.stopping || !store) {
+      await client.stop().catch(() => {});
+      return cli.fail(id, 'unavailable', 'terminal core is stopped');
+    }
 
     const term = makeManaged(
       db.newPersistedTerminal(address, {
@@ -648,11 +728,18 @@ export class InternalCoreServer {
       }),
       r.autoRm,
     );
+    // Recorded before anything is awaited: a holder without a record would
+    // come back nameless after the node's next start.
+    try {
+      store.upsertTerminal(toPersisted(term));
+    } catch (e) {
+      await client.stop().catch(() => {});
+      throw e;
+    }
     this.bindHolder(term, client);
     this.terminals.set(address, term);
     if (client.info.ring_end_seq > client.info.ring_start_seq) await client.replay(0n).catch(() => {});
-    term.foreground = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
-    this.store.upsertTerminal(toPersisted(term));
+    if (term.meta.state === 'live') term.foreground = resolveForeground(term.meta.pid, term.vt.cwd || term.meta.cwd, term.meta.argv);
 
     const rec = toRecord(term);
     this.bus.emit({ type: 'created', terminal: address, data: rec, record: rec });
@@ -662,6 +749,7 @@ export class InternalCoreServer {
 
   private async killLiveHolder(term: ManagedTerminal): Promise<void> {
     term.killRequested = true;
+    term.stopRequested = true;
     await term.holder?.stop().catch(() => {});
     if (term.meta.state === 'live') this.finishTerminal(term, { reason: 'killed', exit_code: null, signal: null });
   }

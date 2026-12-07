@@ -4,8 +4,8 @@
 // actions (Fork, Switch Agent, Export Markdown). Kept lightweight so plugin.ts
 // can render chat pane headers synchronously without loading Conversation.
 import { createElement, useCallback, type MouseEvent } from 'react';
-import { ArrowLeftRight, BotMessageSquare, Download, GitFork, RotateCcw, SquareTerminal } from 'lucide-react';
-import { InlineEdit } from '../../components/InlineEdit';
+import { ArrowLeftRight, BotMessageSquare, CornerUpLeft, Download, GitFork, RotateCcw, SquareTerminal } from 'lucide-react';
+import { InlineRename } from '../../ui/InlineRename';
 import { StatusDot } from '../../components/StatusDot';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { chatAdapter } from '../../conversation/kinds';
@@ -14,6 +14,8 @@ import { shortPath, type AgentStatus } from '../../lib/machine';
 import { useStore } from '../../state/store';
 import type { PluginView } from '../../term/layout';
 import type { PaneHeaderViewProps } from '../api';
+import { CollabLinkService, FileExplorerService, serviceRegistry, useService } from '../platform';
+import { copyWithFeedback } from '../../ui/toast';
 import { canContinueInTerminal, continueInTerminal } from './handoff';
 import {
   agentName,
@@ -21,6 +23,7 @@ import {
   confirmLossyFork,
   exportChatMenu,
   forkChat,
+  openChat,
   renameChat,
   requestRewind,
   switchAgentMenu,
@@ -30,7 +33,7 @@ import { CHAT_STATES } from './protocol';
 import { chatUserTurns } from './source';
 import { chatGone, chatTitle, liveKey, useChats } from './state';
 import { chatRef, keptTitle } from './view';
-import { StatusBadge } from '../../ui/Badge';
+import { Badge, StatusBadge } from '../../ui/Badge';
 import type { Status } from '../../ui/status';
 
 /** The words of a chat's state; handed off and offline are the pane's own. */
@@ -62,6 +65,15 @@ export function useChatKind(m: string, view: PluginView): string | undefined {
   return ref.agent ?? (chatAdapter(stated) ? stated : undefined);
 }
 
+/** The menu of a chat's folder on machine m: the File Explorer's menu of a
+ * folder (Open in VS Code and Terminal, Copy Path, Reveal in Explorer and in
+ * the system's file manager), else Copy Path. */
+function folderMenu(m: string, dir: string): MenuEntry[] {
+  const explorer = serviceRegistry.peek(FileExplorerService);
+  if (explorer) return explorer.fileMenuEntries(m, [dir], { isDir: () => true });
+  return [{ label: t('chat.manage.copyFolder'), run: () => void copyWithFeedback(dir) }];
+}
+
 export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
   const chat = chatRef(view).chat;
   const kind = useChatKind(m, view);
@@ -71,6 +83,13 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
   const gone = useChats((s) => !!chat && chatGone(s, m, chat));
   const viewOnly = useStore((s) => s.viewOnly);
   const renaming = useChatUi((s) => s.renaming === `${m}\n${view.id}`);
+  // A side chat (`/btw`) says so, and leads back to the chat it is of
+  // while the machine has that chat.
+  const sideOf = st?.sideOf;
+  const origin = useChats((s) => (sideOf ? s.states[m]?.[sideOf] : undefined));
+  const originTitle = useChats((s) => (sideOf && s.states[m]?.[sideOf] ? chatTitle(m, sideOf, s) : ''));
+  // Whether the agent has its collaboration MCP server (the collab plugin's).
+  const CollabIndicator = useService(CollabLinkService)?.ChatIndicator;
 
   const title = useChats((s) => (chat ? chatTitle(m, chat, s) : '')) || keptTitle(view);
   const cwd = live?.info?.cwd || st?.cwd || '';
@@ -191,7 +210,7 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
       <Icon className="pane-kind" />
       <span className="chat-agent">{agent}</span>
       {renaming && canEdit ? (
-        <InlineEdit value={title} className="pane-title-edit chat-title-edit" onDone={doneRenaming} />
+        <InlineRename value={title} className="pane-title-edit chat-title-edit" onDone={doneRenaming} />
       ) : (
         <span
           className={`pane-title ${canEdit ? 'editable' : ''} ${gone ? 'is-gone' : ''}`}
@@ -205,11 +224,39 @@ export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
           {title || t('chat.untitled')}
         </span>
       )}
+      {sideOf &&
+        (origin ? (
+          <button
+            type="button"
+            className="chat-side-pill"
+            data-chat-side=""
+            title={t('chat.sideOfHint', { title: originTitle || t('chat.untitled') })}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void openChat(m, sideOf, origin.kind, pane)}
+          >
+            <Badge tone="accent">
+              <CornerUpLeft aria-hidden />
+              {t('chat.side')}
+            </Badge>
+          </button>
+        ) : (
+          <span className="chat-side-pill" data-chat-side="" title={t('chat.sideOfGone')}>
+            <Badge tone="accent">{t('chat.side')}</Badge>
+          </span>
+        ))}
       {cwd && (
-        <span className="pane-cwd" data-chat-cwd="" title={cwd}>
+        <span
+          className="pane-cwd"
+          data-chat-cwd=""
+          title={cwd}
+          // The chat's folder has a folder's menu: Copy Path, Reveal in
+          // Explorer and in the system's file manager, a terminal there.
+          onContextMenu={(e) => openMenu(e, folderMenu(m, cwd))}
+        >
           <bdi>{shortPath(cwd, home)}</bdi>
         </span>
       )}
+      {CollabIndicator && !gone && <CollabIndicator m={m} chat={chat} pane={pane} />}
       {label && (
         <span
           className="chat-state"

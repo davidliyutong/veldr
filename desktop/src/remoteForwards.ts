@@ -11,6 +11,15 @@
 //     never shared across hubs even with identical machine IDs.
 //   - Lifecycle: transient disconnect keeps local listeners open and resumes on
 //     reconnect; revocation, removal, stop, or exit closes listeners immediately.
+//   - Manual forwards are kept (`./remoteForwards/saved`, `remote-forwards.json`
+//     in the app's data directory) and made again once their Hub is connected:
+//     after the app starts and after a listener failed. One is made on the local
+//     port it had and no other, for the same Hub and device identity; one that
+//     cannot be made stays listed (`unrestored`) with why and is tried again
+//     after `REMOTE_RETRY_DELAYS_MS`, a bounded number of times, then when the
+//     Hub connects again or the user asks. Its record goes when it is stopped,
+//     becomes an auto forward, the device is revoked or changed, or the Hub is
+//     removed. Auto forwards are never kept: they end when unused.
 import type { Socket } from 'node:net';
 import { inUse } from '../../backend/shared/host/loopback';
 import type { HublinkSession, MuxStream } from '../../backend/shared/proto/hublink/index';
@@ -22,6 +31,8 @@ import type {
   RemoteForwardResult,
   RemoteForwardSetArgs,
   RemoteForwardsChangedEvent,
+  RemoteForwardError,
+  RemoteUnrestoredForward,
 } from '../../web/src/host/contract';
 import {
   grantKey,
@@ -35,6 +46,7 @@ import {
   type ListenLoopbackOptions,
   type LoopbackListening,
 } from './remoteForwards/loopback';
+import type { RemoteForwardStore, SavedRemoteForward } from './remoteForwards/saved';
 import { openHublinkForwardStream, type RemoteSessionProvider } from './remoteRouter';
 
 export { listenLocalLoopback, MAX_REMOTE_FORWARD_LABEL_LEN, sanitizeForwardLabel, type ListenLoopbackOptions, type LoopbackListening };
@@ -45,6 +57,25 @@ export const MAX_REMOTE_FORWARD_CONNS = 128;
 const DEFAULT_IDLE_MINUTES = 30;
 const DEFAULT_USE_EVERY_MS = 1_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
+/** When a kept forward that could not be made is tried again, after each
+ * failure in turn; then it waits for its Hub to connect again or the user. */
+export const REMOTE_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 15_000, 30_000, 60_000, 120_000];
+
+/** A kept forward that is not made. */
+interface Waiting {
+  error: RemoteForwardError;
+  attempts: number;
+  busy: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+type MutateOpts = {
+  local?: number;
+  label?: string | null;
+  hasLabel?: boolean;
+  mode?: RemoteForwardMode;
+  defaultMode: RemoteForwardMode;
+};
 
 export interface RemoteForwardsOptions {
   readonly sessions: RemoteSessionProvider;
@@ -59,6 +90,11 @@ export interface RemoteForwardsOptions {
   readonly useEveryMs?: number;
   readonly idleMs?: () => number;
   readonly reapEveryMs?: number;
+  /** Keeps the manual forwards; without it nothing is kept. */
+  readonly store?: RemoteForwardStore;
+  /** `REMOTE_RETRY_DELAYS_MS`. */
+  readonly retryDelaysMs?: readonly number[];
+  readonly logger?: (line: string) => void;
 }
 
 /** Manages local loopback listeners for all remote Hub windows in the Desktop main process. */
@@ -75,12 +111,147 @@ export class RemoteForwardsManager {
   private reapTimer?: ReturnType<typeof setTimeout>;
   private reapDueAt?: number;
   private closed = false;
+  /** The kept forwards, made or not, by grant key. */
+  private readonly saved = new Map<string, SavedRemoteForward>();
+  /** Those of them that are not made. */
+  private readonly waiting = new Map<string, Waiting>();
 
   constructor(private readonly opts: RemoteForwardsOptions) {
     this.now = opts.now ?? Date.now;
     this.maxForwards = opts.maxForwards ?? MAX_REMOTE_FORWARDS;
     this.maxConns = opts.maxConns ?? MAX_REMOTE_FORWARD_CONNS;
     this.useEveryMs = opts.useEveryMs ?? DEFAULT_USE_EVERY_MS;
+    // The kept forwards wait for their Hub's connection (onHubReconnected).
+    let recs: SavedRemoteForward[] = [];
+    try {
+      recs = opts.store?.load() ?? [];
+    } catch (err) {
+      opts.logger?.(`forwards: reading the kept forwards: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    for (const rec of recs.slice(0, this.maxForwards)) {
+      const k = grantKey(rec);
+      this.saved.set(k, rec);
+      this.waiting.set(k, { error: 'disconnected', attempts: 0, busy: false });
+    }
+  }
+
+  // ---- Kept forwards ----
+
+  private persist(): void {
+    if (!this.opts.store) return;
+    try {
+      this.opts.store.save([...this.saved.values()]);
+    } catch (err) {
+      this.opts.logger?.(`forwards: keeping the forwards: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** Keeps a manual forward as it is now; an auto forward is not kept. */
+  private keep(k: string, e: RemoteForwardEntry): void {
+    if (!this.opts.store) return;
+    if (e.mode !== 'manual') {
+      if (this.saved.delete(k)) this.persist();
+      return;
+    }
+    const rec: SavedRemoteForward = {
+      hubId: e.hubId,
+      deviceId: e.deviceId,
+      m: e.m,
+      port: e.port,
+      local: e.local,
+      ...(e.label ? { label: e.label } : {}),
+      created: e.created,
+    };
+    const had = this.saved.get(k);
+    if (had && had.local === rec.local && had.label === rec.label && had.created === rec.created) return;
+    this.saved.set(k, rec);
+    this.persist();
+  }
+
+  private dropWaiting(k: string): boolean {
+    const w = this.waiting.get(k);
+    if (!w) return false;
+    clearTimeout(w.timer);
+    return this.waiting.delete(k);
+  }
+
+  /** Forgets the kept forwards `match` picks, made or not; those of them
+   * that were not made. */
+  private forgetWhere(match: (rec: SavedRemoteForward) => boolean): Array<{ m: string; port: number }> {
+    const gone: Array<{ m: string; port: number }> = [];
+    let any = false;
+    for (const [k, rec] of [...this.saved]) {
+      if (!match(rec)) continue;
+      any = this.saved.delete(k) || any;
+      if (this.dropWaiting(k)) gone.push({ m: rec.m, port: rec.port });
+    }
+    if (any) this.persist();
+    return gone;
+  }
+
+  private unrestoredForHub(hubId: string): RemoteUnrestoredForward[] {
+    const deviceId = this.opts.getDeviceId(hubId);
+    const out: RemoteUnrestoredForward[] = [];
+    for (const [k, w] of this.waiting) {
+      const rec = this.saved.get(k);
+      if (!rec || rec.hubId !== hubId || rec.deviceId !== deviceId) continue;
+      out.push({
+        hubId,
+        m: rec.m,
+        port: rec.port,
+        local: rec.local,
+        mode: 'manual',
+        ...(rec.label ? { label: rec.label } : {}),
+        created: rec.created,
+        error: w.error,
+        attempts: w.attempts,
+        retrying: w.busy || w.timer !== undefined || w.error === 'disconnected',
+      });
+    }
+    return out.sort((a, b) => (a.m !== b.m ? (a.m < b.m ? -1 : 1) : a.port - b.port));
+  }
+
+  /** One try of a kept forward that is not made, as it was kept. A failure
+   * the Hub's connection explains waits for the connection; any other is
+   * tried again after the next delay while there is one. */
+  private async attempt(k: string): Promise<void> {
+    const w = this.waiting.get(k);
+    const rec = this.saved.get(k);
+    if (!w || !rec || w.busy || this.closed) return;
+    clearTimeout(w.timer);
+    w.timer = undefined;
+    w.busy = true;
+    let res: RemoteForwardResult;
+    try {
+      res = await this.mutate(rec.hubId, rec.m, rec.port, { defaultMode: 'manual' });
+    } finally {
+      w.busy = false;
+    }
+    if (res.ok || this.waiting.get(k) !== w || this.closed) return;
+    w.attempts++;
+    const waits = res.error === 'disconnected' || res.error === 'revoked' || res.error === 'upgrade_required';
+    const delay = waits ? undefined : (this.opts.retryDelaysMs ?? REMOTE_RETRY_DELAYS_MS)[w.attempts - 1];
+    if (delay !== undefined) {
+      w.timer = setTimeout(() => {
+        w.timer = undefined;
+        void this.attempt(k);
+      }, delay);
+      (w.timer as { unref?: () => void }).unref?.();
+    }
+    this.emitChanged(rec.hubId);
+  }
+
+  /** Makes again the kept forwards of `hubId` that are not made, with their
+   * tries counted anew; those kept for another device identity are forgotten. */
+  private restoreHub(hubId: string): void {
+    const deviceId = this.opts.getDeviceId(hubId);
+    const strangers = this.forgetWhere((rec) => rec.hubId === hubId && rec.deviceId !== deviceId);
+    if (strangers.length > 0) this.emitChanged(hubId);
+    for (const [k, w] of this.waiting) {
+      if (this.saved.get(k)?.hubId !== hubId || w.busy) continue;
+      w.attempts = 0;
+      void this.attempt(k);
+    }
   }
 
   /** Enables event-driven idle reaping of `'auto'` forwards (never reaps `'manual'`
@@ -160,10 +331,12 @@ export class RemoteForwardsManager {
     if (this.closed) return;
     const rev = this.nextRev(hubId);
     const forwards = this.listForHub(hubId);
+    const unrestored = this.unrestoredForHub(hubId);
     this.opts.onChanged?.({
       hubId,
       rev,
       forwards,
+      ...(unrestored.length ? { unrestored } : {}),
       ...(stopped?.length ? { stopped } : {}),
     });
   }
@@ -186,14 +359,17 @@ export class RemoteForwardsManager {
     const check = this.checkSessionForHub(hubId);
     const rev = this.revByHub.get(hubId) ?? 0;
     const forwards = this.listForHub(hubId);
+    const kept = this.unrestoredForHub(hubId);
+    const unrestored = kept.length ? { unrestored: kept } : {};
     if (!check.ok && check.error === 'upgrade_required') {
-      return { ok: true, available: false, rev, forwards, upgradeRequired: true, error: 'upgrade_required' };
+      return { ok: true, available: false, rev, forwards, ...unrestored, upgradeRequired: true, error: 'upgrade_required' };
     }
     return {
       ok: true,
       available: check.ok,
       rev,
       forwards,
+      ...unrestored,
       ...(!check.ok ? { error: check.error } : {}),
     };
   }
@@ -230,12 +406,21 @@ export class RemoteForwardsManager {
     });
   }
 
-  private async mutate(
-    hubId: string,
-    m: string,
-    port: number,
-    opts: { local?: number; label?: string | null; hasLabel?: boolean; mode?: RemoteForwardMode; defaultMode: RemoteForwardMode },
-  ): Promise<RemoteForwardResult> {
+  private async mutate(hubId: string, m: string, port: number, opts: MutateOpts): Promise<RemoteForwardResult> {
+    const res = await this.mutateOnce(hubId, m, port, opts);
+    // Why a kept forward is not made is said in its row.
+    if (!res.ok && !this.closed) {
+      const deviceId = this.opts.getDeviceId(hubId);
+      const w = deviceId ? this.waiting.get(grantKey({ hubId, deviceId, m, port })) : undefined;
+      if (w && w.error !== res.error) {
+        w.error = res.error;
+        if (!w.busy) this.emitChanged(hubId);
+      } else if (w) w.error = res.error;
+    }
+    return res;
+  }
+
+  private async mutateOnce(hubId: string, m: string, port: number, opts: MutateOpts): Promise<RemoteForwardResult> {
     if (this.closed) return { ok: false, error: 'unavailable', message: 'forwards manager closed' };
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return { ok: false, error: 'bad_request', message: 'port must be 1 to 65535' };
@@ -272,11 +457,7 @@ export class RemoteForwardsManager {
     }
   }
 
-  private async doMutate(
-    keyObj: ForwardGrantKey,
-    k: string,
-    opts: { local?: number; label?: string | null; hasLabel?: boolean; mode?: RemoteForwardMode; defaultMode: RemoteForwardMode },
-  ): Promise<RemoteForwardResult> {
+  private async doMutate(keyObj: ForwardGrantKey, k: string, opts: MutateOpts): Promise<RemoteForwardResult> {
     const have = this.entries.get(k);
     if (have && !have.closed) {
       const nextMode = opts.mode ?? have.mode;
@@ -301,6 +482,7 @@ export class RemoteForwardsManager {
         this.entries.set(k, next);
         this.attachServers(k, next);
         have.end('rebound');
+        this.keep(k, next);
         this.scheduleReap();
         this.emitChanged(keyObj.hubId);
         return { ok: true, forward: next.public() };
@@ -310,17 +492,26 @@ export class RemoteForwardsManager {
       have.label = nextLabel;
       have.used = this.now();
       this.scheduleReap();
-      if (changed) this.emitChanged(keyObj.hubId);
+      if (changed) {
+        this.keep(k, have);
+        this.emitChanged(keyObj.hubId);
+      }
       return { ok: true, forward: have.public() };
     }
 
-    if (this.entries.size >= this.maxForwards) {
+    // A kept forward that is not made is made as it was kept unless the
+    // user says otherwise: on the local port it had, and no other.
+    const kept = this.waiting.has(k) ? this.saved.get(k) : undefined;
+    // The kept forwards that are not made count: each has its place.
+    const others = this.waiting.size - (this.waiting.has(k) ? 1 : 0);
+    if (this.entries.size + others >= this.maxForwards) {
       return { ok: false, error: 'too_many', message: `at most ${this.maxForwards} forwards allowed` };
     }
-    const strict = opts.local !== undefined;
+    const local = opts.local ?? kept?.local;
+    const strict = local !== undefined;
     let listening: LoopbackListening;
     try {
-      listening = await this.bindLoopback(opts.local ?? keyObj.port, strict);
+      listening = await this.bindLoopback(local ?? keyObj.port, strict);
     } catch (err) {
       return this.classifyBindError(err);
     }
@@ -329,13 +520,16 @@ export class RemoteForwardsManager {
       return { ok: false, error: 'unavailable', message: 'forwards manager closed' };
     }
     const entry = new RemoteForwardEntry(keyObj, listening, this.now(), {
-      mode: opts.mode ?? opts.defaultMode,
-      label: sanitizeForwardLabel(opts.label),
+      mode: opts.mode ?? (kept ? 'manual' : opts.defaultMode),
+      label: kept && !opts.hasLabel && opts.label === undefined ? kept.label : sanitizeForwardLabel(opts.label),
+      ...(kept ? { created: kept.created } : {}),
       suspended: false,
     });
     this.grants.add(k);
     this.entries.set(k, entry);
+    this.dropWaiting(k);
     this.attachServers(k, entry);
+    this.keep(k, entry);
     this.scheduleReap();
     this.emitChanged(keyObj.hubId);
     return { ok: true, forward: entry.public() };
@@ -367,6 +561,19 @@ export class RemoteForwardsManager {
           this.grants.delete(k);
           entry.end('listener_error');
           this.scheduleReap();
+          // A kept forward stays listed, not made, and is tried again.
+          if (this.saved.has(k) && !this.closed) {
+            const w: Waiting = { error: 'listen', attempts: 1, busy: false };
+            this.waiting.set(k, w);
+            const delay = (this.opts.retryDelaysMs ?? REMOTE_RETRY_DELAYS_MS)[0];
+            if (delay !== undefined) {
+              w.timer = setTimeout(() => {
+                w.timer = undefined;
+                void this.attempt(k);
+              }, delay);
+              (w.timer as { unref?: () => void }).unref?.();
+            }
+          }
           this.emitChanged(entry.hubId);
         }
       });
@@ -419,11 +626,16 @@ export class RemoteForwardsManager {
     const deviceId = this.opts.getDeviceId(hubId);
     const k = grantKey({ hubId, deviceId, m, port });
     const entry = this.entries.get(k);
-    if (!entry) return false;
-    this.entries.delete(k);
-    this.grants.delete(k);
-    entry.end('stopped');
-    this.scheduleReap();
+    const kept = this.saved.delete(k);
+    this.dropWaiting(k);
+    if (kept) this.persist();
+    if (!entry && !kept) return false;
+    if (entry) {
+      this.entries.delete(k);
+      this.grants.delete(k);
+      entry.end('stopped');
+      this.scheduleReap();
+    }
     this.emitChanged(hubId, [{ m, port }]);
     return true;
   }
@@ -438,7 +650,16 @@ export class RemoteForwardsManager {
       entry.dropActiveConnections('hub_disconnected');
       count++;
     }
-    if (count > 0) this.emitChanged(hubId);
+    // The kept forwards that are not made wait for the connection.
+    let waits = 0;
+    for (const [k, w] of this.waiting) {
+      if (this.saved.get(k)?.hubId !== hubId) continue;
+      clearTimeout(w.timer);
+      w.timer = undefined;
+      w.error = 'disconnected';
+      waits++;
+    }
+    if (count > 0 || waits > 0) this.emitChanged(hubId);
     return count;
   }
 
@@ -448,7 +669,7 @@ export class RemoteForwardsManager {
   onHubReconnected(hubId: string, session: HublinkSession): number {
     const deviceId = this.opts.getDeviceId(hubId);
     if (!session.caps.includes(FORWARD_STREAM_CAPABILITY)) {
-      return this.closeForHub(hubId, 'upgrade_required');
+      return this.closeForHub(hubId, 'upgrade_required', false);
     }
     let resumed = 0;
     let closedWrongDevice = 0;
@@ -471,20 +692,24 @@ export class RemoteForwardsManager {
       this.scheduleReap();
       this.emitChanged(hubId);
     }
+    this.restoreHub(hubId);
     return resumed;
   }
 
   /** Device revoked: immediately closes every loopback listener and revokes grants for `hubId`. */
   onHubRevoked(hubId: string): number {
-    return this.closeForHub(hubId, 'device_revoked');
+    return this.closeForHub(hubId, 'device_revoked', true);
   }
 
   /** Hub deleted: immediately closes every loopback listener and revokes grants for `hubId`. */
   onHubRemoved(hubId: string): number {
-    return this.closeForHub(hubId, 'hub_removed');
+    return this.closeForHub(hubId, 'hub_removed', true);
   }
 
-  private closeForHub(hubId: string, reason: string): number {
+  /** Closes the forwards of `hubId`. With `forget` the kept ones are
+   * forgotten (the device was revoked, the Hub removed); else they stay
+   * listed, not made, until the Hub serves them again. */
+  private closeForHub(hubId: string, reason: string, forget: boolean): number {
     const stopped: Array<{ m: string; port: number }> = [];
     for (const [k, entry] of [...this.entries]) {
       if (entry.hubId !== hubId) continue;
@@ -492,8 +717,20 @@ export class RemoteForwardsManager {
       this.grants.delete(k);
       entry.end(reason);
       stopped.push({ m: entry.m, port: entry.port });
+      if (!forget && this.saved.has(k)) this.waiting.set(k, { error: 'upgrade_required', attempts: 0, busy: false });
     }
-    if (stopped.length > 0) {
+    let waits = 0;
+    if (forget) stopped.push(...this.forgetWhere((rec) => rec.hubId === hubId));
+    else {
+      for (const [k, w] of this.waiting) {
+        if (this.saved.get(k)?.hubId !== hubId) continue;
+        clearTimeout(w.timer);
+        w.timer = undefined;
+        w.error = 'upgrade_required';
+        waits++;
+      }
+    }
+    if (stopped.length > 0 || waits > 0) {
       this.scheduleReap();
       this.emitChanged(hubId, stopped);
     }
@@ -529,6 +766,8 @@ export class RemoteForwardsManager {
     for (const entry of this.entries.values()) entry.end('app_quit');
     this.entries.clear();
     this.grants.clear();
+    for (const w of this.waiting.values()) clearTimeout(w.timer);
+    this.waiting.clear();
   }
 
   /** Inspection helper for unit tests. */

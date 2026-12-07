@@ -3,24 +3,37 @@
 // agents and terminals open in its panes, as the desktop app's sidebar lists
 // them. Chats in no pane are the menu's (Chats not open). The bar names the
 // Hub, its connection a dot beside it (the Hub switcher), and the menu.
+// The workspaces' rows are selected together (a row's sheet's Select): the
+// bar then counts them, and the actions on them are at the foot.
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, CircleHelp, QrCode, Server } from 'lucide-react';
 import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
 import { StatusDot } from '../../../web/src/ui/Badge.tsx';
+import { Dialog } from '../../../web/src/ui/Dialog.tsx';
+import { HoldButton } from '../../../web/src/ui/HoldButton.tsx';
 import { ListRow } from '../../../web/src/ui/ListRow.tsx';
+import { Spinner } from '../../../web/src/ui/Spinner.tsx';
+import { useAsyncAction } from '../../../web/src/ui/useAsyncAction.ts';
 import { EmptyState, LoadingState } from '../../../web/src/ui/States.tsx';
 import { APP_NAME } from '../brand.ts';
 import { useApp } from '../app/context.ts';
 import { navigate } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
 import { approvalLine } from '../model/approvals.ts';
+import { hubLabel } from '../model/hubName.ts';
 import { CONNECTION_STATUS, machineStatus } from '../model/status.ts';
 import type { HubMachineState, MobileWorkspace, WorkspaceAgentItem } from '../model/workspaces.ts';
 import { useMobileStore, type AttentionInboxItem } from '../state/mobileStore.ts';
 import { AppBar, MoreButton } from './AppBar.tsx';
 import { Notices } from './Notices.tsx';
 import { Group, Page, Rows } from './Page.tsx';
-import { AgentDot, AgentRow, MutedMark, TerminalRow, Time } from './rows.tsx';
+import type { RowTarget } from '../app/nav.ts';
+import type { SelectedRow } from '../app/batch.ts';
+import { useListSelection } from '../app/selectMode.ts';
+import { errorText } from './errorText.ts';
+import { useLongPress } from './longPress.ts';
+import { AgentDot, AgentRow, MutedMark, RowMenuButton, TerminalRow, Time, type RowPick } from './rows.tsx';
+import { RowBatchActions, SelectingBar } from './Selecting.tsx';
 import './home.css';
 
 /** How often the rows' times are told again. */
@@ -50,6 +63,125 @@ export function paneAgents(ws: MobileWorkspace): WorkspaceAgentItem[] {
   return ws.agents.filter((a) => a.inPane).sort((a, b) => rankOf(a) - rankOf(b) || b.updatedAt - a.updatedAt);
 }
 
+/** Opens the sheet of a row's actions. */
+const openRowMenu = (target: RowTarget) => navigate({ page: 'sessionMenu', target });
+
+/** A permission answered from the list: Approve is held (it cannot be
+ * taken back, and a tap in passing must not grant it), Deny is a tap; both
+ * wait for the Hub's answer, so a second tap sends nothing twice. A click
+ * that cannot be held (a screen reader's) asks in a dialog. */
+function QuickAnswer({ item, connected, what }: { readonly item: AttentionInboxItem; readonly connected: boolean; readonly what: string }) {
+  const { session } = useApp();
+  const [answer, state] = useAsyncAction((decision: 'approve' | 'deny') => session.handleQuickApproval(item, decision), errorText);
+  const [asking, setAsking] = useState(false);
+  const off = !connected || state.busy;
+  return (
+    <>
+      <HoldButton
+        hint={t('home.holdApprove')}
+        disabled={off}
+        onConfirm={() => void answer('approve')}
+        onFallback={() => setAsking(true)}
+        data-action="approve"
+      >
+        {state.busy ? <Spinner /> : t('chat.approve')}
+      </HoldButton>
+      <button type="button" disabled={off} onClick={() => void answer('deny')} data-action="deny">
+        {t('chat.deny')}
+      </button>
+      {asking && (
+        <Dialog title={t('home.approveTitle', { what })} onCancel={() => setAsking(false)}>
+          <div className="dialog-actions">
+            <button type="button" autoFocus onClick={() => setAsking(false)}>
+              {t('dialog.cancel')}
+            </button>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => {
+                setAsking(false);
+                void answer('approve');
+              }}
+            >
+              {t('chat.approve')}
+            </button>
+          </div>
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+/** What needs the user: a permission (answered from here), a question, a
+ * terminal agent waiting. Held, or its "⋯", it shows every answer. */
+function AttentionRow({
+  item,
+  meta,
+  now,
+  connected,
+  onOpen,
+  selecting,
+}: {
+  readonly item: AttentionInboxItem;
+  readonly meta: string;
+  readonly now: number;
+  readonly connected: boolean;
+  readonly onOpen: () => void;
+  /** The workspaces' rows are being selected: this one is not among them,
+   * and does nothing meanwhile. */
+  readonly selecting?: boolean;
+}) {
+  const approval = item.kind === 'approval' && !!item.approvalId;
+  const target: RowTarget = {
+    machineId: item.machineId,
+    ...(item.chatId ? { chatId: item.chatId } : {}),
+    ...(item.terminal ? { terminal: item.terminal } : {}),
+    attention: item.id,
+  };
+  const menu = () => openRowMenu(target);
+  const hold = useLongPress(selecting ? undefined : menu);
+  if (selecting) {
+    return (
+      <ListRow
+        className="m-row-plain"
+        icon={
+          <span className="m-lead">
+            <AgentDot status="blocked" />
+            <AgentIcon kind={item.agent} />
+          </span>
+        }
+        title={item.title}
+        badge={<Time at={item.timestamp} now={now} />}
+        meta={meta}
+        data-row={`attention:${item.id}`}
+      />
+    );
+  }
+  return (
+    <ListRow
+      {...hold}
+      className={approval ? 'm-row-wrap' : undefined}
+      icon={
+        <span className="m-lead">
+          <AgentDot status="blocked" />
+          <AgentIcon kind={item.agent} />
+        </span>
+      }
+      title={item.title}
+      badge={<Time at={item.timestamp} now={now} />}
+      meta={meta}
+      onOpen={onOpen}
+      data-row={`attention:${item.id}`}
+      actions={
+        <>
+          {approval && <QuickAnswer item={item} connected={connected} what={meta || item.title} />}
+          <RowMenuButton title={item.title} onMenu={menu} />
+        </>
+      }
+    />
+  );
+}
+
 export interface HomePageProps {
   readonly workspaces: readonly MobileWorkspace[];
   readonly machines: readonly HubMachineState[];
@@ -58,7 +190,7 @@ export interface HomePageProps {
 }
 
 export function HomePage({ workspaces, machines, attention }: HomePageProps) {
-  const { hub, session } = useApp();
+  const { hub } = useApp();
   const now = useNow();
   const pairings = useMobileStore((s) => s.pairings);
   const activeHubId = useMobileStore((s) => s.activeHubId);
@@ -83,18 +215,30 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
         .filter((g) => g.agents.length > 0 || g.terminals.length > 0),
     [workspaces, offline, coreless],
   );
+  // The workspaces' rows, selected together.
+  const rows = useMemo(
+    () => new Map<string, SelectedRow>(groups.flatMap((g) => [...g.agents, ...g.terminals].map((r) => [r.key, r]))),
+    [groups],
+  );
+  const rowKeys = useMemo(() => [...rows.keys()], [rows]);
+  const selection = useListSelection('home', rowKeys);
+  const selecting = selection.active;
+  const pickOf = (key: string): RowPick | undefined =>
+    selecting ? { picked: selection.picked.has(key), onToggle: () => selection.toggle(key) } : undefined;
 
-  const bar = (
+  const bar = selecting ? (
+    <SelectingBar selection={selection} total={rowKeys.length} below={<Notices />} />
+  ) : (
     <AppBar
       leading={
         <button
           type="button"
           className="m-hub-button"
-          aria-label={pairing ? t('home.hubs', { hub: pairing.hubName }) : t('home.hubsNone')}
+          aria-label={pairing ? t('home.hubs', { hub: hubLabel(pairing) }) : t('home.hubsNone')}
           onClick={() => navigate({ page: 'hubSwitcher' })}
         >
           {pairing && <StatusDot status={CONNECTION_STATUS[status]} title={t(`status.${status}`)} />}
-          <span className="ellipsis">{pairing?.hubName ?? APP_NAME}</span>
+          <span className="ellipsis">{pairing ? hubLabel(pairing) : APP_NAME}</span>
           <ChevronDown aria-hidden />
         </button>
       }
@@ -123,7 +267,16 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
 
   const hasRows = groups.length > 0 || attention.length > 0 || uncertain.length > 0 || offline.size > 0 || idle.length > 0;
   return (
-    <Page bar={bar} className="m-home">
+    <Page
+      bar={bar}
+      className="m-home"
+      keepScroll={`home:${activeHubId ?? ''}`}
+      foot={
+        selecting ? (
+          <RowBatchActions rows={selection.keys.flatMap((k) => rows.get(k) ?? [])} archive={false} onDone={selection.stop} />
+        ) : undefined
+      }
+    >
       {(attention.length > 0 || uncertain.length > 0) && (
         <Group title={t('home.needsYou')} className="m-attention">
           <Rows label={t('home.needsYou')}>
@@ -135,9 +288,10 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
                     <CircleHelp />
                   </span>
                 }
+                className={selecting ? 'm-row-plain' : undefined}
                 title={t('uncertain.row', { count: uncertain.length })}
                 meta={t('uncertain.rowHint')}
-                onOpen={() => navigate({ page: 'uncertain' })}
+                onOpen={selecting ? undefined : () => navigate({ page: 'uncertain' })}
                 data-row="uncertain"
               />
             )}
@@ -149,17 +303,11 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
                   ? hub.openChatSession(item.machineId, item.chatId)
                   : item.terminal && hub.openTerminalSession(item.machineId, item.terminal);
               return (
-                <ListRow
+                <AttentionRow
                   key={item.id}
-                  className={approval ? 'm-row-wrap' : undefined}
-                  icon={
-                    <span className="m-lead">
-                      <AgentDot status="blocked" />
-                      <AgentIcon kind={item.agent} />
-                    </span>
-                  }
-                  title={item.title}
-                  badge={<Time at={item.timestamp} now={now} />}
+                  item={item}
+                  now={now}
+                  connected={connected}
                   meta={
                     approval && hint
                       ? approvalLine(hint)
@@ -172,19 +320,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
                           .join(' · ')
                   }
                   onOpen={open}
-                  data-row={`attention:${item.id}`}
-                  actions={
-                    approval ? (
-                      <>
-                        <button type="button" disabled={!connected} onClick={() => session.handleQuickApproval(item, 'approve')}>
-                          {t('chat.approve')}
-                        </button>
-                        <button type="button" disabled={!connected} onClick={() => session.handleQuickApproval(item, 'deny')}>
-                          {t('chat.deny')}
-                        </button>
-                      </>
-                    ) : undefined
-                  }
+                  selecting={selecting}
                 />
               );
             })}
@@ -204,17 +340,25 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
             </>
           }
         >
-          <Rows label={ws.title}>
+          <Rows label={ws.title} multiselectable={selecting}>
             {agents.map((agent) => (
               <AgentRow
                 key={agent.key}
                 agent={agent}
                 showMachine={false}
                 now={now}
+                pick={pickOf(agent.key)}
                 onOpen={() =>
                   agent.chatId
                     ? hub.openChatSession(agent.machineId, agent.chatId)
                     : agent.terminal && hub.openTerminalSession(agent.machineId, agent.terminal)
+                }
+                onMenu={() =>
+                  openRowMenu({
+                    machineId: agent.machineId,
+                    ...(agent.chatId ? { chatId: agent.chatId } : agent.terminal ? { terminal: agent.terminal } : {}),
+                    list: 'home',
+                  })
                 }
               />
             ))}
@@ -223,7 +367,9 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
                 key={term.key}
                 term={term}
                 showMachine={false}
+                pick={pickOf(term.key)}
                 onOpen={() => hub.openTerminalSession(term.machineId, term.terminal)}
+                onMenu={() => openRowMenu({ machineId: term.machineId, terminal: term.terminal, list: 'home' })}
               />
             ))}
           </Rows>
@@ -289,7 +435,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
             <div>{t('home.emptyHint')}</div>
           </EmptyState>
         ) : status === 'connecting' || status === 'reconnecting' || syncing ? (
-          <LoadingState>{pairing ? t('home.loading', { hub: pairing.hubName }) : undefined}</LoadingState>
+          <LoadingState>{pairing ? t('home.loading', { hub: hubLabel(pairing) }) : undefined}</LoadingState>
         ) : (
           <EmptyState>
             <div>{t('home.notConnected')}</div>

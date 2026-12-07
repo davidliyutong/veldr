@@ -797,6 +797,23 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     const denied = await operator.req('/api/p/collab/config', {}, { desktop: false });
     expect(denied.status).toBe(200);
     expect(((await denied.json()) as ConfigBody).repository).toBeNull();
+
+    // Nor does it edit the managed config as files: no version, no file, no folder.
+    const post = (path: string, body: unknown) =>
+      operator.req(
+        path,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+        { desktop: false },
+      );
+    for (const [path, body] of [
+      ['/api/p/collab/config/save', {}],
+      ['/api/p/collab/config/file', { path: 'rules/x.md' }],
+      ['/api/p/collab/config/folders', {}],
+    ] as const) {
+      const refused = await post(path, body);
+      expect([path, refused.status]).toEqual([path, 403]);
+    }
+    expect(fs.existsSync(join(operator.configRepoDir, 'rules', 'x.md'))).toBe(false);
   });
 
   test('buildCollabTerminalBridge skips hidden terminals and strictly passes lines: 0 to herdr-core; viewers cannot mutate collab routes', async () => {

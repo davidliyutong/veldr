@@ -3,16 +3,17 @@
 // menu's Appearance page, kept on this phone (localStorage, written only when
 // changed). The design tokens draw everything else
 // (docs/features/24-design-tokens.md): <html data-theme data-accent> select
-// them, and the browser's bar (`theme-color`) takes the theme's background.
+// them, and the status bar and the browser's bar (`theme-color`) take the
+// theme's bars' grey, the page's top bar's (app/manifest.ts).
 //
 // The desktop app's appearance settings (`appearance.theme`,
 // `appearance.colorTheme`) are kept on each desktop's own host and reach the
 // phone through no operation of its set, so the phone follows the system's
 // light or dark and the default color theme until the user chooses.
 import { create } from 'zustand';
-import tokens from '../../../spec/tokens.json';
 import { accentAttribute, colorThemes } from '../../../web/src/themes.ts';
 import { APP_SLUG } from '../brand.ts';
+import { barColor } from './manifest.ts';
 
 export type ThemeChoice = 'system' | 'light' | 'dark';
 export type ThemeKind = 'dark' | 'light';
@@ -78,10 +79,10 @@ export function resolveTheme(choice: ThemeChoice, systemDark: boolean): ThemeKin
   return choice === 'system' ? (systemDark ? 'dark' : 'light') : choice;
 }
 
-/** The page's background in a theme (the `background` token), which the
- * browser's bar and the installed app's splash take. */
+/** The status bar's and the browser's bar's color in a theme: the page's
+ * top bar's grey (the `sidebar` token), which they continue. */
 export function themeColor(kind: ThemeKind): string {
-  return tokens.color.background[kind];
+  return barColor(kind);
 }
 
 /** Sets <html data-theme data-accent> and the browser's bar for what is chosen. */
@@ -92,13 +93,16 @@ export function applyAppearance(appearance: Appearance, systemDark: boolean, doc
   const accent = accentAttribute(appearance.colorTheme ?? undefined);
   if (accent) root.dataset.accent = accent;
   else delete root.dataset.accent;
-  let meta = doc.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (!meta) {
-    meta = doc.createElement('meta');
+  // index.html has one per color scheme for the first paint; the theme in
+  // use (the user's choice, which may differ from the system's) sets each.
+  const metas = Array.from(doc.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'));
+  if (metas.length === 0) {
+    const meta = doc.createElement('meta');
     meta.name = 'theme-color';
     doc.head.appendChild(meta);
+    metas.push(meta);
   }
-  meta.content = themeColor(kind);
+  for (const meta of metas) meta.content = themeColor(kind);
   return kind;
 }
 

@@ -47,6 +47,8 @@ export const en = {
   'search.menu.copyPath': 'Copy Path',
   'search.menu.copyLine': 'Copy Line',
   'search.menu.exclude': 'Add to Exclude',
+  'search.menu.dismiss': 'Dismiss',
+  'search.clear': 'Clear Search Results',
   'search.error.bad_regex': 'Invalid regular expression.',
   'search.error.bad_glob': 'Invalid include or exclude pattern.',
   'search.error.bad_request': 'The search is not valid.',

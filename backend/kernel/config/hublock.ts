@@ -1,15 +1,17 @@
 // One hub of a namespace runs on a host (docs/architecture.md#product-model):
 // its files beside the settings file are its own, so nothing reconciles the
-// writes of several. The hub holds the lock of hub-<host>[-<id>].lock there
-// (hostFile, as a home several hosts share holds one for each) from its
+// writes of several. The hub holds the lock of hub-<host>.lock there
+// (hostFile, as a home several hosts share holds one for each; with it
+// the locks this machine has there under other names, which hubs of
+// earlier releases took after the host's name changed) from its
 // start until it stops: an exclusive SQLite lock on a database of its own,
 // which the operating system drops with the process, also when it crashes,
 // on Linux, macOS and Windows alike. A second hub of the namespace on the
 // host does not start (HubLocked).
 import * as fs from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { hostFile } from '#shared/store/host.ts';
+import { hostFile, machineFiles } from '#shared/store/host.ts';
 
 /** Another hub of the namespace runs on this host. */
 export class HubLocked extends Error {
@@ -24,11 +26,32 @@ export class HubLocked extends Error {
 export const hubLockPath = (settingsFile: string): string => hostFile(dirname(settingsFile), 'hub.lock');
 
 /** Takes the hub's lock beside settingsFile, creating its directory (0700)
- * and file (0600) when missing; release lets it go. Throws HubLocked while
- * another process holds it. */
+ * and file (0600) when missing, and with it every lock this machine has
+ * there under another name; release lets them go. Throws HubLocked while
+ * another process holds one. */
 export function lockHub(settingsFile: string): { release(): void } {
   const p = hubLockPath(settingsFile);
-  fs.mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+  const dir = dirname(p);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const paths = new Set([p, ...machineFiles(dir, 'hub.lock').map((n) => join(dir, n))]);
+  const held: DatabaseSync[] = [];
+  try {
+    for (const q of paths) held.push(lockFile(q));
+  } catch (e) {
+    for (const db of held) db.close();
+    throw e;
+  }
+  let open = true;
+  return {
+    release() {
+      if (!open) return;
+      open = false;
+      for (const db of held) db.close();
+    },
+  };
+}
+
+function lockFile(p: string): DatabaseSync {
   const st = fs.lstatSync(p, { throwIfNoEntry: false });
   if (st && !st.isFile()) throw new Error(`${p}: not a regular file`);
   fs.closeSync(fs.openSync(p, 'a', 0o600));
@@ -44,12 +67,5 @@ export function lockHub(settingsFile: string): { release(): void } {
     if (/busy|locked/i.test((e as Error).message)) throw new HubLocked(p);
     throw e;
   }
-  let held = true;
-  return {
-    release() {
-      if (!held) return;
-      held = false;
-      db.close();
-    },
-  };
+  return db;
 }

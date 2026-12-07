@@ -23,25 +23,17 @@ import type { Commit, Ref, Stash, StatusFile } from './api';
 import { layoutGraph, type GraphCommit } from './graph';
 import { GraphCell, LANE_COLORS, laneColor } from './GraphCell';
 import { GRAPH_MAX_BADGES, badgeRef, badgeSummary, menuAnchorOf, refOverflowEntries, splitBadges, useGitLog } from './logModel';
-import {
-  checkoutRemote,
-  copy,
-  createBranch,
-  createTag,
-  deleteBranch,
-  deleteTag,
-  renameBranch,
-  reset,
-  short,
-  stashDrop,
-  stashParams,
-} from './ops';
+import { checkoutRemote, copy, discard, deleteBranch, deleteTag, renameBranch, short, stashDrop, stashParams, stashPush } from './ops';
 import { fmtDate, type Badge } from './shared';
 import { changed, runGit, useRepo } from './state';
 import { pushTag, pushTo, remoteOf } from './pickers';
 import { Detail } from './GraphDetail';
+import { commitEntries, rebaseOnto } from './commitMenu';
+import { requestJump, useGraphJump } from './graphJump';
+import { showPanel } from '../../panelPanes';
+import { isMac } from '../../keys';
 import { RefBadge } from './RefBadge';
-import { EmptyState, ErrorState, LoadingState } from '../../ui';
+import { EmptyState, ErrorState, LoadingState, usePersistentState } from '../../ui';
 import './git.css';
 
 export { badgeRef };
@@ -155,9 +147,14 @@ export function GraphPane({ m, view }: PaneViewProps) {
   };
   const filterKeyNow = filter.join('\n');
   const pageLimit = pageSize(useSettings((s) => s.values[GRAPH_PAGE_SIZE]?.value));
-  const [remotes, setRemotes] = useState(true);
+  // Remote branches shown or not, kept in this browser; the commit selected,
+  // kept for this pane in this window.
+  const [remotes, setRemotes] = usePersistentState('git.graph.remotes', true);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<string>();
+  const [selected, setSelected] = usePersistentState<string | undefined>('git.graph.selected', undefined, {
+    backing: 'session',
+    scope: view.id,
+  });
   const [compare, setCompare] = useState<string>();
   // Drawn for a view 600 high until the list is measured.
   const scroll = useScrollView(600, ROW_H, 10);
@@ -250,6 +247,19 @@ export function GraphPane({ m, view }: PaneViewProps) {
     const y = top(i);
     if (y < el.scrollTop || y + ROW_H > el.scrollTop + el.clientHeight) el.scrollTop = Math.max(0, y - el.clientHeight / 3);
   };
+  // Show in Graph of a commit or stash (graphJump.ts): selected once its
+  // row is there.
+  const jump = useGraphJump((s) => s.jump);
+  useEffect(() => {
+    if (!jump || jump.m !== m || jump.repo !== repo || !loaded) return;
+    const i = rows.findIndex((r) => r.hash === jump.hash);
+    requestJump(undefined);
+    if (i < 0) return;
+    setCompare(undefined);
+    setSelected(jump.hash);
+    scrollTo(i);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jump, m, repo, loaded, rows]);
   useEffect(() => {
     if (hits.length) scrollTo(hits[Math.min(hit, hits.length - 1)]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -283,42 +293,41 @@ export function GraphPane({ m, view }: PaneViewProps) {
 
   const commitMenu = (e: React.MouseEvent, c: Commit) => {
     e.preventDefault();
-    const merge = c.parents.length > 1;
-    const items: MenuEntry[] = [
-      { label: t('git.graph.checkout'), disabled: viewOnly, run: () => run('checkout', { rev: c.hash }) },
-      { label: t('git.branch.createHere'), disabled: viewOnly, run: () => void createBranch(m, repo, c.hash) },
-      { label: t('git.tag.createHere'), disabled: viewOnly, run: () => void createTag(m, repo, c.hash) },
+    // Another commit selected: compare with it (as ⌘/Ctrl+click does).
+    const other = selected && selected !== c.hash && selected !== UNCOMMITTED ? selected : undefined;
+    openMenu(
+      e,
+      commitEntries(m, repo, c, {
+        viewOnly,
+        current,
+        head,
+        more: [
+          {
+            label: t('git.graph.compareHead'),
+            disabled: c.hash === head || !head,
+            run: () => (setSelected(c.hash), setCompare(head)),
+          },
+          ...(other ? [{ label: t('git.graph.compareSelected', { hash: short(other) }), run: () => setCompare(c.hash) }] : []),
+        ],
+      }),
+    );
+  };
+
+  /** The working tree's row: stage, unstage or discard everything, stash
+   * it, or show it in the Git panel. */
+  const uncommittedMenu = (e: React.MouseEvent, files: StatusFile[]) => {
+    e.preventDefault();
+    const staged = files.some((f) => f.x !== '.' && f.x !== '?' && f.kind !== 'unmerged');
+    const unstaged = files.filter((f) => f.y !== '.');
+    openMenu(e, [
+      { label: t('git.stageAll'), disabled: viewOnly || !unstaged.length, run: () => run('stage', { all: true }) },
+      { label: t('git.unstageAll'), disabled: viewOnly || !staged, run: () => run('unstage', { all: true }) },
+      { label: t('git.stash.push'), disabled: viewOnly, run: () => void stashPush(m, repo) },
       'sep',
-      {
-        label: t('git.graph.merge', { branch: current ?? 'HEAD' }),
-        disabled: viewOnly || c.hash === head,
-        run: () => run('merge', { ref: c.hash }),
-      },
-      {
-        label: t('git.graph.cherryPick'),
-        disabled: viewOnly,
-        run: () => run('cherryPick', { rev: c.hash, parent: merge ? 1 : undefined }),
-      },
-      { label: t('git.graph.revert'), disabled: viewOnly, run: () => run('revert', { rev: c.hash, parent: merge ? 1 : undefined }) },
-      {
-        label: t('git.graph.reset', { branch: current ?? 'HEAD' }),
-        disabled: viewOnly,
-        submenu: (['soft', 'mixed', 'hard'] as const).map((mode) => ({
-          label: t(`git.reset.${mode}` as 'git.reset.soft'),
-          danger: mode === 'hard',
-          run: () => void reset(m, repo, c.hash, mode, current),
-        })),
-      },
+      { label: t('git.discardAll'), danger: true, disabled: viewOnly || !unstaged.length, run: () => void discard(m, repo, unstaged) },
       'sep',
-      {
-        label: t('git.graph.compareHead'),
-        disabled: c.hash === head || !head,
-        run: () => (setSelected(c.hash), setCompare(head)),
-      },
-      { label: t('git.graph.copyHash'), run: () => copy(c.hash) },
-      { label: t('git.graph.copySubject'), run: () => copy(c.subject) },
-    ];
-    openMenu(e, items);
+      { label: t('git.graph.showInPanel'), run: () => showPanel('git') },
+    ]);
   };
 
   const badgeActions = (b: Badge, at: { x: number; y: number }): MenuEntry[] => {
@@ -349,7 +358,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
         {
           label: t('git.graph.rebaseOnto', { branch: b.name, current: current ?? 'HEAD' }),
           disabled: viewOnly || b.current || !current,
-          run: () => run('rebase', { onto: b.name }),
+          run: () => void (current && rebaseOnto(m, repo, b.name, current)),
         },
         'sep',
         { label: t('git.branch.rename'), disabled: viewOnly, run: () => void renameBranch(m, repo, b.name) },
@@ -572,7 +581,14 @@ export function GraphPane({ m, view }: PaneViewProps) {
                 className={`git-graph-row${sel ? ' sel' : ''}${dim ? ' dim' : ''}${hits[hit] === i && query ? ' hit' : ''}`}
                 style={{ top: top(i), height: ROW_H }}
                 onClick={(e) => click(e, r)}
-                onContextMenu={(e) => (r.kind === 'commit' ? commitMenu(e, r.c) : r.kind === 'stash' ? stashMenu(e, r.s) : undefined)}
+                title={
+                  r.kind === 'commit' && selected && selected !== r.hash && selected !== UNCOMMITTED
+                    ? t('git.graph.compareHint', { key: isMac ? '⌘' : 'Ctrl' })
+                    : undefined
+                }
+                onContextMenu={(e) =>
+                  r.kind === 'commit' ? commitMenu(e, r.c) : r.kind === 'stash' ? stashMenu(e, r.s) : uncommittedMenu(e, r.files)
+                }
               >
                 <span className="git-graph-lanes" style={{ width: graphW }}>
                   <GraphCell row={graph.rows[i]} width={graph.width} height={ROW_H} lane={LANE_W} kind={kind} />
@@ -586,6 +602,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
                         color={laneColor(graph.rows[i].color)}
                         onContextMenu={(e) => badgeMenu(e, b)}
                         onDoubleClick={(e) => (e.stopPropagation(), b.kind === 'branch' && !viewOnly && run('checkout', { name: b.name }))}
+                        hint={b.kind === 'branch' && !b.current && !viewOnly ? t('git.graph.checkoutHint') : undefined}
                       />
                     ))}
                   {overflowBadges.length > 0 && (

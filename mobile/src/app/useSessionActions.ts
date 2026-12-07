@@ -21,28 +21,29 @@ export function useSessionActions({ opsRef, setQueueError }: UseSessionActionsDe
   const seenSentRef = useRef(new Map<string, number>());
 
   /** Answers the permission an inbox item waits on, with its allow or reject
-   * option (read with the chat's state, never by replaying the chat). */
-  const handleQuickApproval = (item: AttentionInboxItem, decision: 'approve' | 'deny') => {
+   * option (read with the chat's state, never by replaying the chat), or the
+   * option chosen (optionId, one of the permission's). Resolves once the Hub
+   * answered or the outcome is unknown (kept with those actions); a refusal
+   * is told in the list (queueError). */
+  const handleQuickApproval = async (item: AttentionInboxItem, decision: 'approve' | 'deny', chosen?: string): Promise<void> => {
     if (!item.approvalId || !item.chatId) return;
     const machineId = item.machineId;
     const chatId = item.chatId;
     const hint = useMobileStore.getState().pendingApprovals[sessionKey(machineId, chatId)];
-    const optionId = hint?.approvalId === item.approvalId ? quickOption(hint, decision) : undefined;
+    const current = hint?.approvalId === item.approvalId;
+    const optionId = current ? (chosen ?? quickOption(hint, decision)) : undefined;
+    const option = current && chosen ? hint.options?.find((o) => o.optionId === chosen) : undefined;
     setQueueError(null);
     try {
       // What the user decided, in words, for the list of actions of unknown outcome.
-      const summary = `${decision === 'approve' ? t('chat.approve') : t('chat.deny')} · ${hint?.title || item.title}`;
+      const said = option?.name || (decision === 'approve' ? t('chat.approve') : t('chat.deny'));
+      const summary = `${said} · ${hint?.title || item.title}`;
       const { promise } = opsRef.current!.submitApproval({ machineId, chatId, approvalId: item.approvalId, decision, optionId, summary });
-      void promise
-        .then((reply) => {
-          if (reply.ok) setPendingApproval(machineId, chatId, null);
-          else setQueueError(errorText(reply.error ?? 'approval_failed'));
-        })
-        .catch((err) => {
-          if (!(err instanceof MobileActionUncertainError)) setQueueError(errorText(err));
-        });
+      const reply = await promise;
+      if (reply.ok) setPendingApproval(machineId, chatId, null);
+      else setQueueError(errorText(reply.error ?? 'approval_failed'));
     } catch (err) {
-      setQueueError(errorText(err));
+      if (!(err instanceof MobileActionUncertainError)) setQueueError(errorText(err));
     }
   };
 

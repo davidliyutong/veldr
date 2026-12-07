@@ -98,6 +98,43 @@
   padding-left: 16px;
   white-space: nowrap;
 }
+/* An item that acts when held (MenuItem.hold): what it ends under its
+   label, and a fill from its start edge for the time of the hold. */
+.context-item.hold {
+  position: relative;
+  isolation: isolate;
+  touch-action: none;
+}
+.context-hold {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 2px 0;
+}
+.context-hold-what {
+  opacity: 0.75;
+  white-space: nowrap;
+}
+.context-item.hold::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--error);
+  opacity: 0.45;
+  transform: scaleX(0);
+  transform-origin: left center;
+  pointer-events: none;
+}
+.context-item.hold[data-holding]::before {
+  animation: ui-hold-fill var(--hold-ms, 700ms) linear forwards;
+}
+@media (prefers-reduced-motion: reduce) {
+  .context-item.hold[data-holding]::before {
+    animation-timing-function: steps(3, jump-end);
+  }
+}
 .context-chevron {
   display: inline-flex;
   color: var(--fg-dim);

@@ -8,9 +8,10 @@
 // button and the provider's name; the plugin and its switch are on the
 // first page only. Choosing AI Usage in the dialog's list again shows the
 // first page too. Opened at a provider's setting (openSettings({row})),
-// the page shows that provider. The search lists the rows it finds as on
-// any page.
-import { useEffect, useRef, useState } from 'react';
+// the page shows that provider; otherwise the provider open last. The
+// search lists the rows it finds as on any page.
+import { useEffect, useRef } from 'react';
+import { anyString, useSettingsMemory } from '../../components/settings/memory';
 import { setSetting, useSettings, type SettingDef } from '../../settings';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
@@ -33,7 +34,10 @@ export function UsageSettings({ defs, rows, lead, viewOnly, visit }: PluginSetti
   const asked = useStore((s) => s.settingsTab?.view.row);
   const providers = providerPages(defs);
   const providerOf = (key?: string) => providers.find((p) => p.defs.some((d) => d.key === key))?.id;
-  const [open, setOpen] = useState(() => providerOf(asked));
+  // The provider open last is open again (settings/memory.ts), unless a row is asked for.
+  const [remembered, remember] = useSettingsMemory<string>('usage.provider', '', anyString, providerOf(asked));
+  const open = remembered || undefined;
+  const setOpen = (id: string | undefined) => remember(id ?? '');
   // Opened at a row of this page: where that row is.
   useEffect(() => {
     if (defs.some((d) => d.key === asked)) setOpen(providerOf(asked));

@@ -42,7 +42,7 @@ import { ComposerBanners, type Failure } from './composer/ComposerBanners';
 import { ComposerInputRow } from './composer/ComposerInputRow';
 import { ComposerMetaBar } from './composer/ComposerMetaBar';
 import { baseNameOf, clearDrafts, grow, GROW_SLACK_PX, isMac } from './composer/drafts';
-import { matchSlashCommands, menuAt, type MenuAt } from './composer/mentions';
+import { matchSlashCommands, menuAt, SIDE_COMMANDS, type MenuAt } from './composer/mentions';
 import { QueuePanel } from './composer/QueuePanel';
 import { useComposerAttachments } from './composer/useComposerAttachments';
 import { useComposerDraft } from './composer/useComposerDraft';
@@ -64,7 +64,7 @@ import {
   type Usage,
 } from './model';
 import { errorText } from './parts';
-import type { ChatSource, ComposerExtras } from './source';
+import type { ChatSource, ComposerExtras, SideChat } from './source';
 import './composer.css';
 
 export { clearDrafts, grow, GROW_SLACK_PX, matchSlashCommands, menuAt, placeConfigMenu, UsageLine };
@@ -77,6 +77,9 @@ const NO_QUEUED: readonly QueuedMessage[] = [];
 export interface ComposerHandle {
   /** Replaces the composer text, persists it as draft, and focuses the input at end. */
   setDraft(value: string): void;
+  /** Adds value after the draft's text (a blank line between), and focuses
+   * the input at its end: a quote of the conversation (Quote in Reply). */
+  append(value: string): void;
 }
 
 export interface ComposerProps extends ComposerExtras {
@@ -114,6 +117,9 @@ export interface ComposerProps extends ComposerExtras {
   /** Told when the user sends a message (queued too) or a command, before
    * the source has it: the conversation follows to its end. */
   onSend?(): void;
+  /** The conversation's side chats: `/btw <question>` opens one. Without
+   * it the composer has no such command. */
+  side?: SideChat;
   /** The source takes plain text only (the terminal preview's): no `+` menu
    * (files, images, the Markdown preview), no files or file explorer rows
    * dropped on the box. */
@@ -147,6 +153,7 @@ export const Composer = memo(function Composer({
   history,
   historyKey,
   onSend,
+  side,
   textOnly = false,
   placeholder,
   label,
@@ -261,11 +268,19 @@ export const Composer = memo(function Composer({
     [setText, setCaretTracked, updateDraft],
   );
 
+  // The side chat's command: the view's where the conversation has side
+  // chats. An agent that forks no session keeps a command of that name of
+  // its own; without one the rows say why there is none (side.notReady).
+  const ownsSide = !!chat?.commands?.some((c) => (SIDE_COMMANDS as readonly string[]).includes(c.name.replace(/^\/+/, '').toLowerCase()));
+  const sideReason: string | null | undefined = !side || (side.unsupported && ownsSide) ? undefined : (side.notReady ?? null);
+
   const submit = useComposerSend({
     source,
     agent,
     caps,
     activity,
+    openSide: side?.open,
+    sideReason,
     state,
     working,
     viewOnly,
@@ -299,6 +314,7 @@ export const Composer = memo(function Composer({
     source,
     chat,
     canCompact: caps.compact,
+    side: sideReason,
     viewOnly,
     preview,
     text,
@@ -335,8 +351,16 @@ export const Composer = memo(function Composer({
         change(value, value.length);
         queueMicrotask(() => inputRef.current?.focus());
       },
+      append(value: string) {
+        const cur = draftRef.current.text;
+        const next = !cur ? value : `${cur}${cur.endsWith('\n\n') ? '' : cur.endsWith('\n') ? '\n' : '\n\n'}${value}`;
+        setPreview(false);
+        nextSelection.current = { start: next.length, end: next.length };
+        change(next, next.length);
+        queueMicrotask(() => inputRef.current?.focus());
+      },
     }),
-    [change, inputRef],
+    [change, inputRef, draftRef],
   );
 
   const togglePreview = () => {
@@ -394,7 +418,7 @@ export const Composer = memo(function Composer({
     if (e.key === 'Escape' && working && !viewOnly) {
       e.preventDefault();
       e.stopPropagation();
-      submit.stop();
+      void submit.stopByKey();
       return;
     }
 
@@ -485,7 +509,7 @@ export const Composer = memo(function Composer({
         onClearAll={submit.clearAllQueued}
         onSteer={submit.steerQueuedItem}
         onEdit={submit.editQueued}
-        onCancel={(q) => void run(() => source.cancelQueued(q.message))}
+        onCancel={(q) => void submit.withdrawQueued(q)}
       />
       <div
         className="conv-box"
@@ -517,6 +541,7 @@ export const Composer = memo(function Composer({
           failed={failed}
           onShowWaiting={onShowWaiting}
           onDismissFailed={() => setFailed(undefined)}
+          sideDraft={submit.sideCommand && sideReason === null}
         />
         <AttachmentStrip
           attachedFiles={attachedFiles}

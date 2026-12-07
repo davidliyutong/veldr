@@ -49,13 +49,14 @@ describe('routes', () => {
       'POST /api/m/:id/p/chat/models',
       'POST /api/m/:id/p/chat/fork',
       'POST /api/m/:id/p/chat/switch',
+      'POST /api/m/:id/p/chat/collab',
       'GET /api/m/:id/p/chat/export',
       'GET /api/m/:id/p/chat/events',
     ]);
     const ro = await start({ level: 'view' });
     const { problems, checked } = await checkGuarded(r as unknown as TestHub, ro as unknown as TestHub, { machine: 'gpu' });
     expect(problems).toEqual([]);
-    expect(checked.length).toBe(16);
+    expect(checked.length).toBe(17);
     // Off, every route answers plugin_disabled.
     r.settings.set('plugins.chat.enabled', '', false);
     expect(await r.call('GET', '/api/p/chat/states')).toEqual([404, { error: 'plugin_disabled', message: 'plugin_disabled' }]);
@@ -555,6 +556,12 @@ describe('routes', () => {
     expect(chat.validChatID(forkedId)).toBe(true);
     expect(f.requests.at(-1)).toEqual({ op: chat.Op.Fork, chat: srcId, upToSeq: 4, title: 'Branch A' });
     expect(r.lastAudit()).toMatchObject({ event: 'chat.fork', chat: srcId, upToSeq: 4, forked_chat: forkedId, status: 200 });
+    // A side chat: the host says where it forks, so a bound is not passed on.
+    [code, out] = await r.call('POST', m('fork'), JSON.stringify({ chat: srcId, side: true, upToSeq: 4, title: 'why?' }));
+    expect(code).toBe(200);
+    expect(f.requests.at(-1)).toEqual({ op: chat.Op.Fork, chat: srcId, side: true, title: 'why?' });
+    expect(r.lastAudit()).toMatchObject({ event: 'chat.fork', chat: srcId, side: true, status: 200 });
+    expect((await r.call('POST', m('fork'), JSON.stringify({ chat: srcId, side: 'yes' })))[0]).toBe(400);
 
     expect((await r.call('POST', m('switch'), JSON.stringify({ chat: srcId, targetKind: 'nope' })))[0]).toBe(400);
     [code, out] = await r.call(

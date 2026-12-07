@@ -17,21 +17,23 @@ import * as L from '../../term/layout';
 import { openMenu } from '../../contextMenu';
 import { carriesFiles } from '../../drop';
 import { carriesPaths, endPathsDrag, PATHS_TYPE, startPathsDrag } from '../../pathsDrag';
-import { InlineEdit } from '../../components/InlineEdit';
+import { InlineRename } from '../../ui/InlineRename';
 import { APP_SLUG } from '../../brand';
 import { t } from '../../i18n';
 import { isMac } from '../../keys';
-import { isDeleteKey, isRenameKey } from '../../rowKeys';
+import { isDeleteKey, isRenameKey, isToggleKey } from '../../rowKeys';
 import { useSize } from '../../lib/sizes';
 import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
 import { TreeRow } from '../../components/tree/TreeRow';
-import { TypeAhead, clickSelection, navigationKey, stepId } from '../../components/tree/selection';
+import { TypeAhead, clickAdds, clickSelection, navigationKey, selectBand, stepId, type Selection } from '../../ui/selection';
+import { Marquee, useMarquee } from '../../ui/useMarquee';
 import { FileIcon } from '../../fileIcons';
 import { PathBar } from '../../components/PathBar';
 import { EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
 import { decorationsOf, useDecorationVersion, useShownDirs, useTreeNotes } from './decorations';
 import {
   baseName,
+  clearSelection,
   collapseAll,
   compileFilter,
   filterHighlight,
@@ -57,6 +59,7 @@ import {
   setHidden,
   setLastAutoRevealed,
   setScrollMemory,
+  setSelection,
   showRoot,
   shownDirs,
   shownError,
@@ -373,6 +376,28 @@ export function FilesPanel() {
     }
   }, [s.cursor, revealTick, revealTarget, rows, ROW_HEIGHT]);
 
+  // ---- a band dragged from the tree's empty space selects the rows it
+  // covers; the rows themselves are dragged (moved, copied, dropped into a
+  // terminal). Rows out of view have no elements: the band is measured
+  // against the rows' heights. ----
+  const bandBase = useRef<Selection>({ selection: [] });
+  const marquee = useMarquee({
+    scroller: treeRef,
+    rowSelector: '.tree-row',
+    rowsIn: (top, bottom) =>
+      rows
+        .slice(Math.max(0, Math.floor(top / ROW_HEIGHT)), Math.max(0, Math.ceil(bottom / ROW_HEIGHT)))
+        .filter((r) => !r.creating)
+        .map((r) => r.path),
+    onStart: () => {
+      const st = useTree.getState();
+      bandBase.current = { selection: st.selection, cursor: st.cursor, anchor: st.anchor };
+      treeRef.current?.focus();
+    },
+    onBand: (ids, additive) => setSelection(selectBand(bandBase.current, ids, additive)),
+    onCancel: () => setSelection(bandBase.current),
+  });
+
   if (!m || !s.root || s.m !== m) return <EmptyState>{t('files.noMachine')}</EmptyState>;
   const root = s.root;
   const rootDir = s.dirs[root];
@@ -423,13 +448,21 @@ export function FilesPanel() {
         else if (row) void openPath(m, row.path, row.dir);
         return;
       }
+      // Ctrl+Space adds the keyboard's row to the selection or takes it out.
+      case isToggleKey(ev):
+        handled();
+        if (row) select(row.path, 'toggle', rows);
+        return;
       case ev.key === ' ':
         handled();
         if (row && !row.dir) void quickLook(m, row.path, treeRef.current);
         return;
+      // Escape undoes one thing at a time: what was copied or cut, then
+      // the filter, then the selection.
       case ev.key === 'Escape':
         if (st.clipboard) setClipboard(undefined);
         else if (st.filter) setFilter('');
+        else if (st.selection.length) clearSelection();
         else return;
         return handled();
     }
@@ -491,7 +524,7 @@ export function FilesPanel() {
   const onRowClick = (ev: React.MouseEvent, row: Row) => {
     treeRef.current?.focus();
     const how = clickSelection(ev);
-    if (how !== 'only') return select(row.path, how, rows);
+    if (how !== 'only') return select(row.path, how === 'range' && clickAdds(ev) ? 'addRange' : how, rows);
     select(row.path);
     if (row.dir) setExpanded(row.path, !row.expanded);
     // A click shows the file in the preview editor; a double click keeps it
@@ -583,7 +616,7 @@ export function FilesPanel() {
           icon={<FileIcon name="" kind={row.creating === 'folder' ? 'dir' : 'file'} />}
           label=""
           editor={
-            <InlineEdit
+            <InlineRename
               value=""
               className="files-edit"
               onDone={(name) => {
@@ -632,9 +665,11 @@ export function FilesPanel() {
         onDrop={(ev) => onDrop(ev, row)}
         editor={
           renaming ? (
-            <InlineEdit
+            <InlineRename
               value={row.name}
               className="files-edit"
+              // A file's name without its extension, as Finder and VS Code.
+              select={row.dir ? 'all' : 'stem'}
               onDone={(name) => {
                 setEdit(undefined);
                 treeRef.current?.focus();
@@ -768,6 +803,11 @@ export function FilesPanel() {
         onCopy={(ev) => onCopyCut(ev, false)}
         onCut={(ev) => onCopyCut(ev, true)}
         onPaste={onPaste}
+        onPointerDown={marquee.onPointerDown}
+        // A plain click on the tree's empty space selects nothing.
+        onClick={(ev) => {
+          if (clickSelection(ev) === 'only' && !(ev.target as HTMLElement).closest('.tree-row, button, input, a')) clearSelection();
+        }}
         onScroll={(e) => {
           const top = e.currentTarget.scrollTop;
           if (top !== lastScroll.current) {
@@ -789,6 +829,7 @@ export function FilesPanel() {
       >
         <div className="files-rows" style={{ height: rows.length * ROW_HEIGHT }}>
           {rows.slice(first, last).map((r, i) => drawRow(r, first + i))}
+          <Marquee rect={marquee.rect} />
         </div>
         {rootError && <ErrorState onRetry={refresh}>{rootError}</ErrorState>}
         {filterError && <ErrorState>{filterError}</ErrorState>}

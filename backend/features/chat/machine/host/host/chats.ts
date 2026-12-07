@@ -162,6 +162,34 @@ export async function closeChatOp(h: ChatsHost, id: string | undefined): Promise
   return { ok: true };
 }
 
+/** Lets a chat collaborate from now on (chat.Op.Collab): kept by the
+ * journal, so that its agent gets the collaboration MCP server at each
+ * start. An agent that runs, or starts, is started again at once, its
+ * session taken up again (as revokeFull does), so that it has the server
+ * now; the turn it ran ends. One that does not run gets it at its next
+ * start. */
+export async function collabChatOp(h: ChatsHost, id: string | undefined): Promise<chat.Response> {
+  const c = lookupChat(h.chats, id);
+  if (!c || c.deleted) return refusal(chat.Code.UnknownChat, 'no such chat');
+  const r = c.r;
+  if (r.collab) return { ok: true, chat: c.snapshot(), restarted: false };
+  r.collab = true;
+  const live = c.r.chat.state !== chat.State.Closed && c.r.chat.state !== chat.State.Sleeping && c.r.chat.state !== chat.State.Failed;
+  if (!live || h.stopping) {
+    c.save();
+    return { ok: true, chat: c.snapshot(), restarted: false };
+  }
+  const sess = c.stopAgent(chat.State.Sleeping, undefined, perr(chat.Code.Ended, 'its agent starts again to collaborate'));
+  c.save();
+  await h.endSession(sess, true);
+  if (!c.deleted && !h.stopping) {
+    const st = c.beginStart();
+    h.track(c.launch(st, r.fresh ? '' : r.chat.sessionId));
+  }
+  c.notify();
+  return { ok: true, chat: c.snapshot(), restarted: true };
+}
+
 /** Archives a chat (on) or takes it back. Archiving ends its agent and keeps
  * it closed, what it ended with seen; bounds remove archived chats first. */
 export async function archiveChatOp(h: ChatsHost, id: string | undefined, on: boolean): Promise<chat.Response> {

@@ -1,10 +1,15 @@
-// Remote Hub disconnect / error banner with Retry, Switch to Local and SSH stderr display.
+// Remote Hub disconnect / error banner with Retry, Switch to Local and SSH
+// stderr display; a state retrying cannot fix (revoked, a key that changed,
+// an update needed) points to Paired Hubs, where the hub is removed or
+// paired again. A request the shell refuses says so.
 import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { host, hostCaps } from '../../host';
 import type { HubConnectionState, HubListSnapshot, PairedHubSummary } from '../../host/contract';
 import { t } from '../../i18n';
 import { knownCodeText } from '../../lib/api';
+import { useStore } from '../../state/store';
+import { HUBS_PAGE } from './HubsPage';
 import { applyHubStatusEvent } from './HubSwitcher';
 import './hubs.css';
 
@@ -99,11 +104,17 @@ export function RemoteDisconnectBanner() {
 
   const copy = bannerCopy(hub);
 
+  const failed = (msg: string) => useStore.getState().toast(msg, undefined, undefined, 'error');
   const onRetry = async () => {
     if (retrying) return;
     setRetrying(true);
     try {
-      await host().hubs.reconnect(hub.id);
+      if (
+        (await host()
+          .hubs.reconnect(hub.id)
+          .catch(() => false)) === false
+      )
+        failed(t('hubs.failed.reconnect', { hub: hub.name || hub.id }));
       await refresh();
     } finally {
       setRetrying(false);
@@ -111,8 +122,15 @@ export function RemoteDisconnectBanner() {
   };
 
   const onSwitchLocal = async () => {
-    await host().hubs.switchWindowHub('local');
+    if (
+      (await host()
+        .hubs.switchWindowHub('local')
+        .catch(() => false)) === false
+    )
+      failed(t('hubs.failed.switch', { hub: t('hubs.local') }));
   };
+  // Retrying cannot fix these: the hub is removed or paired again there.
+  const fixedElsewhere = !copy.canRetry && hub.state !== 'connecting';
 
   return (
     <div
@@ -140,6 +158,16 @@ export function RemoteDisconnectBanner() {
               data-testid="remote-banner-retry"
             >
               <RefreshCw size={12} aria-hidden /> {t('hubs.retry')}
+            </button>
+          )}
+          {fixedElsewhere && (
+            <button
+              type="button"
+              className="sm"
+              onClick={() => useStore.getState().openSettings({ page: HUBS_PAGE })}
+              data-testid="remote-banner-hubs"
+            >
+              {t('hubs.page.openHubs')}
             </button>
           )}
           <button type="button" className="sm" onClick={() => void onSwitchLocal()} data-testid="remote-banner-switch-local">

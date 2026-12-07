@@ -145,6 +145,12 @@ export const MIGRATIONS: readonly string[] = [
   // A chat an agent stopped (stop_agent), which a message resumes; one the
   // user stopped waits for the user.
   `ALTER TABLE collab_sessions ADD COLUMN agent_stopped INTEGER NOT NULL DEFAULT 0;`,
+  // When the agent of a chat's session last asked for its collaboration
+  // server's tools (0: not since its agent started): what the pages show as
+  // the server's state. The agents that run when this is added are taken
+  // to have theirs.
+  `ALTER TABLE collab_sessions ADD COLUMN mcp_attached_at INTEGER NOT NULL DEFAULT 0;
+   UPDATE collab_sessions SET mcp_attached_at = updated_at WHERE status != 'closed';`,
 ];
 
 export function openMemoryDB(): DB {

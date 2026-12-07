@@ -142,12 +142,16 @@ export async function allowMachine(ctx: StoreInternal, name: string, m: string):
 }
 
 /** Removes machine m from every variable's machines, the guard's
- * exemptions and any workspace links (a removed machine), and returns
+ * exemptions and any workspace links, and its saved ssh sign-in secret (a
+ * removed machine), and returns
  * the names it left. Without the key it is forgotten: no list lets it
  * read, and it leaves them at the next unlock or change. */
 export function forgetMachineOp(ctx: StoreInternal, m: string): Promise<string[]> {
   return ctx.run(async () => {
     if (m === '' || m === ALL_MACHINES) return [];
+    // Its saved ssh sign-in secret goes at once: removing needs no key.
+    const f0 = ctx.getState();
+    if (f0.ssh.some((e) => e.machine === m)) ctx.commit({ ssh: f0.ssh.filter((e) => e.machine !== m) });
     const f = ctx.getState();
     const names = f.entries.filter((e) => e.machines.includes(m)).map((e) => e.name);
     const linked = f.workspaceLinks.some((l) => l.machine === m);

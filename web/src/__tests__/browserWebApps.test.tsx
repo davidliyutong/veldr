@@ -29,6 +29,8 @@ import {
   useBrowserTabIndicator,
   MAX_WEB_APPS,
   MAX_WEB_PROFILES,
+  webAppRow,
+  WEBAPPS_PAGE,
   type WebApp,
   type WebProfile,
 } from '../plugins/browser/webApps';
@@ -252,17 +254,25 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
     expect(h.layout().workspaces[0].tabs.length).toBe(4);
     expect((h.layout().workspaces[0].tabs[3].root as L.PluginLeaf).view).toMatchObject({ app: 'console', profile: 'personal' });
 
-    // Right-click opens context menu with "Open with profile…", Edit, Remove.
+    // Right-click opens its menu: Open, "Open with profile…", the system's
+    // browser, Copy Address, Edit (Settings at this app), Remove.
     await act(async () => {
       launchBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
     });
     const entries = useMenu.getState().menu?.entries.filter(isItem) ?? [];
     expect(entries.map((e) => e.label)).toEqual([
+      t('browser.webApps.openApp'),
       t('browser.webApps.openWithProfile'),
+      t('browser.openOutside'),
+      t('browser.copyAddress'),
       t('browser.webApps.edit'),
       t('browser.webApps.remove'),
     ]);
-    expect(entries[0].submenu?.filter(isItem).map((e) => e.label)).toEqual([t('browser.profile.default'), 'Work', 'Personal']);
+    expect(entries[1].submenu?.filter(isItem).map((e) => e.label)).toEqual([t('browser.profile.default'), 'Work', 'Personal']);
+    // Edit opens Settings at this app.
+    await act(async () => entries[4].run!());
+    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: WEBAPPS_PAGE, row: webAppRow('app', 'console') });
+    await act(async () => useStore.getState().openSettings(false));
   });
 });
 
@@ -341,7 +351,7 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     });
   });
 
-  it('removes an App only once confirmed, with the same question as the sidebar', async () => {
+  it('removes an App at once, with Undo that puts it back where it was', async () => {
     const savedDocs: Array<{ apps: unknown[]; profiles: unknown[] }> = [];
     fakeBrowserApi({
       putWebApps: (body) => {
@@ -350,6 +360,7 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
       },
     });
     seedCatalog();
+    useStore.setState({ toasts: [] });
     extraHost = document.createElement('div');
     document.body.append(extraHost);
     extraRoot = createRoot(extraHost);
@@ -359,34 +370,51 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     expect(remove()).toBeNull();
     await click(extraHost.querySelector('[data-testid="webapps-select-app-console"]'));
 
-    // Cancelled: nothing saved, the App stays.
+    // No question: only the launcher goes, and Undo brings it back.
     await click(remove());
+    await flush();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(savedDocs).toHaveLength(1);
+    expect(savedDocs[0].apps).toEqual([]);
+    expect(savedDocs[0].profiles).toEqual([WORK, PERSONAL]);
+    expect(extraHost.querySelector('[data-testid="webapps-app-detail"]')).toBeNull();
+    const toast = useStore.getState().toasts.at(-1);
+    expect(toast?.msg).toBe(t('browser.webApps.removed', { name: 'Console' }));
+    await act(async () => toast!.action!.run());
+    await flush();
+    expect(savedDocs).toHaveLength(2);
+    expect((savedDocs[1].apps as WebApp[]).map((a) => a.id)).toEqual(['console']);
+  });
+
+  it("clears a profile's site data, the Default one's too, only once confirmed", async () => {
+    fakeBrowserApi();
+    const desktop = createFakeDesktopHost();
+    desktop.install();
+    seedCatalog();
+    extraHost = document.createElement('div');
+    document.body.append(extraHost);
+    extraRoot = createRoot(extraHost);
+    await act(async () => extraRoot!.render(createElement(WebAppsSettings, { viewOnly: false, visit: 1, section: () => null })));
+    await click(extraHost.querySelector('[data-testid="webapps-clear-data-default"]'));
     let dlg = useDialog.getState().current;
     expect(dlg).toMatchObject({
       kind: 'confirm',
-      title: t('browser.webApps.removeConfirmTitle'),
-      message: t('browser.webApps.removeConfirm', { name: 'Console' }),
-      confirm: t('browser.webApps.remove'),
+      title: t('browser.webApps.clearDataTitle', { profile: t('browser.profile.default') }),
       danger: true,
     });
     await act(async () => {
       if (dlg?.kind === 'confirm') dlg.resolve(false);
     });
     await flush();
-    expect(savedDocs).toHaveLength(0);
-    expect(remove()).not.toBeNull();
-
-    // Confirmed: saved without it.
-    await click(remove());
+    expect(desktop.profileClears).toEqual([]);
+    await click(extraHost.querySelector('[data-testid="webapps-select-profile-work"]'));
+    await click(extraHost.querySelector('[data-testid="webapps-clear-data-work"]'));
     dlg = useDialog.getState().current;
     await act(async () => {
       if (dlg?.kind === 'confirm') dlg.resolve(true);
     });
     await flush();
-    expect(savedDocs).toHaveLength(1);
-    expect(savedDocs[0].apps).toEqual([]);
-    expect(savedDocs[0].profiles).toEqual([WORK, PERSONAL]);
-    expect(extraHost.querySelector('[data-testid="webapps-app-detail"]')).toBeNull();
+    expect(desktop.profileClears).toEqual(['work']);
   });
 
   it('enforces 64/64 limits for profiles and Web Apps', async () => {

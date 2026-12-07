@@ -10,9 +10,11 @@ import {
   JOURNALS,
   MARK_GRACE,
   hostFile,
+  hostFileEntry,
   hostFileName,
   hostKey,
   keepMarked,
+  machineFiles,
   marked,
   pruneHostFiles,
   refreshMarked,
@@ -76,11 +78,69 @@ test('TestHostFile', () => {
   expect(hostFileName('chat', 'h1')).toBe('chat-h1');
   const dir = temp();
   const p = hostFile(dir, MACHINE_DB);
-  const want = hostKey(hostname(), hostid.machineID());
+  // A new database is named with the host's id, which its name does not
+  // change; without a machine id, with its key (its name).
+  const key = hostKey(hostname(), hostid.machineID());
+  const want = hostid.keySuffix() !== '' ? hostid.id() : key;
   expect(dirname(p)).toBe(dir);
   expect(basename(p)).toBe(`machine-${want}.db`);
   expect(thisHost()).toBe(want);
   expect(validHostKey(thisHost())).toBe(true);
+});
+
+// What broke: releases that named a host's database after its key opened
+// another, empty database when the host's name changed (macOS changes it
+// with the network), and removed the first after the retention.
+describe('a host whose name changed', () => {
+  const suffix = hostid.keySuffix();
+  // The keys this machine had under two names; a host without a machine
+  // id has nothing but its name to know its files by.
+  const had = (name: string) => name + suffix;
+
+  test('the key of an earlier release follows the name', () => {
+    const id = hostid.machineID();
+    expect(hostKey('mac', id)).not.toBe(hostKey('annas-mbp-28.local', id));
+    expect(hostFileName('hub.db', hostKey('mac', id))).not.toBe(hostFileName('hub.db', hostKey('annas-mbp-28.local', id)));
+  });
+
+  test.skipIf(suffix === '')('its database of an earlier release is opened again, with its records', () => {
+    const dir = temp();
+    const old = join(dir, `hub-${had('mac')}.db`);
+    const db = open(old, { migrations: ['CREATE TABLE t (n INTEGER)'] });
+    db.exec('INSERT INTO t VALUES (42)');
+    db.close();
+    expect(hostFile(dir, 'hub.db')).toBe(old);
+    const again = open(hostFile(dir, 'hub.db'), { migrations: ['CREATE TABLE t (n INTEGER)'] });
+    cleanups.push(() => again.close());
+    expect(again.prepare('SELECT n FROM t').all()).toEqual([{ n: 42 }]);
+    expect(fs.readdirSync(dir).filter((n) => n.endsWith('.db'))).toEqual([basename(old)]);
+    expect(hostFileEntry(dir, 'hub.db').others).toEqual([]);
+  });
+
+  test.skipIf(suffix === '')('of two, the one written last; the other stays, also past the retention', () => {
+    const dir = temp();
+    const home = join(dir, `machine-${had('mac')}.db`);
+    const road = join(dir, `machine-${had('annas-mbp-28.local')}.db`);
+    const other = join(dir, 'machine-elsewhere-0a1b2c3d.db');
+    for (const p of [home, road, other]) open(p, {}).close();
+    age(home, 2 * MONTH);
+    age(road, MONTH);
+    age(other, MONTH);
+    expect(hostFileEntry(dir, MACHINE_DB)).toMatchObject({ path: road, others: [basename(home)] });
+    expect(machineFiles(dir, MACHINE_DB)).toEqual([basename(road), basename(home)].sort());
+    // Another host's unused database goes; this machine's are its user's.
+    expect(pruneHostFiles(dir, MACHINE_DB)).toEqual([basename(other)]);
+    expect(fs.existsSync(home)).toBe(true);
+    expect(fs.existsSync(road)).toBe(true);
+  });
+
+  test.skipIf(suffix === '')('the default instance never adopts another instance’s database', () => {
+    const dir = temp();
+    fs.writeFileSync(join(dir, 'settings-dev.json'), '{}');
+    open(join(dir, `hub-dev-${had('mac')}.db`), {}).close();
+    expect(basename(hostFile(dir, 'hub.db'))).toBe(`hub-${thisHost()}.db`);
+    expect(basename(hostFile(dir, 'hub-dev.db'))).toBe(`hub-dev-${had('mac')}.db`);
+  });
 });
 
 /** Sets the modification time of the database at p and of its journal

@@ -1,7 +1,9 @@
 // User-level commands shared by buttons, the keymap and the command palette.
 // Workspaces, tabs and panes are edits of the shown machine's layout
 // document plus terminal.run and terminal.kill on its terminal core
-// (state/terms.ts); closing ends the programs after asking when one runs.
+// (state/terms.ts); closing ends the programs the undo time later and asks
+// first only before agents at work or several terminals end (the guards:
+// actions/context.ts confirmBulkClose, docs/features/52-ui-components.md).
 // VS Code and previews are panes too: they open as a tab or beside the pane
 // they came from (docs/features/05-vscode-panes.md).
 //
@@ -28,8 +30,15 @@ export {
 } from './actions/attention';
 
 export {
+  closeCount,
+  confirmBulkClose,
   current,
   dirname,
+  holdFor,
+  lostText,
+  tabsAt,
+  type CloseCount,
+  type CloseOptions,
   focusPaneInLayout,
   followShown,
   paneDirectory,

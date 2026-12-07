@@ -12,7 +12,7 @@ import { useStore } from '../../state/store';
 import type { AgentStatus } from '../../lib/machine';
 import type { UnopenedAgent, ViewSeenOptions, ViewStatusDef } from '../api';
 import { chatApi } from './api';
-import { agentName, openChat } from './ops';
+import { agentName, openChat, renameChat } from './ops';
 import { CHAT_STATUSES, isChatId } from './protocol';
 import { chatState, follow, liveKey, useChats } from './state';
 import { chatPane, chatRef } from './view';
@@ -134,6 +134,10 @@ export const chatViewStatus: ViewStatusDef = {
     if (target.kind !== 'chat') return;
     const kind = target.agent || chatState(target.machine, target.chat)?.kind || '';
     return openChat(target.machine, target.chat, kind, undefined, o);
+  },
+  renameTarget(target, title) {
+    if (target.kind !== 'chat') return;
+    return renameChat(target.machine, target.chat, title);
   },
 };
 

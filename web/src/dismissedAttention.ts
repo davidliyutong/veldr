@@ -3,6 +3,9 @@
 // offline, or view-only notification can always be dismissed immediately, while
 // automatically expiring the tombstone as soon as the item's live fingerprint
 // changes (a new turn finishes, a new block occurs, or it resumes working).
+// The ledger is kept in localStorage: what was dismissed stays dismissed
+// after a restart and in the app's other windows (a tombstone whose
+// fingerprint no longer matches expires by itself, and the ledger is bounded).
 
 import { useSyncExternalStore } from 'react';
 import { APP_SLUG } from './brand';
@@ -10,7 +13,7 @@ import type { AgentStatus } from './lib/machine';
 import type { PluginView } from './term/layout';
 import type { TerminalRecord } from './term/protocol';
 
-/** Maximum number of dismissed tombstones retained in memory and sessionStorage (LRU). */
+/** Maximum number of dismissed tombstones retained in memory and localStorage (LRU). */
 export const MAX_DISMISSED = 512;
 
 const STORAGE_KEY = `${APP_SLUG}.dismissedAttention`;
@@ -77,9 +80,9 @@ function notify() {
 
 function hydrate() {
   entries.clear();
-  if (typeof sessionStorage === 'undefined') return;
+  if (typeof localStorage === 'undefined') return;
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return;
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return;
@@ -99,10 +102,10 @@ function hydrate() {
 }
 
 function persist() {
-  if (typeof sessionStorage === 'undefined') return;
+  if (typeof localStorage === 'undefined') return;
   try {
-    if (entries.size === 0) sessionStorage.removeItem(STORAGE_KEY);
-    else sessionStorage.setItem(STORAGE_KEY, JSON.stringify([...entries]));
+    if (entries.size === 0) localStorage.removeItem(STORAGE_KEY);
+    else localStorage.setItem(STORAGE_KEY, JSON.stringify([...entries]));
   } catch {
     // Storage refused or quota exceeded: keep in-memory tombstones active.
   }
@@ -136,6 +139,23 @@ export function dismissAllAttention(items: readonly DismissableAttentionItem[]):
   let changed = false;
   for (const item of items) {
     if (putEntry(attentionKey(item.m, item.terminal), attentionFingerprint(item))) changed = true;
+  }
+  if (changed) {
+    persist();
+    notify();
+  }
+}
+
+/** Takes back the tombstones of `items` (the Undo of a Clear all): those
+ * still at the fingerprint they were dismissed at show again. */
+export function restoreAttention(items: readonly DismissableAttentionItem[]): void {
+  let changed = false;
+  for (const item of items) {
+    const key = attentionKey(item.m, item.terminal);
+    if (entries.get(key) === attentionFingerprint(item)) {
+      entries.delete(key);
+      changed = true;
+    }
   }
   if (changed) {
     persist();
@@ -196,12 +216,12 @@ export function useDismissedVersion(): number {
   return useSyncExternalStore(subscribeDismissed, dismissedVersion);
 }
 
-/** Clears all tombstones in memory and sessionStorage (tests / reset). */
+/** Clears all tombstones in memory and localStorage (tests / reset). */
 export function resetDismissed(): void {
   entries.clear();
-  if (typeof sessionStorage !== 'undefined') {
+  if (typeof localStorage !== 'undefined') {
     try {
-      sessionStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(STORAGE_KEY);
     } catch {
       /* storage unavailable */
     }
@@ -209,7 +229,7 @@ export function resetDismissed(): void {
   notify();
 }
 
-/** Reloads tombstones from sessionStorage (tests verifying persistence). */
+/** Reloads tombstones from localStorage (tests verifying persistence). */
 export function reloadDismissed(): void {
   hydrate();
   notify();

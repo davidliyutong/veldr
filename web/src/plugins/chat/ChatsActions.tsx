@@ -16,7 +16,14 @@ export function ChatsActions() {
   const newMenu = (e: MouseEvent) => {
     if (!m) return;
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    openMenu({ clientX: r.left, clientY: r.bottom, preventDefault() {}, stopPropagation() {} }, kindsMenu(m));
+    // No agent to offer still answers the click: it says so (an empty menu
+    // would do nothing at all).
+    const label = useStore.getState().machines[m]?.label || m;
+    openMenu(
+      { clientX: r.left, clientY: r.bottom, type: 'click', preventDefault() {}, stopPropagation() {} },
+      kindsMenu(m),
+      t('chat.noAgents', { machine: label }),
+    );
   };
   return (
     <>

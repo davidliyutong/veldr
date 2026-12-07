@@ -248,6 +248,10 @@ export interface McpServer {
   /** How long the agent waits for one of its tool calls, where its
    * configuration says it (Codex's tool_timeout_sec); its own otherwise. */
   toolTimeoutSec?: number;
+  /** How long the agent waits for the server to start and list its tools,
+   * where its configuration says it (Codex's startup_timeout_sec); its own
+   * otherwise. */
+  startupTimeoutSec?: number;
 }
 
 /** What start runs. */

@@ -184,7 +184,9 @@ describe('listening', () => {
       mkdirSync(join(root, 'self'));
       const none = new AbortController().signal;
       const uid = process.getuid!();
-      expect(Object.fromEntries(await processes(new Map([['111', 8080]]), none, uid, { root }))).toEqual({ '111': 'srv' });
+      expect(Object.fromEntries(await processes(new Map([['111', 8080]]), none, uid, { root }))).toEqual({
+        '111': { process: 'srv', pid: 100 },
+      });
       // Not the user's: not looked at.
       expect((await processes(new Map([['111', 8080]]), none, uid + 1, { root })).size).toBe(0);
 
@@ -235,9 +237,55 @@ describe('listening', () => {
     ).toEqual([
       { port: 3000, process: 'node' },
       { port: 8080, process: 'node' },
-      { port: 5000, process: 'python3' },
-      { port: 5002, process: 'python3' },
+      { port: 5000, process: 'python3', pid: 2 },
+      { port: 5002, process: 'python3', pid: 2 },
     ]);
+    // The process of each port, kept with its program by tidy.
+    expect(tidy(parseLsof('p4242\ncvite\nn*:5173\npx\ncodd\nn*:5174\n'))).toEqual([
+      { port: 5173, process: 'vite', pid: 4242 },
+      { port: 5174, process: 'odd' },
+    ]);
+  });
+});
+
+describe('stop', () => {
+  test('ends only the process a new look finds on the port, never the node or its parent', async () => {
+    let listed = [{ port: 3000, process: 'vite', pid: 4242 }, { port: 3001, process: 'node', pid: 77 }, { port: 3002 }];
+    const ended: number[] = [];
+    let fail: string | undefined;
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => listed,
+          own: [77],
+          terminate: (pid) => {
+            if (fail) throw Object.assign(new Error(fail), { code: fail });
+            ended.push(pid);
+          },
+        }),
+      ],
+    });
+    const m = machineOf(r.session);
+    const refused = async (params: { port: number; pid: number }) =>
+      ((await call(m, browserProtocol, 'stop', params).catch((e: unknown) => e)) as Fail).code;
+
+    expect(await call(m, browserProtocol, 'stop', { port: 3000, pid: 4242 })).toEqual({ pid: 4242, process: 'vite' });
+    expect(ended).toEqual([4242]);
+    // Nothing known on the port, another process than the page saw, the node's own.
+    expect(await refused({ port: 3002, pid: 9 })).toBe('not_found');
+    expect(await refused({ port: 4000, pid: 9 })).toBe('not_found');
+    expect(await refused({ port: 3000, pid: 4243 })).toBe('stale');
+    expect(await refused({ port: 3001, pid: 77 })).toBe('invalid_pid');
+    // What the system says of the signal.
+    fail = 'ESRCH';
+    expect(await refused({ port: 3000, pid: 4242 })).toBe('not_found');
+    fail = 'EPERM';
+    expect(await refused({ port: 3000, pid: 4242 })).toBe('permission_denied');
+    expect(ended).toEqual([4242]);
+    // The look is a new one each time, not the cached list.
+    fail = undefined;
+    listed = [{ port: 3000, process: 'vite', pid: 5000 }];
+    expect(await refused({ port: 3000, pid: 4242 })).toBe('stale');
   });
 });
 

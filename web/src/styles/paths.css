@@ -93,3 +93,18 @@
 .path-input-option.sel {
   background: var(--bg-3);
 }
+/* A folder used before: its path, and the button that removes it, shown
+   on the row under the pointer or the keyboard. */
+.path-input-forget {
+  margin-left: auto;
+  visibility: hidden;
+}
+.path-input-option:hover .path-input-forget,
+.path-input-option.sel .path-input-forget {
+  visibility: visible;
+}
+@media (hover: none) {
+  .path-input-forget {
+    visibility: visible;
+  }
+}

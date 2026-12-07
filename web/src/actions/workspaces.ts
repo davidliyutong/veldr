@@ -6,42 +6,61 @@ import { confirmDetachedTabs, isDetachedWindow } from '../detachedWindow';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
 import { saveWorkspacePresets } from '../state/workspacePresets';
+import { lastWorkspaceMachine } from '../state/recentDirs';
 import { closingGroup, rememberWorkspace } from '../closedPanes';
 import { confirmUnsaved } from '../unsaved';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
 import { editWorkspaceDialog, newWorkspaceDialog } from '../dialog';
-import { current, ensureVaultReady, slotIndex, undoable, whenLoaded, workspaceTitle } from './context';
+import {
+  confirmBulkClose,
+  current,
+  ensureVaultReady,
+  quotedNames,
+  slotIndex,
+  undoable,
+  whenLoaded,
+  workspaceTitle,
+  type CloseOptions,
+} from './context';
 
 export interface WorkspaceActionDeps {
   newTab(m?: string, ws?: string, argv?: string[]): Promise<void>;
-  undoClose(): void;
-  closeWorkspaces(m: string, ids: string[]): Promise<void>;
+  undoClose(group?: number): void;
+  closeWorkspaces(m: string, ids: string[], opts?: CloseOptions): Promise<void>;
 }
 
 export function createWorkspaceActions(self: WorkspaceActionDeps) {
   return {
     /** Creates a workspace and opens a terminal in it. Without a directory the
      * dialog asks for one and a name; without a name it is shown with its
-     * directory's (L.workspaceTitle). */
+     * directory's (L.workspaceTitle). Without a machine the dialog offers
+     * the connected ones, the one the last workspace was made on first
+     * (state/recentDirs.ts), else the one shown. */
     async newWorkspace(m?: string, cwd?: string, name = '') {
-      m ??= useStore.getState().machineId;
+      const pick = m === undefined && cwd === undefined;
+      m ??= (pick && lastWorkspaceMachine()) || useStore.getState().machineId;
       if (!m) return;
-      useStore.getState().selectMachine(m);
-      terms.subscribe(m);
+      // Where a new workspace's folder starts on a machine: the focused
+      // terminal's there, else the home.
+      const startDir = (id: string) => {
+        const c = current();
+        return (c?.m === id && terms.directory(id, c.focused)) || useStore.getState().machines[id]?.info?.home || '~';
+      };
       let presets: string[] | undefined;
       let passphrase: string | undefined;
       if (cwd === undefined) {
         void ensureVaultReady();
-        const c = current();
-        const def = (c?.m === m && terms.directory(m, c.focused)) || useStore.getState().machines[m]?.info?.home || '~';
-        const input = await newWorkspaceDialog(m, def);
+        const input = await newWorkspaceDialog(m, startDir(m), pick ? startDir : undefined);
         if (!input) return;
+        if (input.m) m = input.m;
         cwd = input.cwd;
         name = input.label;
         presets = input.presets;
         passphrase = input.passphrase;
       }
+      useStore.getState().selectMachine(m);
+      terms.subscribe(m);
       const id = L.newId();
       const own = name.trim();
       const dir = cwd;
@@ -57,10 +76,11 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
       await self.newTab(m, id);
     },
 
-    /** Closes a workspace at once, without asking: its terminals end
-     * the undo time later, and Undo Close brings it back until then. */
-    async closeWorkspace(m: string, ws: string) {
-      return self.closeWorkspaces(m, [ws]);
+    /** Closes a workspace at once: its terminals end the undo time later,
+     * and Undo Close brings it back until then. It asks first only about
+     * unsaved changes and before agents at work end. */
+    async closeWorkspace(m: string, ws: string, opts: CloseOptions = {}) {
+      return self.closeWorkspaces(m, [ws], opts);
     },
 
     /** Moves a workspace to a slot of its machine's workspaces. */
@@ -77,21 +97,34 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
     },
 
     /** Closes every other workspace of a machine, as closeWorkspaces does. */
-    async closeOtherWorkspaces(m: string, ws: string) {
+    async closeOtherWorkspaces(m: string, ws: string, opts: CloseOptions = {}) {
       const others = (terms.layout(m)?.workspaces ?? []).filter((w) => w.id !== ws).map((w) => w.id);
-      if (others.length) await self.closeWorkspaces(m, others);
+      if (others.length) await self.closeWorkspaces(m, others, opts);
     },
 
-    /** Closes workspaces of a machine at once, without asking (but for
-     * unsaved changes): their terminals end the undo time later, and one Undo
-     * Close brings them all back, at their places, until then. */
-    async closeWorkspaces(m: string, ids: string[]) {
+    /** Closes workspaces of a machine: their terminals end the undo time
+     * later, and one Undo Close brings them all back, at their places, until
+     * then. Several that end terminals, or one whose agents are at work,
+     * ask first, naming them and what ends (confirmBulkClose), unless the
+     * user held the menu item that said so (`held`). */
+    async closeWorkspaces(m: string, ids: string[], opts: CloseOptions = {}) {
       const layout = terms.layout(m);
       const list = ids.map((id) => layout?.workspaces.find((w) => w.id === id)).filter((w) => w !== undefined);
       if (!list.length) return;
       const allPanes = list.flatMap((w) => w.tabs.flatMap(L.tabPanes));
       if (!(await confirmUnsaved(m, allPanes))) return;
       if (!isDetachedWindow() && !(await confirmDetachedTabs(m, allPanes))) return;
+      const sure = await confirmBulkClose(m, allPanes, {
+        held: opts.held,
+        bulk: list.length > 1,
+        title:
+          list.length === 1
+            ? t('guard.closeWorkspaceTitle', { label: workspaceTitle(m, list[0]) })
+            : t('guard.closeWorkspacesTitle', { n: list.length }),
+        subject: list.length > 1 ? t('guard.workspacesNamed', { names: quotedNames(list.map((w) => workspaceTitle(m, w))) }) : undefined,
+        confirm: list.length === 1 ? t('command.workspace.close') : t('menu.closeWorkspaces', { n: list.length }),
+      });
+      if (!sure) return;
       // What they hold now: another client may have changed them meanwhile.
       const now = terms.layout(m);
       if (!now) return;
@@ -100,7 +133,7 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
       const closed = list.flatMap((w) => rememberWorkspace(m, now, w.id, at, group) ?? []);
       const message =
         list.length === 1 ? t('closed.workspace', { label: workspaceTitle(m, list[0]) }) : t('closed.workspaces', { n: list.length });
-      undoable(m, closed, message, () => self.undoClose(), true);
+      undoable(m, group, closed, message, (g) => self.undoClose(g), true);
       terms.mutate(m, (l) => ids.reduce((acc, id) => L.closeWorkspace(acc, id), l));
     },
 

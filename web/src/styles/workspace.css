@@ -655,6 +655,27 @@
   color: var(--fg-dim);
   white-space: nowrap;
 }
+/* A side chat's pill (`/btw`): a button back to the chat it is of. */
+.pane-header .chat-side-pill {
+  flex: none;
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+}
+.pane-header button.chat-side-pill {
+  cursor: pointer;
+}
+.pane-header .chat-side-pill > .ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pane-header .chat-side-pill .lucide {
+  width: 12px;
+  height: 12px;
+}
 .pane-header .chat-state + .pane-plugin-actions,
 .pane-header .chat-state ~ .pane-actions {
   margin-left: 0;

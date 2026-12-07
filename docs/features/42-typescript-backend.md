@@ -66,7 +66,7 @@ The chat host ([37](37-agent-chats.md)) is the `chat-host` command of the same e
 
 The journal is SQLite in a worker thread (`journal.ts`, which opens, migrates and serves it), because a write that waits (a dead network mount, a slow sync) would otherwise stop every chat's output and connection. Invariant: a chat's events reach its connections only once stored, in the order made, and the worker refuses an append unless the chat already has the event before it, so a failed write fails the chat and the log never has a hole. Stored events waiting for the journal are bounded (64 MiB); past that the chats that make more fail.
 
-Every process the host and its adapters start goes through `AgentProcesses` (`features/chat/machine/agentproc.ts`): a process group of its own, the end of its standard error kept, ended gracefully (input closed, SIGTERM, then SIGKILL to the group).
+Every process the host and its adapters start goes through `AgentProcesses` (`features/chat/machine/agentproc.ts`): a process group of its own, the end of its standard error kept, ended gracefully (input closed, SIGTERM, then SIGKILL to the group), and on record in the run directory while it has a process (`features/chat/machine/groups.ts`), so that the next host or the node's housekeeping ends what a host that was killed left, provably its own only ([37](37-agent-chats.md#the-chat-host)).
 
 The adapters implement `features/chat/machine/adapter.ts` and are given to the host by name (`chatAdapters`, `backend/hosts/machine/features.ts`):
 

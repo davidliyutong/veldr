@@ -19,6 +19,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Copy, MoveHorizontal, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
 import { openMenu, type MenuEntry } from '../contextMenu';
+import { copyWithFeedback } from '../ui/toast';
 import { useFindTarget } from '../findTarget';
 import { t } from '../i18n';
 import { isCommandKey, keyHint } from '../keymap';
@@ -190,9 +191,12 @@ export interface PdfViewProps {
   /** Optional persistence key (machine, optional pane, path) for saving/restoring
    * page, zoom and scroll position across pane close and app reload. */
   storageKey?: DocKey;
+  /** The file's own entries (Download, Copy Path, Reveal…), after the
+   * document's in its context menu. */
+  menu?: () => MenuEntry[];
 }
 
-export function PdfView({ blob, url, version, title, scroll, storageKey }: PdfViewProps) {
+export function PdfView({ blob, url, version, title, scroll, storageKey, menu }: PdfViewProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const targetKey = `pdf:${useId()}`;
@@ -489,11 +493,11 @@ export function PdfView({ blob, url, version, title, scroll, storageKey }: PdfVi
     const seed =
       trimmedSel && !trimmedSel.includes('\n') && !trimmedSel.includes('\r') && trimmedSel.length <= 200 ? trimmedSel : undefined;
     const entries: MenuEntry[] = [];
-    if (rawSel)
-      entries.push({ label: t('surface.copy'), icon: <Copy />, run: () => void navigator.clipboard?.writeText(rawSel).catch(() => {}) });
+    if (rawSel) entries.push({ label: t('surface.copy'), icon: <Copy />, run: () => void copyWithFeedback(rawSel) });
     entries.push({ label: t('preview.pdf.find'), hint: keyHint('find.open'), icon: <Search />, run: () => openFind(seed) });
     entries.push('sep');
     entries.push({ label: t('preview.pdf.resetZoom'), icon: <RotateCcw />, run: () => zoom('reset') });
+    if (menu) entries.push('sep', ...menu());
     openMenu(e, entries);
   };
 

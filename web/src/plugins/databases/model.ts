@@ -116,6 +116,8 @@ export interface RowEditorState {
  * is now, null when it is gone. */
 export interface ConflictState {
   current: Record<string, unknown> | null;
+  /** A delete of several rows the conflict stopped: how many, none deleted. */
+  rows?: number;
 }
 
 /** The values of a row's key columns. */

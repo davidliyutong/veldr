@@ -321,6 +321,28 @@ describe('the gate', () => {
     });
   });
 
+  test('several variables are deleted in one request, behind the gate', async () => {
+    const v = await vault();
+    for (const name of ['A', 'B', 'C']) await v.call('PUT', `/vars/${name}`, { value: `v-${name}` });
+    // Without a session nothing goes.
+    expect(await v.call('POST', '/vars/delete', { names: ['A', 'B'] }, { token: 'nope' })).toMatchObject({
+      status: 401,
+      json: { error: 'vault_session' },
+    });
+    expect((await v.call('GET', '')).json.variables.map((x: { name: string }) => x.name)).toEqual(['A', 'B', 'C']);
+    // A name that is not there (or named twice) is said, and the others go.
+    const r = await v.call('POST', '/vars/delete', { names: ['A', 'NOPE', 'C', 'A'] });
+    expect(r).toMatchObject({ status: 200, json: { deleted: ['A', 'C'], missing: ['NOPE'] } });
+    expect((await v.call('GET', '')).json.variables.map((x: { name: string }) => x.name)).toEqual(['B']);
+    // Each deletion is audited by name.
+    const audit = v.t.audit.text();
+    expect(audit.match(/"event":"vault\.deleted"/g)).toHaveLength(2);
+    // Too many names, or none that parse, are refused whole.
+    expect((await v.call('POST', '/vars/delete', { names: 'B' })).status).toBe(400);
+    expect((await v.call('POST', '/vars/delete', { names: [] })).json).toEqual({ deleted: [], missing: [] });
+    expect((await v.call('GET', '')).json.variables).toHaveLength(1);
+  });
+
   test('routes that change state are guarded', async () => {
     const rw = await vault();
     const viewer = testHub({
@@ -330,7 +352,7 @@ describe('the gate', () => {
     });
     const { problems, checked } = await checkGuarded(rw.t, viewer, { machine: 'm1' });
     expect(problems).toEqual([]);
-    expect(checked.length).toBe(25);
+    expect(checked.length).toBe(26);
   });
 });
 

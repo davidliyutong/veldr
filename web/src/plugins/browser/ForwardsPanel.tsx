@@ -1,141 +1,153 @@
-// Right-hand "Port Forwards" panel (`browser.forwards`), laid out as the
-// other panels are: in its header (PanelActions) This machine / All and
-// Refresh, then the forwards as a list in a box per Hub, and the add form
-// at the bottom.
-// - Defaults to current machine with a toggle to All machines.
-// - Grouped cleanly by Hub (`ForwardGroup[]`) so P5c multi-hub grouping slots
-//   in without changing row rendering.
-// - Each row shows `machine:remotePort → localhost:localPort`, the machine's
-//   status, the auto/manual tag, label and connections, and its actions:
-//   copy URL, Open in Browser / Open in OS Browser for probed http(s) ports,
-//   then change local port (409 port_in_use handling), rename, convert to
-//   manual and stop (asked first when it loses something: a kept forward's
-//   port and label, open connections); a failed action's error is shown in
-//   its row.
-// - Adding a forward from the panel grants that port on this client; its
-//   machine is chosen in the app's searchable list (components/Picker.tsx),
-//   each machine with its status, as the rows show it.
-// - Non-same-host clients (`available === false`) get a read-only view.
-
-import { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, ExternalLink, Globe, Lock, Network, Pencil, Pin, Plus, RefreshCw, Square, Wrench } from 'lucide-react';
-import { Picker, type PickerItem } from '../../components/Picker';
+// The right-hand Ports panel (`browser.forwards`,
+// docs/features/32-browser-and-ports.md): the ports of the machine the main
+// view shows, in groups — Forwarded (its forwards, and those that could not
+// be made, each with why and Retry), Listening (the other ports its programs
+// listen on, read from the machine, with the program and its process), and
+// Other machines (the forwards of other machines and Hubs).
+//
+// A row is its port, its label or program, a state (ports.ts portStatus) and
+// where it answers on this computer. A press opens it in a browser pane (a
+// port that is no web server is forwarded instead); its actions, under the
+// pointer and in its context menu: Open (with ⌘/Ctrl in the system browser),
+// Forward or Stop forwarding, Copy address. A double click on the label
+// renames it in place. Stopping a forward asks nothing: forwarding the port
+// again gives back its local port, label and mode. Ending the program on the
+// machine asks first.
+//
+// The forwards kept until stopped come back after a restart: the hub (the
+// desktop app, in remote Hub mode) keeps them. One it could not make again
+// is a row of Forwarded with why, the local port it had, Retry (on that
+// port), Change Local Port… and Remove, which forgets it.
+//
+// Several rows are selected with ⌘/Ctrl (one) and Shift (a range), as in
+// every list (ui/useSelection.ts), and stopped or forwarded together from
+// the bar above the list or the menu of one of them.
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { ChevronDown, ChevronRight, ExternalLink, Globe, Lock, Network, Play, Plus, Square, X } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
-import { Badge, CopyButton, EmptyState, PanelActions, Segmented } from '../../ui';
 import { host, hostCaps } from '../../host';
-import { t } from '../../i18n';
-import { machineStatusLabel } from '../../lib/machine';
+import { hasMessage, t, type MessageKey } from '../../i18n';
+import { isMac } from '../../keys';
+import { apiErrorText } from '../../lib/api';
 import { useStore } from '../../state/store';
+import {
+  CopyButton,
+  EmptyState,
+  ErrorState,
+  InlineRename,
+  List,
+  ListRow,
+  LoadingState,
+  PanelActions,
+  RefreshButton,
+  renameClick,
+  SelectionBar,
+  Spinner,
+  StatusBadge,
+  useAsyncAction,
+  useSelection,
+  type RowSelection,
+} from '../../ui';
 import {
   applyRemoteForwardsEvent,
   browserApi,
   BrowserError,
   errorText,
   grantForward,
+  isRemote,
   loadForwards,
   noteForward,
   openBrowserTab,
   revokeForward,
   useForwards,
   type Forward,
-  type PortProtocol,
+  type ForwardChangeInput,
+  type Unrestored,
 } from './api';
-import { forwardKey, markForwardStopped, unloadForward } from './frames';
+import { ForwardDialog } from './ForwardDialog';
+import { markForwardStopped, unloadForward } from './frames';
+import { useDelayed } from './useDelayed';
+import {
+  localAddress,
+  localPort,
+  noteFailure,
+  noteScan,
+  noteScanError,
+  noteStopped,
+  openable,
+  PORT_GROUPS,
+  portRows,
+  portStatus,
+  remapOf,
+  rowId,
+  schemeOf,
+  usePorts,
+  type PortGroupId,
+  type PortRow,
+} from './ports';
 import './browser.css';
 
-export interface ForwardGroup {
-  hubId: string;
-  hubLabel?: string;
-  forwards: Forward[];
+/** How often the machine's listening ports are read while the panel shows. */
+export const PORTS_POLL_MS = 10_000;
+
+const copy = (text: string) => void navigator.clipboard?.writeText(text).catch(() => {});
+
+/** Why the listening ports could not be read. */
+function scanErrorText(e: unknown, machine: string): string {
+  if (e instanceof BrowserError && e.code === 'offline') return t('browser.error.offline', { machine });
+  return t('browser.portsFailed');
 }
 
-/** Groups forwards by Hub (`hubId ?? 'local'`), placing `'local'` first and
- * sorting remote Hubs by display label (or ID) and rows by machine then port. */
-export function groupForwardsByHub(forwards: readonly Forward[], hubLabels?: Readonly<Record<string, string>>): ForwardGroup[] {
-  if (!forwards.length) return [];
-  const byHub = new Map<string, Forward[]>();
-  for (const f of forwards) {
-    const hubId = f.hubId || 'local';
-    let list = byHub.get(hubId);
-    if (!list) {
-      list = [];
-      byHub.set(hubId, list);
-    }
-    list.push(f);
+/** Why the program could not be ended. */
+function stopProcessErrorText(e: unknown, machine: string): string {
+  if (e instanceof BrowserError) {
+    const key = `browser.forwardsPanel.stopProcessError.${e.code}`;
+    if (hasMessage(key)) return t(key as MessageKey, { machine });
+    return apiErrorText(e);
   }
-  const hubIds = [...byHub.keys()].sort((a, b) => {
-    if (a === 'local') return -1;
-    if (b === 'local') return 1;
-    const la = hubLabels?.[a] ?? a;
-    const lb = hubLabels?.[b] ?? b;
-    return la.localeCompare(lb) || a.localeCompare(b);
-  });
-  return hubIds.map((hubId) => ({
-    hubId,
-    hubLabel: hubLabels?.[hubId] ?? (hubId !== 'local' ? hubId : undefined),
-    forwards: [...byHub.get(hubId)!].sort((a, b) => a.m.localeCompare(b.m) || a.port - b.port),
-  }));
+  return errorText(e, machine);
 }
 
-const isHttpProto = (p?: PortProtocol): p is 'http' | 'https' => p === 'http' || p === 'https';
-
-/** The address a forward is reached at on this computer. */
-const localUrl = (f: Forward, proto?: PortProtocol) => `${proto === 'https' ? 'https' : 'http'}://localhost:${f.local}`;
-
-type RowEdit = { kind: 'local'; key: string; value: string } | { kind: 'label'; key: string; value: string };
-/** A failed row action: shown in the row it belongs to. */
-type RowError = { key: string; text: string };
+/** Why a kept forward was not made again. */
+function unrestoredText(u: Unrestored, machine: string): string {
+  const key = `browser.forwardsPanel.unrestored.${u.error}`;
+  return t((hasMessage(key) ? key : 'browser.forwardsPanel.unrestored.other') as MessageKey, { machine, local: u.local, port: u.port });
+}
 
 export function ForwardsPanel() {
   const machineId = useStore((s) => s.machineId);
   const machines = useStore((s) => s.machines);
   const order = useStore((s) => s.order);
   const viewOnly = useStore((s) => s.viewOnly);
-
   const forwards = useForwards((s) => s.forwards);
+  const unrestored = useForwards((s) => s.unrestored);
   const available = useForwards((s) => s.available);
-
-  const [scope, setScope] = useState<'current' | 'all'>('current');
-  const [protos, setProtos] = useState<Record<string, PortProtocol>>({});
-  const [edit, setEdit] = useState<RowEdit | undefined>();
-  const [rowError, setRowError] = useState<RowError | undefined>();
-  const [busyKey, setBusyKey] = useState<string | undefined>();
+  const scans = usePorts((s) => s.scans);
+  const failures = usePorts((s) => s.failures);
 
   const caps = hostCaps();
   const remoteMode = caps.forwards || caps.mode === 'remote';
-  const [hubLabels, setHubLabels] = useState<Record<string, string>>({});
+  const [hubs, setHubs] = useState<{ active?: string; labels: Record<string, string> }>({ labels: {} });
+  const [collapsed, setCollapsed] = useState<Partial<Record<PortGroupId, boolean>>>({});
+  const [busy, setBusy] = useState<Record<string, true>>({});
+  /** A failed change of a row (rename, keep, ending its program), in the row. */
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [renaming, setRenaming] = useState<string | undefined>();
+  const [dialog, setDialog] = useState<{ forward?: Forward } | undefined>();
+  const timers = useRef(new Set<number>());
 
-  // Add-forward form state: in remote Hub mode every machine on the remote Hub
-  // (including its own `local` machine) can be forwarded to this desktop.
-  const remoteMachines = useMemo(
+  const machine = machineId ? machines[machineId] : undefined;
+  const machineReady = machine?.status === 'ready';
+  const readOnly = available === false || viewOnly;
+  const labelOf = useCallback((m: string) => machines[m]?.label ?? m, [machines]);
+
+  // The machines a port can be forwarded from: on a remote Hub every
+  // machine, its own host included; else the ssh machines.
+  const forwardable = useMemo(
     () => order.map((id) => machines[id]).filter((m): m is NonNullable<typeof m> => !!m && (remoteMode || m.kind === 'ssh')),
     [order, machines, remoteMode],
   );
-  // The machine the user chose in the form; until then (or once it is gone)
-  // the form shows the main view's machine, else the first one. Derived, not
-  // synced by an effect, so the main view's machine never overrides a choice.
-  const [pickedMachine, setPickedMachine] = useState<string | undefined>();
-  const addMachine = useMemo(() => {
-    const eligible = (id: string | undefined) => !!id && remoteMachines.some((m) => m.id === id);
-    if (eligible(pickedMachine)) return pickedMachine!;
-    if (eligible(machineId)) return machineId!;
-    return remoteMachines[0]?.id ?? '';
-  }, [pickedMachine, machineId, remoteMachines]);
-  const machineItems = useMemo<PickerItem[]>(
-    () =>
-      remoteMachines.map((m) => ({
-        value: m.id,
-        label: m.label,
-        description: machineStatusLabel(m),
-        icon: <span className={`mstatus ms-${m.status}`} aria-hidden />,
-      })),
-    [remoteMachines],
-  );
-  const [addRemotePort, setAddRemotePort] = useState('');
-  const [addLocalPort, setAddLocalPort] = useState('');
-  const [addLabel, setAddLabel] = useState('');
-  const [addError, setAddError] = useState('');
-  const [adding, setAdding] = useState(false);
 
   useEffect(() => {
     void loadForwards();
@@ -153,7 +165,7 @@ export function ForwardsPanel() {
           if (dead) return;
           const labels: Record<string, string> = {};
           for (const h of snap.hubs) labels[h.id] = h.name || h.id;
-          setHubLabels(labels);
+          setHubs({ active: snap.activeHubId ?? undefined, labels });
         })
         .catch(() => {});
     };
@@ -165,227 +177,423 @@ export function ForwardsPanel() {
     };
   }, [caps.hubs]);
 
-  const visibleForwards = useMemo(
-    () => (scope === 'all' || !machineId ? forwards : forwards.filter((f) => f.m === machineId)),
-    [forwards, scope, machineId],
+  /** Reads a machine's listening ports; why not, when it fails (the ports
+   * read before stay). */
+  const scan = useCallback(
+    async (m: string, signal?: AbortSignal): Promise<string | undefined> => {
+      try {
+        const ports = await browserApi.listening(m, signal, true);
+        if (!signal?.aborted) noteScan(m, ports, Date.now());
+        return undefined;
+      } catch (e) {
+        if (signal?.aborted) return undefined;
+        const text = scanErrorText(e, labelOf(m));
+        noteScanError(m, text);
+        return text;
+      }
+    },
+    [labelOf],
   );
 
-  // Lazily probe listening ports for visible forwarded machines so http(s)
-  // forwards offer Open in Browser / Open in OS Browser actions.
-  const probeMachineList = useMemo(() => {
+  // The machine shown: read when the panel opens and the machine changes,
+  // then every PORTS_POLL_MS while the window is visible; it ends with the
+  // panel.
+  useEffect(() => {
+    if (!machineId || !machineReady) return;
+    const ac = new AbortController();
+    void scan(machineId, ac.signal);
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void scan(machineId, ac.signal);
+    }, PORTS_POLL_MS);
+    return () => {
+      ac.abort();
+      window.clearInterval(id);
+    };
+  }, [machineId, machineReady, scan]);
+
+  // The other machines with forwards, once: what their ports speak, so a
+  // forward of a web server offers Open.
+  const others = useMemo(() => {
     const ids = new Set<string>();
-    for (const f of visibleForwards) {
-      if (machines[f.m]?.status === 'ready') ids.add(f.m);
+    for (const f of forwards) {
+      const sameHub = !f.hubId || !hubs.active || f.hubId === hubs.active;
+      if (sameHub && f.m !== machineId && machines[f.m]?.status === 'ready') ids.add(f.m);
     }
     return [...ids].sort().join('\n');
-  }, [visibleForwards, machines]);
+  }, [forwards, machines, machineId, hubs.active]);
+  useEffect(() => {
+    if (!others) return;
+    const ac = new AbortController();
+    for (const m of others.split('\n')) void scan(m, ac.signal);
+    return () => ac.abort();
+  }, [others, scan]);
 
   useEffect(() => {
-    if (!probeMachineList) return;
-    const ac = new AbortController();
-    const ids = probeMachineList.split('\n');
-    for (const id of ids) {
-      browserApi
-        .listening(id, ac.signal, true)
-        .then((ports) => {
-          if (ac.signal.aborted) return;
-          setProtos((prev) => {
-            const next = { ...prev };
-            let changed = false;
-            for (const p of ports) {
-              if (!p.protocol) continue;
-              const pk = forwardKey(id, p.port);
-              if (next[pk] !== p.protocol) {
-                next[pk] = p.protocol;
-                changed = true;
-              }
-            }
-            return changed ? next : prev;
-          });
-        })
-        .catch(() => {
-          /* ignore transient probe failures */
-        });
-    }
-    return () => ac.abort();
-  }, [probeMachineList]);
+    const pending = timers.current;
+    return () => {
+      for (const id of pending) window.clearTimeout(id);
+    };
+  }, []);
 
-  const groups = useMemo(() => groupForwardsByHub(visibleForwards, hubLabels), [visibleForwards, hubLabels]);
-  const readOnly = available === false || viewOnly;
+  const [refresh, refreshing] = useAsyncAction(
+    async () => {
+      await loadForwards();
+      if (!machineId || !machineReady) return;
+      const failed = await scan(machineId);
+      if (failed) throw new Error(failed);
+    },
+    (e) => (e instanceof Error ? e.message : String(e)),
+  );
 
-  const handleOpenBrowser = (f: Forward, proto: 'http' | 'https') => {
-    grantForward(f.m, f.port);
-    void openBrowserTab(f.m, `${proto}://localhost:${f.port}/`);
-  };
+  const groups = useMemo(
+    () => portRows({ machineId, activeHubId: hubs.active, forwards, unrestored, scans, failures, remote: isRemote }),
+    // machines and remoteMode: whether a machine needs a forward follows them.
+    [machineId, hubs.active, forwards, unrestored, scans, failures, machines, remoteMode],
+  );
+  const shownIds = useMemo(() => PORT_GROUPS.flatMap((g) => (collapsed[g] ? [] : groups[g].map((r) => r.id))), [groups, collapsed]);
+  const byId = useMemo(() => new Map(PORT_GROUPS.flatMap((g) => groups[g]).map((r) => [r.id, r] as const)), [groups]);
+  const selection = useSelection({ ids: shownIds, onRename: (id) => (byId.get(id)?.forward && !readOnly ? setRenaming(id) : undefined) });
+  const total = groups.forwarded.length + groups.detected.length + groups.other.length;
 
-  const handleOpenOs = (f: Forward, proto: 'http' | 'https') => {
-    window.open(`${proto}://localhost:${f.local}/`, '_blank', 'noopener,noreferrer');
-  };
+  // ---- What a row can do ----
 
-  const handleToManual = async (f: Forward) => {
-    const k = forwardKey(f.m, f.port);
-    setRowError(undefined);
-    setBusyKey(k);
+  /** A forward of another Hub than this window's: shown, not changed here. */
+  const foreign = (row: PortRow) => !!row.hubId && !!hubs.active && row.hubId !== hubs.active;
+  const canForward = (row: PortRow) => !readOnly && !foreign(row) && row.needsForward && !row.forward;
+  const canStop = (row: PortRow) => !readOnly && !foreign(row) && !!row.forward;
+  /** A kept forward that is not made: forgotten, not stopped. */
+  const canRemove = (row: PortRow) => !readOnly && !foreign(row) && !!row.saved && !row.forward;
+  const canPane = (row: PortRow) =>
+    !viewOnly && openable(row) && !foreign(row) && (!!row.forward || !row.needsForward || available !== false);
+  const canExternal = (row: PortRow) => openable(row) && (localPort(row) !== undefined || canForward(row));
+  const canStopProcess = (row: PortRow) => !readOnly && !foreign(row) && row.listening?.pid !== undefined;
+
+  const setBusyId = (id: string, on: boolean) =>
+    setBusy((b) => {
+      const next = { ...b };
+      if (on) next[id] = true;
+      else delete next[id];
+      return next;
+    });
+  const setNote = (id: string, text: string | undefined) =>
+    setNotes((n) => {
+      const next = { ...n };
+      if (text) next[id] = text;
+      else delete next[id];
+      return next;
+    });
+
+  /** Forwards the row's port: as it was before it was stopped here, else
+   * kept until stopped. A failure stays in the row. */
+  const forward = async (row: PortRow, mode?: 'auto'): Promise<Forward | undefined> => {
+    if (busy[row.id]) return undefined;
+    if (row.saved) return restore(row);
+    const had = usePorts.getState().stopped[row.id];
+    const first: ForwardChangeInput = {
+      mode: mode ?? had?.mode ?? 'manual',
+      ...(had?.label ? { label: had.label } : {}),
+      ...(had && had.local !== row.port && had.local >= 1024 ? { local: had.local } : {}),
+    };
+    setBusyId(row.id, true);
+    setNote(row.id, undefined);
+    noteFailure(row.id, undefined);
     try {
-      const updated = await browserApi.set(f.m, f.port, { mode: 'manual' });
-      noteForward(updated);
-    } catch (e) {
-      setRowError({ key: k, text: errorText(e, machines[f.m]?.label ?? f.m, f.local) });
-    } finally {
-      setBusyKey(undefined);
-    }
-  };
-
-  const handleStop = async (f: Forward) => {
-    // A kept forward loses its port and label, open connections close: asked
-    // first. An unused automatic one comes back when the port is used again.
-    if (f.mode === 'manual' || f.connections > 0) {
-      const ok = await confirmDialog({
-        title: t('browser.forwardsPanel.stopTitle', { port: f.port }),
-        message: t(f.connections > 0 ? 'browser.forwardsPanel.stopMessageConnections' : 'browser.forwardsPanel.stopMessage', {
-          mapping: `${machines[f.m]?.label ?? f.m}:${f.port} → localhost:${f.local}`,
-          n: f.connections,
-        }),
-        confirm: t('browser.forwardsPanel.stop'),
-        danger: true,
-      });
-      if (!ok) return;
-    }
-    const k = forwardKey(f.m, f.port);
-    setRowError(undefined);
-    setBusyKey(k);
-    revokeForward(f.m, f.port);
-    markForwardStopped(f.m, f.port);
-    try {
-      await browserApi.stop(f.m, f.port);
-    } catch {
-      /* already gone */
-    } finally {
-      unloadForward(f.m, f.port);
-      void loadForwards();
-      setBusyKey(undefined);
-    }
-  };
-
-  const handleSaveEdit = async (f: Forward) => {
-    if (!edit) return;
-    const k = forwardKey(f.m, f.port);
-    const label = machines[f.m]?.label ?? f.m;
-    const fail = (text: string) => setRowError({ key: k, text });
-    setRowError(undefined);
-    if (edit.kind === 'local') {
-      const nextLocal = Number(edit.value.trim());
-      if (!Number.isInteger(nextLocal) || nextLocal < 1024 || nextLocal > 65535) {
-        fail(t('browser.forwardsPanel.invalidLocalPort'));
-        return;
-      }
-      setBusyKey(k);
+      let f: Forward;
       try {
-        const updated = await browserApi.set(f.m, f.port, { local: nextLocal });
-        noteForward(updated);
-        setEdit(undefined);
+        f = await browserApi.set(row.m, row.port, first);
       } catch (e) {
-        if (e instanceof BrowserError && e.code === 'port_in_use') {
-          fail(t('browser.error.port_in_use', { port: nextLocal }));
-        } else {
-          fail(errorText(e, label, nextLocal));
+        // The port it had here was taken meanwhile: another one.
+        if (first.local === undefined || !(e instanceof BrowserError) || e.code !== 'port_in_use') throw e;
+        f = await browserApi.set(row.m, row.port, { mode: first.mode, ...(first.label ? { label: first.label } : {}) });
+      }
+      grantForward(row.m, row.port);
+      noteForward(f);
+      noteStopped(row.id, undefined);
+      return f;
+    } catch (e) {
+      noteFailure(row.id, { code: e instanceof BrowserError ? e.code : 'failed', text: errorText(e, labelOf(row.m), row.port) });
+      return undefined;
+    } finally {
+      setBusyId(row.id, false);
+    }
+  };
+
+  /** Retry of a kept forward that was not made again: as the hub keeps it,
+   * so on the local port it had and no other. Why not stays in its row,
+   * which the hub's list gives. */
+  const restore = async (row: PortRow): Promise<Forward | undefined> => {
+    setBusyId(row.id, true);
+    setNote(row.id, undefined);
+    try {
+      const f = await browserApi.set(row.m, row.port, {});
+      grantForward(row.m, row.port);
+      noteForward(f);
+      return f;
+    } catch {
+      await loadForwards();
+      return undefined;
+    } finally {
+      setBusyId(row.id, false);
+    }
+  };
+
+  /** Forgets kept forwards that are not made. */
+  const remove = async (rows: PortRow[]) => {
+    const targets = rows.filter((r) => canRemove(r) && !busy[r.id]);
+    if (!targets.length) return;
+    for (const r of targets) setBusyId(r.id, true);
+    await Promise.all(targets.map((r) => browserApi.stop(r.m, r.port).catch(() => undefined)));
+    await loadForwards();
+    for (const r of targets) {
+      setBusyId(r.id, false);
+      setNote(r.id, undefined);
+    }
+  };
+
+  /** Stops forwards, asking nothing: what each had is kept for Forward. */
+  const stop = async (rows: PortRow[]) => {
+    const targets = rows.filter((r) => canStop(r) && !busy[r.id]);
+    if (!targets.length) return;
+    for (const r of targets) setBusyId(r.id, true);
+    await Promise.all(
+      targets.map(async (r) => {
+        const f = r.forward!;
+        noteStopped(r.id, { local: f.local, label: f.label, mode: f.mode });
+        revokeForward(f.m, f.port);
+        markForwardStopped(f.m, f.port);
+        try {
+          await browserApi.stop(f.m, f.port);
+        } catch {
+          /* already gone */
+        } finally {
+          unloadForward(f.m, f.port);
         }
-      } finally {
-        setBusyKey(undefined);
-      }
+      }),
+    );
+    await loadForwards();
+    for (const r of targets) {
+      setBusyId(r.id, false);
+      setNote(r.id, undefined);
+    }
+    selection.clear();
+  };
+
+  const forwardAll = async (rows: PortRow[]) => {
+    await Promise.all(rows.filter(canForward).map((r) => forward(r)));
+    selection.clear();
+  };
+
+  const change = async (row: PortRow, c: ForwardChangeInput) => {
+    setBusyId(row.id, true);
+    setNote(row.id, undefined);
+    try {
+      noteForward(await browserApi.set(row.m, row.port, c));
+    } catch (e) {
+      setNote(row.id, errorText(e, labelOf(row.m), row.port));
+    } finally {
+      setBusyId(row.id, false);
+    }
+  };
+
+  /** Saves the label typed in place; why not, in the field, when it fails. */
+  const rename = async (row: PortRow, label: string) => {
+    try {
+      noteForward(await browserApi.set(row.m, row.port, { label }));
+    } catch (e) {
+      throw new Error(errorText(e, labelOf(row.m), row.port));
+    }
+  };
+
+  const open = async (row: PortRow, external: boolean) => {
+    const scheme = schemeOf(row);
+    if (!external) {
+      if (canPane(row)) void openBrowserTab(row.m, `${scheme}://localhost:${row.port}/`);
       return;
     }
+    // The system browser reaches the port where it answers here: through a
+    // forward, made now when there is none (ended when unused).
+    const local = localPort(row) ?? (canForward(row) ? (await forward(row, 'auto'))?.local : undefined);
+    if (local !== undefined) window.open(`${scheme}://localhost:${local}/`, '_blank', 'noopener,noreferrer');
+  };
 
-    const nextLabel = edit.value.trim();
-    setBusyKey(k);
+  /** What a press on the row does: the page in a pane; a port that is no
+   * web server is forwarded. */
+  const primary = (row: PortRow): (() => void) | undefined => {
+    // A kept forward that is not made: a press tries it again.
+    if (row.saved && !row.forward) return canForward(row) ? () => void forward(row) : undefined;
+    if (canPane(row)) return () => void open(row, false);
+    if (canForward(row)) return () => void forward(row);
+    return undefined;
+  };
+
+  /** Ends the program on the machine: asked first, naming what ends. */
+  const stopProcess = async (row: PortRow) => {
+    const p = row.listening;
+    if (!p?.pid || !canStopProcess(row)) return;
+    const args = { process: p.process ?? String(p.pid), pid: p.pid, port: row.port, machine: labelOf(row.m) };
+    const ok = await confirmDialog({
+      title: t('browser.forwardsPanel.stopProcessTitle', args),
+      message: t(row.forward ? 'browser.forwardsPanel.stopProcessMessageForward' : 'browser.forwardsPanel.stopProcessMessage', args),
+      confirm: t('browser.forwardsPanel.stopProcess'),
+      danger: true,
+    });
+    if (!ok) return;
+    setBusyId(row.id, true);
+    setNote(row.id, undefined);
     try {
-      const updated = await browserApi.set(f.m, f.port, { label: nextLabel ? nextLabel : null });
-      noteForward(updated);
-      setEdit(undefined);
+      await browserApi.stopProcess(row.m, row.port, p.pid);
+      await scan(row.m);
+      // A program takes a moment to end: look once more.
+      const id = window.setTimeout(() => {
+        timers.current.delete(id);
+        void scan(row.m);
+      }, 1500);
+      timers.current.add(id);
     } catch (e) {
-      fail(errorText(e, label, f.port));
+      setNote(row.id, stopProcessErrorText(e, labelOf(row.m)));
     } finally {
-      setBusyKey(undefined);
+      setBusyId(row.id, false);
     }
   };
 
-  const handleAdd = async (ev: React.FormEvent) => {
-    ev.preventDefault();
-    setAddError('');
-    if (!addMachine) return;
-    const remotePort = Number(addRemotePort.trim());
-    if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
-      setAddError(t('browser.forwardsPanel.invalidPort'));
-      return;
-    }
-    const localStr = addLocalPort.trim();
-    let localPort: number | undefined;
-    if (localStr) {
-      const n = Number(localStr);
-      if (!Number.isInteger(n) || n < 1024 || n > 65535) {
-        setAddError(t('browser.forwardsPanel.invalidLocalPort'));
-        return;
-      }
-      localPort = n;
-    }
-    const labelText = addLabel.trim();
-    setAdding(true);
-    try {
-      const created = await browserApi.set(addMachine, remotePort, {
-        mode: 'manual',
-        ...(localPort !== undefined ? { local: localPort } : {}),
-        ...(labelText ? { label: labelText } : {}),
-      });
-      // Grant this port only after the hub accepts the forward.
-      grantForward(addMachine, remotePort);
-      noteForward(created);
-      setAddRemotePort('');
-      setAddLocalPort('');
-      setAddLabel('');
-      if (scope === 'current' && addMachine !== machineId) setScope('all');
-    } catch (e) {
-      if (e instanceof BrowserError && e.code === 'port_in_use' && localPort !== undefined) {
-        setAddError(t('browser.error.port_in_use', { port: localPort }));
-      } else {
-        setAddError(errorText(e, machines[addMachine]?.label ?? addMachine, localPort ?? remotePort));
-      }
-    } finally {
-      setAdding(false);
-    }
+  const detailsOf = (row: PortRow): string => {
+    const lines = [t('browser.forwardsPanel.details.port', { port: row.port, machine: labelOf(row.m) })];
+    const address = localAddress(row);
+    if (address) lines.push(t('browser.forwardsPanel.details.address', { address }));
+    const p = row.listening;
+    if (p?.process) lines.push(t('browser.forwardsPanel.details.process', { process: p.pid ? `${p.process} (${p.pid})` : p.process }));
+    if (p?.protocol && p.protocol !== 'unknown')
+      lines.push(t('browser.forwardsPanel.details.protocol', { protocol: t(`browser.proto.${p.protocol}`) }));
+    if (row.forward?.label) lines.push(t('browser.forwardsPanel.details.label', { label: row.forward.label }));
+    return lines.join('\n');
   };
 
-  const currentLabel = machineId ? (machines[machineId]?.label ?? machineId) : '';
-  const startEdit = (next: RowEdit) => {
-    setRowError(undefined);
-    setEdit(next);
+  // ---- Menus ----
+
+  const menuOf = (row: PortRow): MenuEntry[] => {
+    const f = row.forward;
+    const address = localAddress(row);
+    const editable = canStop(row);
+    return [
+      ...(canPane(row) ? [{ label: t('browser.forwardsPanel.openBrowser'), icon: <Globe />, run: () => void open(row, false) }] : []),
+      ...(canExternal(row)
+        ? [{ label: t('browser.forwardsPanel.openOsBrowser'), icon: <ExternalLink />, run: () => void open(row, true) }]
+        : []),
+      'sep',
+      ...(canForward(row)
+        ? [
+            {
+              label: t(row.failure || row.saved ? 'browser.forwardsPanel.retry' : 'browser.forwardsPanel.forward'),
+              icon: <Play />,
+              run: () => void forward(row),
+            },
+          ]
+        : []),
+      ...(editable && f?.mode === 'auto'
+        ? [{ label: t('browser.forwardsPanel.keep'), run: () => void change(row, { mode: 'manual' }) }]
+        : []),
+      ...(editable ? [{ label: t('browser.forwardsPanel.changeLocal'), run: () => setDialog({ forward: f }) }] : []),
+      ...(canRemove(row)
+        ? [{ label: t('browser.forwardsPanel.changeLocal'), run: () => setDialog({ forward: { ...row.saved!, connections: 0 } }) }]
+        : []),
+      ...(editable ? [{ label: t('browser.forwardsPanel.rename'), run: () => setRenaming(row.id) }] : []),
+      ...(editable && f?.label ? [{ label: t('browser.forwardsPanel.clearLabel'), run: () => void change(row, { label: null }) }] : []),
+      'sep',
+      ...(address ? [{ label: t('browser.forwardsPanel.copyAddress'), run: () => copy(address) }] : []),
+      ...(address && openable(row)
+        ? [{ label: t('browser.forwardsPanel.copyUrl'), run: () => copy(`${schemeOf(row)}://${address}/`) }]
+        : []),
+      { label: t('browser.forwardsPanel.copyDetails'), run: () => copy(detailsOf(row)) },
+      'sep',
+      ...(canStop(row) ? [{ label: t('browser.forwardsPanel.stop'), icon: <Square />, run: () => void stop([row]) }] : []),
+      ...(row.failure && !f ? [{ label: t('browser.forwardsPanel.dismiss'), run: () => noteFailure(row.id, undefined) }] : []),
+      ...(canRemove(row) ? [{ label: t('browser.forwardsPanel.remove'), icon: <X />, run: () => void remove([row]) }] : []),
+      ...(canStopProcess(row)
+        ? [
+            {
+              label: t('browser.forwardsPanel.stopProcessNamed', { process: row.listening?.process ?? String(row.listening?.pid) }),
+              danger: true,
+              run: () => void stopProcess(row),
+            },
+          ]
+        : []),
+    ];
   };
-  const cancelEdit = () => {
-    setEdit(undefined);
-    setRowError(undefined);
+
+  /** The menu of several rows: each action names how many rows it takes. */
+  const batchMenuOf = (rows: PortRow[]): MenuEntry[] => {
+    const stoppable = rows.filter(canStop);
+    const startable = rows.filter(canForward);
+    const addresses = rows.map(localAddress).filter((a): a is string => !!a);
+    return [
+      ...(startable.length
+        ? [{ label: t('browser.forwardsPanel.forwardN', { n: startable.length }), icon: <Play />, run: () => void forwardAll(startable) }]
+        : []),
+      ...(stoppable.length
+        ? [{ label: t('browser.forwardsPanel.stopN', { n: stoppable.length }), icon: <Square />, run: () => void stop(stoppable) }]
+        : []),
+      'sep',
+      ...(addresses.length
+        ? [{ label: t('browser.forwardsPanel.copyAddressN', { n: addresses.length }), run: () => copy(addresses.join('\n')) }]
+        : []),
+      { label: t('browser.forwardsPanel.copyDetailsN', { n: rows.length }), run: () => copy(rows.map(detailsOf).join('\n\n')) },
+    ];
   };
+
+  // A right click on one of several rows selected acts on all of them; on
+  // any other row, on that row.
+  const onRowMenu = (e: ReactMouseEvent, row: PortRow) => {
+    if ((e.target as Element).closest('input')) return;
+    const rows = selection
+      .menu(row.id)
+      .map((id) => byId.get(id))
+      .filter((r): r is PortRow => !!r);
+    openMenu(e, rows.length > 1 ? batchMenuOf(rows) : menuOf(row));
+  };
+
+  // ---- Drawing ----
+
+  const firstRead = !!machineId && machineReady && !scans[machineId];
+  const showLoading = useDelayed(firstRead && total === 0);
+  const scanError = machineId ? scans[machineId]?.error : undefined;
+  const openMod = isMac ? '⌘' : 'Ctrl';
+
+  const groupTitle = (g: PortGroupId): string => {
+    if (g === 'forwarded') return t('browser.forwardsPanel.group.forwarded');
+    if (g === 'other') return t('browser.forwardsPanel.group.other');
+    return machine ? t('browser.portsListening', { machine: machine.label }) : t('browser.forwardsPanel.group.detected');
+  };
+
+  const selectedRows = selection.selected.map((id) => byId.get(id)).filter((r): r is PortRow => !!r);
+  const stoppable = selectedRows.filter(canStop);
+  const startable = selectedRows.filter(canForward);
+
+  const addButton = !readOnly && forwardable.length > 0 && (
+    <button type="button" className="sm" data-testid="ports-add" onClick={() => setDialog({})}>
+      <Plus /> {t('browser.forwardsPanel.addTitle')}
+    </button>
+  );
 
   return (
     <div className="forwards-panel" data-testid="forwards-panel">
       <PanelActions>
-        <Segmented<'current' | 'all'>
-          size="sm"
-          aria-label={t('browser.forwardsPanel.scope')}
-          options={[
-            { value: 'current', label: t('browser.forwardsPanel.scopeThis'), title: t('browser.forwardsPanel.currentMachine') },
-            { value: 'all', label: t('browser.forwardsPanel.scopeAll'), title: t('browser.forwardsPanel.allMachines') },
-          ]}
-          value={scope}
-          onChange={setScope}
+        {!readOnly && forwardable.length > 0 && (
+          <button
+            type="button"
+            className="icon sm"
+            title={t('browser.forwardsPanel.addTitle')}
+            aria-label={t('browser.forwardsPanel.addTitle')}
+            onClick={() => setDialog({})}
+          >
+            <Plus />
+          </button>
+        )}
+        <RefreshButton
+          state={refreshing}
+          onRefresh={() => void refresh()}
+          updatedAt={machineId ? scans[machineId]?.at : undefined}
+          note={machine && !machineReady ? t('browser.error.offline', { machine: machine.label }) : undefined}
         />
-        <button
-          type="button"
-          className="icon"
-          title={t('browser.reload')}
-          aria-label={t('browser.reload')}
-          onClick={() => void loadForwards()}
-        >
-          <RefreshCw />
-        </button>
       </PanelActions>
 
       <div className="forwards-body">
@@ -396,239 +604,336 @@ export function ForwardsPanel() {
           </div>
         )}
 
-        {groups.length === 0 ? (
-          <EmptyState icon={<Network />}>
-            {scope === 'current' && currentLabel
-              ? t('browser.forwardsPanel.emptyMachine', { machine: currentLabel })
-              : t('browser.forwardsPanel.empty')}
-          </EmptyState>
-        ) : (
-          groups.map((group) => (
-            <section key={group.hubId} className="forwards-group" data-hub={group.hubId} aria-label={group.hubLabel}>
-              {(groups.length > 1 || group.hubLabel) && <h4 className="forwards-group-head">{group.hubLabel ?? group.hubId}</h4>}
-              <ul className="forwards-list">
-                {group.forwards.map((f) => {
-                  const k = forwardKey(f.m, f.port);
-                  const rowKey = `${group.hubId}|${k}`;
-                  const machine = machines[f.m];
-                  const mLabel = machine?.label ?? f.m;
-                  const status = machine?.status ?? 'offline';
-                  const statusText = machine ? machineStatusLabel(machine) : undefined;
-                  const proto = protos[k];
-                  const httpProto = isHttpProto(proto) ? proto : undefined;
-                  const isManual = f.mode === 'manual';
-                  const editingThis = edit?.key === k ? edit : undefined;
-                  const busy = busyKey === k;
-                  const error = rowError?.key === k ? rowError.text : undefined;
-                  const editLabel = t(editingThis?.kind === 'local' ? 'browser.forwardsPanel.changeLocal' : 'browser.forwardsPanel.rename');
+        {selectedRows.length > 1 && (
+          <SelectionBar count={selectedRows.length} onClear={selection.clear} className="ports-selection">
+            {startable.length > 0 && (
+              <button type="button" className="sm" onClick={() => void forwardAll(startable)}>
+                {t('browser.forwardsPanel.forwardN', { n: startable.length })}
+              </button>
+            )}
+            {stoppable.length > 0 && (
+              <button type="button" className="sm" onClick={() => void stop(stoppable)}>
+                {t('browser.forwardsPanel.stopN', { n: stoppable.length })}
+              </button>
+            )}
+          </SelectionBar>
+        )}
 
-                  return (
-                    <li key={rowKey} className="forward-row" data-testid={`forward-row-${f.m}-${f.port}`}>
-                      <span
-                        className={`mstatus ms-${status}`}
-                        role={statusText ? 'img' : undefined}
-                        title={statusText}
-                        aria-label={statusText}
-                        aria-hidden={statusText ? undefined : true}
+        {scanError && total > 0 && <ErrorState onRetry={() => void refresh()}>{scanError}</ErrorState>}
+
+        {total === 0 ? (
+          showLoading ? (
+            <LoadingState>{t('browser.portsLoading')}</LoadingState>
+          ) : firstRead ? null : scanError ? (
+            <ErrorState onRetry={() => void refresh()}>{scanError}</ErrorState>
+          ) : (
+            <EmptyState icon={<Network />} action={addButton || undefined}>
+              {!machine
+                ? t('browser.forwardsPanel.emptyNoMachine')
+                : !machineReady
+                  ? t('browser.forwardsPanel.emptyOffline', { machine: machine.label })
+                  : t(addButton && forwardable.includes(machine) ? 'browser.forwardsPanel.empty' : 'browser.forwardsPanel.emptyLocal', {
+                      machine: machine.label,
+                    })}
+            </EmptyState>
+          )
+        ) : (
+          <div className="ports-groups" {...selection.listProps}>
+            {PORT_GROUPS.filter((g) => groups[g].length > 0).map((g) => (
+              <section key={g} className="ports-group" data-group={g}>
+                <button
+                  type="button"
+                  className="ports-group-head"
+                  aria-expanded={!collapsed[g]}
+                  onClick={() => setCollapsed((c) => ({ ...c, [g]: !c[g] }))}
+                >
+                  {collapsed[g] ? <ChevronRight aria-hidden /> : <ChevronDown aria-hidden />}
+                  <span className="ellipsis">{groupTitle(g)}</span>
+                  <span className="ports-group-count">{groups[g].length}</span>
+                </button>
+                {!collapsed[g] && (
+                  <List flush multiselectable label={groupTitle(g)}>
+                    {groups[g].map((row) => (
+                      <PortRowView
+                        key={row.id}
+                        row={row}
+                        busy={!!busy[row.id]}
+                        note={notes[row.id]}
+                        pick={selection.rowProps(row.id)}
+                        renaming={renaming === row.id}
+                        onMenu={(e) => onRowMenu(e, row)}
+                        machineReady={machines[row.m]?.status === 'ready'}
+                        place={
+                          g === 'other'
+                            ? [row.hubId ? hubs.labels[row.hubId] : undefined, labelOf(row.m)].filter(Boolean).join(' · ')
+                            : undefined
+                        }
+                        openMod={openMod}
+                        onPrimary={primary(row)}
+                        onOpen={canPane(row) || canExternal(row) ? (external) => void open(row, external || !canPane(row)) : undefined}
+                        openOutside={!canPane(row)}
+                        onForward={canForward(row) ? () => void forward(row) : undefined}
+                        onStop={canStop(row) ? () => void stop([row]) : undefined}
+                        onRename={canStop(row) ? () => setRenaming(row.id) : undefined}
+                        rename={(label) => rename(row, label)}
+                        onRenameDone={() => setRenaming(undefined)}
+                        savedText={row.saved && !row.forward && row.saved.error ? unrestoredText(row.saved, labelOf(row.m)) : undefined}
+                        onRemove={canRemove(row) ? () => void remove([row]) : undefined}
+                        onDismiss={() => {
+                          noteFailure(row.id, undefined);
+                          setNote(row.id, undefined);
+                        }}
                       />
-                      <div className="forward-main">
-                        <div className="forward-head">
-                          <span className="forward-mapping" title={`${mLabel}:${f.port} → localhost:${f.local}`}>
-                            <span className="forward-machine">{mLabel}</span>:{f.port} → localhost:{f.local}
-                          </span>
-                          <Badge className="forward-mode">
-                            {isManual && <Pin aria-hidden />}
-                            {t(isManual ? 'browser.forwardsPanel.modeManual' : 'browser.forwardsPanel.modeAuto')}
-                          </Badge>
-                        </div>
-                        {(f.label || f.connections > 0) && (
-                          <div className="forward-meta">
-                            {f.label && <span className="forward-label ellipsis">{f.label}</span>}
-                            {f.connections > 0 && (
-                              <span className="forward-conns">{t('browser.forwardsPanel.connections', { n: f.connections })}</span>
-                            )}
-                          </div>
-                        )}
-                        {editingThis ? (
-                          <form
-                            className="forward-edit"
-                            onSubmit={(e) => {
-                              e.preventDefault();
-                              void handleSaveEdit(f);
-                            }}
-                          >
-                            <input
-                              autoFocus
-                              className="input"
-                              type={editingThis.kind === 'local' ? 'number' : 'text'}
-                              min={editingThis.kind === 'local' ? 1024 : undefined}
-                              max={editingThis.kind === 'local' ? 65535 : undefined}
-                              maxLength={editingThis.kind === 'label' ? 64 : undefined}
-                              value={editingThis.value}
-                              aria-label={editLabel}
-                              placeholder={editLabel}
-                              onChange={(e) => setEdit({ ...editingThis, value: e.target.value })}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Escape') cancelEdit();
-                              }}
-                            />
-                            <button type="button" className="sm ghost" onClick={cancelEdit}>
-                              {t('browser.forwardsPanel.cancel')}
-                            </button>
-                            <button type="submit" className="sm primary" disabled={busy}>
-                              {t('browser.forwardsPanel.save')}
-                            </button>
-                          </form>
-                        ) : (
-                          <div className="forward-actions">
-                            <CopyButton text={localUrl(f, proto)} label={t('browser.forwardsPanel.copyUrl')} />
-                            {httpProto && (
-                              <>
-                                <button
-                                  type="button"
-                                  className="icon sm"
-                                  title={t('browser.forwardsPanel.openBrowser')}
-                                  aria-label={t('browser.forwardsPanel.openBrowser')}
-                                  onClick={() => handleOpenBrowser(f, httpProto)}
-                                >
-                                  <Globe />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon sm"
-                                  title={t('browser.forwardsPanel.openOsBrowser')}
-                                  aria-label={t('browser.forwardsPanel.openOsBrowser')}
-                                  onClick={() => handleOpenOs(f, httpProto)}
-                                >
-                                  <ExternalLink />
-                                </button>
-                              </>
-                            )}
-                            {!readOnly && (
-                              <span className="forward-manage">
-                                <button
-                                  type="button"
-                                  className="icon sm"
-                                  title={t('browser.forwardsPanel.changeLocal')}
-                                  aria-label={t('browser.forwardsPanel.changeLocal')}
-                                  disabled={busy}
-                                  onClick={() => startEdit({ kind: 'local', key: k, value: String(f.local) })}
-                                >
-                                  <Wrench />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon sm"
-                                  title={t('browser.forwardsPanel.rename')}
-                                  aria-label={t('browser.forwardsPanel.rename')}
-                                  disabled={busy}
-                                  onClick={() => startEdit({ kind: 'label', key: k, value: f.label ?? '' })}
-                                >
-                                  <Pencil />
-                                </button>
-                                {!isManual && (
-                                  <button
-                                    type="button"
-                                    className="icon sm"
-                                    title={t('browser.forwardsPanel.toManual')}
-                                    aria-label={t('browser.forwardsPanel.toManual')}
-                                    disabled={busy}
-                                    onClick={() => void handleToManual(f)}
-                                  >
-                                    <Pin />
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="icon sm danger"
-                                  title={t('browser.forwardsPanel.stop')}
-                                  aria-label={t('browser.forwardsPanel.stop')}
-                                  disabled={busy}
-                                  onClick={() => void handleStop(f)}
-                                >
-                                  <Square />
-                                </button>
-                              </span>
-                            )}
-                          </div>
-                        )}
-                        {error && (
-                          <div className="callout error" role="alert" data-testid="forwards-error">
-                            {error}
-                          </div>
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          ))
+                    ))}
+                  </List>
+                )}
+              </section>
+            ))}
+          </div>
         )}
       </div>
 
-      {!readOnly && (
-        <form className="forwards-add" onSubmit={(e) => void handleAdd(e)} data-testid="forwards-add-form">
-          <h4 className="forwards-add-title">{t('browser.forwardsPanel.addTitle')}</h4>
-          {remoteMachines.length === 0 ? (
-            <div className="muted small">{t('browser.forwardsPanel.noRemoteMachines')}</div>
-          ) : (
-            <>
-              <Picker
-                className="forwards-add-machine"
-                items={machineItems}
-                value={addMachine}
-                keepOrder
-                label={t('browser.forwardsPanel.machine')}
-                aria-label={t('browser.forwardsPanel.machine')}
-                onChange={setPickedMachine}
-              />
-              <div className="forwards-add-ports">
-                <input
-                  className="input"
-                  type="number"
-                  min={1}
-                  max={65535}
-                  placeholder={t('browser.forwardsPanel.remotePort')}
-                  aria-label={t('browser.forwardsPanel.remotePort')}
-                  value={addRemotePort}
-                  onChange={(e) => setAddRemotePort(e.target.value)}
-                />
-                <ArrowRight className="forwards-add-arrow" aria-hidden />
-                <input
-                  className="input"
-                  type="number"
-                  min={1024}
-                  max={65535}
-                  placeholder={t('browser.forwardsPanel.localPort')}
-                  aria-label={t('browser.forwardsPanel.localPort')}
-                  value={addLocalPort}
-                  onChange={(e) => setAddLocalPort(e.target.value)}
-                />
-              </div>
-              <div className="forwards-add-last">
-                <input
-                  className="input"
-                  type="text"
-                  maxLength={64}
-                  placeholder={t('browser.forwardsPanel.label')}
-                  aria-label={t('browser.forwardsPanel.label')}
-                  value={addLabel}
-                  onChange={(e) => setAddLabel(e.target.value)}
-                />
-                <button type="submit" className="primary" disabled={adding}>
-                  <Plus /> {t('browser.forwardsPanel.add')}
-                </button>
-              </div>
-              {addError && (
-                <div className="callout error" role="alert" data-testid="forwards-add-error">
-                  {addError}
-                </div>
-              )}
-            </>
-          )}
-        </form>
+      {dialog && (
+        <ForwardDialog
+          machines={forwardable}
+          machine={forwardable.some((m) => m.id === machineId) ? machineId! : (forwardable[0]?.id ?? '')}
+          forward={dialog.forward}
+          submit={async (m, port, c) => {
+            if (dialog.forward && Object.keys(c).length === 0) return;
+            const f = await browserApi.set(m, port, c);
+            // The port is granted only once the hub made the forward.
+            if (!dialog.forward) grantForward(m, port);
+            noteForward(f);
+            noteFailure(rowId(m, port), undefined);
+            noteStopped(rowId(m, port), undefined);
+          }}
+          onDone={() => setDialog(undefined)}
+        />
       )}
     </div>
+  );
+}
+
+/** One port: its number and its label (or its program), its state, where
+ * it answers here, and under it what the user should know of it: why it is
+ * on another port number here, or why it failed, with Retry. */
+function PortRowView({
+  row,
+  busy,
+  note,
+  pick,
+  renaming,
+  machineReady,
+  place,
+  openMod,
+  onPrimary,
+  onOpen,
+  openOutside,
+  onForward,
+  onStop,
+  onRename,
+  rename,
+  onRenameDone,
+  onMenu,
+  savedText,
+  onRemove,
+  onDismiss,
+}: {
+  row: PortRow;
+  busy: boolean;
+  note?: string;
+  /** The row in the list's selection (ui/useSelection.ts rowProps). */
+  pick: RowSelection;
+  renaming: boolean;
+  machineReady: boolean;
+  /** Whose port it is, for a row of another machine or Hub. */
+  place?: string;
+  openMod: string;
+  onPrimary?: () => void;
+  onOpen?: (external: boolean) => void;
+  /** Open leads only to the system browser (no pane can show the port). */
+  openOutside?: boolean;
+  onForward?: () => void;
+  onStop?: () => void;
+  onRename?: () => void;
+  rename(label: string): Promise<void>;
+  onRenameDone(): void;
+  onMenu(e: ReactMouseEvent): void;
+  /** Why a kept forward was not made again; none before its first try ended. */
+  savedText?: string;
+  /** Forgets a kept forward that is not made. */
+  onRemove?: () => void;
+  onDismiss(): void;
+}) {
+  const f = row.forward;
+  const p = row.listening;
+  const spinning = useDelayed(busy);
+  const state = portStatus(row, { busy, machineReady });
+  const address = localAddress(row);
+  const remap = f ? remapOf(f) : undefined;
+  const kept = !f ? row.saved : undefined;
+  const name = f?.label ?? kept?.label ?? p?.process;
+  const meta = [
+    place,
+    address,
+    kept ? t('browser.forwardsPanel.savedLocal', { local: kept.local }) : undefined,
+    f?.label && p?.process ? p.process : undefined,
+    p?.pid ? t('browser.forwardsPanel.pid', { pid: p.pid }) : undefined,
+    p?.protocol && p.protocol !== 'unknown' ? t(`browser.proto.${p.protocol}`) : undefined,
+    f?.mode === 'auto' ? t('browser.forwardsPanel.modeAuto') : undefined,
+    f && f.connections > 0 ? t('browser.forwardsPanel.connections', { n: f.connections }) : undefined,
+  ].filter(Boolean);
+  const failed = kept ? savedText : row.failure && !f ? row.failure.text : undefined;
+
+  return (
+    <>
+      <ListRow
+        {...pick}
+        onContextMenu={onMenu}
+        data-testid={`port-row-${row.m}-${row.port}`}
+        data-state={state.status}
+        className="ports-row"
+        hoverActions
+        onOpen={onPrimary}
+        openProps={{ disabled: busy }}
+        editor={
+          renaming ? (
+            <span className="ports-rename">
+              <span className="ports-port">{row.port}</span>
+              <InlineRename
+                value={f?.label ?? ''}
+                className="ports-rename-input"
+                label={t('browser.forwardsPanel.rename')}
+                maxLength={64}
+                empty="cancel"
+                unchanged="cancel"
+                commit={rename}
+                onDone={onRenameDone}
+              />
+            </span>
+          ) : undefined
+        }
+        title={
+          <>
+            <span className="ports-port">{row.port}</span>
+            {name && (
+              <span
+                className={`ports-name${f?.label ? '' : ' dim'}`}
+                data-testid="port-name"
+                title={onRename ? t('browser.forwardsPanel.renameHint') : undefined}
+                // The label is not the row's button (a double click would
+                // open the page twice): a click with a modifier selects, a
+                // double click renames.
+                onClick={
+                  onRename
+                    ? (e) => {
+                        pick.onPick(e);
+                        e.stopPropagation();
+                      }
+                    : undefined
+                }
+                onDoubleClick={
+                  onRename
+                    ? (e) => {
+                        e.stopPropagation();
+                        if (renameClick(e)) onRename();
+                      }
+                    : undefined
+                }
+              >
+                {name}
+              </span>
+            )}
+          </>
+        }
+        badge={
+          <StatusBadge status={state.status} className="ports-state">
+            {spinning && <Spinner />}
+            {t(state.label)}
+          </StatusBadge>
+        }
+        meta={meta.length ? meta.join(' · ') : undefined}
+        actions={
+          <>
+            {onOpen && (
+              <button
+                type="button"
+                className="icon sm"
+                title={openOutside ? t('browser.forwardsPanel.openOsBrowser') : t('browser.forwardsPanel.openHint', { mod: openMod })}
+                aria-label={t(openOutside ? 'browser.forwardsPanel.openOsBrowser' : 'browser.forwardsPanel.openBrowser')}
+                disabled={busy}
+                onClick={(e) => onOpen(isMac ? e.metaKey : e.ctrlKey)}
+              >
+                <Globe />
+              </button>
+            )}
+            {onForward && (
+              <button
+                type="button"
+                className="icon sm"
+                title={t('browser.forwardsPanel.forward')}
+                aria-label={t('browser.forwardsPanel.forward')}
+                disabled={busy}
+                onClick={onForward}
+              >
+                <Play />
+              </button>
+            )}
+            {onStop && (
+              <button
+                type="button"
+                className="icon sm"
+                title={t('browser.forwardsPanel.stop')}
+                aria-label={t('browser.forwardsPanel.stop')}
+                disabled={busy}
+                onClick={onStop}
+              >
+                <Square />
+              </button>
+            )}
+            {address && <CopyButton text={address} label={t('browser.forwardsPanel.copyAddress')} />}
+          </>
+        }
+      />
+      {remap && !failed && (
+        <div className="ports-row-note muted" data-testid="port-remap">
+          {t(remap === 'privileged' ? 'browser.forwardsPanel.remapPrivileged' : 'browser.forwardsPanel.remapInUse', {
+            port: row.port,
+            local: f!.local,
+          })}
+        </div>
+      )}
+      {(failed || note) && (
+        <div
+          className={`ports-row-note callout${kept?.retrying ? '' : ' error'}`}
+          role={kept?.retrying ? 'status' : 'alert'}
+          data-testid="port-error"
+        >
+          <span className="ports-row-note-text">{failed ?? note}</span>
+          {failed && onForward && (
+            <button type="button" className="sm" disabled={busy} onClick={onForward}>
+              {t('browser.forwardsPanel.retry')}
+            </button>
+          )}
+          {kept ? (
+            onRemove && (
+              <button type="button" className="sm" disabled={busy} onClick={onRemove}>
+                {t('browser.forwardsPanel.remove')}
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              className="icon sm"
+              title={t('browser.forwardsPanel.dismiss')}
+              aria-label={t('browser.forwardsPanel.dismiss')}
+              onClick={onDismiss}
+            >
+              <X />
+            </button>
+          )}
+        </div>
+      )}
+    </>
   );
 }

@@ -608,13 +608,16 @@ export function startHelper(
 }
 
 /** Runs a command of the helper that prints one line of JSON and exits,
- * within timeoutMs. */
+ * within timeoutMs. One that fails here (it prints too much) is killed:
+ * nothing reads its output any more. */
 export async function runHelper<T>(
   path: string,
   args: string[],
   o: { env: Record<string, string>; cwd: string; logger: Logger; timeoutMs: number },
 ): Promise<T> {
   const p = startHelper(path, args, { ...o, stdin: false });
+  let ended = false;
+  void p.exited.then(() => (ended = true));
   const t = setTimeout(() => p.kill(), o.timeoutMs);
   try {
     const parts: Buffer[] = [];
@@ -628,6 +631,7 @@ export async function runHelper<T>(
     return JSON.parse(Buffer.concat(parts).toString('utf8')) as T;
   } finally {
     clearTimeout(t);
+    if (!ended) p.kill();
   }
 }
 

@@ -61,8 +61,17 @@ export interface CodePairing {
   expire(): void;
 }
 
-export function hubRig(cleanups: Cleanups, opts: { readonly server?: Partial<HublinkServerOptions> } = {}) {
+export function hubRig(
+  cleanups: Cleanups,
+  opts: {
+    readonly server?: Partial<HublinkServerOptions>;
+    /** The Hub's name, which its offers carry and it tells the phone
+     * (`hub_name`); null: it has none to tell (`hub_name` null). */
+    readonly hubName?: string | null;
+  } = {},
+) {
   const audit: Array<Record<string, unknown>> = [];
+  let hubName = opts.hubName === undefined ? 'Lab Hub' : opts.hubName;
   // The Hub's clock: expire() moves it past a deadline.
   let skew = 0;
   const now = () => Date.now() + skew;
@@ -85,7 +94,15 @@ export function hubRig(cleanups: Cleanups, opts: { readonly server?: Partial<Hub
     settings,
     features,
   });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
+  const stopRoutes = hostRoutes(hub, {
+    settings,
+    keybindings: new Keybindings(''),
+    identity,
+    devices,
+    sshLogin: false,
+    hubName: () => hubName ?? '',
+  });
+
   const server = new HublinkServer({
     hub,
     identity,
@@ -168,7 +185,7 @@ export function hubRig(cleanups: Cleanups, opts: { readonly server?: Partial<Hub
     t: 'hublink-pair',
     hub: identity.hubId,
     key: base64UrlEncode(identity.staticKeyPair.publicKey),
-    name: 'Lab Hub',
+    ...(hubName ? { name: hubName } : {}),
     code: offeredCode,
     exp: Date.now() + 10 * 60_000,
     cls: 'mobile',
@@ -229,6 +246,10 @@ export function hubRig(cleanups: Cleanups, opts: { readonly server?: Partial<Hub
     urls,
     offer,
     offerLink: (o?: PairingOffer) => encodePairingOffer(o ?? offer()),
+    /** The Hub's host is named anew: what it tells from then on. */
+    rename(name: string) {
+      hubName = name;
+    },
     issueCode,
     /** Ends every open connection, as a lost network would. */
     drop() {

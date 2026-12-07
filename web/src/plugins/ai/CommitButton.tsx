@@ -12,6 +12,7 @@ import { CopyButton } from '../../ui/CopyButton';
 import type { GitCommitActionProps } from '../platform';
 import { aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel } from './api';
 import { useAi } from './state';
+import { undoToast } from '../../ui/toast';
 
 interface Snapshot {
   machine: string;
@@ -98,6 +99,9 @@ export function CommitButton(props: GitCommitActionProps) {
       setSource(sourceLabel(res.provider, res.model));
       if (unchanged) {
         onApplyDraft(res.text);
+        // A message the user had written is put back by Undo.
+        const before = snap.draft;
+        if (before.trim() && before !== res.text) undoToast(t('ai.commit.replaced'), () => onApplyDraft(before));
       } else {
         setStaleResult(res.text);
       }

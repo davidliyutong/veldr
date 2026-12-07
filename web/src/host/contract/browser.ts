@@ -243,6 +243,15 @@ const webAppIconListSchema: Schema<WebAppIconList> = {
 
 // ---- Endpoints ----
 
+/** A profile's id, or '' for the Default profile. */
+const profileOrDefaultSchema: Schema<string> = {
+  description: "browser profile id, or '' for the Default profile",
+  limits: { maxLen: CONTRACT_LIMITS.maxProfileIdLen },
+  decode(raw) {
+    return raw === '' || (typeof raw === 'string' && PROFILE_ID_RE.test(raw)) ? ok(raw) : fail('invalid profile');
+  },
+};
+
 export const BROWSER_CORE_ENDPOINTS = {
   'browser.keyUp': {
     name: 'browser.keyUp',
@@ -373,6 +382,17 @@ export const BROWSER_CORE_ENDPOINTS = {
     windows: MAIN_ONLY,
     modes: ALL_MODES,
     params: profileIdSchema,
+    result: booleanSchema,
+    fallback: false,
+  },
+  // A profile's cookies, storage and cache cleared (the Default one: '').
+  'profiles.clearData': {
+    name: 'profiles.clearData',
+    channel: 'desktop:profiles-clear-data',
+    kind: 'call',
+    windows: MAIN_ONLY,
+    modes: ALL_MODES,
+    params: profileOrDefaultSchema,
     result: booleanSchema,
     fallback: false,
   },

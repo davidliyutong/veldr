@@ -121,6 +121,9 @@ describe('vault files and choices', () => {
         });
       }
       if (url === '/api/p/vault/import') return json({ imported: ['NEW'] });
+      if (url === '/api/p/vault/vars/delete' && method === 'POST')
+        return body.names.includes('A') ? json({ error: 'failed' }, 500) : json({ deleted: body.names, missing: [] });
+      if (url.startsWith('/api/p/vault/vars/') && method === 'PUT' && body.to === 'TAKEN') return json({ error: 'exists' }, 409);
       if (url.startsWith('/api/p/vault/vars/')) return url.endsWith('/C') ? json({ error: 'failed' }, 500) : json({ ok: true });
       return json({ error: 'not_found' }, 404);
     });
@@ -286,21 +289,120 @@ describe('vault files and choices', () => {
     expect(puts.map((c) => c.url)).toEqual(['/api/p/vault/vars/B', '/api/p/vault/vars/D']);
     for (const p of puts) expect(p.body).toEqual({ machines: ['*'] });
 
-    // Delete them after a confirmation; one that fails is named.
+    // Delete them after one confirmation that says how many and names them: one request.
     await act(async () => check('C').click());
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="delete"]')!.click());
+    const del = host.querySelector<HTMLButtonElement>('[data-bulk="delete"]')!;
+    expect(del.textContent).toContain(t('vault.bulk.deleteConfirm', { n: 3 }));
+    await act(async () => del.click());
     const confirm = useDialog.getState().current;
-    expect(confirm?.kind).toBe('confirm');
+    expect(confirm).toMatchObject({ kind: 'confirm', title: t('vault.bulk.deleteTitle', { n: 3 }), danger: true });
+    expect((confirm as { message: string }).message).toContain('B, C, D');
     await act(async () => {
       if (confirm?.kind === 'confirm') confirm.resolve(true);
     });
     await flush();
-    expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.url)).toEqual([
-      '/api/p/vault/vars/B',
-      '/api/p/vault/vars/D',
-      '/api/p/vault/vars/C',
-    ]);
-    expect(host.querySelector('.callout.error')?.textContent).toContain(`C: ${t('vault.error.failed')}`);
+    expect(calls.filter((c) => c.method === 'DELETE')).toEqual([]);
+    expect(calls.filter((c) => c.url === '/api/p/vault/vars/delete').map((c) => c.body)).toEqual([{ names: ['B', 'C', 'D'] }]);
+    expect(host.querySelector('.callout.error')).toBeNull();
+    expect(host.querySelector('.vault-select-bar')?.getAttribute('data-selected')).toBe('0');
+    // A request that fails is said.
+    await act(async () => check('A').click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="delete"]')!.click());
+    const again = useDialog.getState().current;
+    await act(async () => {
+      if (again?.kind === 'confirm') again.resolve(true);
+    });
+    await flush();
+    expect(host.querySelector('.callout.error')?.textContent).toContain(t('vault.error.failed'));
+  });
+
+  it('chooses rows with Ctrl- and Shift-clicks, keeps only rows shown, and clears with Escape', async () => {
+    await openSession(PASS);
+    await act(async () => root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultDialogs))));
+    await flush();
+    const row = (name: string) => host.querySelector<HTMLElement>(`.vault-row[data-name="${name}"]`)!;
+    const chosen = () => [...host.querySelectorAll<HTMLElement>('.vault-row.selected')].map((r) => r.dataset.name);
+    const click = (el: Element, o: MouseEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+    // A plain click on a row changes nothing; jsdom is no Mac, so Ctrl toggles.
+    await click(row('A'));
+    expect(chosen()).toEqual([]);
+    await click(row('A'), { ctrlKey: true });
+    await click(row('C'), { shiftKey: true });
+    expect(chosen()).toEqual(['A', 'B', 'C']);
+    await click(row('B'), { ctrlKey: true });
+    expect(chosen()).toEqual(['A', 'C']);
+    // The keyboard is in the rows now: Ctrl+A takes all, Escape none.
+    const rows = host.querySelector<HTMLElement>('.vault-rows')!;
+    expect(document.activeElement).toBe(rows);
+    const key = (k: string, o: KeyboardEventInit = {}) =>
+      act(async () => void rows.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...o })));
+    await key('a', { ctrlKey: true });
+    expect(chosen()).toEqual(['A', 'B', 'C', 'D']);
+    // A row the filter hides leaves the choice.
+    const search = host.querySelector<HTMLInputElement>('.vault-search input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'b');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(host.querySelector('.vault-select-bar')?.getAttribute('data-selected')).toBe('1');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, '');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(chosen()).toEqual(['B']);
+    await key('Escape');
+    expect(chosen()).toEqual([]);
+    // Delete asks once for the chosen rows.
+    await click(row('B'), { ctrlKey: true });
+    await click(row('D'), { ctrlKey: true });
+    await key('Delete');
+    expect(useDialog.getState().current).toMatchObject({ kind: 'confirm', title: t('vault.bulk.deleteTitle', { n: 2 }) });
+    await act(async () => {
+      const c = useDialog.getState().current;
+      if (c?.kind === 'confirm') c.resolve(false);
+    });
+    expect(calls.filter((c) => c.url === '/api/p/vault/vars/delete')).toEqual([]);
+  });
+
+  it('renames a variable in its row: a double click on the name; a bad or taken name keeps the field open', async () => {
+    await openSession(PASS);
+    await act(async () => root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultDialogs))));
+    await flush();
+    const name = (n: string) => host.querySelector<HTMLElement>(`.vault-row[data-name="${n}"] .vault-name`)!;
+    const field = () => host.querySelector<HTMLInputElement>('.vault-row input.inline-edit');
+    const type = (v: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field()!, v);
+        field()!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    const enter = () =>
+      act(async () => void field()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+    await act(async () => void name('B').dispatchEvent(new MouseEvent('dblclick', { bubbles: true, ctrlKey: true })));
+    expect(field()).toBeNull();
+    await act(async () => void name('B').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(field()!.value).toBe('B');
+    await type('not a name');
+    await enter();
+    expect(host.querySelector('.vault-row [role="alert"]')?.textContent).toBe(t('vault.error.invalid_name'));
+    expect(calls.filter((c) => c.method === 'PUT')).toEqual([]);
+    await type('TAKEN');
+    await enter();
+    await flush();
+    expect(host.querySelector('.vault-row [role="alert"]')?.textContent).toBe(t('vault.error.exists'));
+    expect(field()).not.toBeNull();
+    await type('B2');
+    await enter();
+    await flush();
+    expect(calls.filter((c) => c.method === 'PUT').at(-1)).toMatchObject({ url: '/api/p/vault/vars/B', body: { to: 'B2' }, token: TOKEN });
+    expect(field()).toBeNull();
+    // Escape leaves the name as it was.
+    await act(async () => void name('D').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    await type('X');
+    const puts = calls.filter((c) => c.method === 'PUT').length;
+    await act(async () => void field()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(field()).toBeNull();
+    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(puts);
   });
 
   it("ends the vault's settings page with Import and Export, which a locked vault takes too", async () => {

@@ -1,6 +1,15 @@
-/* A page's title bar (AppBar.tsx): the sidebar's grey under the status bar,
-   a bar high, one divider at its foot. */
+/* A page's title bar (AppBar.tsx): the sidebar's grey, a bar high, one
+   divider at its foot, clear of the status bar's inset and the sides'.
+   Sticky and opaque, though nothing scrolls it: iOS 26 and later paint the
+   strip under the status bar of the installed app in the color of the
+   fixed or sticky, opaque, full-width box at the page's top, and lay a blur
+   there when they find none (in flow, the nearest is the shell, of the
+   page's own color and the screen's size). Never translucent and never a
+   backdrop filter, which make WebKit fall back to the blur. Every screen's
+   top bar is this one, a layer's and a session's alike. */
 .m-bar {
+  position: sticky;
+  top: 0;
   flex: none;
   padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);
   background: var(--bg-1);

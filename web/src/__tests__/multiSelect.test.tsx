@@ -15,6 +15,7 @@ vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 
 import { useStore } from '../state/store';
 import { FakeHub, settle } from './fakeTerms';
+import { answerConfirm } from './answerDialog';
 import type { MachineState } from '../lib/machine';
 import { Workspace } from '../components/Workspace';
 import { Sidebar } from '../components/Sidebar';
@@ -177,7 +178,9 @@ describe('tabs selected together', () => {
     await settle();
     expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
     // The × of one of them closes them all, with one Undo, and clears the selection.
+    // Several terminals end: it asks first, naming them.
     await act(async () => closeOf(2).click());
+    expect((await answerConfirm()).message).toContain('3 terminals');
     await settle();
     expect(tabNames()).toEqual(['a']);
     expect(useStore.getState().toasts.at(-1)?.msg).toBe('3 tabs closed.');
@@ -222,6 +225,7 @@ describe('tabs selected together', () => {
     await key(tabs()[3], ' ', { ctrlKey: true });
     expect(selectedIds({ kind: 'tab', m: 'm', ws: 'w1w1w1w1' })).toEqual(['p3', 'p4']);
     await key(tabs()[3], 'Delete');
+    await answerConfirm();
     await settle();
     expect(tabNames()).toEqual(['a', 'b']);
   });
@@ -353,6 +357,69 @@ describe('workspaces and machines selected together', () => {
     // Ctrl+A on a machine selects the machines.
     await key(heads()[1], 'a', { ctrlKey: true });
     expect(selectedIds({ kind: 'machine' })).toEqual(['m', 'gpu', 'db', 'web']);
+  });
+});
+
+describe('a selection made with the mouse', () => {
+  const rows = () => [...host.querySelectorAll<HTMLElement>('.ws-item[data-ws-id]')];
+  const mouse = (el: HTMLElement, o: MouseEventInit = {}) =>
+    act(async () => {
+      el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 1, ...o }));
+      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, ...o }));
+      // The press ends: a drag it may have started is over.
+      el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, pointerId: 1, ...o }));
+      el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ...o }));
+    });
+  // What has the keyboard before the click: the terminal, in the app.
+  let terminal: HTMLTextAreaElement;
+  beforeEach(() => {
+    terminal = document.createElement('textarea');
+    document.body.append(terminal);
+    terminal.focus();
+  });
+  afterEach(() => terminal.remove());
+
+  it("moves the keyboard to the row, so Escape, Ctrl+A and Delete are the list's and not the terminal's", async () => {
+    await render(() => <Sidebar />);
+    await mouse(rows()[1], { ctrlKey: true });
+    expect(selectedIds({ kind: 'workspace', m: 'm' })).toEqual(['w1w1w1w1', 'w2w2w2w2']);
+    expect(document.activeElement).toBe(rows()[1]);
+    await key(document.activeElement!, 'a', { ctrlKey: true });
+    expect(selectedIds({ kind: 'workspace', m: 'm' })).toHaveLength(3);
+    await key(document.activeElement!, 'Escape');
+    expect(useMulti.getState().sel).toBeUndefined();
+    // A plain press still leaves the keyboard where it was.
+    terminal.focus();
+    await mouse(rows()[2]);
+    expect(document.activeElement).toBe(terminal);
+  });
+
+  it('moves the keyboard to a tab selected with Shift or Ctrl', async () => {
+    await render(() => <Workspace />);
+    await mouse(tabs()[2], { shiftKey: true });
+    expect(selectedIds({ kind: 'tab', m: 'm', ws: 'w1w1w1w1' })).toEqual(['p1', 'p2', 'p3']);
+    expect(document.activeElement).toBe(tabs()[2]);
+    await key(document.activeElement!, 'Escape');
+    expect(useMulti.getState().sel).toBeUndefined();
+  });
+
+  it('is cleared by a press outside the rows, but not by one in a menu or a dialog', async () => {
+    await render(() => <Sidebar />);
+    const down = (el: Element) =>
+      act(async () => void el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1 })));
+    await mouse(rows()[1], { ctrlKey: true });
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    document.body.append(menu);
+    await down(menu);
+    menu.remove();
+    expect(selectedIds({ kind: 'workspace', m: 'm' })).toHaveLength(2);
+    // The sidebar's empty space, or the terminal.
+    await down(host.querySelector('.sidebar-scroll')!);
+    expect(useMulti.getState().sel).toBeUndefined();
+    await mouse(rows()[1], { ctrlKey: true });
+    await down(terminal);
+    expect(useMulti.getState().sel).toBeUndefined();
   });
 });
 

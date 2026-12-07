@@ -142,6 +142,9 @@ export const filesApi = {
   /** Copies paths into dir ("name copy" when the name is taken). */
   copy: (m: string, paths: string[], dir: string) => change(m, 'copy', { paths, dir }),
   trash: (m: string, paths: string[]) => change(m, 'trash', { paths }),
+  /** Puts back what trash moved: paths (in the trash, as trash answered)
+   * to dests, replacing nothing. A node of an earlier release: outdated. */
+  untrash: (m: string, paths: string[], dests: string[]) => change(m, 'untrash', { paths, dests }),
   /** Deletes for good. */
   remove: (m: string, paths: string[]) => change(m, 'remove', { paths }),
 

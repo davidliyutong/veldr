@@ -152,6 +152,36 @@ export async function subscribeWebPush(input: SubscribeWebPushInput): Promise<Cl
   return registered;
 }
 
+/** The page's Service Worker registration; null where there is none. */
+async function pageRegistration(): Promise<ServiceWorkerRegistrationLike | null> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
+  const reg = await navigator.serviceWorker.getRegistration('/');
+  return (reg as unknown as ServiceWorkerRegistrationLike | undefined) ?? null;
+}
+
+/** Ends the browser's Web Push subscription, once no pairing needs it
+ * (push/forget.ts): the push service then refuses what is sent to it. */
+export async function releaseBrowserSubscription(
+  getRegistration: () => Promise<ServiceWorkerRegistrationLike | null> = pageRegistration,
+): Promise<void> {
+  const reg = await getRegistration();
+  const sub = await reg?.pushManager.getSubscription();
+  if (sub) await sub.unsubscribe();
+}
+
+/** Ends the browser's Web Push subscription and makes a new one, of another
+ * endpoint (push/forget.ts); null where there is no Service Worker. */
+export async function rotateBrowserSubscription(
+  vapidPublicKey: string,
+  getRegistration: () => Promise<ServiceWorkerRegistrationLike | null> = pageRegistration,
+): Promise<BrowserPushSubscriptionLike | null> {
+  const reg = await getRegistration();
+  if (!reg) return null;
+  const old = await reg.pushManager.getSubscription();
+  if (old) await old.unsubscribe();
+  return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyToApplicationServerKey(vapidPublicKey) });
+}
+
 /** Disables a registered Web Push subscription both locally and on Cloud. */
 export async function unsubscribeWebPush(input: {
   readonly cloud: MobileCloudClient;

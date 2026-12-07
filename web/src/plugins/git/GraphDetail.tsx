@@ -7,7 +7,9 @@ import { X } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
 import { FileIcon } from '../../fileIcons';
 import { selectScope } from '../../selectionScope';
-import { ErrorState } from '../../ui';
+import { EmptyState, ErrorState } from '../../ui';
+import { openMenu } from '../../contextMenu';
+import { changedFileEntries } from './commitMenu';
 import { gitApi, errorText, type Shown } from './api';
 import { useGitAiHooks } from './aiHooks';
 import { openDiff, openStatusDiff, short } from './ops';
@@ -66,13 +68,15 @@ export function Detail({
           {row.files.map((f) => {
             const staged = f.x !== '.' && f.x !== '?' && f.kind !== 'unmerged';
             const letter = f.kind === 'untracked' ? 'U' : f.kind === 'unmerged' ? '!' : f.y !== '.' ? f.y : f.x;
+            const openChanges = () => void openStatusDiff(m, repo, f, staged && f.y === '.', { beside: true });
             return (
               <FileLine
                 key={f.path}
                 path={f.path}
                 letter={letter}
                 title={f.orig ? `${f.orig} → ${f.path}` : f.path}
-                onClick={() => void openStatusDiff(m, repo, f, staged && f.y === '.', { beside: true })}
+                onClick={openChanges}
+                onContextMenu={(e) => openMenu(e, changedFileEntries(m, repo, f.path, { openChanges, deleted: f.y === 'D' }))}
               />
             );
           })}
@@ -138,32 +142,36 @@ export function Detail({
         )}
         <div className="git-detail-files">
           {!shown && !error && <div className="muted small">{t('git.loading')}</div>}
-          {shown?.files.map((f) => (
-            <FileLine
-              key={f.path}
-              path={f.path}
-              letter={f.status}
-              title={f.orig ? `${f.orig} → ${f.path}` : f.path}
-              onClick={() =>
-                void openDiff(
-                  m,
-                  compare
-                    ? { repo, path: f.path, orig: f.orig, mode: 'compare', rev: compare, rev2: rev }
-                    : { repo, path: f.path, orig: f.orig, mode: 'commit', rev, parent: c && c.parents.length > 1 ? parent : undefined },
-                  undefined,
-                  { beside: true },
-                )
-              }
-            >
-              {f.binary ? (
-                <span className="muted small">{t('git.graph.binary')}</span>
-              ) : (
-                <span className="small git-stat">
-                  <span className="add">+{f.added}</span> <span className="del">−{f.deleted}</span>
-                </span>
-              )}
-            </FileLine>
-          ))}
+          {shown && !shown.files.length && <EmptyState>{t('git.graph.noFiles')}</EmptyState>}
+          {shown?.files.map((f) => {
+            const openChanges = () =>
+              void openDiff(
+                m,
+                compare
+                  ? { repo, path: f.path, orig: f.orig, mode: 'compare', rev: compare, rev2: rev }
+                  : { repo, path: f.path, orig: f.orig, mode: 'commit', rev, parent: c && c.parents.length > 1 ? parent : undefined },
+                undefined,
+                { beside: true },
+              );
+            return (
+              <FileLine
+                key={f.path}
+                path={f.path}
+                letter={f.status}
+                title={f.orig ? `${f.orig} → ${f.path}` : f.path}
+                onClick={openChanges}
+                onContextMenu={(e) => openMenu(e, changedFileEntries(m, repo, f.path, { openChanges, deleted: f.status === 'D' }))}
+              >
+                {f.binary ? (
+                  <span className="muted small">{t('git.graph.binary')}</span>
+                ) : (
+                  <span className="small git-stat">
+                    <span className="add">+{f.added}</span> <span className="del">−{f.deleted}</span>
+                  </span>
+                )}
+              </FileLine>
+            );
+          })}
         </div>
       </div>
     </div>
@@ -178,18 +186,20 @@ export function FileLine({
   letter,
   title,
   onClick,
+  onContextMenu,
   children,
 }: {
   path: string;
   letter: string;
   title?: string;
   onClick?(): void;
+  onContextMenu?(e: React.MouseEvent): void;
   children?: ReactNode;
 }) {
   const color = letterColor(letter);
   const folder = folderOf(path);
   return (
-    <div className={`git-file${letter === 'D' ? ' deleted' : ''}`} title={title ?? path} onClick={onClick}>
+    <div className={`git-file${letter === 'D' ? ' deleted' : ''}`} title={title ?? path} onClick={onClick} onContextMenu={onContextMenu}>
       <FileIcon name={leafName(path)} kind={path.endsWith('/') ? 'dir' : 'file'} />
       <span className="git-name ellipsis" style={{ color }}>
         {leafName(path)}

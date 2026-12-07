@@ -1,5 +1,6 @@
 // Overview tab of the AI usage panel: spend/tokens summary, account rows, and AI Assistant usage card.
 import { useEffect, useMemo, useState } from 'react';
+import { usePersistentState } from '../../../lib/persistentState';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../../../state/store';
 import { useSettings } from '../../../settings';
@@ -162,7 +163,8 @@ function Spend() {
     if (st) return st.status === 'disabled' || st.enabled === false;
     return cost?.machines[m]?.disabled === true || snapMachines?.[m]?.status === 'disabled';
   };
-  const [by, setBy] = useState<RankBy>('model');
+  // What the spending is ranked by is kept for the next visit.
+  const [by, setBy] = usePersistentState<RankBy>('usage.rankBy', 'model');
   const today = new Date();
   const isTokens = metric === 'tokens';
   return (

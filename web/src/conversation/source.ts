@@ -80,6 +80,11 @@ export interface ConversationExtras {
   compactOptions?: boolean;
   /** Fork the conversation up to `upToSeq` (or its end when omitted) (#6). */
   onFork?(upToSeq?: number): void | Promise<void>;
+  /** Opens a side chat (`/btw`): a fork of the conversation through its
+   * newest finished reply, beside it, with question as its first message
+   * (none: empty). Resolves once it opened and has the question; rejects
+   * with why not (a command's error). Without it there are no side chats. */
+  onSideChat?(question: string): Promise<void>;
   /** Open a referenced chat (e.g. the source chat of a cross-agent handoff). */
   onOpenChat?(chatId: string, kind?: string): void;
 }
@@ -151,6 +156,19 @@ export interface WindowState {
 export interface FailureAction {
   label: string;
   run(): void;
+}
+
+/** `/btw`: a side chat, a fork of the conversation through its newest
+ * finished reply that opens beside it while it goes on. */
+export interface SideChat {
+  /** The agent forks no session: it has no side chats. */
+  unsupported: boolean;
+  /** Why none can start now, in the user's words; undefined when one can. */
+  notReady?: string;
+  /** Opens one and sends question there (none: it opens empty); resolves
+   * once it opened and has the question, rejects with why it did not (a
+   * command's error). */
+  open(question: string): Promise<void>;
 }
 
 /** A chat as the view uses it. Every command resolves once the host took

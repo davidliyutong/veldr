@@ -210,6 +210,19 @@ export class ManagedConfigReceiver {
     }
   }
 
+  /** Stops injecting the active version (removes the `current` link): new
+   * chat sessions get no managed config until a version is activated again.
+   * The retained versions stay, so activating one again needs nothing
+   * pushed anew. */
+  deactivate(): ReceiverStatus {
+    try {
+      if (fs.lstatSync(this.currentLink).isSymbolicLink()) fs.unlinkSync(this.currentLink);
+    } catch {
+      // none active
+    }
+    return this.status();
+  }
+
   status(): ReceiverStatus {
     const existing = new Set(this.existingVersionDirs());
     const history = this.readHistory().filter((v) => existing.has(v));
@@ -331,6 +344,7 @@ export function collabMachine(opts: CollabMachineOptions = {}) {
       actions: {
         activateConfig: (params) => receiver.activate(params),
         configStatus: () => receiver.status(),
+        deactivateConfig: () => receiver.deactivate(),
         sessionConfigEnv: (params) => receiver.sessionEnv(params),
       },
       housekeep: (now) => receiver.housekeep(now),

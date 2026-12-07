@@ -3,9 +3,16 @@
 // icon, title and meta, its actions beside it (a button holds no buttons).
 // Actions are shown always, or with hoverActions only under the pointer and
 // on keyboard focus, and always on touch screens (a phone has no hover).
-import type { ButtonHTMLAttributes, ReactNode } from 'react';
+//
+// Rows that can be selected together are opt-in (ui/useSelection.ts): a
+// list is multiselectable, a row is picked and tells its clicks to onPick;
+// without these props a row and a list are what they always were.
+import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode, Ref } from 'react';
 
 type Data = Record<`data-${string}`, string | undefined>;
+/** A row's or a list's own element: its handlers (a context menu, keys, a
+ * drag) and data attributes. */
+type Rest = Omit<HTMLAttributes<HTMLDivElement>, 'className' | 'role' | 'title' | 'children'> & Data;
 
 export function ListRow({
   icon,
@@ -18,6 +25,9 @@ export function ListRow({
   openProps,
   editor,
   selected,
+  picked,
+  onPick,
+  onTitleDoubleClick,
   className,
   ...data
 }: {
@@ -30,35 +40,54 @@ export function ListRow({
    * screens: for lists of many rows, each with the same few actions. */
   hoverActions?: boolean;
   /** Pressing the row opens what it stands for. */
-  onOpen?: () => void;
+  onOpen?: (ev: React.MouseEvent) => void;
   /** The open button's other props (its tooltip, keys, data attributes). */
   openProps?: Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'onClick' | 'className' | 'type'> & Data;
   /** Drawn in place of the icon, title and meta (a field renaming the row). */
   editor?: ReactNode;
   /** The row shown or picked now. */
   selected?: boolean;
+  /** A row of a list whose rows are selected together: whether it is one
+   * of them (undefined: the list has no such selection). */
+  picked?: boolean;
+  /** A click on the row, before it opens anything: true when the click
+   * only selected (with ⌘/Ctrl or Shift), and the row is not opened. */
+  onPick?: (ev: React.MouseEvent) => boolean;
+  /** A double click on the title's text (renaming it in place). */
+  onTitleDoubleClick?: (ev: React.MouseEvent) => void;
   className?: string;
-} & Data) {
+} & Rest) {
   const body = (
     <>
       {icon && <span className="ui-row-icon">{icon}</span>}
       <span className="ui-row-body">
         <span className="ui-row-title">
-          <span className="ellipsis">{title}</span>
+          <span className="ellipsis" onDoubleClick={onTitleDoubleClick}>
+            {title}
+          </span>
           {badge}
         </span>
         {meta && <span className="ui-row-meta ellipsis">{meta}</span>}
       </span>
     </>
   );
-  const cls = ['ui-row', onOpen && 'openable', hoverActions && 'hover-actions', selected && 'selected', className]
+  const cls = ['ui-row', onOpen && 'openable', hoverActions && 'hover-actions', selected && 'selected', picked && 'picked', className]
     .filter(Boolean)
     .join(' ');
+  const selectable = picked !== undefined;
+  const open = onOpen && ((ev: React.MouseEvent) => (onPick?.(ev) ? undefined : onOpen(ev)));
   return (
-    <div className={cls} role="listitem" aria-current={selected || undefined} {...data}>
+    <div
+      className={cls}
+      role={selectable ? 'option' : 'listitem'}
+      aria-selected={selectable ? picked : undefined}
+      aria-current={selected || undefined}
+      onClick={!onOpen && onPick ? (ev) => void onPick(ev) : undefined}
+      {...data}
+    >
       {editor ??
-        (onOpen ? (
-          <button type="button" className="ui-row-main" onClick={onOpen} {...openProps}>
+        (open ? (
+          <button type="button" className="ui-row-main" onClick={open} {...openProps}>
             {body}
           </button>
         ) : (
@@ -74,11 +103,29 @@ export function List({
   children,
   label,
   flush,
+  multiselectable,
+  ref,
   className,
   ...data
-}: { children: ReactNode; label?: string; flush?: boolean; className?: string } & Data) {
+}: {
+  children: ReactNode;
+  label?: string;
+  flush?: boolean;
+  /** Its rows are selected together (each row then says whether it is
+   * picked): a listbox instead of a list. */
+  multiselectable?: boolean;
+  ref?: Ref<HTMLDivElement>;
+  className?: string;
+} & Rest) {
   return (
-    <div className={['ui-list', flush && 'flush', className].filter(Boolean).join(' ')} role="list" aria-label={label} {...data}>
+    <div
+      ref={ref}
+      className={['ui-list', flush && 'flush', className].filter(Boolean).join(' ')}
+      role={multiselectable ? 'listbox' : 'list'}
+      aria-multiselectable={multiselectable || undefined}
+      aria-label={label}
+      {...data}
+    >
       {children}
     </div>
   );

@@ -113,7 +113,11 @@ export type DirectPairingProgress =
       readonly fingerprint: string;
       /** When the Hub stops waiting (the Hub's clock, epoch ms). */
       readonly decideBy: number;
+      /** The offer's name of the Hub; '' when it names none. */
       readonly hubName: string;
+      readonly hubId: string;
+      /** The Hub's key the offer pins (base64url). */
+      readonly hubPubkey: string;
     }
   | { readonly stage: typeof DirectPairingStage.Approved; readonly pairing: HubPairingRecord }
   | {
@@ -351,7 +355,7 @@ async function runPairing(opts: PairWithOfferOptions): Promise<HubPairingRecord>
   const keys = await ensureAccountDeviceKeys(store, LOCAL_ACCOUNT_ID, now());
   throwIfAborted(signal);
   const fingerprint = keyFingerprint(keys.noisePublicKeyRaw);
-  const hubName = offer.name ?? offer.hub;
+  const hubName = offer.name ?? '';
   const deviceName = opts.deviceName.trim().slice(0, MAX_DEVICE_NAME) || DEFAULT_DEVICE_NAME;
   const ctx: SessionContext = {
     connect: opts.connect ?? ((url) => connectBrowserWssTransport({ url })),
@@ -410,7 +414,14 @@ async function runPairing(opts: PairWithOfferOptions): Promise<HubPairingRecord>
             onPending: (pending) => {
               retry.until = pending.request.decideBy;
               retry.failures = 0;
-              report({ stage: DirectPairingStage.Waiting, fingerprint, decideBy: pending.request.decideBy, hubName });
+              report({
+                stage: DirectPairingStage.Waiting,
+                fingerprint,
+                decideBy: pending.request.decideBy,
+                hubName,
+                hubId: offer.hub,
+                hubPubkey: offer.key,
+              });
             },
           },
         );
@@ -470,7 +481,9 @@ async function savePairing(
   return store.savePairing({
     accountId: LOCAL_ACCOUNT_ID,
     hubId: offer.hub,
-    hubName: offer.name ?? existing?.hubName ?? offer.hub,
+    // The offer's name, else the one the Hub told before; never its id.
+    hubName: offer.name ?? (existing && existing.hubName !== existing.hubId ? existing.hubName : ''),
+    ...(existing?.customName ? { customName: existing.customName } : {}),
     hubPubkey: offer.key,
     deviceId: deviceId ?? existing?.deviceId ?? '',
     deviceName,

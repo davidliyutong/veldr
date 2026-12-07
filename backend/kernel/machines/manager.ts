@@ -46,6 +46,11 @@ export class Machines {
   private readonly running = new Set<Promise<void>>();
   private readonly machineSignals = new Map<string, AbortSignal>();
   private readonly upgradeAttempted = new WeakSet<Session>();
+  /** Signs an ssh machine in with a secret its user saved, once: what the
+   * dial of the host asks when ssh could not authenticate without the user
+   * (the machines feature sets it; features/machines/sshlogin.ts). Whether
+   * ssh authenticated, so that the dial is worth another try. */
+  storedLogin: ((spec: Spec, signal: AbortSignal) => Promise<boolean>) | undefined;
 
   constructor(o: MachinesOptions) {
     this.o = o;

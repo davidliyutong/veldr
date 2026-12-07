@@ -14,6 +14,7 @@ import { answer, ApiError, failureOf, jsonInit, request } from '../../lib/api';
 import { safeWebUrl } from '../../lib/webUrl';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
+import { undoToast } from '../../ui/toast';
 import * as L from '../../term/layout';
 import { followAppIcons, resetAppIcons, useAppIcons } from './appIcons';
 import { frameKey, useFrames } from './frames';
@@ -204,6 +205,27 @@ export async function saveWebApps(doc: WebAppsDoc): Promise<WebAppsState> {
     }
   }
   return next;
+}
+
+/** A row of openSettings({page: WEBAPPS_PAGE, row}) that selects an app
+ * or a profile in Settings › Web Apps & Profiles. */
+export const webAppRow = (kind: 'app' | 'profile', id: string) => `${kind}:${id}`;
+
+/** Removes a Web App's launcher at once, with Undo that puts it back where
+ * it was (its tabs, sessions and profile are not touched). Resolves false
+ * when saving failed (the reason is thrown). */
+export async function removeWebApp(app: WebApp): Promise<void> {
+  const before = useWebApps.getState();
+  const at = before.apps.findIndex((a) => a.id === app.id);
+  if (at < 0) return;
+  await saveWebApps({ version: WEBAPPS_VERSION, apps: before.apps.filter((a) => a.id !== app.id), profiles: before.profiles });
+  undoToast(t('browser.webApps.removed', { name: app.name }), async () => {
+    const now = useWebApps.getState();
+    if (now.apps.some((a) => a.id === app.id)) return;
+    const apps = [...now.apps];
+    apps.splice(Math.min(at, apps.length), 0, app);
+    await saveWebApps({ version: WEBAPPS_VERSION, apps, profiles: now.profiles });
+  });
 }
 
 /** Records that a profile ID was deleted so open tabs using it display

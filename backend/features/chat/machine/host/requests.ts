@@ -74,6 +74,7 @@ const request = z.object({
   settings: settings.nullish().transform((v) => v ?? undefined),
   refresh: bool,
   upToSeq: seq,
+  side: bool,
   title: str,
   targetKind: str,
   format: str,

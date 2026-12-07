@@ -13,10 +13,13 @@ export const portProtocol = z.enum(['http', 'https', 'other', 'unknown']);
 export type PortProtocol = z.infer<typeof portProtocol>;
 
 /** A TCP port something of the user listens on, on the machine's loopback
- * or every address; process names the program when it is known. */
-export const listeningPort = z
-  .object({ port: z.int(), process: z.string().nullish() })
-  .transform((p) => ({ port: p.port, ...(p.process ? { process: p.process } : {}) }));
+ * or every address; process names the program and pid is its process when
+ * they are known (nodes of earlier releases send no pid). */
+export const listeningPort = z.object({ port: z.int(), process: z.string().nullish(), pid: z.int().nullish() }).transform((p) => ({
+  port: p.port,
+  ...(p.process ? { process: p.process } : {}),
+  ...(p.pid != null && p.pid > 1 ? { pid: p.pid } : {}),
+}));
 
 export const probeResult = z.object({
   port: z.int().min(1).max(65535),
@@ -46,5 +49,15 @@ export const browserProtocol = defineProtocol('browser', {
     }),
     result: z.object({ results: z.array(probeResult) }),
     timeoutMs: 10_000,
+  },
+  /** Ends the program that listens on port: SIGTERM to pid, only when a
+   * new look at the listening ports finds that process on the port
+   * (not_found when nothing of the user listens there, stale when
+   * another process does) and it is neither the node nor its parent
+   * (invalid_pid). */
+  stop: {
+    params: z.object({ port: z.int().min(1).max(65535), pid: z.int().min(2) }),
+    result: z.object({ pid: z.int(), process: z.string().nullish() }),
+    timeoutMs: 15_000,
   },
 });

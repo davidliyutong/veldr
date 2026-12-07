@@ -4,17 +4,22 @@
 // sessions (open one, stop one, stop the host); the machines where none
 // runs are one folded line, since a host starts with the first chat.
 // In a machine's scope: that machine's host, and the folders trusted there
-// (each can be revoked): what lives on one machine is managed on its page.
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ExternalLink, FolderCheck, Server, ShieldOff, Square } from 'lucide-react';
+// (each can be revoked, with Undo): what lives on one machine is managed on
+// its page. A session's or a folder's row has the menu of what it names (its
+// folder copied or revealed, the chat opened or its id copied).
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
+import { Copy, ExternalLink, FolderCheck, FolderTree, Server, ShieldOff, Square } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { formatSize } from '../../lib/files';
 import { useStore } from '../../state/store';
 import {
   Card,
+  copyWithFeedback,
   EmptyState,
   ErrorState,
+  HoldButton,
   List,
   ListRow,
   LoadingState,
@@ -22,10 +27,13 @@ import {
   Section,
   StatusBadge,
   since,
+  undoToast,
   useAsyncAction,
   type Status,
 } from '../../ui';
 import type { PluginSettingsProps } from '../api';
+import { FileExplorerService, serviceRegistry } from '../platform';
+import { isPluginOn } from '../registry';
 import { ChatFailure, chatApi, reasonText } from './api';
 import { stateLabel } from './ChatHeader';
 import { agentName, kindIcon, openChat } from './ops';
@@ -33,6 +41,26 @@ import type { ChatHostOverview, TrustedFolder } from './protocol';
 
 /** A failure's words: the chat host's code, else the message. */
 const errorText = (e: unknown) => (e instanceof ChatFailure ? reasonText(e) : e instanceof Error ? e.message : reasonText(e));
+
+/** The entries of a folder on machine m: Copy Path, and Reveal in Explorer
+ * while the File Explorer is on. */
+function folderEntries(m: string, cwd: string): MenuEntry[] {
+  const out: MenuEntry[] = [{ label: t('chat.manage.copyFolder'), icon: <Copy />, run: () => void copyWithFeedback(cwd) }];
+  const explorer = isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
+  if (explorer)
+    out.push({
+      label: t('chat.manage.revealFolder'),
+      icon: <FolderTree />,
+      run: () => {
+        useStore.getState().showSettingsTab(false);
+        explorer.revealInExplorer(m, cwd);
+      },
+    });
+  return out;
+}
+
+/** A session's state in which stopping it ends a turn. */
+const busyState = (state: string) => state === 'working' || state === 'waiting' || state === 'starting';
 
 const HOST_STATUS: Record<ChatHostOverview['status'], Status> = {
   running: 'running',
@@ -181,10 +209,36 @@ function HostCard({
           {h.sessions.map((s) => {
             const Icon = kindIcon(s.kind);
             const key = `session:${h.machine}\n${s.chat}`;
+            const open = () => {
+              // The chat's tab is shown; the settings tab stays open beside it.
+              useStore.getState().showSettingsTab(false);
+              void openChat(h.machine, s.chat, s.kind);
+            };
+            const stop = () => onAct(key, () => chatApi.close(h.machine, s.chat));
+            const busyNow = busyState(s.state) || !!s.starting;
+            const menu = (e: MouseEvent) =>
+              openMenu(e, [
+                { label: t('chat.manage.openChat'), icon: <ExternalLink />, run: open },
+                'sep',
+                ...(s.cwd ? folderEntries(h.machine, s.cwd) : []),
+                { label: t('chat.copyId'), icon: <Copy />, run: () => void copyWithFeedback(s.chat) },
+                ...(!viewOnly && s.state !== 'closed'
+                  ? ([
+                      'sep',
+                      {
+                        label: t('chat.close'),
+                        danger: true,
+                        hold: busyNow ? t('chat.stopHold', { agent: agentName(s.kind) }) : undefined,
+                        run: stop,
+                      },
+                    ] as MenuEntry[])
+                  : []),
+              ]);
             return (
               <ListRow
                 key={s.chat}
                 data-chat={s.chat}
+                onContextMenu={menu}
                 icon={<Icon />}
                 title={s.title || agentName(s.kind)}
                 meta={[stateLabel(s.state) ?? s.state, s.pid ? t('chat.manage.pid', { pid: s.pid }) : '', s.cwd, formatSize(s.bytes)]
@@ -197,21 +251,33 @@ function HostCard({
                       className="icon sm"
                       title={t('chat.manage.openChat')}
                       aria-label={t('chat.manage.openChat')}
-                      onClick={() => {
-                        // The chat's tab is shown; the settings tab stays open beside it.
-                        useStore.getState().showSettingsTab(false);
-                        void openChat(h.machine, s.chat, s.kind);
-                      }}
+                      onClick={open}
                     >
                       <ExternalLink />
                     </button>
-                    {!viewOnly && s.state !== 'closed' && (
-                      <button
-                        type="button"
-                        className="sm danger"
+                    {!viewOnly && s.state !== 'closed' && busyNow && (
+                      // Ending a turn that runs: held (docs/features/52-ui-components.md,
+                      // the guards); a click that cannot be held asks.
+                      <HoldButton
+                        className="sm"
+                        danger
                         disabled={busy === key}
-                        onClick={() => onAct(key, () => chatApi.close(h.machine, s.chat))}
+                        hint={t('chat.manage.stopSessionHold', { agent: agentName(s.kind) })}
+                        onConfirm={stop}
+                        onFallback={() =>
+                          void confirmDialog({
+                            title: t('chat.manage.stopSession'),
+                            message: t('chat.stopHold', { agent: agentName(s.kind) }),
+                            confirm: t('chat.manage.stopSession'),
+                            danger: true,
+                          }).then((ok) => ok && stop())
+                        }
                       >
+                        {t('chat.manage.stopSession')}
+                      </HoldButton>
+                    )}
+                    {!viewOnly && s.state !== 'closed' && !busyNow && (
+                      <button type="button" className="sm danger" disabled={busy === key} onClick={stop}>
                         {t('chat.manage.stopSession')}
                       </button>
                     )}
@@ -278,7 +344,11 @@ function Trusted({ viewOnly, machine }: { viewOnly: boolean; machine: string }) 
     setError('');
     try {
       await chatApi.untrust(machine, cwd);
-      useStore.getState().toast(t('chat.manage.revoked', { cwd }));
+      // Trusting it again puts it back (the host pins the folder anew).
+      undoToast(t('chat.manage.revoked', { cwd }), async () => {
+        await chatApi.trust(machine, cwd);
+        await load();
+      });
       await load();
     } catch (e) {
       setError(reasonText(e));
@@ -305,6 +375,14 @@ function Trusted({ viewOnly, machine }: { viewOnly: boolean; machine: string }) 
               <ListRow
                 key={f.cwd}
                 data-cwd={f.cwd}
+                onContextMenu={(e) =>
+                  openMenu(e, [
+                    ...folderEntries(machine, f.cwd),
+                    ...(!viewOnly
+                      ? (['sep', { label: t('chat.manage.revoke'), danger: true, run: () => void revoke(f.cwd) }] as MenuEntry[])
+                      : []),
+                  ])
+                }
                 icon={<FolderCheck />}
                 title={
                   <span className="mono" title={f.cwd}>

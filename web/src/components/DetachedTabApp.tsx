@@ -14,7 +14,8 @@ import { openChannel } from '../lib/transport';
 import { TabView } from './Workspace';
 import { CodeLayer } from './CodeLayer';
 import { ContextMenu } from './ContextMenu';
-import { quitDialog, useDialog } from '../dialog';
+import { choiceDialog, quitDialog, useDialog } from '../dialog';
+import { rememberClosed, undoMs } from '../closedPanes';
 import { setLeaving, warnOnUnload } from '../unsaved';
 import { closeWindowPane, handleKey, handleEditorKey, leaveWindowPane } from '../keymap';
 import { runMenuCommand } from '../desktop';
@@ -31,7 +32,7 @@ import { useGui } from '../gui/state';
 import { bridgeDownload, downloadEvent, resyncDownloads } from '../download';
 import { sendTarget } from '../lib/bridge';
 import { pluginMessage, usePluginOn, useViewsOf } from '../plugins/registry';
-import { actions, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
+import { actions, closeCount, lostText, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from '../bootstrap';
 import {
   DETACHED_ALLOWED_COMMANDS,
@@ -49,7 +50,7 @@ const Palette = lazy(() => import('./Palette').then((m) => ({ default: m.Palette
 const AuthDialog = lazy(() => import('./AuthDialog').then((m) => ({ default: m.AuthDialog })));
 const Dialogs = lazy(() => import('./Dialogs').then((m) => ({ default: m.Dialogs })));
 
-/** Maximum time to wait for remote terminal.close calls when closing a detached window. */
+/** Maximum time to wait for the terminals' closing to be arranged when closing a detached window. */
 const TERMINAL_CLOSE_WAIT_MS = 1500;
 
 function pasteToAgent(m: string, text: string, window?: string, folders?: string[], onDone?: () => void): (() => void) | undefined {
@@ -187,24 +188,63 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
   const dockRef = useRef(dock);
   dockRef.current = dock;
 
-  /** Closes the tab in the machine's layout and terminates its terminals. */
-  const closeOwnedTab = useCallback(async () => {
-    if (closingTabRef.current || dockingRef.current) return;
-    closingTabRef.current = true;
+  /** Closes this window's tab as the main window closes one: it leaves the
+   * machine's layout, its terminals end when the undo time is over (their
+   * closing label says when, so the main window ends them once this page
+   * is gone), and the main window offers Undo. Agents at work ask first,
+   * with moving the tab back as the other answer. A terminal whose closing
+   * could not be arranged is ended now, and one that could not be ended
+   * is reported to the main window, never left running unseen. Resolves
+   * with whether the window may close. */
+  const closeOwnedTab = useCallback(async (): Promise<boolean> => {
+    if (closingTabRef.current || dockingRef.current) return true;
+    const before = locateTabByPanes(terms.layout(m), knownPanesRef.current);
+    if (!before) return true;
+    const count = closeCount(m, L.tabPanes(before.tab));
+    if (count.working) {
+      window.focus();
+      const s = Math.round(undoMs() / 1000);
+      const { answer } = await choiceDialog({
+        title: t('guard.closeTabTitle'),
+        message: `${t('guard.closeWorking', { what: lostText(count) })} ${s > 0 ? t('guard.undoFor', { s }) : t('guard.noUndo')}`,
+        confirm: t('command.tab.close'),
+        alt: t('window.returnToMain'),
+        danger: true,
+      });
+      if (answer === 'alt') {
+        void dockRef.current();
+        return false;
+      }
+      if (answer !== 'confirm') return false;
+    }
+    // Read again: the dialog took time.
     const layout = terms.layout(m);
     const live = locateTabByPanes(layout, knownPanesRef.current);
-    if (!live) return;
-    const terminals = L.tabTerminals(live.tab);
+    if (!layout || !live) return true;
+    closingTabRef.current = true;
+    const record = rememberClosed(m, layout, L.tabPanes(live.tab));
     terms.mutate(m, (l) => {
       const cur = locateTabByPanes(l, knownPanesRef.current);
       return cur ? L.closeTab(l, cur.ws.id, cur.index) : l;
     });
-    if (terminals.length) {
-      await Promise.race([
-        Promise.allSettled(terminals.map((addr) => terms.call(m, 'terminal.close', { terminal: addr }))),
-        new Promise((r) => setTimeout(r, TERMINAL_CLOSE_WAIT_MS)),
-      ]);
-    }
+    if (!record) return true;
+    const { group: _group, ...handed } = record;
+    if (undoMs() > 0) syncRef.current?.notifyTabClosed(handed);
+    if (!record.terminals.length) return true;
+    const unknown = Symbol('unknown');
+    const ended = await Promise.race([
+      Promise.all(
+        record.terminals.map(async (addr) => {
+          if (await terms.closeLater(m, addr, record.deadline)) return undefined;
+          return (await terms.kill(m, addr)) ? undefined : addr;
+        }),
+      ),
+      new Promise<typeof unknown>((r) => setTimeout(() => r(unknown), TERMINAL_CLOSE_WAIT_MS)),
+    ]);
+    // Without an answer in time the main window looks at each of them.
+    const failed = ended === unknown ? record.terminals : ended.filter((a) => a !== undefined);
+    if (failed.length) syncRef.current?.notifyCloseFailed(failed);
+    return true;
   }, [m]);
 
   // Core startup: connect event channel, subscribe to this machine's terminals,
@@ -350,7 +390,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
             // A quit keeps the tab; so does a hub switch, which replaces the
             // main window too and may not happen (another window's page stays).
             if (ok && reason !== 'quit' && reason !== 'switch') {
-              await closeOwnedTab();
+              ok = await closeOwnedTab();
             }
           } catch (e) {
             console.warn(e);
@@ -489,7 +529,12 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       {toasts.length > 0 && (
         <div className="toasts">
           {toasts.map((toast) => (
-            <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="">
+            <div
+              key={toast.id}
+              className={`toast ${toast.kind ?? ''}`}
+              role={toast.kind === 'error' ? 'alert' : 'status'}
+              data-float="edge"
+            >
               {toast.kind === 'error' && <CircleAlert />}
               {toast.kind === 'warning' && <TriangleAlert />}
               <span>{toast.msg}</span>

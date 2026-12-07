@@ -12,20 +12,22 @@
 // agent (Codex, ACP agents), a change the hub takes only from a page that
 // may make changes: a read-only page lists none.
 import { useProviders } from '../../ai/providers';
-import { Archive, MessageSquareShare, MessagesSquare, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { Archive, Copy, MessageSquareShare, MessagesSquare, RefreshCw, SquareTerminal } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type JSX, type MouseEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { paneDirectory } from '../../actions';
+import { resumeArgv, resumeInTerminal } from '../../agentTerminal';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { AgentIcon } from '../../components/AgentIcon';
 import { Section } from '../../components/tree';
 import { relativeTime } from '../../conversation/format';
-import { agentKind } from '../../conversation/kinds';
+import { agentKind, resumeCommand } from '../../conversation/kinds';
 import { locale, t } from '../../i18n';
 import { shortPath } from '../../lib/machine';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
-import { ErrorState, List, ListRow, LoadingState } from '../../ui';
+import { copyWithFeedback, ErrorState, List, ListRow, LoadingState } from '../../ui';
 import * as L from '../../term/layout';
 import { CHAT_PROVIDERS, ChatFailure, isChatProviderEnabled, reasonText } from './api';
 import { chatAgents, chatSessions, importSession, MAX_SESSIONS, type PastSession } from './imports';
@@ -293,10 +295,31 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
                 const action = archived ? t('chat.restore') : chat ? t('chat.sessions.showChat') : t('chat.sessions.open');
                 const disabled = !!opening || (viewOnly && !chat);
                 const note = archived ? t('chat.sessions.archived') : chat ? t('chat.sessions.inChat') : undefined;
+                // The row's menu (Orca's session history rows): open it as a
+                // chat, resume it in a terminal, copy its id or the command
+                // that resumes it.
+                const menu = (e: MouseEvent) => {
+                  const entries: MenuEntry[] = [{ label: action, icon: <MessagesSquare />, disabled, run: () => void open(kind, s) }];
+                  if (!viewOnly && !chat && resumeArgv(kind, s.sessionId))
+                    entries.push({
+                      label: t('chat.sessions.resumeInTerminal'),
+                      icon: <SquareTerminal />,
+                      run: () =>
+                        void resumeInTerminal(m, kind, s.sessionId, { cwd: dir }).catch((err: unknown) =>
+                          useStore.getState().toast(reasonText(err), undefined, undefined, 'error'),
+                        ),
+                    });
+                  entries.push('sep', { label: t('chat.copySessionId'), icon: <Copy />, run: () => void copyWithFeedback(s.sessionId) });
+                  const command = resumeCommand(kind, s.sessionId);
+                  if (command)
+                    entries.push({ label: t('chat.sessions.copyResume'), icon: <Copy />, run: () => void copyWithFeedback(command) });
+                  openMenu(e, entries);
+                };
                 return (
                   <ListRow
                     key={s.sessionId}
                     data-session={s.sessionId}
+                    onContextMenu={menu}
                     data-opening={opening === s.sessionId ? '' : undefined}
                     hoverActions
                     icon={archived ? <Archive /> : <AgentIcon kind={kind} />}

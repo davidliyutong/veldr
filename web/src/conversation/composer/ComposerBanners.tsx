@@ -1,6 +1,7 @@
 // Composer status/error banners (waiting prompt, failed/handed-off/closed state, unsure send, action failure).
-import { Clock, TriangleAlert, X } from 'lucide-react';
+import { Clock, GitFork, TriangleAlert, X } from 'lucide-react';
 import { t } from '../../i18n';
+import { Badge } from '../../ui/Badge';
 import type { ChatError } from '../model';
 import { errorText } from '../parts';
 import type { FailureAction } from '../source';
@@ -38,6 +39,7 @@ export function ComposerBanners({
   failed,
   onShowWaiting,
   onDismissFailed,
+  sideDraft = false,
 }: {
   agent: string;
   viewOnly: boolean;
@@ -49,9 +51,20 @@ export function ComposerBanners({
   failed: Failure | undefined;
   onShowWaiting?: () => void;
   onDismissFailed: () => void;
+  /** The draft is a side chat's question (`/btw`): the pill says where it goes. */
+  sideDraft?: boolean;
 }) {
   return (
     <>
+      {sideDraft && !viewOnly && (
+        <div className="conv-side-pill" role="status">
+          <Badge tone="accent">
+            <GitFork aria-hidden />
+            {t('conversation.side.pill')}
+          </Badge>
+          <span>{t('conversation.side.pillHint')}</span>
+        </div>
+      )}
       {waiting && !viewOnly && (
         <div className="conv-banner" role="status">
           <span>{t('conversation.waiting', { agent })}</span>

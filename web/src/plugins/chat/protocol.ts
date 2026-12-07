@@ -210,6 +210,8 @@ export interface ChatState {
   /** The chat was archived: kept, closed, until the machine's chat limits
    * remove it; the Chats panel lists it apart. */
   archived?: boolean;
+  /** The chat is a side chat (`/btw`) of that chat, which may be gone. */
+  sideOf?: string;
 }
 
 /** A trusted folder persisted on a machine's chat host. */

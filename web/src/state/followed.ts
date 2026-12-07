@@ -9,6 +9,19 @@ import { useTerms, type TermModel } from './terms';
 
 export const FOLLOWED_KEY = 'followedMachines';
 
+let drop: ((m: string) => void) | undefined;
+
+/** Forgets that a machine was followed (Hide Terminals): it is not
+ * followed again when the page opens. The caller stops following it. */
+export function unfollow(m: string) {
+  if (drop) drop(m);
+  else
+    savePref(
+      FOLLOWED_KEY,
+      loadPref<string[]>(FOLLOWED_KEY, []).filter((x) => x !== m),
+    );
+}
+
 /** Remembers the machines model follows and follows them again once
  * connected; returns the function that stops it. */
 export function rememberFollowed(model: () => TermModel): () => void {
@@ -22,6 +35,9 @@ export function rememberFollowed(model: () => TermModel): () => void {
     for (const m of model().subscribedMachines()) saved.add(m);
     if (saved.size !== before) save();
   };
+  drop = (m) => {
+    if (saved.delete(m)) save();
+  };
   restore(useStore.getState());
   note();
   const offStore = useStore.subscribe((s, prev) => {
@@ -32,6 +48,7 @@ export function rememberFollowed(model: () => TermModel): () => void {
   });
   const offTerms = useTerms.subscribe(note);
   return () => {
+    drop = undefined;
     offStore();
     offTerms();
   };

@@ -30,7 +30,10 @@ import {
   unlinkAt,
   closeQuietly,
 } from './fs.ts';
-import { argvOf, cwdOf, environOf, openFiles, parentOf, peerCred, socketFd, tpgidOf } from './proc.ts';
+import { argvOf, cwdOf, environOf, openFiles, parentOf, peerCred, socketFd, startToken, tpgidOf } from './proc.ts';
+
+/** The name of pid's program (its comm), "" when it is gone. */
+const nameOf = (pid: number): string => parentOf(pid)?.name ?? '';
 import { darwin, libcPath, linux, onMusl } from './libc.ts';
 
 const h = tempHome();
@@ -62,6 +65,31 @@ describe('processes', () => {
     expect(me?.ppid).toBe(process.ppid);
     expect(me?.name.length).toBeGreaterThan(0);
     expect(parentOf(2 ** 22 + 12345)).toBeNull();
+  });
+
+  // What a pid file records besides the number: it stays for the process,
+  // across exec, and tells it from another one.
+  test.skipIf(!linux && !darwin)("a process's start tells it from another", async () => {
+    const mine = startToken(process.pid);
+    expect(mine).toBeString();
+    expect(startToken(process.pid)).toBe(mine);
+    const child = Bun.spawn(['/bin/sh', '-c', 'read x; exec sleep 30'], { stdin: 'pipe', stdout: 'ignore' });
+    try {
+      const before = startToken(child.pid);
+      expect(before).toBeString();
+      expect(before).not.toBe(mine);
+      child.stdin.write('\n');
+      await child.stdin.flush();
+      // After the exec: the same process, the same start.
+      for (let i = 0; i < 100 && nameOf(child.pid) !== 'sleep'; i++) await Bun.sleep(10);
+      expect(startToken(child.pid)).toBe(before);
+    } finally {
+      child.kill();
+      await child.exited;
+    }
+    expect(startToken(child.pid)).toBeNull();
+    expect(startToken(2 ** 22 + 12345)).toBeNull();
+    expect(startToken(0)).toBeNull();
   });
 
   // macOS: what lsof reads (libproc) and the environment a process

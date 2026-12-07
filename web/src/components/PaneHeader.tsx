@@ -7,7 +7,7 @@ import { agentOf, agentStatus, paneName, shortPath, terminalTitle } from '../lib
 import { actions, dirname, paneTitle } from '../actions';
 import { StatusDot } from './StatusDot';
 import { AgentIcon } from './AgentIcon';
-import { InlineEdit } from './InlineEdit';
+import { InlineRename } from '../ui/InlineRename';
 import { CodeIcon } from './icons';
 import { startPaneDrag } from '../paneDrag';
 import { openMenu } from '../contextMenu';
@@ -221,7 +221,7 @@ export function PaneTitle({ m, terminal, title, name }: { m: string; terminal: s
   const setRenaming = useStore((s) => s.setRenaming);
   if (renaming)
     return (
-      <InlineEdit
+      <InlineRename
         className="pane-title-edit"
         value={name || title}
         onDone={(v) => {

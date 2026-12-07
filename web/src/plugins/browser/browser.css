@@ -320,13 +320,12 @@
   background: var(--bg-3);
 }
 
-/* ---------- Port Forwards right panel (ForwardsPanel.tsx) ---------- */
+/* ---------- The Ports right panel (ForwardsPanel.tsx) ---------- */
 .forwards-panel {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  container-type: inline-size;
 }
 .forwards-body {
   flex: 1 1 auto;
@@ -334,186 +333,128 @@
   overflow: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 8px 10px 12px;
-}
-.forwards-group {
-  display: flex;
-  flex-direction: column;
   gap: 6px;
+  padding: 6px 0 12px;
 }
-.forwards-group-head,
-.forwards-add-title {
-  margin: 0;
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--fg-dim);
+.forwards-body > .callout,
+.forwards-body > .ui-error {
+  margin: 2px 10px;
 }
-/* The forwards of a Hub: rows in a box, as the vault's variables. */
-.forwards-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--card);
-  overflow: hidden;
-}
-.forward-row {
-  --forward-lh: calc(var(--fs-md) * 1.45);
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  column-gap: 8px;
-  padding: 8px 8px 6px 10px;
-}
-.forward-row + .forward-row {
-  border-top: 1px solid var(--line);
-}
-.forward-row:hover {
-  background: var(--bg-2);
-}
-/* The machine's status, centered on the first line. */
-.forward-row > .mstatus {
-  margin-top: calc((var(--forward-lh) - 8px) / 2);
-}
-.forward-main {
+/* A group: its name and how many rows, folded with a press. */
+.ports-group {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  min-width: 0;
 }
-/* machine:port → localhost:port, wrapping rather than hiding the local
-   port, and whether the forward is kept (manual) or ends when unused
-   (auto). */
-.forward-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  min-width: 0;
-}
-.forward-mapping {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: var(--fs-md);
-  line-height: var(--forward-lh);
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-.forward-machine {
-  font-weight: 600;
-}
-.forward-mode {
-  margin-top: calc((var(--forward-lh) - 1.45 * var(--fs-xs)) / 2);
-}
-/* The label and the connections. */
-.forward-meta {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
-}
-.forward-label {
-  color: var(--fg);
-}
-.forward-conns {
-  flex: none;
-  margin-left: auto;
-  font-variant-numeric: tabular-nums;
-}
-/* Use the forward on the left, change it on the right: quiet until the
-   row is pointed at or has the keyboard. */
-.forward-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  margin: 2px 0 0 -4px;
-  opacity: 0.7;
-}
-.forward-row:hover .forward-actions,
-.forward-actions:focus-within {
-  opacity: 1;
-}
-.forward-manage {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: auto;
-}
-.forward-edit {
+.ports-group-head {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin: 4px 0 2px;
+  min-width: 0;
+  padding: 4px 10px 4px 6px;
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-align: start;
 }
-.forward-edit .input {
+.ports-group-head > .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.ports-group-count {
+  flex: none;
+  margin-left: auto;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-mute);
+}
+/* A row: the port's number, then its label or its program; a click with a
+   modifier selects, so the text is not. */
+.ports-row {
+  user-select: none;
+}
+.ports-port {
+  flex: none;
+  font-family: var(--mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ports-port::before {
+  content: ':';
+  color: var(--fg-mute);
+}
+.ports-name {
+  margin-left: 6px;
+}
+.ports-name.dim {
+  color: var(--fg-dim);
+  font-weight: 400;
+}
+.ports-state {
+  flex: none;
+}
+.ports-state > .ui-spinner {
+  width: 1em;
+  height: 1em;
+}
+/* The label being renamed, beside its port. */
+.ports-rename {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex: 1;
   min-width: 0;
-  height: var(--ctl-sm);
-  min-height: 0;
-  font-size: var(--fs-md);
+  padding-left: 10px;
 }
-.forward-row .callout {
-  margin: 4px 0 2px;
-  padding: 4px 8px;
+.ports-rename-input {
+  flex: 1;
+  min-width: 0;
+}
+/* Under a row: why it answers on another port here, or why it failed. */
+.ports-row-note {
+  margin: 0 10px 4px 20px;
   font-size: var(--fs-sm);
 }
-/* Adding a forward: a form at the bottom, the mapping's arrow between the
-   ports. */
-.forwards-add {
-  flex: none;
+.ports-row-note.callout {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 4px 4px 8px;
+}
+.ports-row-note-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Several rows selected: the kit's bar, inset as the rows are. */
+.ports-selection {
+  margin: 0 10px;
+}
+.ports-groups {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 10px 10px;
-  border-top: 1px solid var(--line);
+  outline: none;
 }
-/* The machine (components/Picker.tsx): as wide as the form. */
-.forwards-add-machine.picker-button {
+/* Forwarding a port, changing a forward (ForwardDialog.tsx). */
+.forward-dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.forward-dialog-field > span {
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+.forward-dialog-machine.picker-button {
   width: 100%;
   min-width: 0;
   color: var(--fg);
 }
-.forwards-add-ports,
-.forwards-add-last {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.forwards-add-ports .input,
-.forwards-add-last .input {
-  flex: 1 1 0;
-  min-width: 0;
-}
-.forwards-add-arrow {
-  color: var(--fg-mute);
-}
-.forwards-add-last button {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-/* Ports are typed, not stepped. */
-.forwards-panel input[type='number'] {
-  appearance: textfield;
-}
-.forwards-panel input[type='number']::-webkit-inner-spin-button,
-.forwards-panel input[type='number']::-webkit-outer-spin-button {
-  -webkit-appearance: none;
-  margin: 0;
-}
-@container (max-width: 18rem) {
-  .forwards-add-ports {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .forwards-add-arrow {
-    display: none;
-  }
+.forward-dialog .dialog-actions .ui-spinner {
+  margin-right: 6px;
 }
 
 /* ---------- Web Apps sidebar section ---------- */

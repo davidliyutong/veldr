@@ -2,8 +2,10 @@
 // dot, the agent's mark (or a terminal's), its title, one muted line of where
 // it is, and when it last changed at the end of its title line. A session
 // muted in its layout (every pane of it in a muted tab or workspace) is
-// marked with the desktop app's bell.
-import { BellOff, SquareTerminal } from 'lucide-react';
+// marked with the desktop app's bell. Held (or its "⋯"), a row opens the
+// sheet of its actions; while its list selects (app/selectMode.ts) it is a
+// check mark that a tap or a hold sets or clears, and opens nothing.
+import { BellOff, MoreHorizontal, SquareTerminal } from 'lucide-react';
 import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
 import { StatusDot as DesktopStatusDot } from '../../../web/src/components/StatusDot.tsx';
 import '../../../web/src/styles/status-dots.css';
@@ -11,6 +13,8 @@ import { ListRow } from '../../../web/src/ui/ListRow.tsx';
 import { since } from '../../../web/src/ui/time.ts';
 import { t } from '../i18n/index.ts';
 import type { AgentStatus, WorkspaceAgentItem, WorkspaceTerminalItem } from '../model/workspaces.ts';
+import { useLongPress } from './longPress.ts';
+import { CheckMark } from './Selecting.tsx';
 
 /** What an agent's state is called, beside its dot. */
 export const agentStatusText = (s: AgentStatus): string => t(`agentStatus.${s}`);
@@ -36,6 +40,34 @@ export function Time({ at, now }: { readonly at: number | undefined; readonly no
   return at && at > 0 ? <span className="m-time">{since(at, now)}</span> : null;
 }
 
+/** A row while its list selects: whether it is checked, and the tap that
+ * checks or unchecks it. */
+export interface RowPick {
+  readonly picked: boolean;
+  readonly onToggle: () => void;
+}
+
+/** What a row takes of its list's selection: checked or not, a tap toggling. */
+export const pickProps = (pick: RowPick | undefined) =>
+  pick
+    ? {
+        picked: pick.picked,
+        onPick: () => {
+          pick.onToggle();
+          return true;
+        },
+      }
+    : {};
+
+/** A row's "⋯": the sheet of its actions, which holding the row opens too. */
+export function RowMenuButton({ title, onMenu }: { readonly title: string; readonly onMenu: () => void }) {
+  return (
+    <button type="button" className="icon" aria-label={t('row.actions', { title })} title={t('row.actions', { title })} onClick={onMenu}>
+      <MoreHorizontal />
+    </button>
+  );
+}
+
 /** A chat or an agent in a terminal. */
 export function AgentRow({
   agent,
@@ -43,6 +75,8 @@ export function AgentRow({
   now,
   meta,
   onOpen,
+  onMenu,
+  pick,
 }: {
   readonly agent: WorkspaceAgentItem;
   readonly showMachine: boolean;
@@ -50,11 +84,20 @@ export function AgentRow({
   /** Its line, in place of the agent's name and machine. */
   readonly meta?: string;
   readonly onOpen: () => void;
+  /** Its actions (held, or its "⋯"). */
+  readonly onMenu?: () => void;
+  /** Its list selects: checked or not, a tap toggling. */
+  readonly pick?: RowPick;
 }) {
+  const hold = useLongPress(pick ? pick.onToggle : onMenu);
   return (
     <ListRow
+      {...hold}
+      {...pickProps(pick)}
+      actions={onMenu && !pick ? <RowMenuButton title={agent.title} onMenu={onMenu} /> : undefined}
       icon={
         <span className="m-lead">
+          {pick && <CheckMark picked={pick.picked} />}
           <AgentDot status={agent.status} />
           <AgentIcon kind={agent.agent} />
         </span>
@@ -79,15 +122,25 @@ export function TerminalRow({
   term,
   showMachine,
   onOpen,
+  onMenu,
+  pick,
 }: {
   readonly term: WorkspaceTerminalItem;
   readonly showMachine: boolean;
   readonly onOpen: () => void;
+  /** Its actions, when held. */
+  readonly onMenu?: () => void;
+  /** Its list selects: checked or not, a tap toggling. */
+  readonly pick?: RowPick;
 }) {
+  const hold = useLongPress(pick ? pick.onToggle : onMenu);
   return (
     <ListRow
+      {...hold}
+      {...pickProps(pick)}
       icon={
         <span className="m-lead">
+          {pick && <CheckMark picked={pick.picked} />}
           <span className="m-dot-space" aria-hidden />
           <SquareTerminal />
         </span>

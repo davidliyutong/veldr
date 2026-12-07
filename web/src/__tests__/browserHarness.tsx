@@ -52,6 +52,7 @@ export interface Routes {
   forward?: (body: { port: number }) => Response | Promise<Response>;
   setForward?: (port: number, body: Record<string, unknown>) => Response | Promise<Response>;
   listening?: (probe: boolean, url: string) => Response;
+  stopProcess?: (port: number, body: Record<string, unknown>) => Response | Promise<Response>;
   forwards?: () => Response;
   stop?: (port: number) => Response;
   getWebApps?: () => Response;
@@ -95,6 +96,10 @@ export function fakeBrowserApi(routes: Routes = {}) {
     if (delMatch && method === 'DELETE') {
       return routes.stop ? routes.stop(Number(delMatch[1])) : json({ ok: true });
     }
+    const stopMatch = /\/p\/browser\/listening\/(\d+)\/stop$/.exec(u);
+    if (stopMatch && method === 'POST') {
+      return routes.stopProcess ? routes.stopProcess(Number(stopMatch[1]), body) : json({ ok: true, pid: body?.pid });
+    }
     if (u.includes('/p/browser/listening')) {
       const probe = u.includes('probe=1');
       return routes.listening ? routes.listening(probe, u) : json({ ports: [] });
@@ -124,6 +129,8 @@ export interface FakeDesktopHost {
   browserStopFindInPages: Array<{ viewId: string; action?: BrowserStopFindAction }>;
   browserReparents: Array<{ viewId: string; target: unknown }>;
   profileDeletes: string[];
+  /** Profiles whose site data was cleared ('' the Default one). */
+  profileClears: string[];
   profileSyncs: number;
   /** Detected Web App icons the fake main process holds (app id -> data URL). */
   appIcons: Map<string, string>;
@@ -176,6 +183,7 @@ export function createFakeDesktopHost(): FakeDesktopHost {
     browserStopFindInPages: [],
     browserReparents: [],
     profileDeletes: [],
+    profileClears: [],
     profileSyncs: 0,
     appIcons: new Map<string, string>(),
     vscodeOpens: [],
@@ -316,6 +324,11 @@ export function createFakeDesktopHost(): FakeDesktopHost {
       canDeletePartition: true,
       async deletePartition(profileId) {
         fake.profileDeletes.push(profileId);
+        return true;
+      },
+      canClearData: true,
+      async clearData(profileId) {
+        fake.profileClears.push(profileId);
         return true;
       },
       async syncProfiles() {

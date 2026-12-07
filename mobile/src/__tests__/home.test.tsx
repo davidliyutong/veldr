@@ -12,6 +12,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { layoutPlacements, placementOf } from '../../../backend/shared/push/layout.ts';
 import { App } from '../App.tsx';
+import { openSideChat } from '../ui/SessionPages.tsx';
 import { navigate } from '../app/navigation.ts';
 import { dispatchAgentTransitionNotification } from '../app/opsEvents.ts';
 import { t as webT } from '../../../web/src/i18n/index.ts';
@@ -21,8 +22,23 @@ import { buildWorkspaces, parseHubLayout, sessionMuted, type ParsedLayoutWorkspa
 import type { MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore, type HubPairingRecord } from '../storage/index.ts';
+import { HOLD_MS } from '../../../web/src/ui/HoldButton.tsx';
 import { createFakeLink, type FakeLink } from './fakeLink.ts';
-import { button, openRow, row, startAt, until } from './screens.ts';
+import { button, hold, openRow, row, startAt, until } from './screens.ts';
+
+/** Holds a row still until its sheet opens. */
+async function holdRow(el: HTMLElement): Promise<void> {
+  await act(async () => {
+    el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 5, clientY: 5 }));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 520));
+  });
+  await act(async () => {
+    el.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    (el.querySelector('.ui-row-main') as HTMLElement | null)?.click();
+  });
+}
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -207,9 +223,192 @@ describe('the home list', () => {
     expect(fake.sent.some((s) => s.op === 'chat.subscribe')).toBe(false);
   });
 
+  it('approves only when held, and sends one answer while the Hub has not answered', async () => {
+    const { fake } = await mountHome();
+    const item = () => row(container!, `attention:chat:m1:${WAITING}`)!;
+    const approve = () => button(item(), t('chat.approve')) ?? (item().querySelector('[data-action="approve"]') as HTMLButtonElement);
+    // A tap says to hold, and sends nothing.
+    await act(async () => {
+      approve().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      approve().dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      approve().click();
+    });
+    expect(item().textContent).toContain(t('home.holdApprove'));
+    expect(fake.sent.some((s) => s.op === 'chat.approve')).toBe(false);
+    // Let go too early: nothing either.
+    await hold(approve(), HOLD_MS / 3);
+    expect(fake.sent.some((s) => s.op === 'chat.approve')).toBe(false);
+    // Held: sent once; busy until the Hub answers, Deny too.
+    await hold(approve());
+    expect(fake.sent.filter((s) => s.op === 'chat.approve')).toHaveLength(1);
+    expect(approve().disabled).toBe(true);
+    expect((item().querySelector('[data-action="deny"]') as HTMLButtonElement).disabled).toBe(true);
+    await hold(approve());
+    await act(async () => (item().querySelector('[data-action="deny"]') as HTMLButtonElement).click());
+    expect(fake.sent.filter((s) => s.op === 'chat.approve' || s.op === 'chat.deny')).toHaveLength(1);
+    await act(async () => fake.sent.find((s) => s.op === 'chat.approve')!.resolve({}));
+    expect(useMobileStore.getState().pendingApprovals[`m1:${WAITING}`]).toBeUndefined();
+  });
+
+  it('a click that cannot be held (a screen reader’s) asks first', async () => {
+    const { fake } = await mountHome();
+    const item = row(container!, `attention:chat:m1:${WAITING}`)!;
+    await act(async () => (item.querySelector('[data-action="approve"]') as HTMLButtonElement).click());
+    const dialog = document.querySelector('.modal.dialog') as HTMLElement;
+    expect(dialog.getAttribute('aria-label')).toBe(t('home.approveTitle', { what: 'Bash · rm -rf build' }));
+    expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
+    expect(fake.sent.some((s) => s.op === 'chat.approve')).toBe(false);
+    await act(async () => (dialog.querySelector('button.primary') as HTMLButtonElement).click());
+    expect(fake.sent.filter((s) => s.op === 'chat.approve').map((s) => s.params.optionId)).toEqual(['o_allow']);
+  });
+
+  it('a row held, or its "⋯", shows its actions: a permission’s every option, stopping a turn, copying', async () => {
+    const { fake } = await mountHome();
+    act(() =>
+      useMobileStore.setState((s) => ({
+        pendingApprovals: {
+          [`m1:${WAITING}`]: {
+            ...s.pendingApprovals[`m1:${WAITING}`]!,
+            options: [
+              { optionId: 'o_allow', kind: 'allow_once' },
+              { optionId: 'o_session', kind: 'allow_session' },
+              { optionId: 'o_always', kind: 'allow_always', name: 'Yes, and don’t ask again' },
+              { optionId: 'o_reject', kind: 'reject_once' },
+            ],
+          },
+        },
+      })),
+    );
+    // Held: the permission's sheet, every option.
+    await holdRow(row(container!, `attention:chat:m1:${WAITING}`)!);
+    expect(useMobileStore.getState().nav.at(-1)).toMatchObject({ page: 'sessionMenu', target: { machineId: 'm1', chatId: WAITING } });
+    const sheet = () => container!.querySelector('.m-sheet') as HTMLElement;
+    const labels = Array.from(sheet().querySelectorAll('[data-action]')).map((a) => a.getAttribute('data-action'));
+    expect(labels).toEqual([
+      'open',
+      'option:o_allow',
+      'option:o_session',
+      'option:o_always',
+      'option:o_reject',
+      'stop',
+      'close',
+      'copyTitle',
+      'copyFolder',
+    ]);
+    expect(sheet().textContent).toContain(t('permission.allow_session'));
+    expect(sheet().textContent).toContain('Yes, and don’t ask again');
+    // The hold opened nothing else: no chat page under the sheet.
+    expect(useMobileStore.getState().nav.some((e) => e.page === 'chat')).toBe(false);
+    await act(async () => (sheet().querySelector('[data-action="option:o_session"] .ui-row-main') as HTMLButtonElement).click());
+    expect(fake.sent.filter((s) => s.op === 'chat.approve').map((s) => s.params.optionId)).toEqual(['o_session']);
+  });
+
+  it('a chat row’s "⋯" stops its turn', async () => {
+    const { fake } = await mountHome();
+    act(() =>
+      useMobileStore.setState((s) => ({
+        chatStates: { m1: { ...s.chatStates.m1, [IN_PANE]: state(IN_PANE, 'Ship the release', 'working', 'working') } },
+      })),
+    );
+    await act(async () => button(row(container!, `chat:m1:${IN_PANE}`)!, t('row.actions', { title: 'Ship the release' }))!.click());
+    const sheet = () => container!.querySelector('.m-sheet') as HTMLElement;
+    await act(async () => (sheet().querySelector('[data-action="stop"] .ui-row-main') as HTMLButtonElement).click());
+    expect(fake.sent.filter((s) => s.op === 'chat.cancel').map((s) => s.params)).toEqual([{ machineId: 'm1', chatId: IN_PANE }]);
+    await until(() => container!.querySelector('.m-sheet') === null);
+  });
+
+  it('opens a side chat (/btw) as a chat page of its own, with a pill back to the chat it is of', async () => {
+    const SIDE = 'c00000000000000d4';
+    const { fake, ops } = await mountHome();
+    act(() => navigate({ page: 'chat', machineId: 'm1', chatId: IN_PANE }));
+    const sides = () => fake.sent.filter((s) => s.op === 'chat.side');
+    let opening: Promise<void>;
+    act(() => void (opening = openSideChat(ops, 'm1', IN_PANE, ' why is\n X? ')));
+    await until(() => sides().length === 1);
+    // The hub says where the fork ends; the question titles it.
+    expect(sides()[0]!.params).toEqual({ machineId: 'm1', chatId: IN_PANE, title: 'why is X?' });
+    expect(fake.sent.some((s) => s.op === 'chat.send')).toBe(false);
+    await act(async () => sides()[0]!.resolve({ chat: state(SIDE, 'why is X?', 'idle', 'idle') }));
+    await until(() => fake.sent.some((s) => s.op === 'chat.send'));
+    const send = fake.sent.find((s) => s.op === 'chat.send')!;
+    expect(send.params).toMatchObject({ machineId: 'm1', chatId: SIDE, text: 'why is\n X?' });
+    await act(async () => send.resolve({}));
+    await act(async () => opening);
+    // Its own page over the chat's, so Back returns there; marked as its side chat.
+    expect(useMobileStore.getState().nav.slice(-2)).toEqual([
+      { page: 'chat', machineId: 'm1', chatId: IN_PANE },
+      { page: 'chat', machineId: 'm1', chatId: SIDE },
+    ]);
+    expect(useMobileStore.getState().chatStates.m1![SIDE]!.sideOf).toBe(IN_PANE);
+    const find = () => container!.querySelector<HTMLButtonElement>('button.m-side-pill');
+    await until(() => find() !== null);
+    const pill = find();
+    expect(pill!.textContent).toBe(t('chat.side'));
+    expect(pill!.getAttribute('aria-label')).toBe(t('chat.sideOf', { title: 'Ship the release' }));
+    await act(async () => pill!.click());
+    expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'chat', machineId: 'm1', chatId: IN_PANE });
+    expect(container!.querySelector('.m-side-pill')).toBeNull();
+
+    // Refused (the agent forks no session): the hub's code, and no page.
+    const depth = useMobileStore.getState().nav.length;
+    const refused = openSideChat(ops, 'm1', IN_PANE, '').catch((e: unknown) => e);
+    await until(() => sides().length === 2);
+    expect(sides()[1]!.params).toEqual({ machineId: 'm1', chatId: IN_PANE });
+    await act(async () => sides()[1]!.refuse('unsupported'));
+    expect(await refused).toMatchObject({ code: 'unsupported' });
+    expect(useMobileStore.getState().nav).toHaveLength(depth);
+  });
+
+  it('a row sheet’s Open leaves the sheet and shows the page over the home list', async () => {
+    await mountHome();
+    await act(async () => button(row(container!, `chat:m1:${IN_PANE}`)!, t('row.actions', { title: 'Ship the release' }))!.click());
+    const sheet = () => container!.querySelector('.m-sheet') as HTMLElement;
+    await act(async () => (sheet().querySelector('[data-action="open"] .ui-row-main') as HTMLButtonElement).click());
+    await until(() => useMobileStore.getState().nav.at(-1)?.page === 'chat');
+    expect(useMobileStore.getState().nav).toEqual([{ page: 'home' }, { page: 'chat', machineId: 'm1', chatId: IN_PANE }]);
+  });
+
+  it('ends a chat’s agent from its sheet, asking first while it works, and archives a chat no pane shows with an Undo', async () => {
+    const { fake } = await mountHome();
+    // Working (it waits on a permission): asked first, the keyboard on Cancel.
+    await act(async () => button(row(container!, `chat:m1:${WAITING}`)!, t('row.actions', { title: 'Clean the build' }))!.click());
+    const sheet = () => container!.querySelector('.m-sheet') as HTMLElement;
+    await act(async () => (sheet().querySelector('[data-action="close"] .ui-row-main') as HTMLButtonElement).click());
+    const ask = document.querySelector('[data-dialog="stop-agent"]') as HTMLElement;
+    expect(ask.textContent).toContain(t('row.stopAgentBody'));
+    expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
+    expect(fake.sent.some((s) => s.op === 'chat.close')).toBe(false);
+    await act(async () => (ask.querySelector('button.danger') as HTMLButtonElement).click());
+    const close = fake.sent.find((s) => s.op === 'chat.close')!;
+    expect(close.params).toEqual({ machineId: 'm1', chatId: WAITING });
+    await act(async () => close.resolve({}));
+    await until(() => container!.querySelector('.m-sheet') === null);
+
+    // A chat in no pane, under Chats not open: held, archived, and taken back with Undo.
+    act(() => navigate({ page: 'menu', menu: 'notOpen' }));
+    await act(async () =>
+      fake.sent.find((s) => s.op === 'chat.list')!.resolve({ chats: [state(CLOSED, 'An old thread', 'closed', 'idle')] }),
+    );
+    await holdRow(row(container!.querySelector('.m-layer')!, `chat:m1:${CLOSED}`)!);
+    const actions = Array.from(sheet().querySelectorAll('[data-action]')).map((a) => a.getAttribute('data-action'));
+    expect(actions).toContain('archive');
+    // Closed already: nothing to end.
+    expect(actions).not.toContain('close');
+    await act(async () => (sheet().querySelector('[data-action="archive"] .ui-row-main') as HTMLButtonElement).click());
+    const archive = fake.sent.find((s) => s.op === 'chat.archive')!;
+    expect(archive.params).toEqual({ machineId: 'm1', chatId: CLOSED });
+    await act(async () => archive.resolve({}));
+    await until(() => container!.querySelector('[data-notice="undo"]') !== null);
+    const notice = container!.querySelector('[data-notice="undo"]')!;
+    expect(notice.textContent).toContain(t('row.archived', { title: 'An old thread' }));
+    await act(async () => button(notice, t('uncertain.undo'))!.click());
+    expect(fake.sent.find((s) => s.op === 'chat.unarchive')!.params).toEqual({ machineId: 'm1', chatId: CLOSED });
+    expect(container!.querySelector('[data-notice="undo"]')).toBeNull();
+  });
+
   it('keeps an answer of unknown outcome among what needs the user, and never sends it again by itself', async () => {
     const { fake, ops } = await mountHome();
-    await act(async () => button(row(container!, `attention:chat:m1:${WAITING}`)!, t('chat.approve'))!.click());
+    await hold(button(row(container!, `attention:chat:m1:${WAITING}`)!, t('chat.approve'))!);
     expect(fake.sent.filter((s) => s.op === 'chat.approve').map((s) => s.params.optionId)).toEqual(['o_allow']);
     // The session ends before the Hub answered.
     await act(async () => {

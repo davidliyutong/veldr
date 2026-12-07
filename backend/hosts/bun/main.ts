@@ -94,6 +94,12 @@ async function main(argv: string[]): Promise<void> {
       const { termEnvCommand } = await import('#hosts/machine/termenv.ts');
       process.exit(await termEnvCommand(argv));
     }
+    case 'ssh-askpass': {
+      // What ssh runs to ask the hub for an answer during a sign-in the
+      // hub started (#kernel/machines/transport/askpass.ts).
+      const { askpassCommand } = await import('#kernel/machines/transport/askpass-client.ts');
+      process.exit(await askpassCommand(argv));
+    }
     case 'fetch-assets': {
       const { fetchAssets } = await import('#features/vscode/fetchassets.ts');
       process.exit(await fetchAssets(argv, { logger: stderrLogger(`${HUB_BIN}: `) }));

@@ -30,6 +30,7 @@ import { ChunkReader, writeLine } from '#shared/proto/agentproto/index.ts';
 import { defineMachine, type ActionStream } from '#machine/feature.ts';
 import { selfCommand } from '#machine/self.ts';
 import type { NpmTarball } from './claudesdk.ts';
+import { GROUPS_DIR, sweepGroups, type SweepTiming } from './machine/groups.ts';
 import { SdkStore } from './machine/sdkstore.ts';
 import { NOT_RUNNING, chatProtocol } from './protocol.ts';
 
@@ -99,6 +100,9 @@ export interface ChatMachineOptions {
    * machine's download of it may take. */
   sdkPin?: NpmTarball;
   sdkDownloadMs?: number;
+  /** The times of the housekeeping's end of the groups a killed host left
+   * (tests). */
+  groupsTiming?: Partial<SweepTiming>;
 }
 
 /** A connection to a chat host that said who it is. */
@@ -469,8 +473,14 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           await writeLine(s.stream, out);
         },
       },
-      // A version of the Agent SDK unused for 14 days goes.
-      housekeep: (now) => sdk.prune(now),
+      // A version of the Agent SDK unused for 14 days goes; the agents'
+      // groups that a chat host that was killed left go too, while they
+      // are provably its own (machine/groups.ts), also when no host starts
+      // again.
+      housekeep: async (now) => {
+        await sdk.prune(now);
+        await sweepGroups({ dir: posix.join(env.run, GROUPS_DIR), logger: env.logger, timing: o.groupsTiming });
+      },
     };
   });
 }

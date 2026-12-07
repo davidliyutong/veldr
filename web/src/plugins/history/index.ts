@@ -14,7 +14,8 @@ export const historyPlugin: PluginDef = {
   description: 'history.description',
   icon: History,
   activationEvents: ['onStartupFinished'],
-  settings: { section: 'history', extra: HistorySettingsExtra },
+  // In a machine's scope too: the snapshots it shows are that machine's.
+  settings: { section: 'history', extra: HistorySettingsExtra, extraInMachineScope: true },
   // Draws nothing: it follows the snapshots while the plugin is on.
   overlays: [{ id: 'history.follower', component: HistoryFollower }],
 };

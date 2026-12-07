@@ -17,19 +17,19 @@ import type { ConnectWss, MobileCloudClient } from './auth/index.ts';
 import type { MobileRuntimeConfig } from './config.ts';
 import { startAppearance } from './app/appearance.ts';
 import { AppContext, type AppServices } from './app/context.ts';
-import { basePage, overlay, type NavEntry } from './app/nav.ts';
+import { basePage, layerUnderSheet, overlay, type NavEntry } from './app/nav.ts';
 import { navigateBack, useNavHistory } from './app/navigation.ts';
 import { useViewport } from './app/viewport.ts';
 import { t } from './i18n/index.ts';
 import { buildAttentionInbox, buildWorkspaces, terminalDisplayName, type MobileWorkspace } from './model/workspaces.ts';
 import type { MobileOpsClient } from './ops/index.ts';
 import { updateAppBadge } from './push/localNotify.ts';
-import { useMobileStore } from './state/mobileStore.ts';
+import { useMobileStore, type AttentionInboxItem } from './state/mobileStore.ts';
 import type { MobileNamespaceStore } from './storage/index.ts';
 import { HomePage } from './ui/HomePage.tsx';
 import { HubSwitcher } from './ui/HubSwitcher.tsx';
 import { MenuLayer } from './ui/menu/MenuLayer.tsx';
-import { ChatSessionMenu, TerminalSessionMenu } from './ui/SessionMenu.tsx';
+import { ChatSessionMenu, RowSessionMenu, TerminalSessionMenu } from './ui/SessionMenu.tsx';
 import { ChatSession, TerminalSession } from './ui/SessionPages.tsx';
 import { UncertainPage } from './ui/UncertainPage.tsx';
 import { useMobileHub, type ConnectRtc } from './app/useMobileHub.ts';
@@ -64,10 +64,12 @@ function Layer({
   entry,
   page,
   workspaces,
+  attention,
 }: {
   readonly entry: Exclude<NavEntry, { page: 'home' | 'chat' | 'terminal' }>;
   readonly page: NavEntry;
   readonly workspaces: readonly MobileWorkspace[];
+  readonly attention: readonly AttentionInboxItem[];
 }) {
   const chatTitle = useMobileStore((s) =>
     page.page === 'chat' ? s.chatStates[page.machineId]?.[page.chatId]?.title || t('chat.title') : '',
@@ -81,6 +83,7 @@ function Layer({
     case 'uncertain':
       return <UncertainPage />;
     case 'sessionMenu':
+      if (entry.target) return <RowSessionMenu target={entry.target} workspaces={workspaces} attention={attention} />;
       if (page.page === 'chat') {
         const agent = workspaces.flatMap((w) => w.agents).find((a) => a.chatId === page.chatId && a.machineId === page.machineId);
         return <ChatSessionMenu machineId={page.machineId} chatId={page.chatId} title={chatTitle || agent?.title || t('chat.title')} />;
@@ -199,9 +202,10 @@ export function App({
 
   const page = basePage(nav);
   const layer = overlay(nav);
+  const under = layerUnderSheet(nav);
   // A session's menu over no session (a reload left it alone) has nothing to show.
   useEffect(() => {
-    if (layer?.page === 'sessionMenu' && page.page === 'home') navigateBack();
+    if (layer?.page === 'sessionMenu' && !layer.target && page.page === 'home') navigateBack();
   }, [layer, page.page]);
 
   return (
@@ -219,7 +223,10 @@ export function App({
             workspaces={workspaces}
           />
         )}
-        {layer && <Layer entry={layer} page={page} workspaces={workspaces} />}
+        {/* Keyed by kind, so that the layer a row's sheet opens over stays mounted. */}
+        {[under, layer].map(
+          (entry) => entry && <Layer key={entry.page} entry={entry} page={page} workspaces={workspaces} attention={attention} />,
+        )}
       </div>
     </AppContext.Provider>
   );

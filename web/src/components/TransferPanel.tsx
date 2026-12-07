@@ -1,12 +1,17 @@
 // What the uploads and downloads panels share (Transfers.tsx,
 // Downloads.tsx): the status bar button with the panel it opens, a row per
-// transfer, and how durations and times are written.
+// transfer (with its menu), and how durations and times are written. The
+// guards (docs/features/52-ui-components.md): Cancel all is held, since a
+// cancelled transfer starts over from nothing; Delete on a running transfer
+// asks first; Clear history runs at once with Undo.
 
-import { useCallback, useEffect, useRef, type ComponentType, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, type ComponentType, type MouseEvent, type ReactNode } from 'react';
 import { Ban, CircleAlert, CircleCheck, X, type LucideIcon } from 'lucide-react';
 import type { StoreApi, UseBoundStore } from 'zustand';
 import { locale, t } from '../i18n';
 import type { ListState } from '../transferList';
+import { confirmDialog } from '../dialog';
+import { HoldButton, undoToast } from '../ui';
 import { useDismiss, useReturnFocus } from './useDismiss';
 import { useHoverOpen } from './useHoverOpen';
 import { ensureTabStop, rove, ROW } from '../rowKeys';
@@ -28,6 +33,31 @@ export function when(ms: number): string {
     : d.toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+/** Asks before a running transfer is cancelled (from the keyboard, a
+ * menu): it would start over from nothing. */
+export async function confirmCancel(name: string, cancel: () => void): Promise<void> {
+  const ok = await confirmDialog({
+    title: t('transfers.cancelConfirmTitle'),
+    message: t('transfers.cancelConfirm', { name }),
+    confirm: t('transfers.cancelConfirmYes'),
+    danger: true,
+  });
+  if (ok) cancel();
+}
+
+/** Clears the finished transfers at once, with Undo. */
+export function forgetHistory<T extends { id: string }>(
+  list: UseBoundStore<StoreApi<ListState<T>>>,
+  clear: () => void,
+  restore: (items: T[]) => void,
+  done: string,
+): void {
+  const kept = list.getState().history;
+  if (!kept.length) return;
+  clear();
+  undoToast(done, () => restore(kept));
+}
+
 const icons: Record<string, LucideIcon> = { done: CircleCheck, failed: CircleAlert, cancelled: Ban };
 
 export interface RowProps {
@@ -46,6 +76,8 @@ export interface RowProps {
   detail: string;
   detailTitle?: string;
   ended?: number;
+  /** The row's menu. */
+  onContextMenu?(e: MouseEvent): void;
   children?: ReactNode;
 }
 
@@ -58,7 +90,7 @@ export function TransferRow(p: RowProps) {
   const Icon = (finished && icons[p.status]) || p.icon;
   const known = p.bar?.pct !== undefined;
   return (
-    <div className={`transfer ${p.status}`}>
+    <div className={`transfer ${p.status}`} onContextMenu={p.onContextMenu}>
       <Icon className="transfer-icon" />
       <div className="transfer-body">
         <div className="transfer-name ellipsis" title={p.name}>
@@ -218,7 +250,24 @@ export function TransferTray<T extends { id: string }>(p: TrayProps<T>) {
           <div className="transfers-head">
             <span className="transfers-title">{p.title}</span>
             <span className="spacer" />
-            {p.canCancelAll(active) && <button onClick={p.cancelAll}>{t('transfers.cancelAll')}</button>}
+            {p.canCancelAll(active) && (
+              <HoldButton
+                hint={t('transfers.cancelAllHold', { n: active.length })}
+                danger
+                data-transfers-cancel-all=""
+                onConfirm={p.cancelAll}
+                onFallback={() =>
+                  void confirmDialog({
+                    title: t('transfers.cancelAllTitle'),
+                    message: t('transfers.cancelAllConfirm', { n: active.length }),
+                    confirm: t('transfers.cancelAll'),
+                    danger: true,
+                  }).then((ok) => ok && p.cancelAll())
+                }
+              >
+                {t('transfers.cancelAll')}
+              </HoldButton>
+            )}
             {history.length > 0 && <button onClick={p.clear}>{t('transfers.clear')}</button>}
             <button className="icon" title={t('transfers.close')} aria-label={t('transfers.close')} onClick={close}>
               <X />

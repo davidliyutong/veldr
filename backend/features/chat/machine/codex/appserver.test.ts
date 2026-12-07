@@ -126,11 +126,23 @@ describe("Codex's app-server schema", () => {
     // The session's own MCP servers, as overrides of the thread's
     // configuration: a key each, the user's servers kept.
     const mcp: McpServer[] = [
-      { name: 'test-collab', command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], env: {}, toolTimeoutSec: 900 },
+      {
+        name: 'test-collab',
+        command: '/opt/test/bin',
+        args: ['collab-mcp', '--session', 'C1'],
+        env: {},
+        toolTimeoutSec: 900,
+        startupTimeoutSec: 30,
+      },
       { name: 'other', command: '/bin/o', args: [], env: { A: '1' } },
     ];
     const config = {
-      'mcp_servers.test-collab': { command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], tool_timeout_sec: 900 },
+      'mcp_servers.test-collab': {
+        command: '/opt/test/bin',
+        args: ['collab-mcp', '--session', 'C1'],
+        tool_timeout_sec: 900,
+        startup_timeout_sec: 30,
+      },
       'mcp_servers.other': { command: '/bin/o', args: [], env: { A: '1' } },
     };
     expect(threadParams('', '/w', 'm', mcp).config).toEqual(config);

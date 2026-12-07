@@ -28,6 +28,7 @@ export {
   type IsolatedSessionRecord,
   type IsolatedUiStateRecord,
   type MobileIdbDriver,
+  type PendingPushUnregistration,
   type StoreName,
   type UncertainActionRecord,
 } from './idb.ts';

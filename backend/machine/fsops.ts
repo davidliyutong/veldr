@@ -15,9 +15,9 @@ import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
 import { ZipFile } from 'yazl';
-import { SLUG } from '#shared/lib/brand.ts';
 import { write } from '#shared/lib/streamio.ts';
 import { ChunkReader, ChunkWriter, MAX_INLINE, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
+import { notePending, UPLOAD_TEMP_PREFIX } from './pending.ts';
 import type { Conn } from './stream.ts';
 import { folders, type DirEntry } from './sys/dirnames.ts';
 
@@ -85,8 +85,10 @@ export async function openRegular(path: string): Promise<{ fh: fsp.FileHandle; f
   }
 }
 
-/** Serves fs.stat, fs.list, fs.read and fs.write for path (expanded). */
-export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls = FS_CALLS): Promise<void> {
+/** Serves fs.stat, fs.list, fs.read and fs.write for path (expanded);
+ * pending is this host's directory of the agent, where an upload's
+ * temporary file is noted while it exists (pending.ts). */
+export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls = FS_CALLS, pending?: string): Promise<void> {
   const st = conn.stream;
   switch (h.op) {
     case 'fs.stat': {
@@ -178,7 +180,7 @@ export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls =
       return;
     }
     case 'fs.write':
-      return writeUpload(conn, h, path);
+      return writeUpload(conn, h, path, pending);
   }
   return writeLine(st, fail(`unknown fs op ${JSON.stringify(h.op)}`));
 }
@@ -195,7 +197,7 @@ async function copyOut(r: Readable, w: Conn['stream']): Promise<void> {
 /** fs.write: the reply, then the file as chunks (ChunkWriter) into a
  * temporary file beside path, renamed over it once complete (with unique,
  * onto the first free name), then a second reply with its state. */
-async function writeUpload(conn: Conn, h: Header, path: string): Promise<void> {
+async function writeUpload(conn: Conn, h: Header, path: string, pending?: string): Promise<void> {
   const st = conn.stream;
   const dir = dirname(path);
   if (h.mkdirs) {
@@ -205,14 +207,18 @@ async function writeUpload(conn: Conn, h: Header, path: string): Promise<void> {
       return writeLine(st, fail(e));
     }
   }
-  const tmp = join(dir, `.${SLUG}-upload-${randomBytes(6).toString('hex')}`);
+  const tmp = join(dir, `${UPLOAD_TEMP_PREFIX}${randomBytes(6).toString('hex')}`);
   let fh: fsp.FileHandle;
   try {
     fh = await fsp.open(tmp, 'wx', 0o600);
   } catch (e) {
     return writeLine(st, fail(e));
   }
+  const unnote = await notePending(pending, tmp);
   let done = false;
+  // Every reply is awaited here: one that fails (the hub closed the
+  // stream) while the finally block below awaits would be a rejection
+  // nobody handles, which ends the node.
   try {
     try {
       await writeLine(st, { ok: true });
@@ -236,17 +242,18 @@ async function writeUpload(conn: Conn, h: Header, path: string): Promise<void> {
       await fsp.rename(tmp, target);
       done = true;
     } catch (e) {
-      return writeLine(st, fail(e));
+      return await writeLine(st, fail(e));
     }
     let fi: Stats;
     try {
       fi = await fsp.stat(target);
     } catch (e) {
-      return writeLine(st, fail(e));
+      return await writeLine(st, fail(e));
     }
-    return writeLine(st, { ok: true, stat: statOf(target, fi, false) });
+    return await writeLine(st, { ok: true, stat: statOf(target, fi, false) });
   } finally {
     if (!done) await fsp.rm(tmp, { force: true });
+    await unnote();
   }
 }
 

@@ -592,6 +592,10 @@
   cursor: wait;
   opacity: 0.7;
 }
+/* Keeps the button's clicks from the row around it, adding no box. */
+.conv-task-stop-wrap {
+  display: contents;
+}
 .conv-task-stop > .lucide {
   flex: none;
   width: 10px;

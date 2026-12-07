@@ -25,8 +25,9 @@ function menuContext(): KeyContext {
  * commands for dialogs or everywhere run, and Close Pane and Close Tab
  * close the dialog (dialogClose.ts); while a VS Code pane has the
  * keyboard the main UI's commands act on that pane (keymap.ts applies), so
- * cmd+w, which VS Code leaves, closes it. Closing a tab asks first unless
- * its panes only have shells waiting at their prompt (actions.closeTab). */
+ * cmd+w, which VS Code leaves, closes it. Closing a tab asks first only
+ * about unsaved changes and before an agent at work ends; Undo Close
+ * brings it back for the undo time (actions.closeTab). */
 export function runMenuCommand(command: string) {
   const when = useKeys.getState().commands.find((c) => c.id === command)?.when ?? 'terminal';
   const ctx = menuContext();

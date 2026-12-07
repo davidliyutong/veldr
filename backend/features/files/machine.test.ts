@@ -235,6 +235,52 @@ describe('changes', () => {
     expect(read(r.paths![0])).toBe('x');
     expect(existsSync(p)).toBe(false);
   });
+
+  // The explorer's Undo of Move to Trash: back where it was, the trash's
+  // record of it gone, nothing replaced.
+  test('untrash puts back what trash moved and removes its info file', async () => {
+    const f = await files();
+    const p = join(f.home, 'notes.txt');
+    const d = join(f.home, 'dir');
+    write(p, 'n');
+    mkdirSync(d);
+    write(join(d, 'in'), 'i');
+    const r = await f.act('trash', { paths: [p, d] });
+    const info = join(f.home, '.local', 'share', 'Trash', 'info');
+    expect(readdirSync(info).sort()).toEqual(['dir.trashinfo', 'notes.txt.trashinfo']);
+    const back = await f.act('untrash', { paths: r.paths!, dests: [p, d] });
+    expect(back.paths).toEqual([p, d]);
+    expect([read(p), read(join(d, 'in'))]).toEqual(['n', 'i']);
+    expect(readdirSync(info)).toEqual([]);
+    expect(readdirSync(join(f.home, '.local', 'share', 'Trash', 'files'))).toEqual([]);
+  });
+
+  test('untrash replaces nothing; an info file for another path stays', async () => {
+    const f = await files();
+    const p = join(f.home, 'a.txt');
+    write(p, 'old');
+    const [inTrash] = (await f.act('trash', { paths: [p] })).paths!;
+    write(p, 'new');
+    expect(await f.code('untrash', { paths: [inTrash], dests: [p] })).toBe('exists');
+    expect([read(p), read(inTrash)]).toEqual(['new', 'old']);
+    // Elsewhere: the file moves, the info file (which names a.txt) stays.
+    const other = join(f.home, 'b.txt');
+    await f.act('untrash', { paths: [inTrash], dests: [other] });
+    expect(read(other)).toBe('old');
+    expect(existsSync(join(f.home, '.local', 'share', 'Trash', 'info', 'a.txt.trashinfo'))).toBe(true);
+    expect(await f.code('untrash', { paths: [other], dests: [] })).toBe('bad_params');
+  });
+
+  test("untrash takes back from macOS's trash, which keeps no info files", async () => {
+    const f = await files({ platform: 'darwin' });
+    const p = join(f.home, 'm.txt');
+    write(p, 'm');
+    const [inTrash] = (await f.act('trash', { paths: [p] })).paths!;
+    expect(inTrash).toBe(join(f.home, '.Trash', 'm.txt'));
+    await f.act('untrash', { paths: [inTrash], dests: [p] });
+    expect(read(p)).toBe('m');
+    expect(readdirSync(join(f.home, '.Trash'))).toEqual([]);
+  });
 });
 
 describe('protected paths', () => {

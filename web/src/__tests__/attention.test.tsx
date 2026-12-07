@@ -287,6 +287,56 @@ describe('views', () => {
     expect(host.querySelector('.inbox .section-title')?.textContent).toContain(t('sidebar.working', { n: 1 }));
   });
 
+  it('selects agents together with Ctrl and Shift without showing them; their menu and Delete act on all, counted', async () => {
+    const open = vi.fn();
+    useStore.getState().setViewOnly(false);
+    await act(async () => root.render(createElement(Sidebar)));
+    await act(async () => setUnopenedAgents('m', [{ id: 'chat:u1', title: 'Background chat', status: 'done', seq: 3, open }]));
+    const rows = () => [...host.querySelectorAll<HTMLElement>('.inbox-item')];
+    const picked = () => rows().filter((r) => r.classList.contains('multi')).length;
+    const click = (el: HTMLElement, o: MouseEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+    const n = rows().length;
+    expect(n).toBeGreaterThanOrEqual(3);
+    const focusBefore = L.selectedTab(hub.layout('m')!)?.focused;
+    // jsdom is no Mac: Ctrl toggles. A click with a modifier shows no agent.
+    await click(rows()[0], { ctrlKey: true });
+    await click(rows()[n - 1], { shiftKey: true });
+    expect(picked()).toBe(n);
+    expect(open).not.toHaveBeenCalled();
+    expect(L.selectedTab(hub.layout('m')!)?.focused).toBe(focusBefore);
+    await click(rows()[1], { ctrlKey: true });
+    expect(picked()).toBe(n - 1);
+    // A right click on a row outside the selection is that row's menu, and ends the selection.
+    await act(
+      async () => void rows()[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    expect(picked()).toBe(0);
+    expect((useMenu.getState().menu?.entries ?? []).filter(isItem)).toHaveLength(rows()[1].dataset.pane === 'chat:u1' ? 2 : 3);
+    useMenu.setState({ menu: undefined });
+    // On one of several selected: the selection's menu, with how many each item acts on.
+    await click(rows()[0], { ctrlKey: true });
+    await click(rows()[n - 1], { ctrlKey: true });
+    await act(
+      async () => void rows()[0].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    const labels = (useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label);
+    expect(labels[0]).toBe(t('sidebar.inbox.openN', { n: 2 }));
+    expect([t('sidebar.inbox.dismissN', { n: 2 }), t('sidebar.inbox.markReadN', { n: 2 })]).toContain(labels[1]);
+    useMenu.setState({ menu: undefined });
+    expect(picked()).toBe(2);
+    // Escape clears; Ctrl+A takes every agent; Delete dismisses them.
+    const box = host.querySelector<HTMLElement>('.inbox')!;
+    const key = (k: string, o: KeyboardEventInit = {}) =>
+      act(async () => void box.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...o })));
+    await key('Escape');
+    expect(picked()).toBe(0);
+    await key('a', { ctrlKey: true });
+    expect(picked()).toBe(n);
+    await key('Delete');
+    expect(rows()).toHaveLength(0);
+  });
+
   it('offers Open/Focus, Dismiss/Mark Read, and Mute Pane in the Inbox row context menu', async () => {
     const open = vi.fn();
     useStore.getState().setViewOnly(false);

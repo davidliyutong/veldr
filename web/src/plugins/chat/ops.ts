@@ -5,9 +5,11 @@
 // that offer these.
 import { createElement, type ComponentType } from 'react';
 import {
+  Archive,
   ArrowLeftRight,
   Check,
   CirclePower,
+  Copy,
   Download,
   FileCode2,
   FileText,
@@ -19,6 +21,7 @@ import {
 } from 'lucide-react';
 import { create } from 'zustand';
 import { actions } from '../../actions';
+import { quotedNames } from '../../actions/context';
 import { AgentIcon } from '../../components/AgentIcon';
 import { agentKind, chatAdapter } from '../../conversation/kinds';
 import { confirmDialog } from '../../dialog';
@@ -28,6 +31,8 @@ import { setSetting, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
+import { runBatch } from '../../ui/runBatch';
+import { copyWithFeedback } from '../../ui/toast';
 import {
   ChatFailure,
   DEFAULT_HANDOFF_MAX_KB,
@@ -40,7 +45,7 @@ import {
   type NewChatVault,
 } from './api';
 import { canContinueInTerminal, continueInTerminal } from './handoff';
-import { STATE_DELETED, type Options } from './protocol';
+import { STATE_DELETED, type ChatState, type Options } from './protocol';
 import { applyStates, chatGone, chatState, chatTitle, liveKey, loadAgents, offeredKinds, upsertState, useChats } from './state';
 import { CHAT_PLUGIN, CHAT_VIEW, chatPane, chatRef } from './view';
 
@@ -131,8 +136,16 @@ export async function openChat(
 ): Promise<string | undefined> {
   const select = o.select !== false;
   // Shown again, an archived chat is taken back (from the Chats panel's
-  // archived chats or the earlier sessions).
-  if (select && chatState(m, chat)?.archived && !useStore.getState().viewOnly) void restoreChat(m, chat, { quiet: true });
+  // archived chats or the earlier sessions), and that is said: it leaves the
+  // archived ones.
+  const archived = chatState(m, chat);
+  if (select && archived?.archived && !useStore.getState().viewOnly)
+    void restoreChat(m, chat, { quiet: true }).then((ok) => {
+      if (ok)
+        useStore
+          .getState()
+          .toast(t('chat.restoredOnOpen', { title: archived.title || agentName(archived.kind) }), undefined, undefined, 'info');
+    });
   const pane = chatPane(m, chat);
   if (pane) {
     if (select) actions.focusPane(m, pane);
@@ -344,6 +357,93 @@ export async function deleteChat(m: string, chat: string): Promise<boolean> {
   return true;
 }
 
+// ---- several chats at once (the Chats panel's selection): one call per
+// chat, a few at a time; asked once before what cannot be undone, and
+// said once after, with how many failed and why the first did. ----
+
+const titleOf = (m: string, chat: string) => {
+  const st = chatState(m, chat);
+  return st?.title || agentName(st?.kind);
+};
+
+/** Runs op on each chat; says the failures in one toast and resolves to
+ * the chats it was done on. */
+async function eachChat(m: string, chats: readonly string[], op: (chat: string) => Promise<void>, failed: MessageKey): Promise<string[]> {
+  const r = await runBatch(chats, op, { concurrency: 3 });
+  if (r.failed.length) {
+    const first = r.failed[0];
+    const error = failureText(first.error, agentName(chatState(m, first.item)?.kind), failed);
+    toast(chats.length === 1 ? error : t('ui.batch.failed', { failed: r.failed.length, n: chats.length, error }));
+  }
+  return r.done;
+}
+
+/** Ends the agents of several chats; the chats stay, closed. */
+export async function closeChats(m: string, chats: readonly string[]): Promise<string[]> {
+  return eachChat(m, chats, (c) => chatApi.close(m, c), 'chat.closeFailed');
+}
+
+/** Takes several archived chats back. */
+export async function restoreChats(m: string, chats: readonly string[]): Promise<string[]> {
+  const done = await eachChat(m, chats, (c) => chatApi.unarchive(m, c), 'chat.restoreFailed');
+  const back = done.map((c) => chatState(m, c)).filter((st): st is ChatState => !!st?.archived);
+  if (back.length)
+    applyStates(
+      m,
+      back.map((st) => ({ ...st, archived: undefined })),
+      false,
+    );
+  return done;
+}
+
+/** Archives several chats: no question (it can be taken back), one toast
+ * saying how many, whose action restores them all. */
+export async function archiveChats(m: string, chats: readonly string[]): Promise<string[]> {
+  if (chats.length === 1) return (await archiveChat(m, chats[0])) ? [...chats] : [];
+  const done = await eachChat(m, chats, (c) => chatApi.archive(m, c), 'chat.archiveFailed');
+  const now = done.map((c) => chatState(m, c)).filter((st): st is ChatState => !!st && !st.archived);
+  if (now.length)
+    applyStates(
+      m,
+      now.map((st) => ({ ...st, archived: true, status: 'idle', unread: undefined })),
+      false,
+    );
+  if (done.length)
+    useStore
+      .getState()
+      .toast(
+        t('chat.archivedN', { n: done.length }),
+        { label: t('chat.restoreAll'), run: () => void restoreChats(m, done), ttl: ARCHIVE_TOAST_MS },
+        undefined,
+        'info',
+        'bottom-left',
+      );
+  return done;
+}
+
+/** Deletes several chats once the user confirmed it, in one question that
+ * names them and says what goes; resolves to those deleted. */
+export async function deleteChats(m: string, chats: readonly string[]): Promise<string[]> {
+  if (!chats.length) return [];
+  if (chats.length === 1) return (await deleteChat(m, chats[0])) ? [...chats] : [];
+  const ok = await confirmDialog({
+    title: t('chat.deleteN.title', { n: chats.length }),
+    message: t('chat.deleteN.message', { n: chats.length, names: quotedNames(chats.map((c) => titleOf(m, c))) }),
+    confirm: t('chat.deleteN.confirm', { n: chats.length }),
+    danger: true,
+  });
+  if (!ok) return [];
+  const done = await eachChat(m, chats, (c) => chatApi.remove(m, c), 'chat.deleteFailed');
+  const gone = done.map((c) => chatState(m, c)).filter((st): st is ChatState => !!st);
+  if (gone.length)
+    applyStates(
+      m,
+      gone.map((st) => ({ ...st, state: STATE_DELETED })),
+      false,
+    );
+  return done;
+}
+
 /** Sets a chat's title; a failure is said in a toast. */
 export async function renameChat(m: string, chat: string, title: string) {
   try {
@@ -420,6 +520,79 @@ export async function forkChat(
   reportChatVault(vault);
   upsertState(m, forked);
   return openChat(m, forked.id, forked.kind, o.from);
+}
+
+/** The longest title a side chat takes from its question. */
+const SIDE_TITLE = 80;
+
+/** Side chats that opened without their question (it could not be sent),
+ * by their origin: asking again sends it there instead of forking again. */
+const unasked = new Map<string, string>();
+
+/** Opens a side chat of a chat (`/btw`): the agent's own fork of its session
+ * through the newest finished reply, made while the chat goes on, in a pane
+ * split beside `from` (the chat's pane) with question as its first message
+ * (none: empty). It takes the selection only while the user is still on
+ * `from`: after going elsewhere it opens unselected in the workspace and a
+ * toast offers to show it. Throws why it did not open or did not get the
+ * question (the caller keeps the draft). */
+export async function openSideChat(m: string, chat: string, o: { question?: string; from?: string } = {}): Promise<string | undefined> {
+  if (useStore.getState().viewOnly) throw Object.assign(new Error('view only'), { code: 'forbidden' });
+  const question = (o.question ?? '').trim();
+  const key = liveKey(m, chat);
+  const stays = () => {
+    const layout = terms.layout(m);
+    return useStore.getState().machineId === m && !!layout && (!o.from || L.focusedPane(layout) === o.from);
+  };
+  let id = unasked.get(key);
+  let kind = id ? chatState(m, id)?.kind : undefined;
+  if (!id || kind === undefined || !chatPane(m, id)) {
+    unasked.delete(key);
+    const workspace = chatWorkspaceFor(m, undefined, o.from);
+    const title = question.replace(/\s+/g, ' ');
+    const res = await chatApi.forkWithVault(m, {
+      chat,
+      side: true,
+      ...(title ? { title: title.length > SIDE_TITLE ? `${title.slice(0, SIDE_TITLE - 1)}…` : title } : {}),
+      ...(workspace ? { workspace } : {}),
+    });
+    reportChatVault(res.vault);
+    // The host's answer is a chat of its own; whose side chat it is, the
+    // client knows also before the host's states say it.
+    upsertState(m, { ...res.chat, sideOf: res.chat.sideOf ?? chat });
+    id = res.chat.id;
+    kind = res.chat.kind;
+    const view: { plugin: string; kind: string } & Record<string, unknown> = { plugin: CHAT_PLUGIN, kind: CHAT_VIEW, chat: id };
+    if (chatAdapter(kind)) view.agent = kind;
+    const side = id;
+    if (stays()) {
+      await actions.openView(m, view, { from: o.from, reuse: (v) => chatRef(v).chat === side });
+    } else {
+      await actions.openView(m, view, { from: o.from, tab: true, workspace, select: false, reuse: (v) => chatRef(v).chat === side });
+      useStore
+        .getState()
+        .toast(t('chat.sideOpened'), { label: t('chat.sideShow'), run: () => void openChat(m, side, kind ?? '') }, undefined, 'info');
+    }
+  }
+  if (question) {
+    unasked.set(key, id);
+    const { withSource } = await import('./source');
+    const { newClientId } = await import('../../conversation/composer/drafts');
+    await withSource(m, id, (s) => s.send([{ type: 'text', text: question }], newClientId()));
+  }
+  unasked.delete(key);
+  return id;
+}
+
+/** A chat's pane went away (closed, or showing another chat): a side chat
+ * shown nowhere else ends what it started, its agent and the turn it runs.
+ * The chat stays, closed, in the Chats panel, and wakes when it is shown
+ * and written to again. */
+export function chatPaneClosed(m: string, chat: string) {
+  const st = chatState(m, chat);
+  if (!st?.sideOf || st.archived || st.stale || st.state === 'closed' || st.state === STATE_DELETED) return;
+  if (useStore.getState().viewOnly || chatPane(m, chat)) return;
+  void chatApi.close(m, chat).catch(() => {});
 }
 
 /** Exports context from a chat and opens a new chat tab with targetKind in the same directory. */
@@ -622,7 +795,19 @@ export function chatMenu(m: string, view: L.PluginView): MenuEntry[] {
       icon: createElement(SquareTerminal),
       run: () => void continueInTerminal(m, view).catch((e: unknown) => toast(failureText(e, agentName(st?.kind), 'chat.handoffFailed'))),
     });
-  if (st?.state !== 'closed') out.push({ label: t('chat.close'), icon: createElement(CirclePower), run: () => void closeChat(m, chat) });
+  // Ids to point an agent or a terminal at this chat and its session.
+  out.push('sep', { label: t('chat.copyId'), icon: createElement(Copy), run: () => void copyWithFeedback(chat) });
+  if (st?.sessionId)
+    out.push({ label: t('chat.copySessionId'), icon: createElement(Copy), run: () => void copyWithFeedback(st.sessionId) });
+  out.push('sep');
+  // Ending what runs: held while a turn runs (docs/features/52-ui-components.md,
+  // the guards), at once when the agent is idle.
+  const agent = agentName(kind);
+  const ends = working ? t('chat.stopHold', { agent }) : undefined;
+  if (st?.state !== 'closed')
+    out.push({ label: t('chat.close'), icon: createElement(CirclePower), hold: ends, run: () => void closeChat(m, chat) });
+  if (st && !st.archived)
+    out.push({ label: t('chat.archive'), icon: createElement(Archive), hold: ends, run: () => void archiveChat(m, chat) });
   out.push({
     label: t('chat.delete'),
     icon: createElement(Trash2),

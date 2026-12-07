@@ -7,6 +7,7 @@ import { useConversationAiHooks } from './aiHooks';
 import { blocksText, type ContentBlock, type MessageItem } from './model';
 import { Blocks, errorText, isShortened, Shortened, TimelineActionsContext, type ItemContext } from './parts';
 import { CopyButton } from '../ui/CopyButton';
+import { useItemOpen } from './view/openItems';
 
 /** A user's prompt longer than this (characters or lines) shows its start
  * until it is opened. */
@@ -29,7 +30,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
   const actions = useContext(TimelineActionsContext);
   const messageActions = useConversationAiHooks((s) => s.messageActions);
   const text = blocksText(item.content);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useItemOpen(item.id);
   const [panel, setPanel] = useState<'closed' | 'rewind' | 'edit' | 'rewind-unsupported' | 'fork-lossy'>('closed');
   const [draft, setDraft] = useState('');
   const [restoreFiles, setRestoreFiles] = useState(false);
@@ -329,6 +330,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
                     key={act.id}
                     type="button"
                     className="conv-user-action"
+                    data-act={`ai:${act.id}`}
                     aria-label={act.label()}
                     title={act.label()}
                     onClick={(e) => act.onSelect({ text, role: 'user', itemId: item.id }, e.currentTarget)}
@@ -340,6 +342,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
                 <button
                   type="button"
                   className="conv-user-action"
+                  data-act="rewind"
                   aria-label={t('conversation.user.rewind')}
                   title={t('conversation.user.rewindHint')}
                   onClick={startRewind}
@@ -363,6 +366,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
                 <button
                   type="button"
                   className="conv-user-action"
+                  data-act="edit"
                   aria-label={t('conversation.user.editRewind')}
                   title={t('conversation.user.editRewindHint')}
                   onClick={startEdit}
@@ -374,6 +378,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
                 <button
                   type="button"
                   className="conv-user-action"
+                  data-act="fork"
                   data-lossy={!losslessFork || undefined}
                   aria-label={t('conversation.user.forkHere')}
                   title={

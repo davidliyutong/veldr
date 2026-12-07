@@ -11,10 +11,11 @@ import { Reader } from '#shared/lib/streamio.ts';
 import { Op, readLine, writeLine, type Header } from '#shared/proto/agentproto/index.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
 import { rig, until, type Rig } from '#machine/testing.ts';
-import { TOOL_TIMEOUT_SEC, collabMcpServer } from '#hosts/machine/collabmcp.ts';
+import { STARTUP_TIMEOUT_SEC, TOOL_TIMEOUT_SEC, collabMcpServer } from '#hosts/machine/collabmcp.ts';
 import { collabMachine } from '../machine.ts';
 import { MAX_REPLY_WAIT_SECONDS } from '../types.ts';
-import { SERVER_NAME, SOCKET_NAME, dialSocket, serveCollabMcp, type CollabMcpOptions } from './mcp.ts';
+import { KNOWN_SESSION } from '../protocol.ts';
+import { LIST_WAIT_MS, SERVER_NAME, SOCKET_NAME, dialSocket, serveCollabMcp, type CollabMcpOptions } from './mcp.ts';
 import type { SocketRequest } from './relay.ts';
 
 type Msg = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -116,8 +117,8 @@ const start = async () => {
   await until(() => existsSync(sock), 'the collaboration socket');
   return sock;
 };
-const client = (sock: string, session: string) => {
-  const c = new Client({ dial: dialSocket(sock), session });
+const client = (sock: string, session: string, o: Partial<CollabMcpOptions> = {}) => {
+  const c = new Client({ dial: dialSocket(sock), session, ...o });
   clients.push(c);
   return c;
 };
@@ -188,14 +189,86 @@ describe("a chat agent's collaboration MCP server", () => {
       body: { error: 'session_not_found', message: 'no hub connected to this machine has the agent session chat_x' },
     });
 
-    // The node not running: a tool call fails, the listing is an error.
-    const gone = client(join(r!.dirs.run, 'nothing.sock'), 'chat_1');
+    // The node not running: a tool call fails, the listing is an error,
+    // once the server asked again for as long as it waits.
+    const gone = client(join(r!.dirs.run, 'nothing.sock'), 'chat_1', { listWaitMs: 150, callWaitMs: 150 });
     await gone.init();
     const failed = toolResult(await gone.call('tools/call', { name: 'whoami', arguments: {} }));
     expect(failed.isError).toBe(true);
     expect(failed.body.error).toBe('unavailable');
     const listed = await gone.call('tools/list');
     expect(listed.error.message).toStartWith('unavailable: ');
+  });
+
+  test('an agent that starts before the node serves its socket gets its tools once it does', async () => {
+    const absent = dialSocket('/nonexistent/collab.sock');
+    let dials = 0;
+    const c = new Client({
+      session: 'chat_1',
+      dial: async (signal) => {
+        // The node starts once the server asked twice in vain.
+        if (++dials < 3) return absent(signal);
+        if (!r) {
+          const sock = await start();
+          hub(r!.session, (req) => ({ jsonrpc: '2.0', id: req.rpc.id, result: { tools: TOOLS } }));
+          return dialSocket(sock)(signal);
+        }
+        return dialSocket(join(r.dirs.run, SOCKET_NAME))(signal);
+      },
+    });
+    clients.push(c);
+    await c.init();
+    expect((await c.call('tools/list')).result.tools).toEqual(TOOLS);
+    expect(dials).toBe(3);
+  });
+
+  test('a node no hub is connected to yet: the listing waits for the hub, and a call a hub took is never sent twice', async () => {
+    const sock = await start();
+    // The node's only hub is gone: nothing answers until another connects.
+    r!.session.close();
+    await until(() => r!.agent.liveSessions().length === 0, 'no hub');
+    const c = client(sock, 'chat_1');
+    await c.init();
+    const listing = c.call('tools/list');
+    const calls: SocketRequest[] = [];
+    const h = hub(r!.connect('hub-2'), (req) => {
+      if (req.rpc.method === 'tools/list') return { jsonrpc: '2.0', id: req.rpc.id, result: { tools: TOOLS } };
+      calls.push(req);
+      // The hub breaks the call it took: it is not asked again.
+      return { nothing: true };
+    });
+    expect((await listing).result.tools).toEqual(TOOLS);
+    const failed = toolResult(await c.call('tools/call', { name: 'send_text', arguments: { terminalId: 't1', text: 'x' } }));
+    expect(failed).toMatchObject({ isError: true, body: { error: 'unavailable' } });
+    expect(calls).toHaveLength(1);
+    expect(h.seen.map((q) => q.rpc.method)).toEqual(['tools/list', 'tools/call']);
+  });
+
+  test("a listing is answered by the session's own hub before another's", async () => {
+    const sock = await start();
+    const mark = (known: boolean) => (req: SocketRequest) => ({
+      jsonrpc: '2.0',
+      id: req.rpc.id,
+      result: { tools: known ? TOOLS : [], _meta: { [KNOWN_SESSION]: known } },
+    });
+    const older = hub(r!.session, mark(true));
+    const newer = hub(r!.connect('hub-2'), mark(false));
+    await until(() => r!.agent.liveSessions().length === 2, 'two hubs');
+    const c = client(sock, 'chat_1');
+    await c.init();
+    expect((await c.call('tools/list')).result.tools).toEqual(TOOLS);
+    expect(newer.seen).toHaveLength(1);
+    expect(older.seen).toHaveLength(1);
+    // No hub has it: the newest's answer.
+    older.seen.length = 0;
+    newer.seen.length = 0;
+    await r!.close();
+    r = undefined;
+    const again = await start();
+    hub(r!.session, mark(false));
+    const d = client(again, 'chat_2');
+    await d.init();
+    expect((await d.call('tools/list')).result.tools).toEqual([]);
   });
 
   test('a call the agent cancels closes its stream to the hub', async () => {
@@ -233,7 +306,11 @@ describe("a chat agent's collaboration MCP server", () => {
       args: ['collab-mcp', '--session', 'chat_7', '--socket', `/run/u/${SOCKET_NAME}`],
       env: {},
       toolTimeoutSec: TOOL_TIMEOUT_SEC,
+      startupTimeoutSec: STARTUP_TIMEOUT_SEC,
     });
+    // Longer than the server asks again for its tools, so that an agent
+    // whose own bound is shorter (Codex's 10 s) does not give up first.
+    expect(STARTUP_TIMEOUT_SEC * 1000).toBeGreaterThan(LIST_WAIT_MS);
     // Longer than the hub's longest approval and wait.
     expect(TOOL_TIMEOUT_SEC).toBeGreaterThan(600 + MAX_REPLY_WAIT_SECONDS);
     expect(collabMcpServer('/run/u', 'chat_7', ['/usr/bin/bun', '/src/main.ts']).args.slice(0, 2)).toEqual(['/src/main.ts', 'collab-mcp']);

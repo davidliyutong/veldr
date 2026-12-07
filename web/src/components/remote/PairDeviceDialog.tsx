@@ -12,6 +12,7 @@ import { CheckCircle2, X, XCircle } from 'lucide-react';
 import { Segmented, Select } from '../../ui';
 import { subscribeAccessChanges, useAccess, type DeviceClass, type Level } from '../../access';
 import { accessErrorText, createAccessUser, type AccessGrant, type AccessUser } from '../../accessApi';
+import { confirmDialog } from '../../dialog';
 import { useClosable } from '../../dialogClose';
 import { t, type MessageKey } from '../../i18n';
 import { setSetting } from '../../settings';
@@ -165,7 +166,23 @@ export function PairDeviceDialog({
     },
     [],
   );
-  useClosable(onClose);
+  // A code a device has claimed waits for an approval here: closing would
+  // withdraw it, so it asks first (the Pairing tab lists it meanwhile).
+  const claimed = shown?.code.state === PairCodeState.Claimed;
+  const close = async () => {
+    if (
+      claimed &&
+      !(await confirmDialog({
+        title: t('remote.pair.closeClaimedTitle'),
+        message: t('remote.pair.closeClaimed', { device: shown?.code.claim?.deviceName ?? '' }),
+        confirm: t('remote.pair.closeClaimedYes'),
+        danger: true,
+      }))
+    )
+      return;
+    onClose();
+  };
+  useClosable(() => void close());
 
   const updateCloud = useCallback((next: CloudPairStatus) => {
     setCloudShown((prev) => (prev && prev.created.sessionId === next.sessionId ? { ...prev, status: next } : prev));
@@ -198,13 +215,13 @@ export function PairDeviceDialog({
         data-testid="pair-dialog"
         onKeyDown={(e) => {
           e.stopPropagation();
-          if (e.key === 'Escape') onClose();
+          if (e.key === 'Escape') void close();
         }}
       >
         <div className="modal-head">
           <span className="modal-title">{title}</span>
           <span className="spacer" />
-          <button className="icon" title={t('remote.pair.close')} aria-label={t('remote.pair.close')} onClick={onClose}>
+          <button className="icon" title={t('remote.pair.close')} aria-label={t('remote.pair.close')} onClick={() => void close()}>
             <X />
           </button>
         </div>

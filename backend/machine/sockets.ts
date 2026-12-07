@@ -3,6 +3,7 @@
 // that closes (Bun removes the path it bound) never removes a socket
 // another agent put at the path since.
 import { chmodSync, lstatSync, renameSync, rmSync, watch, type FSWatcher } from 'node:fs';
+import { lstat, readdir, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { posix } from 'node:path';
@@ -100,6 +101,34 @@ export function inode(path: string): bigint | null {
     return lstatSync(path, { bigint: true }).ino;
   } catch {
     return null;
+  }
+}
+
+/** The temporary names listenUnix binds under: "." and hex digits. */
+const TEMP_SOCKET = /^\.[0-9a-f]{1,14}$/;
+/** listenUnix renames its temporary socket into place at once: one older
+ * than this was left by a process that ended in between. */
+export const TEMP_SOCKET_MAX_AGE_MS = 10 * 60_000;
+
+/** Removes the temporary sockets of listenUnix in dir (a run directory)
+ * that a process ending between its bind and its rename left. */
+export async function pruneTempSockets(dir: string, now: number, logger: Logger): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!TEMP_SOCKET.test(name)) continue;
+    const p = posix.join(dir, name);
+    try {
+      const st = await lstat(p);
+      if (!st.isSocket() || now - st.mtimeMs < TEMP_SOCKET_MAX_AGE_MS) continue;
+      await rm(p, { force: true });
+    } catch (e) {
+      logger(`prune ${name}: ${(e as Error).message}`);
+    }
   }
 }
 

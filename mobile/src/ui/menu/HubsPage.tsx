@@ -1,14 +1,16 @@
 // Hubs and pairing: the Cloud account (signing in is needed only for Hubs
 // paired through the Cloud), the Hubs paired on this phone (each its own
 // page), pairing another, and the Hubs the Cloud account published.
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { ExternalLink, LogOut, Plus, RefreshCw, Server, UserRound } from 'lucide-react';
 import { StatusDot } from '../../../../web/src/ui/Badge.tsx';
+import { Dialog } from '../../../../web/src/ui/Dialog.tsx';
 import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
 import { useApp } from '../../app/context.ts';
 import { navigate } from '../../app/navigation.ts';
 import type { CloudUser } from '../../auth/cloudClient.ts';
 import { t } from '../../i18n/index.ts';
+import { hubLabel, shortHubFingerprint } from '../../model/hubName.ts';
 import { CONNECTION_STATUS } from '../../model/status.ts';
 import { useMobileStore } from '../../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, type HubPairingRecord } from '../../storage/index.ts';
@@ -42,11 +44,39 @@ function PairedHubRow({ pairing }: { readonly pairing: HubPairingRecord }) {
           <Server />
         </span>
       }
-      title={pairing.hubName}
-      meta={active ? `${t('hubs.active')} · ${text}` : text}
+      title={hubLabel(pairing)}
+      meta={[active ? t('hubs.active') : null, text, shortHubFingerprint(pairing.hubPubkey)].filter(Boolean).join(' · ')}
       onOpen={() => navigate({ page: 'menu', menu: 'hub', hubId: pairing.hubId })}
       row={`hub:${pairing.hubId}`}
     />
+  );
+}
+
+/** Signing out asks first: it hides the Cloud's Hubs and ends their
+ * lock-screen notifications on this phone. */
+function SignOutDialog({ onDone }: { readonly onDone: () => void }) {
+  const { auth } = useApp();
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog title={t('auth.signOutTitle')} onCancel={onDone} data-dialog="sign-out">
+      <div className="dialog-body">{t('auth.signOutBody')}</div>
+      <div className="dialog-actions">
+        <button type="button" autoFocus onClick={onDone}>
+          {t('dialog.cancel')}
+        </button>
+        <button
+          type="button"
+          className="primary danger"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            void auth.handleLogout().finally(onDone);
+          }}
+        >
+          {t('auth.signOut')}
+        </button>
+      </div>
+    </Dialog>
   );
 }
 
@@ -187,11 +217,21 @@ export function HubsPage() {
   const account = useMobileStore((s) => s.account);
   const pairings = useMobileStore((s) => s.pairings);
   const [refreshing, setRefreshing] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  // Why the page opened in place of a notification's or a link's Hub, said
+  // until the page is left.
+  const note = useMobileStore((s) => s.hubsNote);
+  useEffect(() => () => useMobileStore.getState().setHubsNote(null), []);
   const cloudEnabled = hub.cloud !== null;
   const settingsUrl = auth.cloudPublicUrl ? `${auth.cloudPublicUrl}/settings` : null;
 
   return (
     <MenuFrame title={t('menu.hubs')}>
+      {note && (
+        <Note tone="error">
+          <span data-note={note}>{note === 'signIn' ? t('hubs.noteSignIn') : t('hubs.noteNotPaired')}</span>
+        </Note>
+      )}
       <Group title={t('hubs.title')}>
         <Rows label={t('hubs.title')}>
           {pairings.map((p) => (
@@ -216,7 +256,7 @@ export function HubsPage() {
                     className="icon"
                     aria-label={t('auth.signOut')}
                     title={t('auth.signOut')}
-                    onClick={() => void auth.handleLogout()}
+                    onClick={() => setSigningOut(true)}
                   >
                     <LogOut />
                   </button>
@@ -272,7 +312,7 @@ export function HubsPage() {
                         <Server />
                       </span>
                     }
-                    title={d.name}
+                    title={hubLabel({ hubId: d.hubId, hubName: d.name, hubPubkey: d.hubPubkey })}
                     meta={[d.online ? t('hubs.online') : t('hubs.offline'), paired ? t('hubs.pairedBadge') : t('hubs.notPairedHint')].join(
                       ' · ',
                     )}
@@ -286,6 +326,7 @@ export function HubsPage() {
           </div>
         </Group>
       )}
+      {signingOut && <SignOutDialog onDone={() => setSigningOut(false)} />}
     </MenuFrame>
   );
 }

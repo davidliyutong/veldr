@@ -19,7 +19,7 @@ One executable, the hub's, is also its platform's machine build ([42](42-typescr
 ### The node
 
 - **Socket**: `node.sock`, 0600 in the namespace's 0700 runtime directory ([40](40-shared-homes.md)); a peer of another uid is closed. A connection's first line (`agentproto.NodeHello`) names the client's wish (`serve`, `stop`, `takeover`), hub and build; `serve` then carries one yamux session of the agent protocol.
-- **One per namespace and host** (`node.lock`), started in a session of its own when none answers (log `<data>/hosts/<host>/node.log`), ending shortly after its last client, on `node stop` or once taken over.
+- **One per namespace and host** (`node.lock`), started in a session of its own when none answers (log `<data>/hosts/<host>/node.log`, kept within 1 MiB while it runs), ending shortly after its last client, on `node stop` or once taken over. Its clients are its socket's connections and the sessions that came another way: a hub's session upgraded to QUIC, whose ssh connection then ends, keeps the node as long as it lasts. As it ends, it waits for its features' ends (code-server, the display, workers) at most 15 s and then exits, whatever still hangs.
 - **Terminals do not depend on it**: every terminal of the node's own core lives in a detached `pty-holder` process of its own, which the next node adopts ([21](21-terminal-core.md)); herdr-core, the fallback, runs as a service of its own, which the node starts and stops (op `hc`) but never links. Either way a node crash or upgrade ends no terminal, and macOS privacy grants stay with the core's program, the `pty-holder` at its fixed path or herdr-core's executable ([16](16-desktop-packaging.md#full-disk-access-macos)).
 
 ### Several hubs

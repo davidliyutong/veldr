@@ -137,6 +137,8 @@ export class TermPane {
       copySelection: () => this.copySelection(),
       pasteClipboard: () => this.input.pasteClipboard(),
       openFind: () => this.openFind(),
+      selectAll: () => this.selectAll(),
+      clearHistory: () => this.clearHistory(),
       linkAt: (col, row) => this.linkAt(col, row),
       schedule: () => this.schedule(),
     });
@@ -530,6 +532,28 @@ export class TermPane {
   /** Ends the selection. */
   clearSelection() {
     this.pointer.clearSelection();
+  }
+
+  /** Selects the screen and the scrollback (the menu's Select All). */
+  selectAll() {
+    const term = this.term;
+    if (!term) return;
+    forgetProgramClipboard();
+    term.selectAll();
+    this.schedule();
+  }
+
+  /** Clears the screen above the cursor and the scrollback of this view
+   * (the menu's Clear, Terminal.clearHistory): nothing is sent to the
+   * program, and the terminal core keeps its history, which comes back
+   * when the pane attaches again. Returns whether it cleared. */
+  clearHistory(): boolean {
+    const term = this.term;
+    if (!term?.clearHistory()) return false;
+    this.hideMath();
+    this.renderer?.invalidate();
+    this.schedule();
+    return true;
   }
 
   /** Where the view is in the scrollback: rows above and below, rows shown. */

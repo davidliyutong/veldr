@@ -18,12 +18,14 @@ import {
   OpenError,
   PASSPHRASE_AT_AD,
   POLICY_AD,
+  SSH_SECRET_KINDS,
   ZERO_TIME,
   type Entry,
   type FileState,
   type Guard,
   type Policy,
   type Preset,
+  type SSHSecretKind,
   type Window,
   type WorkspaceLink,
 } from './types.ts';
@@ -77,12 +79,14 @@ const fileSchema = z.object({
   workspaceLinks: z.array(workspaceLinkSchema).nullish(),
   policy: sealed.nullish(),
   forgotten: z.array(z.string()).nullish(),
+  ssh: z.array(z.object({ machine: z.string(), target: z.string(), kind: z.string(), value: sealed, updated: time })).nullish(),
   guard: sealed.nullish(),
   unlock: z.array(z.unknown()).nullish(),
   passphraseAt: sealed.nullish(),
   passphraseHint: z.string().nullish(),
 });
 const KNOWN = Object.keys(fileSchema.shape);
+const isSSHKind = (k: string): k is SSHSecretKind => (SSH_SECRET_KINDS as readonly string[]).includes(k);
 
 const policySchema = z.object({
   entryGroups: z.record(z.string(), z.string()).default({}),
@@ -148,6 +152,7 @@ export function readVaultFile(path: string): { f: FileState; sig: userfile.Sig }
         presets: [],
         workspaceLinks: [],
         forgotten: [],
+        ssh: [],
         unlock: [],
         rest: {},
       },
@@ -203,6 +208,16 @@ export function readVaultFile(path: string): { f: FileState; sig: userfile.Sig }
     })),
     policy: p.policy ?? undefined,
     forgotten: p.forgotten ?? [],
+    // One per machine; an entry of a kind this version does not know is left out.
+    ssh: (p.ssh ?? [])
+      .filter((e, i, all) => isSSHKind(e.kind) && all.findIndex((x) => x.machine === e.machine) === i)
+      .map((e) => ({
+        machine: e.machine,
+        target: e.target,
+        kind: e.kind as SSHSecretKind,
+        value: e.value,
+        updated: e.updated ?? ZERO_TIME,
+      })),
     guard: p.guard ?? undefined,
     unlock: [],
     passphraseAt: p.passphraseAt ?? undefined,
@@ -236,6 +251,7 @@ export function saveVaultFile(path: string, f: FileState): userfile.Sig {
   if (f.workspaceLinks.length) out.workspaceLinks = f.workspaceLinks;
   if (f.policy) out.policy = f.policy;
   if (f.forgotten.length) out.forgotten = f.forgotten;
+  if (f.ssh.length) out.ssh = f.ssh;
   if (f.guard) out.guard = f.guard;
   if (f.unlock.length) out.unlock = f.unlock;
   if (f.passphraseAt) out.passphraseAt = f.passphraseAt;

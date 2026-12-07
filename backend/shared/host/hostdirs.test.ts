@@ -63,7 +63,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     makeDirs(d);
     for (const p of [d.base, d.host, d.run]) expect([p, statSync(p).mode & 0o777]).toEqual([p, 0o700]);
     expect(dirname(d.host)).toBe(join(d.base, HOSTS_DIR));
-    expect(basename(d.host)).toBe(hostid.key());
+    expect(basename(d.host)).toBe(hostid.fileKey());
     const target = temp();
     const run = join(temp(), 'run');
     symlinkSync(target, run);

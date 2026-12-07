@@ -59,6 +59,9 @@ int openpty(int *amaster, int *aslave, char *name, struct termios *termp, struct
 #define PTY_INBUF_MAX            (2u * 1024u * 1024u)
 #define STOP_SIGTERM_WAIT_MS     500
 #define STOP_SIGKILL_WAIT_MS     500
+/* How often a holder nobody is attached to looks whether its socket is
+ * still the one it bound: without it no node can ever attach again. */
+#define SOCK_CHECK_INTERVAL_MS   30000
 
 /* Global self-pipe write end for async-signal-safe wakeup. */
 static volatile sig_atomic_t g_sig_write_fd = -1;
@@ -371,6 +374,7 @@ typedef struct {
     bool sigkill_sent;
     int64_t stop_kill_deadline_ms;
     bool done;
+    int64_t next_sock_check_ms;
 
     RingBuf ring;
     ByteQueue pty_in;
@@ -612,8 +616,15 @@ static void emit_pty_bytes(HolderState *st, const uint8_t *buf, size_t n) {
     ClientState *c = &st->client;
     if (c->fd >= 0 && !c->replay_active) {
         if (!client_queue_data(st, st->ring.end_seq, buf, n)) {
-            /* Stalled client: drop it cleanly so PTY reader never blocks. */
-            client_close(c);
+            /* A client behind by a full queue is not dropped (a node that
+             * lost its holder would take the terminal for gone while its
+             * program runs on): it is fed from the ring from here on, as a
+             * REPLAY is, skipping what the ring no longer holds, and gets a
+             * REPLAY_END when it has caught up. One that makes no progress
+             * at all is closed by the stall timeout. */
+            if (c->fd < 0) return;
+            c->replay_active = true;
+            c->replay_cursor = st->ring.end_seq - (uint64_t)n;
             return;
         }
         client_flush(st);
@@ -1079,6 +1090,19 @@ static int bind_unix_socket(const char *sock_path, dev_t *out_dev, ino_t *out_in
     return fd;
 }
 
+/* Whether the socket this holder bound is gone from its path (unlinked, its
+ * directory removed, or another file there). An error that says nothing
+ * about the file leaves it ours. */
+static bool socket_lost(const HolderState *st) {
+    if (!st->sock_bound || !st->sock_path) return false;
+    struct stat cur;
+    if (lstat(st->sock_path, &cur) != 0) {
+        return errno == ENOENT || errno == ENOTDIR;
+    }
+    if (st->sock_dev == 0 && st->sock_ino == 0) return false;
+    return cur.st_dev != st->sock_dev || cur.st_ino != st->sock_ino;
+}
+
 static void unlink_owned_socket(HolderState *st) {
     if (!st->sock_bound || !st->sock_path) return;
     struct stat cur;
@@ -1266,6 +1290,12 @@ static int compute_poll_timeout_ms(const HolderState *st, int64_t now) {
         if (timeout < 0 || 20 < timeout) timeout = 20;
     }
 
+    if (st->client.fd < 0 && !st->stopping && !st->child_exited) {
+        int64_t rem = st->next_sock_check_ms - now;
+        int t = rem <= 0 ? 0 : (rem > INT_MAX ? INT_MAX : (int)rem);
+        if (timeout < 0 || t < timeout) timeout = t;
+    }
+
     const ClientState *c = &st->client;
     if (c->fd >= 0 && (bq_pending(&c->out) > 0 || c->replay_active)) {
         int64_t deadline = c->last_write_ms + CLIENT_STALL_TIMEOUT_MS;
@@ -1393,6 +1423,19 @@ static void run_event_loop(HolderState *st) {
 
         if (st->child_exited && !st->stopping && now >= st->exit_grace_deadline_ms) {
             st->done = true;
+        }
+
+        /* Nobody attached and the socket gone: no node can reach this
+         * terminal again, so its program is ended as STOP ends it. */
+        if (st->client.fd >= 0) {
+            /* Looked at as soon as this client is gone. */
+            st->next_sock_check_ms = 0;
+        }
+        if (st->client.fd < 0 && !st->stopping && !st->child_exited && now >= st->next_sock_check_ms) {
+            st->next_sock_check_ms = now + SOCK_CHECK_INTERVAL_MS;
+            if (socket_lost(st)) {
+                begin_stop(st);
+            }
         }
     }
 }
@@ -1651,12 +1694,21 @@ static int run_holder(const Options *opts, int ready_fd) {
             (unsigned)st.rows,
             escaped_sock
         );
+        bool told = false;
         if (n > 0) {
             size_t len = (size_t)n < sizeof(ready_json) ? (size_t)n : sizeof(ready_json) - 1;
-            (void)write_all_fd(ready_fd, ready_json, len);
+            told = write_all_fd(ready_fd, ready_json, len);
         }
         close(ready_fd);
         ready_fd = -1;
+        if (!told) {
+            /* The launcher is gone (its starter gave up and killed it):
+             * nobody learns of this holder, so it does not stay. */
+            if (st.child_pgid > 0) (void)kill(-st.child_pgid, SIGKILL);
+            int wst = 0;
+            while (waitpid(st.child_pid, &wst, 0) < 0 && errno == EINTR) {}
+            goto fail;
+        }
 
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {

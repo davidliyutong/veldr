@@ -55,6 +55,8 @@ describe('wire', () => {
     expect(JSON.stringify({ t: 'states', states: [st], full: true, rev: 4 })).toBe(
       '{"t":"states","states":[{"id":"c1","kind":"claude","title":"","cwd":"","state":"working","status":"working","updated":"2026-01-02T03:04:05Z","seq":0,"sessionId":""}],"full":true,"rev":4}',
     );
+    // A side chat's state keeps whose it is, through the hub's reading of it.
+    expect(JSON.stringify(stateOf({ ...st, sideOf: 'c2' }))).toEndWith('"sessionId":"","sideOf":"c2"}');
     expect(MAX_CLIENT_MESSAGE).toBeGreaterThan(chat.MAX_PROMPT);
     expect([MAX_SUBS, MAX_SUBS_PER_MACHINE, MAX_PAGE_ID]).toEqual([64, 32, 64]);
   });

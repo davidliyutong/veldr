@@ -71,6 +71,8 @@ export interface HubChatState {
   readonly stale?: boolean;
   readonly sessionId?: string;
   readonly archived?: boolean;
+  /** The chat is a side chat (`/btw`) of that chat. */
+  readonly sideOf?: string;
 }
 
 export interface ParsedLayoutChatRef {
@@ -421,6 +423,7 @@ export function parseChatState(raw: unknown): HubChatState | null {
     ...(raw.stale === true ? { stale: true } : {}),
     ...(typeof raw.sessionId === 'string' && raw.sessionId ? { sessionId: raw.sessionId } : {}),
     ...(raw.archived === true || (typeof raw.archived === 'string' && raw.archived !== '') ? { archived: true } : {}),
+    ...(typeof raw.sideOf === 'string' && raw.sideOf ? { sideOf: raw.sideOf } : {}),
   };
 }
 

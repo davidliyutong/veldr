@@ -3,14 +3,20 @@
 // profiles (up to 64 each), filtered by a search; on the other the one
 // selected, edited in place: a text field saves when it is left (Enter;
 // Escape puts it back), a choice at once. Adding one fills a form first,
-// since an app needs its name and address together. Removing an app asks
-// first; deleting a profile runs its 4-step flow (confirm -> reassign its
-// apps -> deletePartition -> the deleted state on its open tabs).
+// since an app needs its name and address together. Removing an app runs at
+// once with Undo (only its launcher goes); deleting a profile runs its 4-step
+// flow (confirm -> reassign its
+// apps -> deletePartition -> the deleted state on its open tabs). The one
+// selected is selected again on the next visit; openSettings({page:
+// 'webApps', row: webAppRow('app', id)}) (webApps.ts) opens one.
 
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { ExternalLink, Plus, Search, Trash2, X } from 'lucide-react';
+import { anyString, useSettingsMemory } from '../../components/settings/memory';
 import type { CorePageProps } from '../../components/settings/pages';
+import { useStore } from '../../state/store';
 import { confirmDialog } from '../../dialog';
+import { host } from '../../host';
 import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
 import { EmptyState, ErrorState, List, ListRow, LoadingState, Section, Segmented, Select, Switch, type SelectItem } from '../../ui';
@@ -25,6 +31,7 @@ import {
   openWebApp,
   PROFILE_COLORS,
   profileUserAgent,
+  removeWebApp,
   resolveProfile,
   saveWebApps,
   useWebApps,
@@ -60,6 +67,15 @@ interface AppDraft {
 
 /** A new app's draft. */
 const NEW_APP: AppDraft = { name: '', url: '', profile: '', userAgent: DEFAULT_WEB_APP_USER_AGENT, newTabMenu: true };
+
+function selectionOf(row: string | undefined): string | undefined {
+  return row && /^(app|profile):./.test(row) ? row : undefined;
+}
+
+function parseSelection(v: string | undefined): Selected | undefined {
+  const m = v ? /^(app|profile):(.+)$/.exec(v) : null;
+  return m ? { kind: m[1] as 'app' | 'profile', id: m[2]! } : undefined;
+}
 
 /** What the detail side shows. */
 type Selected = { kind: 'app' | 'profile'; id: string } | { kind: 'newApp' | 'newProfile' };
@@ -480,7 +496,18 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
 
   const [failed, setFailed] = useState(false);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<Selected>();
+  // The app or profile selected last is selected again (settings/memory.ts),
+  // unless one is asked for (openSettings({page: 'webApps', row: 'app:<id>'})).
+  const asked = useStore((s) => selectionOf(s.settingsTab?.view.row));
+  const [remembered, remember] = useSettingsMemory<string>('webApps.selected', '', anyString, asked);
+  const [selected, setSelectedNow] = useState<Selected | undefined>(() => parseSelection(remembered));
+  const setSelected = (next: Selected | undefined) => {
+    setSelectedNow(next);
+    if (!next || next.kind === 'app' || next.kind === 'profile') remember(next ? `${next.kind}:${next.id}` : '');
+  };
+  useEffect(() => {
+    if (asked) setSelectedNow(parseSelection(asked));
+  }, [asked]);
   const [appDraft, setAppDraft] = useState<AppDraft>(NEW_APP);
   const [profileDraft, setProfileDraft] = useState<ProfileDraft>({ name: '', color: PROFILE_COLORS[0]! });
   const [error, setError] = useState('');
@@ -553,23 +580,18 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
     if (await persist(withAppSaved(now, { id, ...fields }), nowProfiles)) setSelected({ kind: 'app', id });
   };
 
-  // Asked first, as the sidebar's Remove does.
+  // At once, with Undo (webApps.ts removeWebApp): only the launcher goes.
   const removeApp = async (app: WebApp) => {
-    const ok = await confirmDialog({
-      title: t('browser.webApps.removeConfirmTitle'),
-      message: t('browser.webApps.removeConfirm', { name: app.name }),
-      confirm: t('browser.webApps.remove'),
-      danger: true,
-    });
-    if (!ok) return;
-    const { apps: now, profiles: nowProfiles } = latest();
-    if (
-      await persist(
-        now.filter((a) => a.id !== app.id),
-        nowProfiles,
-      )
-    )
+    setError('');
+    setSaving(true);
+    try {
+      await removeWebApp(app);
       setSelected(undefined);
+    } catch (e) {
+      setError(t('browser.webApps.saveFailed', { error: errorText(e) }));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const updateProfile = async (profile: WebProfile, patch: Partial<ProfileDraft>) => {
@@ -607,6 +629,23 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
     } finally {
       setSaving(false);
     }
+  };
+
+  // A profile's cookies and storage, Default included: its sites' sign-ins
+  // go, which cannot be undone, so it asks first, naming them.
+  const canClear = host().profiles.canClearData && !viewOnly;
+  const clearSiteData = async (profileId: string, name: string) => {
+    const ok = await confirmDialog({
+      title: t('browser.webApps.clearDataTitle', { profile: name }),
+      message: t('browser.webApps.clearDataConfirm', { profile: name }),
+      confirm: t('browser.webApps.clearData'),
+      danger: true,
+    });
+    if (!ok) return;
+    setError('');
+    const done = await host().profiles.clearData(profileId);
+    if (done) useStore.getState().toast(t('browser.webApps.clearDataDone', { profile: name }));
+    else setError(t('browser.webApps.clearDataFailed', { profile: name }));
   };
 
   const startApp = () => {
@@ -760,6 +799,18 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
                 icon={<ProfileDot />}
                 title={t('browser.profile.default')}
                 meta={t('browser.webApps.defaultProfileDesc')}
+                actions={
+                  canClear && (
+                    <button
+                      type="button"
+                      className="sm"
+                      data-testid="webapps-clear-data-default"
+                      onClick={() => void clearSiteData('', t('browser.profile.default'))}
+                    >
+                      {t('browser.webApps.clearData')}
+                    </button>
+                  )
+                }
               />
             )}
             {shownProfiles.map((p) => {
@@ -887,6 +938,16 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
           <ProfileDot profile={p} />
           <h3 className="webapps-detail-title ellipsis">{p.name}</h3>
           {savingNote}
+          {canClear && (
+            <button
+              type="button"
+              className="sm"
+              data-testid={`webapps-clear-data-${p.id}`}
+              onClick={() => void clearSiteData(p.id, p.name)}
+            >
+              {t('browser.webApps.clearData')}
+            </button>
+          )}
           {!viewOnly && (
             <button
               type="button"

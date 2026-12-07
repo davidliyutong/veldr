@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useEffect, useState } from 'react';
 import { Check, CircleAlert, TriangleAlert, X } from 'lucide-react';
-import { useStore, type Toast } from './state/store';
+import { pauseToasts, resumeToasts, useStore, type Toast } from './state/store';
 import { terms, useTerms } from './state/terms';
 import { rememberFollowed } from './state/followed';
 import { withPane } from './state/panes';
@@ -62,6 +62,7 @@ import './plugins';
 import './commands';
 import { actions, followShown, workspaceTitle } from './actions';
 import { initMainWindowSync } from './detachedWindow';
+import { copyWithFeedback } from './ui/toast';
 import { loadWebApps } from './plugins/browser/webApps';
 import { BROWSER_PLUGIN } from './plugins/browser/view';
 import { SCRATCH_STORAGE } from './plugins/files/view';
@@ -245,7 +246,11 @@ export function App() {
     const offUnload = warnOnUnload();
     const offClose = followDesktopClose();
     const offFolders = takeOpenedFolders();
-    const offWindows = initMainWindowSync({ onDock: (dm, dpane) => actions.focusPane(dm, dpane) });
+    const offWindows = initMainWindowSync({
+      onDock: (dm, dpane) => actions.focusPane(dm, dpane),
+      onTabClosed: (record) => actions.adoptClosedTab(record),
+      onCloseFailed: (dm, terminals) => actions.reportUnended(dm, terminals),
+    });
     const offSwipe = followSwipe();
     void activateByEvent('onStartupFinished');
     // Scratchpads' texts kept by an earlier page are asked about when their
@@ -343,7 +348,7 @@ function dismissToast(id: number) {
 
 function renderToast(toast: Toast) {
   return (
-    <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="">
+    <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="edge">
       {toast.kind === 'error' && <CircleAlert />}
       {toast.kind === 'warning' && <TriangleAlert />}
       <span className="toast-msg">{toast.msg}</span>
@@ -372,14 +377,28 @@ function renderToast(toast: Toast) {
   );
 }
 
+/** The toasts wait while the pointer or the keyboard is on them. */
+const HOLD_TOASTS = {
+  onMouseEnter: pauseToasts,
+  onMouseLeave: resumeToasts,
+  onFocus: pauseToasts,
+  onBlur: resumeToasts,
+};
+
 /** Renders active right and bottom-left toasts, every one with an explicit close button. */
 export function ToastList({ toasts }: { toasts: Toast[] }) {
   const right = toasts.filter((toast) => toast.position !== 'bottom-left');
   const left = toasts.filter((toast) => toast.position === 'bottom-left');
   return (
     <>
-      <div className="toasts">{right.map(renderToast)}</div>
-      {left.length > 0 && <div className="toasts toasts-left">{left.map(renderToast)}</div>}
+      <div className="toasts" {...HOLD_TOASTS}>
+        {right.map(renderToast)}
+      </div>
+      {left.length > 0 && (
+        <div className="toasts toasts-left" {...HOLD_TOASTS}>
+          {left.map(renderToast)}
+        </div>
+      )}
     </>
   );
 }
@@ -439,6 +458,12 @@ export const StatusBar = memo(function StatusBar({ connected, chord }: { connect
   ) => {
     const s = useStore.getState();
     const entries: MenuEntry[] = [];
+    // The pane's path, where the status bar shows it.
+    const path = about?.path;
+    if (targetWidgetId === 'app.pane' && path) {
+      entries.push({ label: t('menu.copyPath'), run: () => void copyWithFeedback(path, { done: t('pane.pathCopied', { path }) }) });
+      entries.push('sep');
+    }
     if (targetWidgetId) {
       const target = allWidgets.find((w) => w.id === targetWidgetId);
       if (target && !s.hiddenStatusWidgets.includes(target.id)) {

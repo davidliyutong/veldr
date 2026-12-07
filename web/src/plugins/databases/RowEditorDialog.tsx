@@ -1,9 +1,9 @@
 // A row's dialog (added or edited): one field per column, beside its name
 // and type, with NULL as a toggle for the columns that may hold it.
-import type { FormEvent, ReactNode } from 'react';
+import { useRef, type FormEvent, type ReactNode } from 'react';
 import { t } from '../../i18n';
 import { Engine, type DbColumn, type DbEngine } from './api';
-import { DbDialog, SaveActions } from './Dialog';
+import { changedFrom, DbDialog, SaveActions } from './Dialog';
 import { EditorMode, type RowEditorState, type RowField } from './model';
 import { KeyIcon } from './parts';
 
@@ -33,8 +33,16 @@ export function RowEditorDialog({
   const title = t(editor.mode === EditorMode.Insert ? 'databases.rows.add' : 'databases.rows.edit');
   const fixed = (c: DbColumn) => editor.mode === EditorMode.Edit && engine === Engine.MongoDB && c.name === MONGO_ID;
   const firstFree = columns.find((c) => !(editor.fields[c.name]?.isNull ?? false) && !fixed(c))?.name;
+  const start = useRef(editor.fields);
   return (
-    <DbDialog title={title} className="db-row-dialog" formClassName="db-row-editor" onClose={onClose} onSubmit={onSubmit}>
+    <DbDialog
+      title={title}
+      className="db-row-dialog"
+      formClassName="db-row-editor"
+      dirty={changedFrom(start.current, editor.fields)}
+      onClose={onClose}
+      onSubmit={onSubmit}
+    >
       {notice}
       <div className="dialog-body db-row-fields">
         {columns.map((c) => {

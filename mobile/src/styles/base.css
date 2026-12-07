@@ -61,3 +61,23 @@ body {
   overflow: hidden;
   background: var(--bg);
 }
+
+/* A side chat's pill in its page's bar (`/btw`): back to the chat it is of. */
+.m-side-pill {
+  flex: none;
+  display: inline-flex;
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+}
+.m-side-pill > .ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.m-side-pill .lucide {
+  width: 12px;
+  height: 12px;
+}

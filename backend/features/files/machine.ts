@@ -35,7 +35,7 @@ import {
 } from './machine/save.ts';
 import { Stater } from './machine/stat.ts';
 import { findFiles, type FindOptions } from './machine/find.ts';
-import { trash } from './machine/trash.ts';
+import { trash, trashInfoOf } from './machine/trash.ts';
 import { copyTree, exists, moveNoReplace, removeTree } from './machine/tree.ts';
 import { measure, type UsageOptions } from './machine/usage.ts';
 import { DirWatches, WatchSession, type DirWatchesOptions } from './machine/watch.ts';
@@ -383,6 +383,27 @@ export const filesMachine = (o: FilesOptions = {}) =>
           });
         },
 
+        untrash: (p, ctx) => {
+          const g = guardOf(ctx);
+          if (p.paths.length !== p.dests.length) throw new Fail('bad_params', 400, 'as many dests as paths');
+          // each calls back for every path, in order.
+          let i = 0;
+          return each(p.paths, async (x) => {
+            const to = p.dests[i++];
+            let info = trashInfoOf(g.resolve(x), g.resolve(to));
+            // The info file is changed as any path is: never a protected one.
+            if (info)
+              try {
+                info = g.resolve(info);
+              } catch {
+                info = undefined;
+              }
+            const back = await renameTo(g, x, to, ctx.signal);
+            if (info) await rm(info, { force: true });
+            return back;
+          });
+        },
+
         remove: (p, ctx) => {
           const g = guardOf(ctx);
           return each(p.paths, async (x) => {
@@ -443,6 +464,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
           try {
             e = await uploadFile({
               base: ctx.base,
+              pending: ctx.host,
               path: abs,
               chunks: new ChunkReader(s.reader),
               limit: maxUpload,

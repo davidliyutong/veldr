@@ -12,7 +12,7 @@ import { fileDecorationsApi } from './decorations';
 import { FilesPanel } from './FilesPanel';
 import { EditorPane } from './EditorPane';
 import { followFile, useFileGone, watchMessage } from './gone';
-import { fileExplorerApi, openFolder, revealEntries } from './ops';
+import { fileExplorerApi, openFileMenu, openFolder } from './ops';
 import { FileProperties } from './PropertiesDialog';
 import { quickDiffApi } from './quickDiff';
 import { ScratchPane } from './ScratchPane';
@@ -76,7 +76,8 @@ export const filesPlugin: PluginDef = {
       preview: (_m, v) => v.preview === true,
       // A file deleted or moved away since: struck through, as in VS Code.
       useGone: (m, v) => goneNote(m, pathOf(v)),
-      menu: (m, v) => (pathOf(v) ? revealEntries(m, pathOf(v)) : []),
+      // An open file's own menu, in the pane's header and on its tab.
+      menu: (m, v) => openFileMenu(m, pathOf(v)),
       component: EditorPane,
     },
     [SCRATCH_KIND]: {

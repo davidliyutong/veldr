@@ -16,6 +16,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   ExternalLink,
   MoreHorizontal,
   Network,
@@ -30,6 +31,7 @@ import { t } from '../../i18n';
 import { hostCaps } from '../../host';
 import { useDismiss } from '../../components/useDismiss';
 import { Badge } from '../../ui/Badge';
+import { copyWithFeedback } from '../../ui/toast';
 import { isLoopbackName, safeWebUrl } from '../../lib/webUrl';
 import type { PaneViewProps } from '../api';
 import {
@@ -469,6 +471,17 @@ function Body({
       <div className="browser-start">
         <div className="browser-failure">{status.text}</div>
         {status.code !== OTHER_MACHINE && <button onClick={onRetry}>{t('browser.retry')}</button>}
+        {/* Where the failure is fixed: the forwards to stop, the machine to reconnect. */}
+        {status.code === 'too_many' && (
+          <button data-testid="browser-open-forwards" onClick={() => useStore.getState().setPanel(FORWARDS_PANEL)}>
+            {t('browser.openForwards')}
+          </button>
+        )}
+        {status.code === 'offline' && vm && (
+          <button data-testid="browser-machine-settings" onClick={() => useStore.getState().openSettings({ machine: vm })}>
+            {t('browser.machineSettings')}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -705,6 +718,7 @@ function Toolbar(props: {
         <MorePopover
           owner={moreBtnRef}
           chipText={chipText}
+          url={props.url}
           onOpenOutside={props.onOpenOutside}
           onDevTools={props.onDevTools}
           close={() => setMoreOpen(false)}
@@ -780,16 +794,20 @@ function ProfilePopover({
   );
 }
 
-/** Overflow "⋯" menu: collapsed machine:port badge, Open outside, and Developer Tools. */
+/** Overflow "⋯" menu: collapsed machine:port badge, Copy Address, Open
+ * outside, and Developer Tools. */
 function MorePopover({
   owner,
   chipText,
+  url,
   onOpenOutside,
   onDevTools,
   close,
 }: {
   owner: RefObject<HTMLElement | null>;
   chipText: string;
+  /** The address shown, which Copy Address copies. */
+  url: string;
   onOpenOutside?: () => void;
   onDevTools?: () => void;
   close(): void;
@@ -799,6 +817,19 @@ function MorePopover({
   return (
     <div className="browser-popover browser-more-menu" ref={ref} role="menu" aria-label={t('browser.more')} data-float="">
       {chipText && <div className="browser-more-chip muted">{chipText}</div>}
+      <button
+        className="browser-menu-item"
+        role="menuitem"
+        data-testid="browser-copy-address"
+        disabled={!url}
+        onClick={() => {
+          close();
+          void copyWithFeedback(url);
+        }}
+      >
+        <Copy />
+        <span>{t('browser.copyAddress')}</span>
+      </button>
       <button
         className="browser-menu-item"
         role="menuitem"

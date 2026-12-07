@@ -53,7 +53,9 @@ test('TestSharedOnePool', () => {
   const conn = b.sqlite;
   b.close();
   expect(() => conn.prepare('SELECT 1')).toThrow(); // closed without handles
-  expect(pools.size).toBe(0);
+  // Its pool is gone (the process's other pools, which other test files
+  // of the run may hold, are not this test's).
+  expect(pools.has(path)).toBe(false);
   // Opened again: a new connection of the same file.
   const c = shared(path);
   expect(c.get('SELECT 1 AS one')).toEqual({ one: 1 });

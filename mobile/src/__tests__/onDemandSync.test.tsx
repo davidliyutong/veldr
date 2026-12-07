@@ -35,7 +35,7 @@ import type { HublinkChannel } from '../transport/index.ts';
 import { HOME_STACK } from '../app/nav.ts';
 import { navigate } from '../app/navigation.ts';
 import { createFakeLink, type FakeLink } from './fakeLink.ts';
-import { button, openRow, row, startAt } from './screens.ts';
+import { button, hold, openRow, row, startAt } from './screens.ts';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -621,8 +621,8 @@ describe('the app reading a Hub', () => {
     // The home list's first group: the permission, answered from there.
     const item = row(container!, `attention:chat:m1:${CHAT}`)!;
     expect(item.textContent).toContain('rm -rf build');
-    const approve = button(item, t('chat.approve'))!;
-    await act(async () => approve.click());
+    // Approve is held: a tap in passing grants nothing.
+    await hold(button(item, t('chat.approve'))!);
     const op = fake.sent.find((s) => s.op === 'chat.approve')!;
     expect(op.params).toEqual({ machineId: 'm1', chatId: CHAT, approvalId: 'p41', optionId: 'o_allow' });
     // Nothing of the chat was attached for it.

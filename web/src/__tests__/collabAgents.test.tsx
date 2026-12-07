@@ -31,7 +31,8 @@ vi.mock('../dialog', async (importOriginal) => ({
 import * as L from '../term/layout';
 import { terms, useTerms } from '../state/terms';
 import { useStore } from '../state/store';
-import { setLocale } from '../i18n';
+import { setLocale, t } from '../i18n';
+import { actions } from '../actions';
 import { collabMessage, useCollab, type CollabSession } from '../plugins/collab/api';
 import '../plugins/collab/openings';
 import { CollabPanel } from '../plugins/collab/CollabPanel';
@@ -73,6 +74,8 @@ function seedLayout(m: string) {
 let calls: { url: string; method: string }[] = [];
 let root: Root | undefined;
 beforeEach(() => {
+  // What the panel keeps between showings (its tab, filters) starts afresh.
+  localStorage.clear();
   setLocale('en');
   calls = [];
   vi.stubGlobal(
@@ -260,6 +263,38 @@ describe('the Agents and Activity tabs', () => {
     expect(calls).toContainEqual({ url: '/api/p/collab/sessions/chat_2', method: 'DELETE' });
   });
 
+  it('selects agents with Ctrl and Shift; the bar and Delete act on all of them after one question', async () => {
+    seed();
+    const host = await render('agents');
+    seed();
+    await act(async () => {});
+    const row = (id: string) => host.querySelector(`[data-session="${id}"]`) as HTMLElement;
+    const click = (el: Element, o: MouseEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+    // A plain click selects nothing; jsdom is no Mac, so Ctrl toggles.
+    await click(row('lead'));
+    expect(host.querySelectorAll('.collab-row.picked')).toHaveLength(0);
+    await click(row('lead'), { ctrlKey: true });
+    await click(row('chat_2'), { shiftKey: true });
+    expect([...host.querySelectorAll<HTMLElement>('.collab-row.picked')].map((r) => r.dataset.session)).toEqual([
+      'lead',
+      'chat_1',
+      'chat_2',
+    ]);
+    expect(host.querySelector('.ui-selection-bar')?.textContent).toContain('3 selected');
+    // A row's own button is not a selection click.
+    await click(row('chat_1').querySelector('[data-action="settings"]')!, { ctrlKey: true });
+    expect(host.querySelectorAll('.collab-row.picked')).toHaveLength(3);
+    // Delete: the ones with a chat to delete (one here), asked once.
+    const before = calls.length;
+    await act(async () => void row('lead').dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })));
+    await act(async () => {});
+    expect(calls.slice(before)).toEqual([{ url: '/api/m/gpu/p/chat/chat?chat=chat_1', method: 'DELETE' }]);
+    // Escape clears the selection.
+    await act(async () => void row('lead').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(host.querySelectorAll('.collab-row.picked')).toHaveLength(0);
+  });
+
   it('lists what agents did, the latest first, filtered by agent', async () => {
     seed();
     const host = await render('activity');
@@ -323,6 +358,36 @@ describe('the Agents and Activity tabs', () => {
     const row = (id: string) => host.querySelector(`[data-activity="${id}"]`)!.textContent;
     expect(row('a3')).toContain('Reviewer · waits: its auto-wake is off');
     expect(row('a4')).toContain('Messages delivered · Claude Code lead · into its running turn · Its turn failed.');
+  });
+});
+
+describe('what agents did, as links', () => {
+  it('an entry’s subject shows its pane; Clear hides the entries from this view until Undo', async () => {
+    seedLayout('gpu');
+    const focus = vi.spyOn(actions, 'focusPane').mockImplementation(() => {});
+    useCollab.setState({ sessions: [] });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root!.render(inPanel(CollabPanel)));
+    await act(async () => (host.querySelector('[role="tab"][data-value="activity"]') as HTMLButtonElement).click());
+    await act(async () =>
+      collabMessage('', {
+        kind: 'activity',
+        entry: { id: 'a5', at: 5, sessionId: 'lead', nodeId: 'gpu', workspaceId: 'ws1', tool: 'send_text', terminal: 't1', ok: true },
+      }),
+    );
+    const row = () => host.querySelector('[data-activity="a5"]');
+    await act(async () => row()!.querySelector<HTMLButtonElement>('[data-link="subject"]')!.click());
+    expect(focus).toHaveBeenCalledWith('gpu', 't1');
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="clear-activity"]')!.click());
+    expect(row()).toBeNull();
+    expect(host.querySelector('[data-activity-hidden]')?.textContent).toContain(t('collab.activity.hidden', { n: 1 }));
+    const toast = useStore.getState().toasts.find((x) => x.msg === t('collab.activity.cleared'))!;
+    await act(async () => toast.action!.run());
+    await act(async () => {});
+    expect(row()).not.toBeNull();
   });
 });
 

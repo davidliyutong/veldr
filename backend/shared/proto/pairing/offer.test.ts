@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { SLUG } from '../../lib/brand';
 import {
+  MAX_OFFER_NAME,
   MAX_OFFER_TEXT,
+  cleanHubName,
   PAIRING_OFFER_SCHEME,
   PairingOfferError,
   PairingOfferErrorCode,
@@ -64,6 +66,36 @@ describe('pairing offers', () => {
       `https://pair.example/p?x=1&data=${payload}#ignored`,
     ];
     for (const form of forms) expect(parsePairingOffer(form, NOW)).toEqual(offer);
+  });
+
+  test('carry a name in any script through the text form and its QR payload', () => {
+    // A macOS computer name, an emoji (a surrogate pair), and an accented name.
+    for (const name of ['张三的MacBook Pro', 'Ivan’s 🖥 box', 'Bureau de Zoé']) {
+      const text = encodePairingOffer({ ...offer, name });
+      // The text form, which the QR code holds, is ASCII whatever the name.
+      expect(text).toMatch(/^[\x21-\x7e]+$/);
+      expect(parsePairingOffer(text, NOW).name).toBe(name);
+      // A payload read as UTF-8 (the phone's TextDecoder), not as Latin-1.
+      expect(parsePairingOffer(b64({ ...offer, name }), NOW).name).toBe(name);
+    }
+  });
+
+  test('cleanHubName keeps any script, drops control characters and half characters, and cuts between characters', () => {
+    expect(cleanHubName('张三的MacBook Pro')).toBe('张三的MacBook Pro');
+    expect(cleanHubName('  lab\u0000box\n ')).toBe('labbox');
+    expect(cleanHubName(' \t\u0085')).toBeUndefined();
+    expect(cleanHubName('')).toBeUndefined();
+    expect(cleanHubName('a\ud800b')).toBe('ab');
+    expect(cleanHubName('a\udc00\ud800b🖥')).toBe('ab🖥');
+    // 63 units, then an emoji of two: cut before it, not in it.
+    const long = `${'x'.repeat(63)}🖥tail`;
+    expect(cleanHubName(long)).toBe('x'.repeat(63));
+    const cjk = '张'.repeat(80);
+    expect(cleanHubName(cjk)).toBe('张'.repeat(MAX_OFFER_NAME));
+    // What it gives an offer takes.
+    for (const raw of [long, cjk, '张三的MacBook Pro']) {
+      expect(parsePairingOffer(encodePairingOffer({ ...offer, name: cleanHubName(raw)! }), NOW).name).toBe(cleanHubName(raw)!);
+    }
   });
 
   test('drop fields they do not know', () => {

@@ -1,10 +1,11 @@
 // The browser pane's hub side (docs/features/32-browser-and-ports.md):
 // port forwards (forwards.ts) and the ports that listen on a machine.
 //
-//   - GET    /api/p/browser/forwards: the forwards, whether this client
-//     can use them, and the table revision ({forwards, available, rev}):
-//     they listen on the hub host's loopback, which is the client's
-//     localhost only when the client is on that host;
+//   - GET    /api/p/browser/forwards: the forwards, the kept ones that
+//     could not be made again, whether this client can use them, and the
+//     table revision ({forwards, unrestored, available, rev}): they listen
+//     on the hub host's loopback, which is the client's localhost only when
+//     the client is on that host;
 //   - POST   /api/m/:id/p/browser/forwards {port, local?, label?, mode?}:
 //     makes (or finds) the forward of a port of the machine, a use of it;
 //     refused to a client that is not on the hub's host (403
@@ -15,12 +16,21 @@
 //     creates or updates a forward (strict local rebind returning 409
 //     port_in_use on conflict, mode, sanitized label); audited as
 //     browser.forward_set without logging raw label;
-//   - DELETE /api/m/:id/p/browser/forwards/:port: ends it, audited as
-//     browser.forward_stop, and broadcasts {t:'forwards', rev, stopped};
+//   - DELETE /api/m/:id/p/browser/forwards/:port: ends it, or forgets a
+//     kept one that is not made, audited as browser.forward_stop, and
+//     broadcasts {t:'forwards', rev, stopped};
 //   - GET    /api/m/:id/p/browser/listening[?probe=1]: the TCP ports the
 //     user's programs listen on, on the machine's loopback or every
 //     address ({ports}); with probe=1, includes detected protocol cached
-//     for 30 s ('unknown' on older nodes without the probe action).
+//     for 30 s ('unknown' on older nodes without the probe action);
+//   - POST   /api/m/:id/p/browser/listening/:port/stop {pid}: ends the
+//     program that listens on the port (SIGTERM, the machine's stop
+//     action), never the hub itself; audited as browser.listener_stop
+//     with the port and the pid.
+//
+// Manual forwards are kept in the hub's database (saved.ts) and made again
+// when the hub starts, the feature is turned on and their machine connects
+// (forwards.ts restore, retry), each audited as browser.forward_restore.
 //
 // A forwarded service is another site than the UI: it gets a port of its
 // own, hence an origin of its own, which the hub's Origin guard refuses.
@@ -34,6 +44,7 @@ import type { Ctx } from '#kernel/http/env.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
 import { Forwards, type ForwardChangeOptions, type ForwardsOptions } from './forwards.ts';
 import { browserProtocol, MAX_PROBE_PORTS, type PortProtocol } from './protocol.ts';
+import { forwardsDBFile, SavedForwards } from './saved.ts';
 import { DEFAULT_IDLE, settings } from './settings.ts';
 
 /** Bounds a forward's JSON. */
@@ -47,9 +58,14 @@ const LISTENING_CACHE_MAX = 128;
 export const PROBE_CACHE_TTL_MS = 30_000;
 const PROBE_CACHE_MAX = 128;
 
-export interface BrowserOptions extends Pick<ForwardsOptions, 'now' | 'maxForwards' | 'maxConns' | 'useEveryMs' | 'listen'> {
+export interface BrowserOptions extends Pick<
+  ForwardsOptions,
+  'now' | 'maxForwards' | 'maxConns' | 'useEveryMs' | 'listen' | 'store' | 'retryDelaysMs'
+> {
   /** How often idle forwards are looked for (30 s). */
   reapEveryMs?: number;
+  /** The hub's own process and its parent, never stopped (tests). */
+  own?: number[];
 }
 
 export interface BrowserFeature extends FeatureDef {
@@ -71,6 +87,8 @@ const createForwardSchema = z
     mode: forwardMode.nullish(),
   })
   .nullable();
+
+const stopListenerSchema = z.object({ pid: z.int() });
 
 const setForwardSchema = z
   .object({
@@ -119,6 +137,7 @@ const json = (c: Ctx, v: object, status: 200 = 200) => {
 interface ListedPort {
   port: number;
   process?: string;
+  pid?: number;
 }
 
 export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
@@ -169,8 +188,19 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
         reapTimer.unref?.();
       };
 
+      // The manual forwards are kept in the hub's database; a hub without a
+      // settings file keeps none.
+      const store = o.store ?? (ctx.settings.path ? new SavedForwards(forwardsDBFile(ctx.settings.path), ctx.logger) : undefined);
       const fw = new Forwards({
         ...o,
+        store,
+        // A kept forward is for the ssh machine of its id with the target
+        // it had: the local machine's ports need no forward.
+        identity: (m) => {
+          const mc = ctx.machines.get(m);
+          return !mc || mc.local ? undefined : (mc.spec().target ?? '');
+        },
+        onRestored: (f) => ctx.audit.log(null, 'browser.forward_restore', { m: f.m, port: f.port, local: f.local }),
         logger: ctx.logger,
         onChange: (rev, stopped) => {
           ctx.broadcast(stopped?.length ? { t: 'forwards', rev, stopped } : { t: 'forwards', rev });
@@ -204,6 +234,7 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
           if (!serviceActive) return;
           if (changes.some((ch) => ch.key === 'plugins.browser.enabled')) {
             if (!ctx.enabledFor('desktop')) fw.reap(idleMsOf(), true);
+            else fw.restore();
             scheduleReap();
             return;
           }
@@ -211,11 +242,23 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
             scheduleReap();
           }
         });
+        // The kept forwards are made again when the hub starts, and those
+        // that could not be are tried once more when their machine connects.
+        const status = new Map<string, string>();
+        const unsubMachines = ctx.machines.subscribe({
+          state: (st) => {
+            const was = status.get(st.id);
+            status.set(st.id, st.status);
+            if (st.status === 'ready' && was !== 'ready' && ctx.enabledFor('desktop')) fw.retry(st.id);
+          },
+        });
+        if (ctx.enabledFor('desktop')) fw.restore();
         scheduleReap();
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
         serviceActive = false;
         clearReapTimer();
         unsubSettings();
+        unsubMachines();
         fw.close();
       });
       const listeningCache = new CoalesceCache<ListedPort[]>({
@@ -228,14 +271,16 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
         maxEntries: PROBE_CACHE_MAX,
         now: o.now,
       });
-      // A removed machine's forwards and cached ports end.
+      // A removed machine's forwards, kept ones and cached ports end.
       ctx.onForget((m) => {
-        fw.closeWhere((f) => f.m === m);
+        fw.forget(m);
         listeningCache.invalidate(m, { abort: true });
         probeCache.invalidatePrefix(`${m}\n`, { abort: true });
       });
 
-      ctx.api.get('/forwards', (c) => json(c, { forwards: fw.list(), available: c.var.sameHost, rev: fw.rev }));
+      ctx.api.get('/forwards', (c) =>
+        json(c, { forwards: fw.list(), unrestored: fw.unrestored(), available: c.var.sameHost, rev: fw.rev }),
+      );
 
       ctx.machineApi.post('/forwards', ctx.mutating('forward'), async (c) => {
         const body = await parseJson(c, createForwardSchema);
@@ -308,6 +353,23 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
         return json(c, {
           ports: ports.map((p) => ({ ...p, protocol: protocols.get(p.port) ?? 'unknown' })),
         });
+      });
+
+      ctx.machineApi.post('/listening/:port/stop', ctx.mutating('listener_stop'), async (c) => {
+        const port = parsePortParam(c.req.param('port'));
+        c.var.audit.port = port;
+        if (port < 1 || port > 65535) throw new Fail('bad_request', 400, 'port is 1 to 65535');
+        const body = await parseJson(c, stopListenerSchema);
+        c.var.audit.pid = body.pid;
+        if (body.pid < 2) throw new Fail('bad_request', 400, 'pid is 2 or more');
+        const m = c.var.machine;
+        // The hub's own listeners (its forwards, its published address) are
+        // among the local machine's ports: never the hub or what runs it.
+        if (m.local && (o.own ?? [process.pid, process.ppid]).includes(body.pid))
+          throw new Fail('invalid_pid', 400, 'refusing to stop the hub or the program that runs it');
+        const r = await ctx.call(m, browserProtocol, 'stop', { port, pid: body.pid }, { signal: c.req.raw.signal });
+        listeningCache.invalidate(m.id);
+        return json(c, { ok: true, pid: r.pid, ...(r.process ? { process: r.process } : {}) });
       });
     },
   });

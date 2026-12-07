@@ -113,6 +113,10 @@ export interface Served<P extends Protocol = Protocol> {
   readonly ops?: Readonly<Record<string, OpHandler>>;
   /** Its own retention rules, run with the agent's housekeeping. */
   housekeep?(now: Date): void | Promise<void>;
+  /** The files the programs it starts in sessions of their own write
+   * their output to (appending), which the agent keeps within their bound
+   * while they run (logbound.ts). */
+  readonly logs?: readonly string[];
   /** Runs when the node gives way to the node next (a newer build took it
    * over): what the feature runs for the instance becomes that node's. */
   handOver?(next: NodeInfo): void;

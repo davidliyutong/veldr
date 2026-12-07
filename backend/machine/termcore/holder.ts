@@ -391,6 +391,8 @@ export class PtyHolderClient {
     try {
       await this.sendFrame(PtyMsgKind.Replay, payload);
     } catch (e) {
+      // The caller gets the failure once, from here.
+      done.catch(() => {});
       this.rejectWaiters(e as Error);
       throw e;
     }
@@ -406,6 +408,8 @@ export class PtyHolderClient {
     try {
       await this.sendFrame(PtyMsgKind.Status);
     } catch (e) {
+      // The caller gets the failure once, from here.
+      done.catch(() => {});
       this.rejectWaiters(e as Error);
       throw e;
     }
@@ -718,6 +722,27 @@ export async function spawnPtyHolder(bin: string, opts: SpawnPtyHolderOptions): 
 
   const env: Record<string, string> = opts.replaceEnv ? { ...(opts.env ?? {}) } : { ...cleanEnv(), ...(opts.env ?? {}) };
 
+  // A start that fails once the launcher ran may have left a holder nobody
+  // knows of (the launcher was killed after it started one, or the holder
+  // did not answer in time): it is ended, not left with its program.
+  let launched = false;
+  try {
+    return await launchAndAttach(bin, args, env, opts, timeoutMs, startedAt, () => (launched = true));
+  } catch (e) {
+    if (launched) await stopHolderAt(opts.sockPath, 1000).catch(() => {});
+    throw e;
+  }
+}
+
+async function launchAndAttach(
+  bin: string,
+  args: string[],
+  env: Record<string, string>,
+  opts: SpawnPtyHolderOptions,
+  timeoutMs: number,
+  startedAt: number,
+  onLaunch: () => void,
+): Promise<PtyHolderClient> {
   const ready = await new Promise<DetachReadyPayload>((resolve, reject) => {
     const child = spawn(bin, args, {
       env,
@@ -751,6 +776,7 @@ export async function spawnPtyHolder(bin: string, opts: SpawnPtyHolderOptions): 
     timer.unref?.();
 
     opts.signal?.addEventListener('abort', onAbort, { once: true });
+    child.once('spawn', onLaunch);
     child.stdout.on('data', (c: Buffer) => outChunks.push(c));
     child.stderr.on('data', (c: Buffer) => errChunks.push(c));
     child.once('error', (err) => fail(new Error(`pty-holder: failed to spawn ${bin}: ${err.message}`)));
@@ -837,37 +863,93 @@ export async function discoverHolders(ptyDir: string, opts: DiscoverHoldersOptio
   return results.filter((item): item is DiscoveredHolder => item !== null);
 }
 
-/** Attaches to every live `pty-holder` socket in `ptyDir` (stale ones removed). */
+/** The pty-holder sockets (files) of a directory, by name. */
+async function holderSockets(dir: string): Promise<Array<{ addr: string; sockPath: string }>> {
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const out: Array<{ addr: string; sockPath: string }> = [];
+  for (const name of entries.sort()) {
+    if (!name.endsWith('.sock') || name.length <= '.sock'.length) continue;
+    const sockPath = posix.join(dir, name);
+    if ((await lstat(sockPath).catch(() => null))?.isSocket()) out.push({ addr: name.slice(0, -'.sock'.length), sockPath });
+  }
+  return out;
+}
+
+const nothingListens = (e: unknown): boolean => {
+  const code = (e as NodeJS.ErrnoException).code;
+  return code === 'ECONNREFUSED' || code === 'ENOENT';
+};
+
+/** Attaches to every live `pty-holder` socket in `ptyDir`, each once (a
+ * second connection would take the holder from the first). A socket nothing
+ * listens on is removed; a holder that cannot be adopted (it does not answer
+ * in time, or speaks another protocol version) is left running and logged:
+ * a later start may adopt it, and stopping the core ends it. */
 export async function discoverAndAttachHolders(
   ptyDir: string,
   logger: (line: string) => void,
 ): Promise<Array<{ discovered: DiscoveredHolder; client: PtyHolderClient }>> {
-  const found = await discoverHolders(ptyDir, { pruneStale: true });
-  const attached: Array<{ discovered: DiscoveredHolder; client: PtyHolderClient }> = [];
-  for (const discovered of found) {
-    try {
-      const client = await attachPtyHolder(discovered.sockPath, { timeoutMs: 3000 });
-      attached.push({ discovered, client });
-    } catch (e) {
-      logger(`termcore: adopt ${discovered.addr}: ${(e as Error).message}`);
-    }
-  }
-  return attached;
-}
-
-/** Stops live `pty-holder` clients plus any orphaned holders remaining under `ptyDir`. */
-export async function stopHoldersAndOrphans(holders: readonly PtyHolderClient[], ptyDir: string): Promise<void> {
-  await Promise.allSettled(holders.map((h) => h.stop()));
-  const leftovers = await discoverHolders(ptyDir, { pruneStale: true }).catch(() => []);
-  await Promise.allSettled(
-    leftovers.map(async (d) => {
+  const attached = await Promise.all(
+    (await holderSockets(ptyDir)).map(async ({ addr, sockPath }) => {
       try {
-        await (await attachPtyHolder(d.sockPath, { timeoutMs: 1000 })).stop();
-      } catch {
-        // already gone
+        const client = await attachPtyHolder(sockPath, { timeoutMs: 3000 });
+        return { discovered: { addr, sockPath, info: client.info }, client };
+      } catch (e) {
+        if (nothingListens(e)) await rm(sockPath, { force: true }).catch(() => {});
+        else logger(`termcore: adopt ${addr}: ${(e as Error).message}`);
+        return null;
       }
     }),
   );
+  return attached.filter((a) => a !== null);
+}
+
+/** Asks whatever pty-holder listens on sockPath to end its program and
+ * exit, without reading its HELLO: STOP is the same frame in every protocol
+ * version (protocol.h), so a holder this node cannot adopt is ended too.
+ * `stopped` once the holder closed the connection, `stale` when nothing
+ * listens (the socket file is removed), `failed` otherwise. */
+export function stopHolderAt(sockPath: string, timeoutMs = STOP_CLOSE_TIMEOUT_MS): Promise<'stopped' | 'stale' | 'failed'> {
+  return new Promise((resolve) => {
+    const socket = connect(sockPath);
+    let connected = false;
+    let done = false;
+    const finish = (r: 'stopped' | 'stale' | 'failed') => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(r);
+    };
+    const timer = setTimeout(() => finish('failed'), timeoutMs);
+    timer.unref?.();
+    socket.on('connect', () => {
+      connected = true;
+      socket.write(encodeFrame(PtyMsgKind.Stop));
+    });
+    // The holder's HELLO and output are not read, only drained.
+    socket.on('data', () => {});
+    socket.on('error', (e) => {
+      if (connected || !nothingListens(e)) return finish(connected ? 'stopped' : 'failed');
+      void rm(sockPath, { force: true })
+        .catch(() => {})
+        .then(() => finish('stale'));
+    });
+    socket.on('close', () => finish(connected ? 'stopped' : 'failed'));
+  });
+}
+
+/** Stops live `pty-holder` clients, then whatever else still listens under
+ * the given directories (holders no client was attached to, of any protocol
+ * version). */
+export async function stopHoldersAndOrphans(holders: readonly PtyHolderClient[], ...dirs: string[]): Promise<void> {
+  await Promise.allSettled(holders.map((h) => h.stop()));
+  for (const dir of dirs) await Promise.allSettled((await holderSockets(dir)).map((s) => stopHolderAt(s.sockPath)));
 }
 
 /** Runs a bounded one-shot command for `machine.exec` (the macOS privacy

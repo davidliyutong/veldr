@@ -7,10 +7,11 @@
 // filtered ones), Refresh, and a model added by hand for providers that do
 // not list theirs.
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { Plus, RefreshCw, X } from 'lucide-react';
 import { locale, t } from '../i18n';
 import { Spinner, Switch } from '../ui';
+import { rangeOf } from '../ui/selection';
 import type { ModelInfo } from './types';
 
 /** Lists longer than this get a filter. */
@@ -88,11 +89,28 @@ export function ModelChecklist(p: ModelChecklistProps) {
     p.onChange(on ? [] : ids);
   };
 
+  // With Shift, a box takes the rows from the last one clicked with it,
+  // among the rows shown (a provider lists hundreds of models).
+  const anchor = useRef<string | undefined>(undefined);
+  const shift = useRef(false);
   const toggle = (id: string) => {
     if (p.disabled) return;
     const cur = current();
-    if (cur.has(id)) cur.delete(id);
-    else cur.add(id);
+    const on = !cur.has(id);
+    const range =
+      shift.current && anchor.current !== undefined
+        ? rangeOf(
+            filtered.map((m) => m.id),
+            anchor.current,
+            id,
+          )
+        : [id];
+    for (const x of range) {
+      if (on) cur.add(x);
+      else cur.delete(x);
+    }
+    anchor.current = id;
+    shift.current = false;
     save(cur);
   };
   const selectShown = () => {
@@ -184,7 +202,12 @@ export function ModelChecklist(p: ModelChecklistProps) {
             const on = checked(m.id);
             const isManual = p.manual?.includes(m.id);
             return (
-              <label key={m.id} className={['model-checklist-row', !on && 'unchecked'].filter(Boolean).join(' ')} data-model={m.id}>
+              <label
+                key={m.id}
+                className={['model-checklist-row', !on && 'unchecked'].filter(Boolean).join(' ')}
+                data-model={m.id}
+                onClickCapture={(e) => (shift.current = e.shiftKey)}
+              >
                 <input type="checkbox" checked={on} disabled={p.disabled} onChange={() => toggle(m.id)} />
                 <span className="model-checklist-info">
                   <span className="ellipsis">{m.name ?? m.id}</span>

@@ -14,10 +14,14 @@ import { jsonBody } from '#kernel/http/app.ts';
 import { CloseCode } from '#kernel/channel.ts';
 import { validTarget } from '#kernel/machines/spec.ts';
 import type { AgentEvent } from '#kernel/machines/manager.ts';
+import type { Machine } from '#kernel/machines/machine.ts';
 import type { Caller } from '#kernel/access/caller.ts';
 import type { Page } from '#kernel/pages.ts';
+import { Askpass } from '#kernel/machines/transport/askpass.ts';
 import { authCommand } from '#kernel/machines/transport/ssh.ts';
 import type { SpawnPty } from '#kernel/pty.ts';
+import type { SSHSecrets } from '#features/vault/ops/ssh.ts';
+import { MAX_ANSWER, SSHLogins, type SSHLoginsOptions } from './sshlogin.ts';
 import { read as readSSHConfig, type Host } from './sshconfig.ts';
 
 /** A label: short, without control characters (no odd bytes in the audit
@@ -72,6 +76,12 @@ export interface MachinesFeatureOptions {
   pty?: SpawnPty;
   /** How long the login's last output is forwarded after ssh exited. */
   ptyDrainMs?: number;
+  /** The variable vault's part that keeps ssh sign-in secrets the user
+   * asked to remember; undefined where the hub has no vault. */
+  secrets?: () => SSHSecrets | undefined;
+  /** Tests: the askpass of the sign-ins (another ssh), and their timing. */
+  askpass?: Askpass;
+  loginTiming?: Pick<SSHLoginsOptions, 'promptTimeoutMs' | 'loginTimeoutMs' | 'autoTimeoutMs' | 'autoRetryMs'>;
 }
 
 const label = z.string().transform((s) => s.trim());
@@ -137,6 +147,26 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
         if (!mc) return;
         if (!mayManage(p, mc.id)) return ctx.audit.log(p.who, 'denied.stop', { machine: m.m });
         mc.stop();
+      });
+
+      // Sign-ins the hub answers ssh's prompts of: a page's, and those with
+      // a secret the user saved in the vault (sshlogin.ts). The hosts' dial
+      // asks for the latter when ssh could not authenticate without the user.
+      const logins = new SSHLogins({
+        askpass: o.askpass ?? new Askpass({ dir: o.controlDir }),
+        secrets: () => o.secrets?.(),
+        audit: ctx.audit,
+        logger: ctx.logger,
+        ...o.loginTiming,
+      });
+      machines.storedLogin = (spec, signal) => logins.auto(spec, signal);
+      ctx.onForget((id) => {
+        logins.cancel(id);
+        void logins.forget(id).catch(() => {});
+      });
+      ctx.service('ssh-logins', async (signal) => {
+        await new Promise((r) => (signal.aborted ? r(null) : signal.addEventListener('abort', r, { once: true })));
+        logins.close();
       });
 
       const api = ctx.route('/api');
@@ -257,6 +287,64 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
       // to a channel. The control master it creates is reused by the
       // BatchMode connections afterwards; without a control directory
       // (Windows) a login would hold nothing, and it is refused.
+      // The machine as a sign-in takes it: an ssh machine with a target
+      // ssh may be given, on a hub whose ssh shares connections.
+      const loginTarget = (c: { var: { machine: Machine } }) => {
+        const m = c.var.machine;
+        if (m.kind !== 'ssh') throw new Fail('not_ssh', 400, 'not an ssh machine');
+        if (!validTarget(m.target)) throw new Fail('invalid_target', 400);
+        if (!logins.supported) throw new Fail('ssh_login_unsupported', 501);
+        return m;
+      };
+
+      // Whether the machine has a saved sign-in secret (its kind and when it
+      // was saved, never the secret) and whether the vault can keep or give
+      // one now.
+      one.get('/auth/secret', ctx.writable, (c) => c.json(logins.status(c.var.machine.id)));
+
+      // Forgets the machine's saved sign-in secret.
+      one.delete('/auth/secret', ctx.mutating('ssh.forget'), async (c) => {
+        const removed = await saving(() => logins.forget(c.var.machine.id));
+        if (!removed) c.set('unchanged', true);
+        return c.json({ removed });
+      });
+
+      // A sign-in the page answers ssh's prompts of. Without `login` it
+      // starts one (ending the machine's earlier one); with it, `value`
+      // answers the prompt it waits on, and `remember` keeps a password or
+      // passphrase in the vault once ssh has authenticated. Each answer is
+      // the next prompt or how the sign-in ended; a secret is in no answer,
+      // audit record or log.
+      one.post(
+        '/auth/login',
+        ctx.mutating('ssh.login'),
+        jsonBody(
+          z.object({
+            login: z.string().max(64).optional(),
+            value: z.string().max(MAX_ANSWER).optional().default(''),
+            remember: z.boolean().optional().default(false),
+          }),
+          { limit: 16 << 10, code: 'invalid' },
+        ),
+        async (c) => {
+          const m = loginTarget(c);
+          const body = c.req.valid('json');
+          c.var.audit.target = m.target;
+          c.var.audit.step = body.login ? 'answer' : 'start';
+          const step = await (body.login ? logins.answer(m.id, body.login, body.value, body.remember) : logins.start(m));
+          if ('done' in step) {
+            Object.assign(c.var.audit, { ok: step.ok, ...(step.code ? { code: step.code } : {}), ...(step.saved ? { saved: true } : {}) });
+            if (step.ok) m.wake();
+          } else c.var.audit.prompt = step.prompt.kind;
+          return c.json(step);
+        },
+      );
+
+      // Ends the machine's sign-in under way.
+      one.delete('/auth/login', ctx.writable, (c) =>
+        c.json({ cancelled: logins.cancel(c.var.machine.id, c.req.query('login') || undefined) }),
+      );
+
       one.get('/auth', ctx.writable, (c) => {
         const m = c.var.machine;
         if (m.kind !== 'ssh') throw new Fail('not_ssh', 400, 'not an ssh machine');

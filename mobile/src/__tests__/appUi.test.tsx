@@ -240,15 +240,35 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     });
     expect(live.sent.length).toBe(1);
     expect(live.sent[0]!.op).toBe('chat.approve');
-    expect(container.textContent).not.toContain('Approve terraform apply');
+    // It leaves the list, its row busy until the Hub answers, then says what came of it.
+    expect(row(container, 'uncertain:u_reload_1')).toBeNull();
+    const resent = () => row(container!, 'resent:u_reload_1')!;
+    expect(resent().getAttribute('data-state')).toBe('sending');
+    expect(resent().textContent).toContain(t('uncertain.sending'));
+    await act(async () => live.sent[0]!.refuse('forbidden'));
+    await until(() => resent().getAttribute('data-state') !== 'sending');
+    expect(resent().textContent).toContain(t('uncertain.refused', { reason: t('error.forbidden') }));
 
-    // "Put aside" on the second removes it, and so does the session's record.
+    // "Put aside" on the second removes it, and so does the session's record; Undo puts it back.
     await act(async () => {
       button(row(container!, 'uncertain:u_reload_2')!, t('uncertain.dismiss'))!.click();
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(container.textContent).not.toContain('Ship release notes');
+    expect(row(container, 'uncertain:u_reload_2')).toBeNull();
+    expect(container.querySelector('[data-notice="put-aside"]')!.textContent).toContain(
+      t('uncertain.putAside', { what: 'Ship release notes' }),
+    );
+    await until(() => true);
+    expect((await store.getSession('acc_1', 'hub_1'))?.uncertainActions).toEqual([]);
+    await act(async () => button(container!.querySelector('[data-notice="put-aside"]')!, t('uncertain.undo'))!.click());
+    expect(row(container, 'uncertain:u_reload_2')).not.toBeNull();
+    expect(opsClient!.getUncertainActions().map((a) => a.id)).toEqual(['u_reload_2']);
+    await act(async () => {
+      button(row(container!, 'uncertain:u_reload_2')!, t('uncertain.dismiss'))!.click();
+      await Promise.resolve();
+    });
+    expect(row(container, 'uncertain:u_reload_2')).toBeNull();
     expect((await store.getSession('acc_1', 'hub_1'))?.uncertainActions).toEqual([]);
 
     // The menu's Appearance switches the language, and keeps it on this phone.
@@ -261,6 +281,92 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(container.textContent).toContain(zhCN['appearance.language']);
     expect(JSON.parse(localStorage.getItem(APPEARANCE_KEY)!)).toMatchObject({ language: 'zh-CN' });
     localStorage.removeItem(APPEARANCE_KEY);
+  });
+
+  it('the actions of unknown outcome open their place, and are put aside all at once only when held, with an Undo', async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const records = [
+      {
+        id: 'u_t1',
+        kind: 'terminal' as const,
+        targetId: 't1',
+        summary: 'ls^M',
+        payload: { machineId: 'm1', terminal: 't1', data: 'ls\r' },
+        sentAt: Date.now() - 120_000,
+        disconnectedAt: Date.now() - 119_000,
+      },
+      {
+        id: 'u_c1',
+        kind: 'chat' as const,
+        targetId: 'c1',
+        summary: 'Ship release notes',
+        payload: { machineId: 'm1', chatId: 'c1', text: 'Ship release notes' },
+        sentAt: Date.now() - 60_000,
+        disconnectedAt: Date.now() - 59_000,
+      },
+    ];
+    await store.saveSession({
+      accountId: 'acc_1',
+      hubId: 'hub_1',
+      leaseId: null,
+      leaseToken: null,
+      leaseExpiresAt: null,
+      lastTransportKind: 'rtc',
+      lastConnectedAt: 1000,
+      uncertainActions: records,
+    });
+    startAt(at({ page: 'uncertain' }));
+    useMobileStore.setState({
+      locale: 'en',
+      account: DEV_USER,
+      activeHubId: 'hub_1',
+      connectionStatus: 'connected',
+      uncertainActions: [],
+      terminalRecords: { m1: { t1: { address: 't1', state: 'live', title: 'build shell', cwd: '/w' } } },
+    });
+    let opsClient: MobileOpsClient | null = null;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    await act(async () => {
+      mountedRoot!.render(<App cloud={signedOutCloud()} store={store} onOpsClientReady={(c) => (opsClient = c)} />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // Its row says where it went and when, never an id.
+    const term = row(container, 'uncertain:u_t1')!;
+    expect(term.textContent).toContain('build shell');
+    expect(term.textContent).not.toContain('t1 ');
+    expect(term.querySelector('.m-time')).not.toBeNull();
+
+    // Put all aside: a tap says to hold, and puts nothing aside.
+    const all = () => container!.querySelector('[data-action="dismiss-all"]') as HTMLButtonElement;
+    await act(async () => {
+      all().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      all().dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      all().click();
+    });
+    expect(all().textContent).toContain(t('uncertain.holdDismissAll', { count: 2 }));
+    expect(opsClient!.getUncertainActions()).toHaveLength(2);
+    // Held: both go, with an Undo that puts both back.
+    await act(async () => all().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 760));
+    });
+    expect(opsClient!.getUncertainActions()).toHaveLength(0);
+    expect(container.textContent).toContain(t('uncertain.none'));
+    const notice = container.querySelector('[data-notice="put-aside"]')!;
+    expect(notice.textContent).toContain(t('uncertain.putAsideAll', { count: 2 }));
+    await act(async () => button(notice, t('uncertain.undo'))!.click());
+    expect(opsClient!.getUncertainActions().map((a) => a.id)).toEqual(['u_t1', 'u_c1']);
+
+    // A row opens its terminal, over the list: back leads to it again.
+    await openRow(container, 'uncertain:u_t1');
+    expect(useMobileStore.getState().nav).toEqual([
+      { page: 'home' },
+      { page: 'uncertain' },
+      { page: 'terminal', machineId: 'm1', terminal: 't1' },
+    ]);
   });
 
   it('prevents uncertainActions from leaking across Hub/Account switches in App + IndexedDB', async () => {
@@ -359,9 +465,11 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect((await store.getSession('acc_1', 'hub_2'))?.uncertainActions.map((u) => u.summary)).toEqual(['Hub 2 Message']);
     expect((await store.getSession('acc_1', 'hub_1'))?.uncertainActions.map((u) => u.summary)).toEqual(['Hub 1 Secret Approval']);
 
-    // The Hub's page names its isolated namespace.
+    // The Hub's page names it, never by its or its account's ids.
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: 'hub_2' }));
-    expect(container.textContent).toContain('acc_1 / hub_2');
+    expect(container.textContent).toContain('Hub Two');
+    expect(container.textContent).not.toContain('hub_2');
+    expect(container.textContent).not.toContain('acc_1');
   });
 
   it('keeps what the web UI’s modules hold by a terminal’s or a chat’s ids apart per Hub, and forgets a removed Hub’s', async () => {
@@ -695,9 +803,18 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
     expect(publishedCard!.textContent).toContain('GPU Workstation');
     expect(publishedCard!.textContent).toContain(t('hubs.online'));
 
-    // Sign out clears account and published hubs cleanly
+    // Sign out asks first, naming what it does, the keyboard on Cancel;
+    // then it clears account and published hubs cleanly.
     await act(async () => {
       buttonByText(root, t('auth.signOut'))!.click();
+      await Promise.resolve();
+    });
+    const confirm = document.querySelector('[data-dialog="sign-out"]') as HTMLElement;
+    expect(confirm.textContent).toContain(t('auth.signOutBody'));
+    expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
+    expect(logoutCalls).toBe(0);
+    await act(async () => {
+      buttonByText(confirm, t('auth.signOut'))!.click();
       await Promise.resolve();
     });
     await until(() => root.querySelector('#mobile-auth-username') !== null);
@@ -1003,10 +1120,11 @@ describe('pairing by code, without a cloud account', () => {
     });
     await until(() => root.textContent!.includes(t('pair.paired', { hub: 'Lab Hub' })));
     expect(root.querySelector('.pair-fingerprint')).toBeNull();
-    // The Hub's page: paired directly, active in the local namespace, its key pinned, and connected.
+    // The Hub's page: named, paired directly, its key pinned, and connected; never its id.
     act(() => navigate({ page: 'menu', menu: 'hub', hubId: rig.identity.hubId }));
+    expect(row(root, 'name')!.textContent).toContain('Lab Hub');
     expect(root.textContent).toContain(t('hubs.direct'));
-    expect(root.textContent).toContain(`${LOCAL_ACCOUNT_ID} / ${rig.identity.hubId}`);
+    expect(root.textContent).not.toContain(rig.identity.hubId);
     expect(row(root, 'key')!.textContent).toContain(keyFingerprint(base64UrlDecode(rig.offer().key)));
     await until(() => useMobileStore.getState().connectionStatus === 'connected');
     expect(useMobileStore.getState().activeHubId).toBe(rig.identity.hubId);

@@ -24,11 +24,12 @@ import { Minimap } from './Minimap';
 import { blockingWaitingItems, hasClientMessage, itemById, NO_CAPABILITIES, waitingItems, type QueuedMessage } from './model';
 import { answeredOf, AnsweringContext, TimelineActionsContext, type Answering, type ItemContext, type TimelineActions } from './parts';
 import { clearSavedScrolls, type SavedScrollState } from './scrollState';
-import type { BackgroundTask, ChatSource, ConversationExtras } from './source';
+import type { BackgroundTask, ChatSource, ConversationExtras, SideChat } from './source';
 import { backAtEnd, holdsEnd, SHOWN_ITEMS, stickToEnd } from './view/scrollHelpers';
 import { JumpToLatestButton, SpokenLiveRegion, TimelineFooter, TimelineHeader } from './view/TurnBanners';
 import { useConversationFind } from './view/useConversationFind';
 import { sourceKey, userPrompts } from './view/useConversationStream';
+import { OpenItemsContext, openItemsOf } from './view/openItems';
 import { useVirtualSelection } from './view/useVirtualSelection';
 import './conversation.css';
 
@@ -100,6 +101,7 @@ export function Conversation({
   modelPicker,
   compactOptions,
   onFork,
+  onSideChat,
   findKey,
   onUserPrompts,
   ref,
@@ -127,9 +129,9 @@ export function Conversation({
 
   // What the items call: the same functions for the view's life, calling
   // the parent's latest ones.
-  const latest = useRef({ onOpenFile, onOpenChat, onFork, source });
+  const latest = useRef({ onOpenFile, onOpenChat, onFork, onSideChat, source });
   useLayoutEffect(() => {
-    latest.current = { onOpenFile, onOpenChat, onFork, source };
+    latest.current = { onOpenFile, onOpenChat, onFork, onSideChat, source };
   });
   const canOpen = !!onOpenFile;
   const canOpenChat = !!onOpenChat;
@@ -350,6 +352,25 @@ export function Conversation({
     jumpToItem: vs.jumpToItem,
   });
 
+  // What the user opened in this chat stays open as items are drawn again.
+  const openItems = useMemo(() => openItemsOf(source), [source]);
+
+  // Side chats (`/btw`): a fork through the newest finished reply, also
+  // while a later one runs; the agent's own fork of its session or none.
+  const hasReply = useMemo(() => conv.items.some((it) => it.kind === 'message' && it.role === 'agent'), [conv.items]);
+  const canSide = !!onSideChat && !viewOnly;
+  const side = useMemo<SideChat | undefined>(
+    () =>
+      canSide
+        ? {
+            unsupported: !caps.fork,
+            notReady: !caps.fork ? t('conversation.side.unsupported', { agent }) : hasReply ? undefined : t('conversation.side.noReply'),
+            open: (question) => latest.current.onSideChat!(question),
+          }
+        : undefined,
+    [canSide, caps.fork, hasReply, agent],
+  );
+
   const { FindBar: PaneFindBar, transcriptMenu } = conversationHost;
   return (
     <div ref={convRootRef} className="conv">
@@ -385,6 +406,8 @@ export function Conversation({
                 getItem: (id) => itemById(convRef.current, id),
                 openFile: ctx.openFile as ((path: string, line?: number, col?: number) => void) | undefined,
                 machine: stableBase?.m,
+                dir: stableBase?.dir,
+                quote: !viewOnly && composerRef.current ? (text) => composerRef.current?.append(text) : undefined,
               }))
           }
           tabIndex={0}
@@ -408,9 +431,11 @@ export function Conversation({
             {topSpacer > 0 && <div className="conv-spacer conv-spacer-top" style={{ height: topSpacer }} aria-hidden="true" />}
             <AnsweringContext.Provider value={answering}>
               <TimelineActionsContext.Provider value={timelineActions}>
-                {visibleItems.map((it) => (
-                  <ItemView key={it.id} item={it} ctx={ctx} />
-                ))}
+                <OpenItemsContext.Provider value={openItems}>
+                  {visibleItems.map((it) => (
+                    <ItemView key={it.id} item={it} ctx={ctx} />
+                  ))}
+                </OpenItemsContext.Provider>
               </TimelineActionsContext.Provider>
             </AnsweringContext.Provider>
             {bottomSpacer > 0 && <div className="conv-spacer conv-spacer-bottom" style={{ height: bottomSpacer }} aria-hidden="true" />}
@@ -481,6 +506,7 @@ export function Conversation({
           composerRef={composerRef}
           history={prompts}
           onSend={vs.toEnd}
+          side={side}
         />
       )}
     </div>

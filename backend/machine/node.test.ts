@@ -1,12 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { duplexPair } from 'node:stream';
 import { dirsFor } from '#shared/host/hostdirs.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { NodeOp, Op, newer, readLine, writeLine, type Header, type NodeInfo } from '#shared/proto/agentproto/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { Session } from '#kernel/machines/transport/session.ts';
+import type { Agent } from './agent.ts';
 import { dialNodeSocket, nodeSocket, stopNodes } from './dial.ts';
 import { nodeWatchHooks, runNode, type NodeOptions } from './node.ts';
 import { until, withHome } from './testing.ts';
@@ -67,6 +69,29 @@ describe('the node', () => {
       await new Promise((r) => setTimeout(r, FAST.idleMs * 2));
       expect((await c.s.request({ op: Op.Hello })).ok).toBe(true); // a client keeps it
       c.s.close();
+      await n.done;
+      expect(existsSync(sock())).toBe(false);
+    }),
+  );
+
+  // A hub's session upgraded to QUIC is served by the agent over another
+  // connection, and its connection on the socket ends: it still counts as
+  // a client, and the node ends its idle time after it left.
+  extended('a session that came another way than the socket keeps it', () =>
+    withHome(async () => {
+      let agent: Agent | undefined;
+      const n = startNode({ onAgent: (a) => (agent = a) });
+      await until(() => existsSync(sock()) && agent !== undefined, 'the node to listen');
+      const c = await helloThrough();
+      const [a, b] = duplexPair();
+      const served = agent!.serve(a, 'hub-1', '');
+      const up = new Session(b, () => b.destroy());
+      expect((await up.request({ op: Op.Hello })).ok).toBe(true);
+      c.s.close();
+      await new Promise((r) => setTimeout(r, FAST.idleMs * 3));
+      expect((await up.request({ op: Op.Hello }, { timeoutMs: 2000 })).ok).toBe(true);
+      up.close();
+      await served;
       await n.done;
       expect(existsSync(sock())).toBe(false);
     }),

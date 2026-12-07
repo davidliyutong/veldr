@@ -250,11 +250,11 @@ test('browser pane: blank tab focuses address bar, Ports lazily probes and opens
   await manageBtn.click();
 
   await expect(app.getByTestId('forwards-panel')).toBeVisible();
-  // The scope is the panel header's (This machine / All).
-  const scope = (v: string) => app.locator(`.panel[data-panel="browser.forwards"] [role="radio"][data-value="${v}"]`);
-  await expect(scope('current')).toHaveAttribute('aria-checked', 'true');
-  await scope('all').click();
-  await expect(scope('all')).toHaveAttribute('aria-checked', 'true');
+  // Its header holds Refresh; its body the machine's ports in groups, or
+  // says that there are none.
+  const panel = app.locator('.panel[data-panel="browser.forwards"]');
+  await expect(panel.getByRole('button', { name: 'Refresh' })).toBeVisible();
+  await expect(panel.locator('[data-group], .empty-note').first()).toBeVisible();
 });
 
 test('desktop multi-identity 4-point acceptance (popup login, daily action, restart persistence, 2-profile isolation) and unknown ID placeholders', async ({}, info) => {

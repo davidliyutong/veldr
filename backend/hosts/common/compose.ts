@@ -4,10 +4,13 @@
 // its flags and listens; the desktop app's utility process
 // (hosts/electron) serves its windows over MessagePorts.
 import { hostname } from 'node:os';
+import { basename, dirname } from 'node:path';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
+import { cleanHubName } from '#shared/proto/pairing/offer.ts';
+import { hubName as hubNameOf } from '#kernel/hublink/hubname.ts';
 import { Access, DEFAULT_GRANTS } from '#kernel/access/index.ts';
 import { accessRoutes, knownCapabilities } from '#kernel/access/routes.ts';
 import { open as openAgent } from '#kernel/agent.ts';
@@ -20,7 +23,8 @@ import { deviceRoutes } from '#kernel/devices/routes.ts';
 import { HublinkServer, HubPublisher, type HubCloudActions, type OfferEndpoints, type RemoteStatus } from '#kernel/hublink/index.ts';
 import { remoteRoutes } from '#kernel/hublink/routes.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
-import { hubDBBeside } from '#shared/store/hubdb.ts';
+import { hostFileEntry } from '#shared/store/host.ts';
+import { hubDBBeside, hubDBName } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
 import { WebApps, webAppsRoutes } from '#kernel/webapps/index.ts';
 import { hubWorker } from '#shared/lib/hub-worker.ts';
@@ -43,6 +47,7 @@ import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, validTarget, type Spec } from '#kernel/machines/spec.ts';
 import { dialNode } from '#kernel/machines/transport/local.ts';
 import { resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from '#kernel/machines/transport/quic.ts';
+import { dialWithLogin } from '#kernel/machines/transport/askpass.ts';
 import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
 import { DOWNLOAD, TRANSPORT } from '#features/machines/settings.ts';
 import { machinesFeature } from '#features/machines/hub.ts';
@@ -145,7 +150,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
   return [
     providers,
     deps,
-    machinesFeature({ home: () => userHomeDir(), controlDir: o.controlDir, pty: o.pty }),
+    machinesFeature({ home: () => userHomeDir(), controlDir: o.controlDir, pty: o.pty, secrets: () => vault.ssh() }),
     terminals,
     gui,
     ...vscodeFeatures({ ...o.codeServer, bridgeVSIX: () => payloads.bridgeVSIX() }),
@@ -198,9 +203,14 @@ export function hostRoutes(
     /** The ids of the paired devices with an open hublink session. */
     online?: () => readonly string[];
     pluginIds?: readonly string[];
+    /** The hub's name, which its pairing offers carry and /api/backend/config
+     * tells its devices (default: kernel/hublink/hubname.ts with no
+     * setting, the computer's name). */
+    hubName?: () => string;
   },
 ): () => void {
   const identity = o.identity ?? ephemeralHubIdentity();
+  const hubName = () => (o.hubName ? cleanHubName(o.hubName()) : hubNameOf('')) ?? null;
   const devices = o.devices ?? new PairedDevices();
   const stopSettings = settingsRoutes(hub.http, { settings: o.settings, pages: hub.pages });
   const stopWebApps = webAppsRoutes(hub.http, {
@@ -222,6 +232,7 @@ export function hostRoutes(
     pluginIds: () => o.pluginIds ?? [],
     identity,
     ...(o.remote ? { offerEndpoints: () => o.remote!.offerEndpoints() } : {}),
+    hubName: () => hubName() ?? '',
   });
   deviceRoutes(hub.http, { identity, devices, ...(o.online ? { online: o.online } : {}) });
   remoteRoutes(hub.http, o.remote ? { status: () => o.remote!.status(), cloud: o.remote.cloud } : {});
@@ -234,10 +245,13 @@ export function hostRoutes(
         pluginIds: o.pluginIds ?? [],
       }),
     );
-  // Backend-only runtime config (build version, authorization level, capabilities, SSH login support).
+  // Backend-only runtime config (build version, authorization level,
+  // capabilities, SSH login support, and the hub's name, which a paired
+  // phone reads on every connection to name the hub by).
   hub.http.app.get('/api/backend/config', (c) =>
     c.json({
       version: VERSION,
+      hub_name: hubName(),
       level: c.var.hubLevel ?? null,
       ssh_login: o.sshLogin,
       device_class: c.var.deviceClass,
@@ -352,6 +366,22 @@ export function phoneNotifications(o: {
   };
 }
 
+/** Tells when this machine has several hub databases beside the settings
+ * file, which releases that named them after the host's name left when
+ * the name changed: the hub opens the one written last and leaves the
+ * others as they are (#shared/host/hostentry.ts). */
+function reportAdoption(settingsFile: string, logger: Logger): void {
+  try {
+    const e = hostFileEntry(dirname(settingsFile), hubDBName(settingsFile, 'settings'));
+    if (e.others.length === 0) return;
+    logger(
+      `hub database: this machine has ${e.others.length + 1} in ${dirname(settingsFile)}, made under different host names; using ${basename(e.path)}, the one written last, and leaving ${e.others.join(', ')} untouched (docs/deployment.md#files)`,
+    );
+  } catch (e) {
+    logger(`hub database: ${(e as Error).message}`);
+  }
+}
+
 /** The live PairedDevices registry backed by the hub's database beside the
  * settings file; empty in-memory when none or unreadable (fail closed). */
 function devicesOf(settingsFile: string, logger: Logger): PairedDevices {
@@ -453,6 +483,7 @@ export function composeHub(o: ComposeOptions): Composed {
     logger(`settings are not saved: ${(e as Error).message}`);
   }
   const lock = settingsFile ? lockHub(settingsFile) : undefined;
+  if (settingsFile) reportAdoption(settingsFile, logger);
   const settings = new Settings(settingsFile, { modules, flags: o.flags ?? {}, logger });
   const keybindings = new Keybindings(settingsFile && besideSettings(settingsFile, 'keybindings'));
   const webApps = new WebApps(settingsFile && besideSettings(settingsFile, 'web-apps'));
@@ -492,7 +523,7 @@ export function composeHub(o: ComposeOptions): Composed {
   const builds = payloads.machine.bind(payloads);
   const downloadFailures = new DownloadFailures();
   const installs: Installs = new Map();
-  const machines = new Machines({
+  const machines: Machines = new Machines({
     specs,
     registry,
     logger,
@@ -501,20 +532,26 @@ export function composeHub(o: ComposeOptions): Composed {
         const session = await dialNode({ instance: nodeInstance, builds, sshConnection: process.env.SSH_CONNECTION, logger, signal });
         return { session, platform: `${process.platform}/${process.arch === 'x64' ? 'amd64' : process.arch}` };
       }
-      const { session, platform, upgraded } = await dialSSH(
-        {
-          target: spec.target ?? '',
-          controlDir,
-          builds,
-          logger,
-          instance: nodeInstance,
-          machineDownload: settings.bool(DOWNLOAD, spec.id),
-          downloadFailures,
-          installs,
-          progress,
-        },
-        signal,
-      );
+      const ssh = () =>
+        dialSSH(
+          {
+            target: spec.target ?? '',
+            controlDir,
+            builds,
+            logger,
+            instance: nodeInstance,
+            machineDownload: settings.bool(DOWNLOAD, spec.id),
+            downloadFailures,
+            installs,
+            progress,
+          },
+          signal,
+        );
+      // When ssh could not authenticate without the user: one attempt with
+      // the secret they saved for the machine, if any (the machines feature's
+      // storedLogin), then the dial again; else the machine asks as before.
+      const login = machines.storedLogin;
+      const { session, platform, upgraded } = await dialWithLogin(ssh, login && (() => login(spec, signal)), signal);
       return { session, platform: `${platform.os}/${platform.arch}`, ...(upgraded ? { upgraded } : {}) };
     },
     upgradeTransport: async (spec, session, sshConn, signal) => {
@@ -591,11 +628,12 @@ export function composeHub(o: ComposeOptions): Composed {
     online: () => hublink.onlineDeviceIds(),
     sshLogin: controlDir !== '',
     pluginIds: o.features.map((f) => f.id),
+    hubName: () => publisher.hubName() ?? '',
   });
   const stopNotifications = phoneNotifications({
     hubId: identity.hubId,
     eventIdKey: eventIdKeyOf(identity.staticKeyPair.privateKey),
-    hubName: () => hostname(),
+    hubName: () => publisher.hubName() ?? '',
     devices,
     access: hub.http.options.access,
     relay: () => publisher.cloud.pushRelay(),

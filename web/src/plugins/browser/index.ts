@@ -12,6 +12,7 @@ import { BrowserPane, pageTitle } from './BrowserPane';
 import { ForwardsPanel } from './ForwardsPanel';
 import { focusBrowserAddress, frameKey, reloadPage } from './frames';
 import { appIconComponent } from './appIcons';
+import { browserPaneMenu } from './paneMenu';
 import { BrowserSettingsPage } from './SettingsPage';
 import { onWebAppsChange, openWebApp, resolveApp, useBrowserTabIndicator, useWebApps } from './webApps';
 import { WebAppsSidebar } from './WebAppsSidebar';
@@ -47,6 +48,7 @@ export const browserPlugin: PluginDef = {
       title: (_m, v) => pageTitle(v),
       subscribe: onWebAppsChange,
       useTabIndicator: useBrowserTabIndicator,
+      menu: browserPaneMenu,
       component: BrowserPane,
     },
   },

@@ -137,5 +137,18 @@ describe('node-side managed config receiver (§9.4)', () => {
     expect(envOn.version).toBe('v1-abcdef12');
     expect(envOn.env[brandEnv('COLLAB_CONFIG_DIR')]).toBe(act.activePath);
     expect(envOn.env[brandEnv('COLLAB_SESSION_ID')]).toBe('s_wire');
+
+    // Deactivated: no version is injected, the versions stay for the next
+    // activation.
+    expect(await call(m, collabProtocol, 'deactivateConfig', {})).toEqual({
+      activeVersion: null,
+      activePath: null,
+      retainedVersions: ['v1-abcdef12'],
+    });
+    const envNone = await call(m, collabProtocol, 'sessionConfigEnv', { workspaceId: 'ws1', agentKind: 'codex', enabled: true });
+    expect(envNone).toMatchObject({ env: {}, version: null });
+    // Again: nothing to do.
+    expect((await call(m, collabProtocol, 'deactivateConfig', {})).activeVersion).toBeNull();
+    expect((await call(m, collabProtocol, 'activateConfig', bundle)).activeVersion).toBe('v1-abcdef12');
   });
 });

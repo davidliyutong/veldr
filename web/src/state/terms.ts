@@ -15,6 +15,7 @@ import { recentPanes } from '../paneHistory';
 import { nextPlace, settled, SETTLE_MS, type Place } from '../term/place';
 import { currentDisplay } from '../appearance';
 import { t } from '../i18n';
+import { showToast } from '../ui/toast';
 import { useStore } from './store';
 import { useWorkspacePresets, workspacePresetIds } from './workspacePresets';
 import {
@@ -28,7 +29,7 @@ import {
   resumeSession,
   takeResume,
 } from '../restore';
-import { agentOf } from '../lib/machine';
+import { agentOf, terminalTitle } from '../lib/machine';
 import { clearDismissedForMachine } from '../dismissedAttention';
 
 export interface MachineTerms {
@@ -359,6 +360,7 @@ export class TermModel {
       // brings it back when the core runs again (restore.ts).
       const kept = msg.type === 'finished' && typeof address === 'string' && endedWithCore(this.store.terminal(m, address));
       if (this.synced.has(m) && (msg.type === 'removed' || msg.type === 'finished') && typeof address === 'string' && !kept) {
+        if (msg.type === 'finished') this.sayExit(m, address);
         this.mutate(m, (l) => L.closePane(l, address));
         if (msg.type === 'finished') void this.call(m, 'terminal.rm', { terminal: address }).catch(() => {});
       }
@@ -716,12 +718,25 @@ export class TermModel {
    * cancelClose comes first. Its CLOSING_LABEL holds the deadline, so that
    * every client showing the machine ends it then, also when this page is
    * gone by that time; one whose pane is back is left alone. */
-  closeLater(m: string, address: string, deadline: number) {
+  closeLater(m: string, address: string, deadline: number): Promise<boolean> {
     const value = String(deadline);
     this.watchClosing(m, address, value, true);
-    void this.call(m, 'terminal.label', { terminal: address, labels: { ...this.labels(m, address), [CLOSING_LABEL]: value } }).catch(
-      () => {},
+    // Resolves with whether the label was set: without it only this page
+    // ends the terminal, which a page about to go (a detached window) must
+    // know.
+    return this.call(m, 'terminal.label', { terminal: address, labels: { ...this.labels(m, address), [CLOSING_LABEL]: value } }).then(
+      () => true,
+      () => false,
     );
+  }
+
+  /** When a terminal whose pane was closed ends (Date.now()), by this page
+   * or by its closing label; undefined for one that stays. */
+  closingAt(m: string, address: string): number | undefined {
+    const own = this.closing.get(`${m}\n${address}`)?.value;
+    const label = (this.store.terminal(m, address)?.labels as Record<string, unknown> | undefined)?.[CLOSING_LABEL];
+    const at = Number(own ?? (typeof label === 'string' && label ? label : NaN));
+    return Number.isFinite(at) ? at : undefined;
   }
 
   /** Keeps a terminal closeLater would end: its pane is back. */
@@ -769,7 +784,7 @@ export class TermModel {
         if (!own && (r.labels as Record<string, unknown> | undefined)?.[CLOSING_LABEL] !== value) return;
         const layout = this.layouts.get(m);
         if (layout && L.locate(layout, address)) return;
-        void this.kill(m, address);
+        void this.endClosed(m, address);
       },
       Math.max(0, deadline - Date.now()),
     );
@@ -886,9 +901,45 @@ export class TermModel {
     });
   }
 
-  /** Ends a terminal's program; its pane goes with the event that follows. */
-  kill(m: string, address: string) {
-    return this.call(m, 'terminal.kill', { terminal: address }).catch(() => {});
+  /** Ends a terminal's program; its pane goes with the event that follows.
+   * Resolves with whether the core took the call. */
+  kill(m: string, address: string): Promise<boolean> {
+    return this.call(m, 'terminal.kill', { terminal: address }).then(
+      () => true,
+      () => false,
+    );
+  }
+
+  /** Says that a program ended by itself with a failure, since its pane
+   * leaves with it and would take the reason along: an agent's, or one the
+   * terminal was started for (a shell the user left says nothing, whatever
+   * its last command returned). Not for a pane the user closed. */
+  private sayExit(m: string, address: string) {
+    const r = this.store.terminal(m, address);
+    const layout = this.layouts.get(m);
+    if (!r || !layout || !L.locate(layout, address) || this.viewOnly()) return;
+    if (r.reason !== 'exited' && r.reason !== 'signaled' && r.reason !== undefined && r.reason !== null) return;
+    const own = agentOf(r) !== undefined || (Array.isArray(r.argv) && r.argv.length > 0);
+    const code = typeof r.exit_code === 'number' ? r.exit_code : undefined;
+    const signal = typeof r.signal === 'number' ? r.signal : undefined;
+    if (!own || (!code && !signal)) return;
+    const title = terminalTitle(r, address);
+    showToast(
+      signal ? t('terms.exitedSignal', { title, signal }) : t('terms.exitedCode', { title, code: code ?? 0 }),
+      'warning',
+      undefined,
+      15_000,
+    );
+  }
+
+  /** Ends the terminal of a pane closed for good. One that could not be
+   * ended would run on in no pane, so that is said, with Retry and a way
+   * to see it again (the machine's menu lists the terminals in no pane). */
+  private async endClosed(m: string, address: string) {
+    if (await this.kill(m, address)) return;
+    const r = this.store.terminal(m, address);
+    if (!r || !isLive(r)) return;
+    showToast(t('terms.endFailed'), 'error', { label: t('terms.retry'), run: () => void this.endClosed(m, address) });
   }
 }
 

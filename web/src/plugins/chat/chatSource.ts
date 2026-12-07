@@ -85,7 +85,8 @@ const RETRY_MAX_MS = 30_000;
 
 /** The codes of a subscription's end after which it is not attached
  * again: the chat is no more, or the request cannot be taken. */
-const FINAL = new Set(['unknown_chat', 'bad_request', 'plugin_disabled', CLOSED]);
+/** Detach codes that attaching again does not mend: the source tries no more. */
+export const FINAL: ReadonlySet<string> = new Set(['unknown_chat', 'bad_request', 'plugin_disabled', CLOSED]);
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 

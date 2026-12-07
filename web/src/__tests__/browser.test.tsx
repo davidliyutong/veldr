@@ -21,7 +21,8 @@ import type { MachineState } from '../lib/machine';
 import registry from '../../../spec/generated/registry.json';
 import { useKeys, type Binding } from '../keybindings';
 import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
-import { flushNativeViews, resetNativeViews } from '../lib/nativeViews';
+import { besideFloat, flushNativeViews, resetNativeViews } from '../lib/nativeViews';
+import { ToastList } from '../App';
 import { browserMessage, forwardGranted } from '../plugins/browser/api';
 import { useFrames } from '../plugins/browser/frames';
 import { useWebApps } from '../plugins/browser/webApps';
@@ -143,6 +144,59 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
     mockRect(popover, 380, 90, 300, 260);
     await act(async () => flushNativeViews(document));
     expect(desktop!.browserPlaces.at(-1)).toEqual({ viewId: 'a|p1', rect: null });
+  });
+
+  it('gives way to a toast over its slot instead of hiding: a Web App opened again while Undo Close shows is placed, so it loads', async () => {
+    fakeBrowserApi();
+    // The toast of the tab just closed (Undo Close) is on screen for layout.undoClose seconds.
+    const toastHost = document.createElement('div');
+    document.body.append(toastHost);
+    const toastRoot = createRoot(toastHost);
+    try {
+      await act(async () =>
+        toastRoot.render(
+          createElement(ToastList, { toasts: [{ id: 1, msg: t('closed.tab'), action: { label: t('closed.undo'), run() {} } }] }),
+        ),
+      );
+      const toast = toastHost.querySelector<HTMLElement>('.toast')!;
+      expect(toast.getAttribute('data-float')).toBe('edge');
+      mockRect(toast, 460, 420, 230, 40);
+
+      h = await mountPane(
+        { app: 'console' },
+        { webApps: { apps: [{ id: 'console', name: 'Console', url: 'https://console.example.com/' }], profiles: [] } },
+      );
+      await flush();
+      expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'https://console.example.com/', isApp: true, app: 'console' }]);
+
+      // The view is made on its first placement: beside the toast (above it), not hidden under it.
+      const slot = h.host.querySelector<HTMLElement>('.browser-slot')!;
+      mockRect(slot, 100, 80, 600, 400);
+      await act(async () => flushNativeViews(document));
+      expect(desktop!.browserPlaces.at(-1)).toEqual({ viewId: 'a|p1', rect: { x: 100, y: 80, width: 600, height: 340 } });
+      expect(desktop!.browserPlaces.some((p) => p.viewId === 'a|p1' && p.rect !== null)).toBe(true);
+
+      // The toast gone, the view has its slot.
+      await act(async () => toastRoot.render(createElement(ToastList, { toasts: [] })));
+      await act(async () => flushNativeViews(document));
+      expect(desktop!.browserPlaces.at(-1)).toEqual({ viewId: 'a|p1', rect: { x: 100, y: 80, width: 600, height: 400 } });
+    } finally {
+      act(() => toastRoot.unmount());
+      toastHost.remove();
+    }
+  });
+
+  it('keeps the larger part of a slot beside an edge float, and hides under one that leaves less than half', () => {
+    const slot = { x: 100, y: 80, width: 600, height: 400 };
+    const at = (x: number, y: number, w: number, h: number) => ({ left: x, top: y, right: x + w, bottom: y + h, edge: true });
+    // Not over the slot: the slot.
+    expect(besideFloat(slot, at(0, 0, 50, 50))).toBe(slot);
+    // A toast in the bottom right corner: what is above it.
+    expect(besideFloat(slot, at(460, 420, 230, 40))).toEqual({ x: 100, y: 80, width: 600, height: 340 });
+    // One down the left edge: what is right of it.
+    expect(besideFloat(slot, at(100, 80, 120, 400))).toEqual({ x: 220, y: 80, width: 480, height: 400 });
+    // One in the middle leaves less than half on every side.
+    expect(besideFloat(slot, at(300, 200, 200, 160))).toBeNull();
   });
 
   it('registers <= 64 shortcuts with main process and handles browser.focusAddress from inside a webpage', async () => {

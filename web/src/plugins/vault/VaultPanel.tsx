@@ -10,7 +10,7 @@
 // on each machine (SetupGuide.tsx).
 import { useEffect, useId, useState } from 'react';
 import { History, Layers, Plug, Variable as VariableIcon, type LucideIcon } from 'lucide-react';
-import { EmptyState, ErrorState, PanelActions, TabPanel, Tabs } from '../../ui';
+import { EmptyState, ErrorState, PanelActions, TabPanel, Tabs, usePersistentState } from '../../ui';
 import { t } from '../../i18n';
 import { loadErrorText, loadRequests, loadVault, useVault } from './api';
 import { RequestCard } from './Approvals';
@@ -50,7 +50,9 @@ const TABS: ReadonlyArray<readonly [Tab, LucideIcon]> = [
 
 export function VaultPanel() {
   const { status, variables, presets, error, requests, session } = useVault();
-  const [tab, setTab] = useState<Tab>('variables');
+  // The tab shown last is shown again (the panel unmounts when another is shown).
+  const [saved, setTab] = usePersistentState<Tab>('vault.tab', 'variables');
+  const tab: Tab = TABS.some(([id]) => id === saved) ? saved : 'variables';
   const idBase = useId();
   useEffect(() => {
     void loadVault();

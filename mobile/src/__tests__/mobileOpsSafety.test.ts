@@ -13,9 +13,10 @@ import {
 import { createFakeLink } from './fakeLink.ts';
 
 describe('Versioned Mobile v1 Operation Set Allowlist', () => {
-  it('allows strictly v1 inbox, chat read/write/approval, terminal subscribe/input, own push target and agent session ops', () => {
+  it('allows strictly v1 hub info, inbox, chat read/write/approval, terminal subscribe/input/end, own push target and agent session ops', () => {
     expect(MOBILE_OP_SET_VERSION).toBe(1);
     const allowed = [
+      'hub.info',
       'machines.list',
       'inbox.list',
       'inbox.subscribe',
@@ -34,6 +35,10 @@ describe('Versioned Mobile v1 Operation Set Allowlist', () => {
       'chat.steer',
       'chat.compact',
       'chat.stopTask',
+      'chat.close',
+      'chat.archive',
+      'chat.unarchive',
+      'chat.side',
       'terminal.watch',
       'terminal.unwatch',
       'terminal.layout',
@@ -45,6 +50,7 @@ describe('Versioned Mobile v1 Operation Set Allowlist', () => {
       'terminal.ack',
       'terminal.resize',
       'terminal.focus',
+      'terminal.kill',
       'push.setTarget',
       'push.clearTarget',
       'push.presence',
@@ -82,6 +88,11 @@ describe('Versioned Mobile v1 Operation Set Allowlist', () => {
       '/api/m/local/p/files/read',
       'https://127.0.0.1:8080/internal',
       'admin.shutdown',
+      // A terminal removed, relabelled or started, and the layout written: not the phone's.
+      'terminal.rm',
+      'terminal.label',
+      'terminal.run',
+      'doc.set',
     ];
 
     for (const op of forbidden) {

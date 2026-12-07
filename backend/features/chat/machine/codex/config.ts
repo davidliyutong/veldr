@@ -110,6 +110,7 @@ export function mcpConfig(servers: readonly McpServer[]): Record<string, unknown
         args: [...s.args],
         ...(Object.keys(s.env).length > 0 ? { env: { ...s.env } } : {}),
         ...(s.toolTimeoutSec ? { tool_timeout_sec: s.toolTimeoutSec } : {}),
+        ...(s.startupTimeoutSec ? { startup_timeout_sec: s.startupTimeoutSec } : {}),
       },
     ]),
   );

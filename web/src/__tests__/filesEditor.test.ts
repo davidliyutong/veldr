@@ -282,6 +282,8 @@ import {
 } from '../plugins/files/EditorPane';
 import { docViewState } from '../lib/docViewState';
 import { dropEdit } from '../unsaved';
+import { unsavedPanes } from '../state/panes';
+import { noteMoved, resetMoves } from '../plugins/files/moved';
 import { useDownloads } from '../download';
 import { registerQuickDiff } from '../plugins/files/quickDiff';
 import '../plugins/databases/api';
@@ -632,6 +634,48 @@ describe('EditorPane', () => {
     expect(writes.at(-1)!.q.get('force')).toBe('1');
     expect(file?.text).toBe('hello world');
     expect(host.querySelector('.files-dirty')).toBeNull();
+  });
+
+  // A rename in the explorer moves the editor to the new path (followMove):
+  // its unsaved text goes along and a save writes the new path, also from
+  // text kept for a pane not shown.
+  it('keeps unsaved text across a rename of its file, and saves where the file is now', async () => {
+    resetMoves();
+    useTerms.setState({
+      machines: {
+        m: {
+          terminals: {},
+          layout: {
+            workspaces: [
+              { id: 'w', tabs: [{ root: { view: { id: 'v1', plugin: 'files', kind: 'editor' } }, focused: 'view:v1' }], selected: 0 },
+            ],
+            selected: 0,
+          } as unknown as Layout,
+        },
+      },
+    });
+    try {
+      await render('/home/u/notes.txt');
+      await act(async () => editor.model!.setValue('unsaved edit'));
+      noteMoved('m', '/home/u/notes.txt', '/home/u/renamed.txt');
+      await render('/home/u/renamed.txt');
+      expect(editor.model?.getValue()).toBe('unsaved edit');
+      await act(async () => editor.save!());
+      await flush();
+      expect(writes.at(-1)?.q.get('path')).toBe('/home/u/renamed.txt');
+      // Text kept while the pane is not shown is saved where the file went.
+      await act(async () => editor.model!.setValue('more'));
+      await act(async () => root.unmount());
+      noteMoved('m', '/home/u/renamed.txt', '/home/u/again.txt');
+      const [guard] = unsavedPanes('m', ['view:v1']);
+      expect(guard).toBeDefined();
+      await act(async () => void (await guard!.save()));
+      expect(writes.at(-1)?.q.get('path')).toBe('/home/u/again.txt');
+      root = createRoot(host);
+    } finally {
+      dropEdit('m', 'view:v1');
+      resetMoves();
+    }
   });
 
   it('edits nothing when view only', async () => {

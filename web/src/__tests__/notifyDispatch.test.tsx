@@ -281,7 +281,8 @@ describe('unified notification dispatcher', () => {
       target: { kind: 'pane', machine: 'm', pane: 'view:v1' },
       visibleToast: 'Other pane blocked · gpu',
     });
-    expect(toast).toHaveBeenCalledWith('Other pane blocked · gpu');
+    // The toast leads to the pane it names.
+    expect(toast).toHaveBeenCalledWith('Other pane blocked · gpu', expect.objectContaining({ label: 'Show' }), undefined, undefined);
   });
 
   it('routes usage alerts through the unified dispatcher', async () => {

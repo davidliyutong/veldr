@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
@@ -10,8 +10,14 @@ import { ChunkWriter, MAX_INLINE, Op, readLine, writeLine, type Reply } from '#s
 import { defineProtocol } from '#shared/proto/protocol.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
+import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
+import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
+import { discard } from '#shared/lib/log.ts';
+import { Agent } from './agent.ts';
 import { defineMachine } from './feature.ts';
-import { rig, until, type Rig } from './testing.ts';
+import { housekeepOnce } from './housekeeping.ts';
+import { PENDING_DIR } from './pending.ts';
+import { rig, tempHome, until, type Rig } from './testing.ts';
 
 let r: Rig | undefined;
 afterEach(async () => {
@@ -89,6 +95,43 @@ describe('file operations', () => {
     expect((await upload('~/proj/.env', 'y')).stat?.path).toBe(join(proj, '.env-1'));
     await expect(r.session.open({ op: Op.FsWrite, path: '~/missing/a.txt' })).rejects.toThrow();
     expect(readdirSync(proj).filter((n) => n.startsWith(`.${SLUG}-upload-`))).toEqual([]);
+  });
+
+  // While an upload is written, its temporary file beside the target is
+  // noted in the host's directory; a node that ends meanwhile leaves the
+  // note, and housekeeping removes the file once its writer is gone. A hub
+  // that drops an upload midway fails its reply, which ends nothing else
+  // (a rejection nobody handles would end the node).
+  test("an upload's temporary file is noted while it is written, and swept when its writer is gone", async () => {
+    r = await rig();
+    const proj = join(r.home, 'proj');
+    mkdirSync(proj);
+    const pending = join(r.dirs.host, PENDING_DIR);
+    const { conn } = await r.session.open({ op: Op.FsWrite, path: '~/proj/a.bin' });
+    const cw = new ChunkWriter(conn.stream);
+    await cw.write(Buffer.from('part'));
+    await until(() => existsSync(pending) && readdirSync(pending).length === 1, 'the note');
+    const note = join(pending, readdirSync(pending)[0]);
+    const temp = (JSON.parse(readFileSync(note, 'utf8')) as { path: string }).path;
+    expect(posix.dirname(temp)).toBe(proj);
+    expect(existsSync(temp)).toBe(true);
+    // Running: the sweep leaves it.
+    await housekeepOnce(r.dirs.base, r.dirs.host, discard);
+    expect(existsSync(temp)).toBe(true);
+    // Its writer gone (another process's number, a start that is not its).
+    writeFileSync(note, JSON.stringify({ path: temp, pid: process.pid, start: 'another' }));
+    await housekeepOnce(r.dirs.base, r.dirs.host, discard);
+    expect([existsSync(temp), existsSync(note)]).toEqual([false, false]);
+    conn.stream.destroy();
+    // An upload that completes leaves no note.
+    const done = await r.session.open({ op: Op.FsWrite, path: '~/proj/b.bin' });
+    const w = new ChunkWriter(done.conn.stream);
+    await w.write(Buffer.from('whole'));
+    await w.finish();
+    expect((await readLine<Reply>(done.conn.reader)).ok).toBe(true);
+    closeStream(done.conn.stream);
+    await until(() => readdirSync(pending).length === 0, 'the note to go');
+    expect(readdirSync(proj).sort()).toEqual(['b.bin']);
   });
 
   test('a listing too large for the line follows it', async () => {
@@ -176,6 +219,28 @@ describe('what features see of the sessions', () => {
     expect(events).toEqual(['hand over to 4321']);
     await r.agent.close();
     expect(events).toEqual(['hand over to 4321', 'closed']);
+  });
+
+  // A feature whose end never comes holds the node's exit no longer than
+  // the bound; the others end meanwhile, and the log names the one left.
+  test('the agent’s close waits for a feature that hangs no longer than its bound', async () => {
+    const closed: string[] = [];
+    const lines: string[] = [];
+    const hangs = defineMachine(defineProtocol('hangs', {}), () => ({ actions: {}, close: () => new Promise<void>(() => {}) }));
+    const ends = defineMachine(defineProtocol('ends', {}), () => ({ actions: {}, close: () => void closed.push('ends') }));
+    const h = tempHome();
+    const dirs = dirsOf(join(h.home, DATA_DIR_NAME));
+    makeDirs(dirs);
+    const agent = new Agent({ instance: '', dirs, logger: (l) => lines.push(l), features: [hangs, ends], closeMs: 200 });
+    try {
+      const t0 = performance.now();
+      await agent.close();
+      expect(performance.now() - t0).toBeLessThan(3000);
+      expect(closed).toEqual(['ends']);
+      expect(lines).toContain('close: hangs did not end within 0.2 s');
+    } finally {
+      h.remove();
+    }
   });
 });
 

@@ -2,7 +2,7 @@
 //
 // Client-side attention dismissal tombstone ledger (dismissedAttention.ts):
 // fingerprinting across terminal / view / unopened items, automatic expiration
-// on new turns or status transitions, bounded LRU eviction, sessionStorage
+// on new turns or status transitions, bounded LRU eviction, localStorage
 // persistence & corruption resilience, machine cleanup, and ToastList close
 // escape hatches.
 
@@ -153,16 +153,16 @@ describe('dismissedAttention tombstone ledger', () => {
     }
   });
 
-  it('persists in sessionStorage, survives corrupted storage, and enforces bounded LRU eviction', () => {
+  it('persists in localStorage, survives corrupted storage, and enforces bounded LRU eviction', () => {
     const item = termItem('m1', 't1', 'blocked', { turn: 7 });
     dismissAttentionItem(item);
-    expect(sessionStorage.getItem(STORAGE_KEY)).toBeTruthy();
+    expect(localStorage.getItem(STORAGE_KEY)).toBeTruthy();
 
     reloadDismissed();
     expect(isAttentionDismissed(item)).toBe(true);
 
     // Corrupted JSON falls back cleanly without throwing.
-    sessionStorage.setItem(STORAGE_KEY, '{not-valid-json');
+    localStorage.setItem(STORAGE_KEY, '{not-valid-json');
     expect(() => reloadDismissed()).not.toThrow();
     expect(isAttentionDismissed(item)).toBe(false);
 

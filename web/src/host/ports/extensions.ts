@@ -28,6 +28,11 @@ export interface ProfilesPort {
   readonly canDeletePartition: boolean;
   /** Clears and deletes the persistent session partition for a removed profile. */
   deletePartition(profileId: string): Promise<boolean>;
+  /** True when this window may clear a profile's site data (main window). */
+  readonly canClearData: boolean;
+  /** Clears the cookies, storage and cache of a profile ('' the Default
+   * one); sign-ins of its sites are lost. */
+  clearData(profileId: string): Promise<boolean>;
   /** Refreshes the main process's profile partition whitelist from the built-in Hub /api/web-apps. */
   syncProfiles(): Promise<ProfileSyncResult>;
   /** Every Web App's icon detected by the main process (apps whose icon is `auto`). */

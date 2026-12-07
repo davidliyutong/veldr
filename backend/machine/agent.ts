@@ -33,6 +33,7 @@ import { serveHC } from './coreop.ts';
 import { pipeUnix } from './pipe.ts';
 import { killHidden, runHidden } from './hidden.ts';
 import { housekeep } from './housekeeping.ts';
+import { boundLogs } from './logbound.ts';
 import { linkCLI, serveOpen } from './open.ts';
 import { privacyStatus } from './privacy.ts';
 import { serveTransportUpgrade } from './quic.ts';
@@ -47,6 +48,10 @@ const HEADER_MS = 30_000;
 /** How long a session that ended waits for its requests, and the agent's
  * close for what it runs. */
 export const DRAIN_MS = 5000;
+/** How long the agent's close waits for its features' ends (Served.close,
+ * all at once) and then for its terminal core's: a node that ends exits
+ * once it returns, whatever still hangs. */
+export const CLOSE_MS = 15_000;
 
 /** The ops of features, refused as an unknown plugin is when no feature of
  * the agent serves them (the build does not, or a test's agent has not
@@ -142,6 +147,8 @@ export interface AgentOptions {
   features: MachineSide[];
   /** How often the agent applies its retention rules. */
   housekeepMs?: number;
+  /** How often it looks at its logs' sizes (logbound.ts). */
+  logCheckMs?: number;
   /** How often its sockets are checked (sockets.ts). */
   socketWatchMs?: number;
   /** The file system calls of the fs ops (tests replace them). */
@@ -154,6 +161,12 @@ export interface AgentOptions {
   carryPtyHolder?: () => { gz: Buffer; digest: string } | null;
   /** A pty-holder to run instead of the installed one (tests). */
   ptyHolderBin?: string;
+  /** Runs when one of its sessions ended (the node counts the sessions
+   * that did not come through its socket, a QUIC one's, as its clients). */
+  onSessionEnd?: () => void;
+  /** How long close waits for the features and the terminal core
+   * (CLOSE_MS). */
+  closeMs?: number;
   /** The executable the commands of <data dir>/bin run (the vault's MCP
    * server, linkMCP; the product's command in terminals, linkCLI): this
    * build's, when it is a compiled executable; none for a run from the
@@ -184,11 +197,15 @@ export class Agent {
   private readonly binDir: string | undefined;
   private readonly quicBin?: string;
   private readonly quicBind?: string;
+  private readonly onSessionEnd?: () => void;
+  private readonly closeMs: number;
 
   constructor(o: AgentOptions) {
     this.instance = o.instance;
     this.dirs = o.dirs;
     this.logger = o.logger;
+    this.onSessionEnd = o.onSessionEnd;
+    this.closeMs = o.closeMs ?? CLOSE_MS;
     this.quicBin = o.quicBin;
     this.quicBind = o.quicBind;
     this.hc = new TerminalCore(o.instance, o.dirs, {
@@ -209,12 +226,17 @@ export class Agent {
       housekeep({
         base: o.dirs.base,
         host: o.dirs.host,
+        run: o.dirs.run,
         logger: o.logger,
         signal,
         everyMs: o.housekeepMs,
         extra: [...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
       }),
     );
+    // The node's log (dial.ts startNode) and the logs of what features
+    // start in sessions of their own grow while those run.
+    const logs = [posix.join(o.dirs.host, 'node.log'), ...[...this.features.values()].flatMap((f) => f.served.logs ?? [])];
+    this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
     this.spawn(serveVault(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
@@ -246,23 +268,34 @@ export class Agent {
   }
 
   /** Ends what the agent runs, waiting at most DRAIN_MS, then what its
-   * features own (Served.close). */
+   * features own (Served.close) and its terminal core, each waited for at
+   * most closeMs: one that hangs is named in the log and left. */
   async close(): Promise<void> {
     this.stop.abort();
     this.termEnvs.clear();
     for (const s of this.sessions) s.mux.close();
     await Promise.race([Promise.allSettled([...this.running]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
-    for (const [id, f] of this.features)
+    const open = new Set<string>();
+    const ends = [...this.features].map(async ([id, f]) => {
+      open.add(id);
       try {
         await f.served.close?.();
       } catch (e) {
         this.logger(`${id}: close: ${(e as Error).message}`);
+      } finally {
+        open.delete(id);
       }
-    try {
-      await this.hc.close();
-    } catch (e) {
-      this.logger(`termcore: close: ${(e as Error).message}`);
-    }
+    });
+    if (!(await within(Promise.all(ends), this.closeMs)))
+      this.logger(`close: ${[...open].join(', ')} did not end within ${this.closeMs / 1000} s`);
+    const core = this.hc.close().catch((e) => this.logger(`termcore: close: ${(e as Error).message}`));
+    if (!(await within(core, this.closeMs))) this.logger(`termcore: close: did not end within ${this.closeMs / 1000} s`);
+  }
+
+  /** How many sessions it serves, those that came another way than its
+   * node's socket (a QUIC one's) included. */
+  get sessionCount(): number {
+    return this.sessions.size;
   }
 
   get signal(): AbortSignal {
@@ -366,6 +399,7 @@ export class Agent {
       this.stop.signal.removeEventListener('abort', onStop);
       await Promise.race([Promise.allSettled([...requests]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
       this.sessions.delete(s);
+      this.onSessionEnd?.();
     }
   }
 
@@ -428,7 +462,7 @@ export class Agent {
             await fail(e);
             break;
           }
-          await serveFS(conn, h, path, this.fs);
+          await serveFS(conn, h, path, this.fs, this.dirs.host);
           break;
         }
         case Op.FsArchive:
@@ -512,6 +546,17 @@ export class Agent {
     } finally {
       pipe.closed();
     }
+  }
+}
+
+/** Whether p settled within ms. */
+async function within(p: Promise<unknown>, ms: number): Promise<boolean> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<false>((r) => (t = setTimeout(() => r(false), ms)));
+  try {
+    return await Promise.race([p.then(() => true), late]);
+  } finally {
+    clearTimeout(t);
   }
 }
 

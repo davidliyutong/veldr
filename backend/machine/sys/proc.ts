@@ -101,6 +101,37 @@ export function startOf(pid: number): number | null {
   return Number(k.readBigInt64LE(0)) * 1000 + k.readInt32LE(8) / 1000;
 }
 
+let bootId: string | undefined;
+
+/** What tells process pid from a later one given the same number: when it
+ * started, as text (Linux: this boot's id and the clock ticks after boot,
+ * field 22 of /proc/<pid>/stat; macOS: kinfo_proc's p_starttime). It stays
+ * across exec. null when pid is gone or cannot be read. A process that
+ * signals a pid it recorded earlier (a pid file) compares it first: the
+ * number alone may name another program by then. */
+export function startToken(pid: number): string | null {
+  if (!(pid > 0)) return null;
+  if (darwin) {
+    const k = kinfo(pid);
+    return k ? `${k.readBigInt64LE(0)}.${k.readInt32LE(8)}` : null;
+  }
+  if (!linux) return null;
+  let s: string;
+  try {
+    s = readFileSync(`/proc/${pid}/stat`, 'latin1');
+    bootId ??= readFileSync('/proc/sys/kernel/random/boot_id', 'latin1').trim();
+  } catch {
+    return null;
+  }
+  // The fields after the command name (field 2, in parentheses) start
+  // with field 3.
+  const start = s
+    .slice(s.lastIndexOf(')') + 1)
+    .trim()
+    .split(/\s+/)[19];
+  return start && /^\d+$/.test(start) ? `${bootId}:${start}` : null;
+}
+
 /** The processes of process group pgid, at most max (macOS: sysctl
  * kern.proc.pgrp, no program run); null when the table cannot be read. */
 export function processGroup(pgid: number, max: number): Array<{ pid: number; ppid: number; pgid: number }> | null {

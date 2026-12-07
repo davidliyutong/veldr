@@ -227,6 +227,22 @@ export class CollabStore {
     sessionsStore.setAgentStopped(this.ctx, sessionId, on);
   }
 
+  /** When sessionId's agent last asked its collaboration server for its
+   * tools since it started (0: not yet). */
+  mcpAttachedAt(sessionId: string): number {
+    return sessionsStore.mcpAttachedAt(this.ctx, sessionId);
+  }
+
+  setMcpAttachedAt(sessionId: string, at: number): void {
+    sessionsStore.setMcpAttachedAt(this.ctx, sessionId, at);
+  }
+
+  /** Forgets a workspace's switches and the terminals and files bound to
+   * it; true when it was configured. */
+  deleteWorkspace(nodeId: string, workspaceId: string): boolean {
+    return sessionsStore.deleteWorkspace(this.ctx, nodeId, workspaceId);
+  }
+
   setSessionPermissions(
     sessionId: string,
     patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode; permissions?: AgentPermissions },

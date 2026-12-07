@@ -41,9 +41,29 @@ export interface Forward {
   suspended?: boolean;
 }
 
+/** A forward the hub (the desktop app, in remote Hub mode) keeps and could
+ * not make again: why (`error`: port_in_use, listen, too_many,
+ * unknown_machine, machine_changed, disconnected, upgrade_required, …), and
+ * whether it is tried again by itself. `local` is the local port it had, the
+ * only one it is made on again unless the user names another. */
+export interface Unrestored {
+  hubId?: string;
+  m: string;
+  port: number;
+  local: number;
+  created: string;
+  mode?: ForwardMode;
+  label?: string;
+  error: string;
+  attempts: number;
+  retrying: boolean;
+}
+
 export interface ListeningPort {
   port: number;
   process?: string;
+  /** The listening process, when the machine's node names it. */
+  pid?: number;
   protocol?: PortProtocol;
 }
 
@@ -81,12 +101,14 @@ async function send<T>(url: string, init?: RequestInit): Promise<T> {
 const forwardsUrl = (m: string) => `/api/m/${encodeURIComponent(m)}/p/browser/forwards`;
 
 export const browserApi = {
-  forwards: async (): Promise<{ forwards: Forward[]; available: boolean; rev?: number }> => {
+  forwards: async (): Promise<{ forwards: Forward[]; unrestored?: Unrestored[]; available: boolean; rev?: number }> => {
     if (hostCaps().forwards) {
       const r = await host().forwards.list();
-      return { forwards: r.forwards ?? [], available: !!r.available, rev: r.rev };
+      return { forwards: r.forwards ?? [], unrestored: r.unrestored ?? [], available: !!r.available, rev: r.rev };
     }
-    return send<{ forwards: Forward[]; available: boolean; rev?: number }>('/api/p/browser/forwards', { cache: 'no-store' });
+    return send<{ forwards: Forward[]; unrestored?: Unrestored[]; available: boolean; rev?: number }>('/api/p/browser/forwards', {
+      cache: 'no-store',
+    });
   },
   /** Makes or finds the forward of a machine's port; it counts as a use. */
   ensure: async (m: string, port: number, opts?: ForwardChangeInput): Promise<Forward> => {
@@ -119,6 +141,12 @@ export const browserApi = {
     }
     return send<{ ok: boolean }>(`${forwardsUrl(m)}/${port}`, { method: 'DELETE' });
   },
+  /** Ends the program (process `pid`) that listens on `port` of machine `m`. */
+  stopProcess: (m: string, port: number, pid: number) =>
+    send<{ ok: boolean; pid: number; process?: string }>(
+      `/api/m/${encodeURIComponent(m)}/p/browser/listening/${port}/stop`,
+      jsonInit('POST', { pid }),
+    ),
   /** Lists TCP listening ports on machine `m`. Pass `probe = true` to include
    * detected protocol (`?probe=1`, lazily invoked when the Ports menu opens). */
   listening: (m: string, signal?: AbortSignal, probe = false) =>
@@ -128,11 +156,12 @@ export const browserApi = {
     ).then((r) => r.ports ?? []),
 };
 
-/** The forwards the hub has and whether this client can use them (it is
- * on the hub's own computer); `available` is unknown until the hub
- * answers. */
-export const useForwards = create<{ forwards: Forward[]; available?: boolean; rev: number }>(() => ({
+/** The forwards the hub has, the kept ones it could not make again, and
+ * whether this client can use them (it is on the hub's own computer);
+ * `available` is unknown until the hub answers. */
+export const useForwards = create<{ forwards: Forward[]; unrestored: Unrestored[]; available?: boolean; rev: number }>(() => ({
   forwards: [],
+  unrestored: [],
   rev: 0,
 }));
 
@@ -148,6 +177,7 @@ export function loadForwards(): Promise<boolean> {
         const forwards = r.forwards ?? [];
         useForwards.setState((s) => ({
           forwards,
+          unrestored: r.unrestored ?? [],
           available: !!r.available,
           rev: typeof r.rev === 'number' ? r.rev : s.rev,
         }));
@@ -174,7 +204,12 @@ export async function forwardsAvailable(): Promise<boolean> {
 /** Records a forward made or updated. */
 export function noteForward(f: Forward) {
   clearForwardStopped(f.m, f.port);
-  useForwards.setState((s) => ({ forwards: [...s.forwards.filter((x) => !(x.m === f.m && x.port === f.port)), f] }));
+  const other = (x: { hubId?: string; m: string; port: number }) =>
+    !(x.m === f.m && x.port === f.port && (x.hubId ?? '') === (f.hubId ?? ''));
+  useForwards.setState((s) => ({
+    forwards: [...s.forwards.filter((x) => !(x.m === f.m && x.port === f.port)), f],
+    unrestored: s.unrestored.filter(other),
+  }));
   updateForwardLocal(f.m, f.port, f.local);
 }
 
@@ -217,6 +252,7 @@ export function applyRemoteForwardsEvent(ev: RemoteForwardsChangedEvent): void {
   const forwards = ev.forwards ?? [];
   useForwards.setState((s) => ({
     forwards,
+    unrestored: ev.unrestored ?? [],
     available: true,
     rev: ev.rev > s.rev ? ev.rev : s.rev,
   }));

@@ -3,9 +3,10 @@
 // that draws nothing else); Escape, Close or the backdrop close it and stop
 // the machine's walk.
 
-import { Files } from 'lucide-react';
+import { Files, FolderTree } from 'lucide-react';
 import { t } from '../../i18n';
-import { Dialog } from '../../ui';
+import { CopyButton, Dialog } from '../../ui';
+import { revealInExplorer } from './ops';
 import { FileIcon } from '../../fileIcons';
 import { closeProperties, propertiesName, propertyNotes, propertyRows, useProperties } from './properties';
 
@@ -24,6 +25,23 @@ export function FileProperties() {
         <div className="files-props-head" title={one ? req.paths[0] : undefined}>
           {one ? <FileIcon name={name} kind={dir ? 'dir' : 'file'} link={!!item?.is_link} /> : <Files className="file-icon" aria-hidden />}
           <span className="files-props-name ellipsis">{name}</span>
+          {one && (
+            <>
+              <CopyButton text={req.paths[0]} label={t('files.copyPath')} />
+              <button
+                type="button"
+                className="icon"
+                title={t('files.revealInExplorer')}
+                aria-label={t('files.revealInExplorer')}
+                onClick={() => {
+                  closeProperties();
+                  revealInExplorer(req.m, req.paths[0]);
+                }}
+              >
+                <FolderTree />
+              </button>
+            </>
+          )}
         </div>
         <dl className="files-props-list">
           {propertyRows(req).map((r) => (

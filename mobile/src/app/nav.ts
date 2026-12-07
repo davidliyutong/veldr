@@ -21,10 +21,23 @@ export type NavEntry =
   | { readonly page: 'menu'; readonly menu: MenuPage; readonly hubId?: string }
   /** The paired Hubs, to switch to another. */
   | { readonly page: 'hubSwitcher' }
-  /** The actions of the session page under it (a chat's, a terminal's). */
-  | { readonly page: 'sessionMenu' }
+  /** The actions of the session page under it (a chat's, a terminal's), or
+   * of a row of a list (`target`, held on the home list). */
+  | { readonly page: 'sessionMenu'; readonly target?: RowTarget }
   /** The actions whose outcome is unknown, each sent again only by hand. */
   | { readonly page: 'uncertain' };
+
+/** A row whose actions a sheet shows: a chat, a terminal (its agent's),
+ * or what needs the user (`attention`, an item of the inbox); `list`, the
+ * list whose rows are selected together that it is a row of (its sheet
+ * offers Select). */
+export interface RowTarget {
+  readonly machineId: string;
+  readonly chatId?: string;
+  readonly terminal?: string;
+  readonly attention?: string;
+  readonly list?: 'home' | 'notOpen';
+}
 
 export type NavStack = readonly NavEntry[];
 
@@ -45,6 +58,8 @@ export function sameEntry(a: NavEntry, b: NavEntry): boolean {
       return b.page === 'terminal' && a.machineId === b.machineId && a.terminal === b.terminal;
     case 'menu':
       return b.page === 'menu' && a.menu === b.menu && a.hubId === b.hubId;
+    case 'sessionMenu':
+      return b.page === 'sessionMenu' && JSON.stringify(a.target ?? null) === JSON.stringify(b.target ?? null);
     default:
       return true;
   }
@@ -65,6 +80,17 @@ export function basePage(stack: NavStack): Extract<NavEntry, { page: 'home' | 'c
 export function overlay(stack: NavStack): Exclude<NavEntry, { page: 'home' | 'chat' | 'terminal' }> | null {
   const t = top(stack);
   return isPage(t) ? null : t;
+}
+
+/** The layer a row's sheet was opened from (Chats not open), shown under
+ * the sheet as a page is, so that it stays as it was (where it was
+ * scrolled, what it read, its selection): null when the top is no row's
+ * sheet or lies right over the page. */
+export function layerUnderSheet(stack: NavStack): Exclude<NavEntry, { page: 'home' | 'chat' | 'terminal' }> | null {
+  const t = top(stack);
+  if (t.page !== 'sessionMenu' || !t.target) return null;
+  const under = stack[stack.length - 2];
+  return under && !isPage(under) && under.page !== 'sessionMenu' ? under : null;
 }
 
 /** The stack with entry entered on top; the same stack when it is on top already. */
@@ -98,9 +124,21 @@ export function readEntry(v: unknown): NavEntry | null {
   switch (v.page) {
     case 'home':
     case 'hubSwitcher':
-    case 'sessionMenu':
     case 'uncertain':
       return { page: v.page };
+    case 'sessionMenu': {
+      const tg = v.target;
+      if (!isObject(tg)) return { page: 'sessionMenu' };
+      if (!text(tg.machineId)) return null;
+      const target: RowTarget = {
+        machineId: tg.machineId,
+        ...(text(tg.chatId) ? { chatId: tg.chatId } : {}),
+        ...(text(tg.terminal) ? { terminal: tg.terminal } : {}),
+        ...(text(tg.attention) ? { attention: tg.attention } : {}),
+        ...(tg.list === 'home' || tg.list === 'notOpen' ? { list: tg.list } : {}),
+      };
+      return { page: 'sessionMenu', target };
+    }
     case 'chat':
       return text(v.machineId) && text(v.chatId) ? { page: 'chat', machineId: v.machineId, chatId: v.chatId } : null;
     case 'terminal':

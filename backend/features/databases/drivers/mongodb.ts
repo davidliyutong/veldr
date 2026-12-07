@@ -25,6 +25,7 @@ import {
   type DbSchemaResult,
   type DeleteRowInput,
   type DeleteRowResult,
+  type DeleteRowsInput,
   type InsertRowInput,
   type InsertRowResult,
   type QueryRowsInput,
@@ -47,6 +48,7 @@ export interface MongoCollectionLike {
   insertOne(doc: Record<string, unknown>): Promise<{ insertedId: unknown }>;
   updateOne(filter: Record<string, unknown>, update: Record<string, unknown>): Promise<{ matchedCount: number; modifiedCount: number }>;
   deleteOne(filter: Record<string, unknown>): Promise<{ deletedCount: number }>;
+  deleteMany(filter: Record<string, unknown>): Promise<{ deletedCount: number }>;
 }
 
 export interface MongoDbLike {
@@ -319,6 +321,33 @@ export class MongoDriver implements DbDriver {
         const cur = await col.findOne({ _id: { $eq: coerceMongoValue('_id', input.key._id) } });
         throw new ConflictFail(cur ? normalizeRow(cur) : null);
       }
+      return { deleted: res.deletedCount };
+    } catch (e) {
+      throw mapMongoError(e);
+    }
+  }
+
+  /** MongoDB has no transaction outside a replica set: every document is
+   * checked against its snapshot first (none goes when one changed or went:
+   * 409 conflict), then all go in one deleteMany whose filter is those same
+   * checks, so a document changed between the two stays and the count says
+   * how many went. */
+  async deleteRows(input: DeleteRowsInput): Promise<DeleteRowResult> {
+    this.#assertOpen();
+    this.#assertWritable();
+    try {
+      const colName = await this.#assertCollectionExists(input.table);
+      const col = this.#db.collection(colName);
+      const matches = input.rows.map((r) => buildMongoOptimisticMatch(r.key, r.original, coerceMongoValue));
+      const filter = matches.length === 1 ? matches[0]! : { $or: matches };
+      if ((await col.countDocuments(filter)) < matches.length) {
+        for (const [i, match] of matches.entries()) {
+          if (await col.findOne(match)) continue;
+          const cur = await col.findOne({ _id: { $eq: coerceMongoValue('_id', input.rows[i]!.key._id) } });
+          throw new ConflictFail(cur ? normalizeRow(cur) : null);
+        }
+      }
+      const res = await col.deleteMany(filter);
       return { deleted: res.deletedCount };
     } catch (e) {
       throw mapMongoError(e);

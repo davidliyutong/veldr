@@ -13,12 +13,14 @@
 //       POST   /api/p/databases/connections/:connId/rows
 //       PATCH  /api/p/databases/connections/:connId/rows
 //       POST   /api/p/databases/connections/:connId/rows/delete
+//       POST   /api/p/databases/connections/:connId/rows/delete-many
 //   - Machine-side SQLite databases under `/api/m/:id/p/databases/*`:
 //       GET    /api/m/:id/p/databases/sqlite/schema
 //       GET    /api/m/:id/p/databases/sqlite/rows
 //       POST   /api/m/:id/p/databases/sqlite/rows
 //       PATCH  /api/m/:id/p/databases/sqlite/rows
 //       POST   /api/m/:id/p/databases/sqlite/rows/delete
+//       POST   /api/m/:id/p/databases/sqlite/rows/delete-many
 //       DELETE /api/m/:id/p/databases/sqlite/session
 //
 // All routes are tagged owner: 'backend' in backend/kernel/ownership.ts.
@@ -45,9 +47,11 @@ import {
   createConnectionSchema,
   DEFAULT_PAGE_SIZE,
   deleteRowBodySchema,
+  deleteRowsBodySchema,
   EngineFail,
   insertRowBodySchema,
   MAX_BODY,
+  MAX_DELETE_BODY,
   MAX_FILTERS,
   MAX_IDENT_LEN,
   MAX_PAGE,
@@ -57,6 +61,7 @@ import {
   rowFilterSchema,
   rowSortSchema,
   sqliteDeleteBodySchema,
+  sqliteDeleteRowsBodySchema,
   sqliteInsertBodySchema,
   sqliteUpdateBodySchema,
   updateConnectionSchema,
@@ -464,6 +469,26 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
         },
       );
 
+      // Several rows (at most a page's) in one transaction: all or none. The
+      // audit says how many, never which.
+      ctx.api.post(
+        '/connections/:connId/rows/delete-many',
+        ctx.mutating('rows_delete'),
+        jsonBody(deleteRowsBodySchema, { limit: MAX_DELETE_BODY }),
+        async (c) => {
+          const connId = parseConnId(c.req.param('connId'));
+          const body = c.req.valid('json');
+          Object.assign(c.var.audit, {
+            connId,
+            table: body.table,
+            ...(body.schema ? { schema: body.schema } : {}),
+            rows: body.rows.length,
+          });
+          const res = await runWithConnection(connId, (driver) => driver.deleteRows(body, c.req.raw.signal));
+          return json(c, res);
+        },
+      );
+
       // ---- Machine-scoped SQLite endpoints (/api/m/:id/p/databases/sqlite/*) ----
 
       ctx.machineApi.get('/sqlite/schema', async (c) => {
@@ -590,6 +615,35 @@ export function databasesFeature(o: DatabasesOptions = {}): DatabasesFeature {
             const res = await ctx.call(c.var.machine, databasesProtocol, 'delete', body, { signal: c.req.raw.signal });
             return json(c, res);
           } catch (e) {
+            mapMachineError(e);
+          }
+        },
+      );
+
+      ctx.machineApi.post(
+        '/sqlite/rows/delete-many',
+        ctx.mutating('sqlite_rows_delete'),
+        jsonBody(sqliteDeleteRowsBodySchema, { limit: MAX_DELETE_BODY }),
+        async (c) => {
+          const body = c.req.valid('json');
+          Object.assign(c.var.audit, { path: body.path, table: body.table, rows: body.rows.length });
+          assertLocalHubPathAllowed({
+            machine: c.var.machine,
+            level: c.var.level,
+            action: 'write',
+            paths: [body.path],
+            settingsPath: ctx.settings.path,
+          });
+          if (body.allowWrite !== true) {
+            throw new Fail('read_only', 403, 'SQLite editing must be explicitly enabled');
+          }
+          try {
+            const res = await ctx.call(c.var.machine, databasesProtocol, 'deleteMany', body, { signal: c.req.raw.signal });
+            return json(c, res);
+          } catch (e) {
+            // A node of an earlier release, until one of this build takes over.
+            if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
+              throw new Fail('outdated', 400, "the machine's node does not delete several rows at once");
             mapMachineError(e);
           }
         },

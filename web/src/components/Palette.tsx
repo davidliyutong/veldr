@@ -1,5 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { History } from 'lucide-react';
 import { useStore } from '../state/store';
+import { readPersistent, writePersistent } from '../lib/persistentState';
 import { actions, attentionList, attentionName, attentionTitle, current, focusAttention, terminalPlace, workspaceTitle } from '../actions';
 import { commandEnabled, commandLabel, keyHint, runCommand } from '../keymap';
 import { useKeys } from '../keybindings';
@@ -26,8 +28,15 @@ interface Item {
   label: string;
   hint?: string;
   icon?: React.ReactNode;
+  /** Run lately: listed first while nothing is typed. */
+  recent?: boolean;
   run(): void;
 }
+
+/** The items of the command palette run last, the newest first (this
+ * browser), and how many are kept. */
+const RECENT_KEY = 'palette.recent';
+const RECENT_MAX = 6;
 
 /** The palette's commands that start an agent: each kind the registry
  * starts (conversation/kinds.ts), in its order, with the argv it gives. */
@@ -129,7 +138,14 @@ export function Palette() {
     }
     cmds.push(...pluginPaletteItems());
     if (mode === 'workspaces') return [...ws, ...agents];
-    return [...cmds, ...ws, ...agents];
+    // What was run last comes first (the newest first), so the commands a
+    // user keeps reaching for need no typing; the rest keep their order.
+    const all = [...cmds, ...ws, ...agents];
+    const recent = readPersistent<string[]>(RECENT_KEY, []);
+    const rank = new Map(recent.map((id, i) => [id, i]));
+    const first = all.filter((i) => rank.has(i.id)).sort((a, b) => rank.get(a.id)! - rank.get(b.id)!);
+    for (const i of first) i.recent = true;
+    return [...first, ...all.filter((i) => !rank.has(i.id))];
   }, [mode]);
 
   const filtered = q
@@ -169,6 +185,10 @@ export function Palette() {
   const [from, to] = visibleRange(filtered.length, rowPx, scrollTop, viewHeight);
   const run = (i?: Item) => {
     close();
+    if (i && mode === 'commands') {
+      const recent = readPersistent<string[]>(RECENT_KEY, []).filter((id) => id !== i.id);
+      writePersistent(RECENT_KEY, [i.id, ...recent].slice(0, RECENT_MAX));
+    }
     i?.run();
   };
 
@@ -221,7 +241,7 @@ export function Palette() {
                     }}
                     onClick={() => run(i)}
                   >
-                    {i.icon}
+                    {i.icon ?? (!q && i.recent ? <History className="palette-recent" aria-label={t('palette.recent')} /> : null)}
                     <span className="ellipsis">
                       <Highlight text={i.label} ranges={q ? match(q, i.label)?.ranges : undefined} />
                     </span>

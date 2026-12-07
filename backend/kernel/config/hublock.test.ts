@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import * as hostid from '#shared/host/hostid.ts';
 import { HubLocked, hubLockPath, lockHub } from './hublock.ts';
 
 const dirs: string[] = [];
@@ -25,6 +27,29 @@ describe('the hub lock', () => {
     first.release();
     const again = lockHub(s);
     again.release();
+  });
+
+  // A hub of an earlier release, started when the host had another name,
+  // holds the lock of that name: a hub of this build must not start
+  // beside it.
+  test.skipIf(hostid.keySuffix() === '')('a lock this machine holds under another host name refuses the hub too', () => {
+    const s = settingsFile();
+    fs.mkdirSync(dirname(s), { recursive: true });
+    const old = join(dirname(s), `hub-mac${hostid.keySuffix()}.lock`);
+    fs.writeFileSync(old, '');
+    const other = new DatabaseSync(old, { timeout: 0 });
+    other.exec('PRAGMA locking_mode = EXCLUSIVE');
+    other.exec('BEGIN EXCLUSIVE');
+    try {
+      expect(() => lockHub(s)).toThrow(HubLocked);
+    } finally {
+      other.close();
+    }
+    const mine = lockHub(s);
+    // The lock found is the one kept: no second lock file appears.
+    expect(hubLockPath(s)).toBe(old);
+    expect(fs.readdirSync(dirname(s)).filter((n) => n.endsWith('.lock'))).toEqual([basename(old)]);
+    mine.release();
   });
 
   test('hubs of two namespaces do not meet', () => {

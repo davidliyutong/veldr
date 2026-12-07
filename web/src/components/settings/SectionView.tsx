@@ -7,6 +7,7 @@ import { GuiGpuChoice, GuiOverridesPanel, GuiPendingNote } from '../../gui/GuiGp
 import { t } from '../../i18n';
 import type { MachineState } from '../../lib/machine';
 import type { PluginDef, PluginSettingsDef } from '../../plugins/api';
+import { usePersistentState } from '../../lib/persistentState';
 import { PluginSettingsBoundary } from '../../plugins/registry';
 import { builtinSettingOwners, useSettings, type SettingDef } from '../../settings';
 import { ThemeColors } from './Colors';
@@ -63,6 +64,9 @@ export function SectionView({
   const values = useSettings((s) => s.values);
   const problems = useSettings((s) => s.problems);
   const [error, setError] = useState<string>();
+  // The advanced fold of this page, as the user left it (open when one of
+  // its settings is changed, until then).
+  const [advancedOpen, setAdvancedOpen] = usePersistentState<boolean | null>(`settings.advanced.${id}`, null);
   const rows = defs.filter(shownInRows);
   const schemes = rows.filter((d) => d.key.startsWith('terminal.colorScheme.'));
   // Where most of the page's settings are saved: said once at its top; a
@@ -107,7 +111,14 @@ export function SectionView({
           );
         })}
         {advanced.length > 0 && (
-          <details className="settings-advanced" open={advanced.some((d) => values[d.key]?.source === 'global')}>
+          <details
+            className="settings-advanced"
+            open={advancedOpen ?? advanced.some((d) => values[d.key]?.source === 'global')}
+            onToggle={(e) => {
+              const open = e.currentTarget.open;
+              if (open !== (advancedOpen ?? advanced.some((d) => values[d.key]?.source === 'global'))) setAdvancedOpen(open);
+            }}
+          >
             <summary className="settings-group">{t('settings.advancedGroup')}</summary>
             {advanced.map((d) => (
               <div key={d.key}>{rowOf(d)}</div>

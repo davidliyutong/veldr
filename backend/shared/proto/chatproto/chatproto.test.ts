@@ -547,7 +547,7 @@ describe('chatproto', () => {
     expect(Object.values(PermissionKind).join(' ')).toBe('tool command file plan mcp other');
     expect(MODES.join(' ')).toBe('default acceptEdits plan full');
     expect(Object.values(Op).join(' ')).toBe(
-      'agents chats new attach close delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events',
+      'agents chats new attach close delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events collab',
     );
     expect(Object.values(CommandOp).join(' ')).toBe(
       'prompt cancel permission answer set_config cancel_queued steer_queued compact rename handoff stop_task rewind',
@@ -598,6 +598,9 @@ describe('chatproto', () => {
       '{"id":"c0123456789abcdef","kind":"claude","title":"Fix it","cwd":"/w","state":"failed","status":"idle",' +
         '"updated":"2026-01-02T03:04:05.006Z","seq":7,"sessionId":"s1","archived":true}',
     );
+    // A side chat's state says whose it is.
+    expect(stateOf({ ...testChat(), sideOf: 'c00000000000000aa' }).sideOf).toBe('c00000000000000aa');
+    expect('sideOf' in stateOf(testChat())).toBe(false);
   });
 
   test('chat ids', () => {

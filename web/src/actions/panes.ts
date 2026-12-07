@@ -7,30 +7,37 @@ import { isLive } from '../term/protocol';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
 import { saveWorkspacePresets } from '../state/workspacePresets';
-import { takeClosed } from '../closedPanes';
+import { adoptClosed, takeClosed, type ClosedRecord } from '../closedPanes';
 import { clearMulti } from '../state/multiSelect';
 import { confirmUnsaved } from '../unsaved';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
-import { newWorkspaceDialog } from '../dialog';
+import { paneName } from '../lib/machine';
+import { confirmDialog, newWorkspaceDialog } from '../dialog';
 import {
   axisOf,
+  closeCount,
   closeWithUndo,
+  confirmBulkClose,
   current,
   ensureVaultReady,
   focusDom,
   focusPaneInLayout,
+  lostText,
   paneDirectory,
   report,
   slotIndex,
   tabsAt,
+  undoable,
+  type CloseOptions,
 } from './context';
 
 export interface PaneActionDeps {
   movePaneToWorkspace(m: string, pane: string, ws: string, create?: { name: string; cwd: string }): void;
-  undoClose(): void;
-  closeTab(m: string, ws: string, index: number): Promise<void>;
-  closeTabs(m: string, keys: string[]): Promise<void>;
+  undoClose(group?: number): void;
+  closeTab(m: string, ws: string, index: number, opts?: CloseOptions): Promise<void>;
+  closeTabs(m: string, keys: string[], opts?: CloseOptions): Promise<void>;
+  tabsBeside(m: string, ws: string, index: number, which: 'others' | 'right' | 'left'): string[];
   moveTabsToWorkspace(m: string, keys: string[], target: string, create?: { name: string; cwd: string }): void;
 }
 
@@ -98,21 +105,31 @@ export function createPaneActions(self: PaneActionDeps) {
       focusDom(m, pane);
     },
 
-    /** Closes a pane at once, without asking: its terminal ends the undo time
-     * later, and Undo Close brings it back until then (closedPanes.ts). */
-    async closePane(m: string, pane: string) {
+    /** Closes a pane at once: its terminal ends the undo time later, and
+     * Undo Close brings it back until then (closedPanes.ts). It asks first
+     * only about unsaved changes and before an agent at work ends
+     * (confirmBulkClose). */
+    async closePane(m: string, pane: string, opts: CloseOptions = {}) {
       if (!(await confirmUnsaved(m, [pane]))) return;
       if (!isDetachedWindow() && !(await confirmDetachedTabs(m, [pane]))) return;
+      if (!(await confirmBulkClose(m, [pane], { bulk: false, held: opts.held, title: t('guard.closePaneTitle') }))) return;
       const layout = terms.layout(m);
-      if (layout) closeWithUndo(m, layout, [[pane]], t('closed.pane'), () => self.undoClose());
+      if (layout) closeWithUndo(m, layout, [[pane]], t('closed.pane'), (g) => self.undoClose(g));
       terms.mutate(m, (l) => L.closePane(l, pane));
     },
 
-    /** Puts back the panes closed last (a pane, a tab's, or the tabs closed
-     * together), as they were and where they were, their terminals' programs
-     * still running. */
-    undoClose() {
-      const { tabs, workspaces } = takeClosed();
+    /** Puts back the panes of a closing (the last one without `group`: a
+     * pane, a tab's, or the tabs closed together), as they were and where
+     * they were, their terminals' programs still running. Without a
+     * closing to undo, reopens the newest closed tab of this window's
+     * history (closedPanes.ts): a tab's views, or the settings tab. */
+    undoClose(group?: number) {
+      const fits = (r: ClosedRecord) => {
+        const l = terms.layout(r.m);
+        return !!l && r.closed.some((k) => !L.locate(l, k));
+      };
+      const { tabs, workspaces, settings } = takeClosed(Date.now(), group, fits);
+      if (settings) return useStore.getState().openSettings(settings);
       // Workspaces first, at their places (the first first), then the tabs
       // at theirs: the first ones first.
       let shown: string | undefined;
@@ -158,6 +175,38 @@ export function createPaneActions(self: PaneActionDeps) {
       if (shown && focused) focusDom(shown, focused);
     },
 
+    /** Offers to undo a tab that a detached window closed (its record handed
+     * over, detachedWindow.ts): its terminals end at the record's deadline,
+     * by their closing labels, unless Undo brings the tab back first. */
+    adoptClosedTab(rec: Omit<ClosedRecord, 'group'>) {
+      const record = adoptClosed(rec);
+      if (record) undoable(record.m, record.group, [record], t('closed.tab'), (g) => self.undoClose(g));
+    },
+
+    /** Says that terminals of a closed tab are still running although they
+     * were to end (a detached window could not end them), and offers to
+     * show them in a tab again: none stays running unseen. Those that
+     * ended, are back in a pane or end with Undo Close are not counted. */
+    reportUnended(m: string, terminals: string[]) {
+      const check = () => {
+        const left = terminals.filter((a) => {
+          const r = terms.terminal(m, a);
+          return r && isLive(r) && L.unplaced(terms.layout(m), a) && !terms.closingAt(m, a);
+        });
+        if (!left.length) return;
+        useStore
+          .getState()
+          .toast(
+            t(left.length === 1 ? 'terms.unended' : 'terms.unendedN', { n: left.length }),
+            { label: t('terms.show'), run: () => left.forEach((a) => terms.mutate(m, (l) => L.openTerminal(l, a))), sticky: true },
+            undefined,
+            'error',
+          );
+      };
+      // The events of those that did end arrive first.
+      setTimeout(check, 2000);
+    },
+
     /** A new terminal in a new tab of a workspace (the selected one). */
     async newTab(m?: string, ws?: string, argv?: string[]) {
       m ??= current()?.m ?? useStore.getState().machineId;
@@ -172,39 +221,45 @@ export function createPaneActions(self: PaneActionDeps) {
       }
     },
 
-    /** Closes a tab at once, without asking: its terminals end the undo time
-     * later, and Undo Close brings it back until then. */
-    async closeTab(m: string, ws: string, index: number) {
+    /** Closes a tab at once: its terminals end the undo time later, and
+     * Undo Close brings it back until then. It asks first only about
+     * unsaved changes and before an agent at work ends. */
+    async closeTab(m: string, ws: string, index: number, opts: CloseOptions = {}) {
       const layout = terms.layout(m);
       const tab = layout?.workspaces.find((w) => w.id === ws)?.tabs[index];
       if (!layout || !tab) return;
       const panes = L.tabPanes(tab);
       if (!(await confirmUnsaved(m, panes))) return;
       if (!isDetachedWindow() && !(await confirmDetachedTabs(m, panes))) return;
+      if (!(await confirmBulkClose(m, panes, { bulk: false, held: opts.held, title: t('guard.closeTabTitle') }))) return;
       const liveLayout = terms.layout(m);
       const liveTab = liveLayout?.workspaces.find((w) => w.id === ws)?.tabs[index];
       if (!liveLayout || !liveTab) return;
-      closeWithUndo(m, liveLayout, [L.tabPanes(liveTab)], t('closed.tab'), () => self.undoClose());
+      closeWithUndo(m, liveLayout, [L.tabPanes(liveTab)], t('closed.tab'), (g) => self.undoClose(g));
       terms.mutate(m, (l) => L.closeTab(l, ws, index));
     },
 
-    /** Closes the tabs holding these panes (one each, of one workspace) at
-     * once, without asking but for unsaved changes: one Undo Close brings
-     * them all back. */
-    async closeTabs(m: string, keys: string[]) {
+    /** Closes the tabs holding these panes (one each, of one workspace):
+     * one Undo Close brings them all back. Closing several that end
+     * terminals asks first, naming what ends (confirmBulkClose), unless the
+     * user held the menu item that said so (`held`). */
+    async closeTabs(m: string, keys: string[], opts: CloseOptions = {}) {
       const before = terms.layout(m);
       const found = before && tabsAt(before, keys);
       if (!found) return;
-      if (found.indexes.length === 1) return self.closeTab(m, found.ws.id, found.indexes[0]);
+      if (found.indexes.length === 1) return self.closeTab(m, found.ws.id, found.indexes[0], opts);
       const allPanes = found.indexes.flatMap((i) => L.tabPanes(found.ws.tabs[i]));
       if (!(await confirmUnsaved(m, allPanes))) return;
       if (!isDetachedWindow() && !(await confirmDetachedTabs(m, allPanes))) return;
+      const title = t('guard.closeTabsTitle', { n: found.indexes.length });
+      if (!(await confirmBulkClose(m, allPanes, { held: opts.held, title, confirm: t('menu.closeTabs', { n: found.indexes.length }) })))
+        return;
       // Read again: another client may have changed the tabs meanwhile.
       const layout = terms.layout(m);
       const now = layout && tabsAt(layout, keys);
       if (!layout || !now) return;
       const tabs = now.indexes.map((i) => now.ws.tabs[i]);
-      closeWithUndo(m, layout, tabs.map(L.tabPanes), t('closed.tabs', { n: tabs.length }), () => self.undoClose());
+      closeWithUndo(m, layout, tabs.map(L.tabPanes), t('closed.tabs', { n: tabs.length }), (g) => self.undoClose(g));
       terms.mutate(m, (l) => {
         const at = tabsAt(l, keys);
         if (!at) return l;
@@ -214,17 +269,29 @@ export function createPaneActions(self: PaneActionDeps) {
       clearMulti();
     },
 
-    /** Closes every tab of a workspace but one (others) or those after it
-     * (right), at once, with one Undo, as closeTabs; pinned and detached tabs
-     * stay open in their own windows. */
-    async closeTabsBeside(m: string, ws: string, index: number, which: 'others' | 'right') {
+    /** The tabs of a workspace beside one, as closeTabsBeside closes them
+     * (each by its first pane): every other one (others), those after it
+     * (right) or before it (left); pinned and detached tabs stay. */
+    tabsBeside(m: string, ws: string, index: number, which: 'others' | 'right' | 'left'): string[] {
       const w = terms.layout(m)?.workspaces.find((x) => x.id === ws);
-      if (!w?.tabs[index]) return;
+      if (!w?.tabs[index]) return [];
       const records = useDetachedTabs.getState().records;
-      const keys = w.tabs
-        .filter((tab, i) => !tab.pinned && !detachedRecordForTab(m, tab, records) && (which === 'others' ? i !== index : i > index))
+      return w.tabs
+        .filter(
+          (tab, i) =>
+            !tab.pinned &&
+            !detachedRecordForTab(m, tab, records) &&
+            (which === 'others' ? i !== index : which === 'right' ? i > index : i < index),
+        )
         .map((tab) => L.tabPanes(tab)[0]);
-      if (keys.length) await self.closeTabs(m, keys);
+    },
+
+    /** Closes every tab of a workspace but one (others), those after it
+     * (right) or before it (left), with one Undo, as closeTabs; pinned and
+     * detached tabs stay open in their own windows. */
+    async closeTabsBeside(m: string, ws: string, index: number, which: 'others' | 'right' | 'left', opts: CloseOptions = {}) {
+      const keys = self.tabsBeside(m, ws, index, which);
+      if (keys.length) await self.closeTabs(m, keys, opts);
     },
 
     /** Mutes or unmutes a tab's attention badges. */
@@ -302,6 +369,48 @@ export function createPaneActions(self: PaneActionDeps) {
     /** Names a tab; an empty name gives it its terminal's title again. */
     renameTab(m: string, ws: string, index: number, name: string) {
       terms.mutate(m, (l) => L.renameTab(l, ws, index, name));
+    },
+
+    /** Starts a terminal's program again in its place (Restart): a new
+     * terminal with the same command, in the directory it was started in
+     * and with the pane's name, takes its pane, then the old one ends.
+     * Nothing brings the old one back, so this runs at once only when the
+     * user held the item that said what ends (`held`); else it asks, as
+     * before an agent at work ends. */
+    async restartTerminal(m: string, terminal: string, opts: CloseOptions = {}) {
+      const r = terms.terminal(m, terminal);
+      if (!r || !isLive(r)) return;
+      if (!opts.held) {
+        const c = closeCount(m, [terminal]);
+        const ok = await confirmDialog({
+          title: t('guard.restartTitle'),
+          message: t(c.working ? 'guard.restartWorking' : 'guard.restartBody', { what: lostText(c) }),
+          confirm: t('menu.restartProgram'),
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      const layout = terms.layout(m);
+      const at = layout && L.locate(layout, terminal);
+      const workspace = at ? layout.workspaces[at.workspace]?.id : undefined;
+      const argv = Array.isArray(r.argv) && r.argv.length && r.argv.every((x) => typeof x === 'string') ? (r.argv as string[]) : undefined;
+      const cwd = (typeof r.cwd === 'string' && r.cwd) || terms.directory(m, terminal);
+      const name = paneName(r);
+      let address: string | undefined;
+      try {
+        address = await terms.run(m, { workspace, argv, cwd }, (l, a) => {
+          // The new terminal in the old one's leaf; beside the others when
+          // that pane closed meanwhile.
+          const next = L.mapTerminals(l, (leaf) => (leaf.terminal === terminal ? { terminal: a } : leaf));
+          return next === l ? L.openTerminal(l, a, workspace) : next;
+        });
+      } catch (e) {
+        return report(e);
+      }
+      if (!address) return;
+      if (name) await terms.call(m, 'terminal.label', { terminal: address, labels: { name } }).catch(report);
+      focusDom(m, address);
+      if (!(await terms.kill(m, terminal))) useStore.getState().toast(t('terms.restartEndFailed'), undefined, undefined, 'error');
     },
 
     /** Names a terminal's pane (its "name" label); empty shows its title again. */

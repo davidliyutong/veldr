@@ -8,13 +8,15 @@
 // until the user opens it. The chat's view, the terminal's and
 // the agent's preview are chunks of their own, loaded under this bar.
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Maximize2, MessageSquareText, Minimize2, SquareTerminal } from 'lucide-react';
+import { CornerUpLeft, Maximize2, MessageSquareText, Minimize2, SquareTerminal } from 'lucide-react';
 import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
+import { Badge } from '../../../web/src/ui/Badge.tsx';
 import { LoadingState } from '../../../web/src/ui/States.tsx';
 import { useApp } from '../app/context.ts';
 import { navigate, navigateBack } from '../app/navigation.ts';
 import { getLocale, t } from '../i18n/index.ts';
-import { displayAgentName, normalizeAgentStatus, terminalDisplayName, type MobileWorkspace } from '../model/workspaces.ts';
+import { displayAgentName, normalizeAgentStatus, parseChatState, terminalDisplayName, type MobileWorkspace } from '../model/workspaces.ts';
+import type { MobileOpsClient } from '../ops/index.ts';
 import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
 import { CurtainMode, foldPreview, hasPreview, holdPreview, pickCurtainForm, usePreviewForm } from '../terminal/preview.ts';
 import { setFitted, useTerminalView } from '../terminal/view.ts';
@@ -59,6 +61,31 @@ function useWorkspaceOf(workspaces: readonly MobileWorkspace[], machineId: strin
   return workspaces.find((ws) => ws.machineId === machineId && match(ws)) ?? null;
 }
 
+/** A refusal as the composer reads one: the hub's code. */
+const refused = (code = 'failed') => Object.assign(new Error(code), { code });
+
+/** The longest title a side chat takes from its question. */
+const SIDE_TITLE = 80;
+
+/** Opens a side chat of a chat (`/btw`) and shows it as a chat page of its
+ * own, with question as its first message (none: empty). Rejects with the
+ * hub's code when it did not open or did not get the question. */
+export async function openSideChat(ops: MobileOpsClient | null, machineId: string, chatId: string, question: string): Promise<void> {
+  if (!ops) throw refused('offline');
+  const asked = question.trim();
+  const title = asked.replace(/\s+/g, ' ');
+  const reply = await ops.sideChat(machineId, chatId, title.length > SIDE_TITLE ? `${title.slice(0, SIDE_TITLE - 1)}…` : title).promise;
+  const made = reply.ok ? parseChatState((reply.result as { chat?: unknown } | undefined)?.chat) : null;
+  if (!made) throw refused(reply.error);
+  useMobileStore.getState().applyMachineChatStates(machineId, [{ ...made, sideOf: made.sideOf ?? chatId }], false);
+  navigate({ page: 'chat', machineId, chatId: made.id });
+  if (!asked) return;
+  const sent = await ops.sendChatMessage(made.id, asked, machineId).promise;
+  // The side chat is shown with what went wrong; the question stays in the
+  // draft it came from.
+  if (!sent.ok) throw refused(sent.error);
+}
+
 export function ChatSession({
   machineId,
   chatId,
@@ -79,6 +106,15 @@ export function ChatSession({
   const status = state ? normalizeAgentStatus(state.status, state.state, state.unread) : agent?.status;
   const handleChatSeen = session.handleChatSeen;
   const onSeen = useCallback((seq: number) => handleChatSeen(machineId, chatId, seq), [handleChatSeen, machineId, chatId]);
+  // A side chat (`/btw`): the phone has no split, so it is a chat page of
+  // its own over this one, and Back returns here.
+  const opsRef = hub.opsRef;
+  const onSideChat = useCallback(
+    (question: string) => openSideChat(opsRef.current, machineId, chatId, question),
+    [opsRef, machineId, chatId],
+  );
+  const sideOf = state?.sideOf;
+  const origin = useMobileStore((s) => (sideOf ? s.chatStates[machineId]?.[sideOf] : undefined));
   return (
     <Page
       scroll={false}
@@ -92,6 +128,24 @@ export function ChatSession({
               {status && <AgentDot status={status} />}
               {kind && <AgentIcon kind={kind} />}
               <span className="ellipsis">{title}</span>
+              {sideOf &&
+                (origin ? (
+                  <button
+                    type="button"
+                    className="m-side-pill"
+                    aria-label={t('chat.sideOf', { title: origin.title || t('chat.title') })}
+                    onClick={() => navigate({ page: 'chat', machineId, chatId: sideOf })}
+                  >
+                    <Badge tone="accent">
+                      <CornerUpLeft aria-hidden />
+                      {t('chat.side')}
+                    </Badge>
+                  </button>
+                ) : (
+                  <span className="m-side-pill">
+                    <Badge tone="accent">{t('chat.side')}</Badge>
+                  </span>
+                ))}
             </>
           }
           subtitle={where(machine?.label ?? machineId, ws) || undefined}
@@ -107,7 +161,15 @@ export function ChatSession({
       )}
       {hub.opsRef.current && (
         <Suspense fallback={<LoadingState />}>
-          <ChatPage ops={hub.opsRef.current} machineId={machineId} chatId={chatId} locale={locale} kind={kind} onSeen={onSeen} />
+          <ChatPage
+            ops={hub.opsRef.current}
+            machineId={machineId}
+            chatId={chatId}
+            locale={locale}
+            kind={kind}
+            onSeen={onSeen}
+            onSideChat={onSideChat}
+          />
         </Suspense>
       )}
     </Page>

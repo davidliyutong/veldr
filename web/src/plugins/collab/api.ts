@@ -43,6 +43,9 @@ export interface CollabTakeover {
   viewId: string;
   reason?: string;
   at: number;
+  /** The user chose to keep it on this page: its card is gone, and the
+   * panel still offers to give it back. */
+  kept?: boolean;
 }
 
 /** One tool call of an agent (the hub's ActivityEntry). */
@@ -100,6 +103,8 @@ export interface CollabSession {
   startedBy?: string;
   /** A chat's session (shown, stopped and deleted as its chat). */
   chat?: boolean;
+  /** A chat's session: whether its agent has its collaboration server. */
+  mcp?: CollabMcpLink;
   chainId?: string | null;
   chainDepth?: number;
   wakeEnabled: boolean;
@@ -107,6 +112,16 @@ export interface CollabSession {
   effectivePermissions: { tier: PermissionTier; crossWorkspace: CrossWorkspaceMode };
   createdAt: number;
   updatedAt: number;
+}
+
+/** Whether a chat's agent has its collaboration MCP server (the hub's
+ * McpLink): injected (it asked for its tools, at), pending (it gets it when
+ * it starts), failed (it runs without it) or off (the workspace's switch),
+ * with why as a code. */
+export interface CollabMcpLink {
+  status: 'injected' | 'pending' | 'failed' | 'off';
+  reason?: string;
+  at?: number;
 }
 
 export interface CollabApproval {
@@ -218,10 +233,24 @@ export interface CollabConfigRepository {
   path: string;
 }
 
-export interface CollabConfigFile {
+/** What is wrong with a file of the managed config's folders, by codes:
+ * what (collab.config.problem.<code>) and why (collab.config.reason.
+ * <reason>); key is the field or variable of the user's own file that
+ * holds a credential. */
+export interface CollabConfigProblem {
   path: string;
-  content: string;
-  sha256?: string;
+  code: string;
+  reason?: string;
+  key?: string;
+}
+
+/** The managed config's folders as they are on disk against the latest
+ * version (the hub's WorkingTree). */
+export interface CollabConfigWorking {
+  files: Array<{ path: string; state: 'same' | 'modified' | 'added' }>;
+  removed: string[];
+  problems: CollabConfigProblem[];
+  dirty: boolean;
 }
 
 export interface PendingExecMcpConfirmation {
@@ -265,7 +294,8 @@ interface CollabStoreState {
   questions: Record<string, CollabQuestion>;
   notifications: CollabNotification[];
   messagesBySession: Record<string, CollabMessages>;
-  configFiles: CollabConfigFile[];
+  /** The managed config's folders on disk; null before they are read. */
+  configWorking: CollabConfigWorking | null;
   configReleases: CollabConfigRelease[];
   nodeActivations: CollabNodeActivation[];
   configRepository: CollabConfigRepository | null;
@@ -274,8 +304,15 @@ interface CollabStoreState {
   openings: Record<string, CollabOpening>;
   /** The agents' recent tool calls, the oldest first. */
   activity: CollabActivity[];
-  /** Views the user took over, by view id (those not dismissed here). */
+  /** Views the user took over, by view id (those not given back). */
   takeovers: Record<string, CollabTakeover>;
+  /** Whether the hub makes a version of the managed config as its files
+   * are saved (GET /config autoVersion); a page makes it otherwise. */
+  configAutoVersion: boolean;
+  /** Counts the hub's word that a version saved waits for an executable MCP
+   * server's confirmation (config_working with confirm): a page that shows
+   * the tab asks for it. */
+  configConfirmAsked: number;
 }
 
 export const useCollab = create<CollabStoreState>(() => ({
@@ -288,7 +325,7 @@ export const useCollab = create<CollabStoreState>(() => ({
   questions: {},
   notifications: [],
   messagesBySession: {},
-  configFiles: [],
+  configWorking: null,
   configReleases: [],
   nodeActivations: [],
   configRepository: null,
@@ -296,6 +333,8 @@ export const useCollab = create<CollabStoreState>(() => ({
   openings: {},
   activity: [],
   takeovers: {},
+  configAutoVersion: false,
+  configConfirmAsked: 0,
 }));
 
 /** The managed config's routes, below COLLAB_API. */
@@ -324,8 +363,9 @@ export async function loadCollab(): Promise<void> {
       req<{
         releases: CollabConfigRelease[];
         activations: CollabNodeActivation[];
-        files: CollabConfigFile[];
+        working?: CollabConfigWorking | null;
         repository?: CollabConfigRepository | null;
+        autoVersion?: boolean;
       }>(CONFIG),
     ]);
     const approvals: Record<string, CollabApproval> = {};
@@ -340,13 +380,17 @@ export async function loadCollab(): Promise<void> {
       sessions: snap.sessions,
       approvals,
       questions,
-      configFiles: cfg.files,
+      configWorking: cfg.working ?? null,
       configReleases: cfg.releases,
       nodeActivations: cfg.activations,
       configRepository: cfg.repository ?? null,
+      configAutoVersion: cfg.autoVersion === true,
       openings: Object.fromEntries((snap.openings ?? []).map((o) => [o.id, o])),
       activity: (snap.activity ?? []).slice(-MAX_ACTIVITY),
-      takeovers: Object.fromEntries((snap.takeovers ?? []).map((v) => [v.viewId, v])),
+      // What this page kept stays kept.
+      takeovers: Object.fromEntries(
+        (snap.takeovers ?? []).map((v) => [v.viewId, useCollab.getState().takeovers[v.viewId]?.kept ? { ...v, kept: true } : v]),
+      ),
     });
     for (const o of snap.openings ?? []) openingSink(o);
   } catch (e) {
@@ -375,6 +419,46 @@ export async function setWorkspaceToggles(
     return { workspaces: nextWs, approvals, questions };
   });
   return res.workspace;
+}
+
+/** What ending a workspace's collaboration ended. */
+export interface WorkspaceStopped {
+  stoppedAgents: string[];
+  closedTerminals: string[];
+  failed?: Array<{ kind: 'agent' | 'terminal'; id: string; error: string }>;
+}
+
+const workspacePath = (nodeId: string, workspaceId: string) =>
+  `/workspaces/${encodeURIComponent(nodeId)}/${encodeURIComponent(workspaceId)}`;
+
+const putWorkspace = (ws: CollabWorkspace) =>
+  useCollab.setState((s) => ({
+    workspaces: [...s.workspaces.filter((w) => w.workspaceKey !== ws.workspaceKey), ws].sort((a, b) =>
+      a.workspaceKey.localeCompare(b.workspaceKey),
+    ),
+  }));
+
+/** Stops collaboration in a workspace: its switch off, the agents that
+ * agents started there stopped, the terminals they ran closed. */
+export async function stopWorkspace(nodeId: string, workspaceId: string): Promise<WorkspaceStopped> {
+  const res = await req<WorkspaceStopped & { workspace: CollabWorkspace }>(`${workspacePath(nodeId, workspaceId)}/stop`, jsonInit('POST'));
+  putWorkspace(res.workspace);
+  return res;
+}
+
+/** Removes a workspace's collaboration: stopped, its agent sessions ended,
+ * its switches forgotten. */
+export async function removeWorkspace(nodeId: string, workspaceId: string): Promise<WorkspaceStopped> {
+  const res = await req<WorkspaceStopped>(workspacePath(nodeId, workspaceId), { method: 'DELETE' });
+  dropWorkspace(nodeId, workspaceId);
+  return res;
+}
+
+function dropWorkspace(nodeId: string, workspaceId: string): void {
+  useCollab.setState((s) => ({
+    workspaces: s.workspaces.filter((w) => w.nodeId !== nodeId || w.workspaceId !== workspaceId),
+    sessions: s.sessions.filter((x) => x.nodeId !== nodeId || x.workspaceId !== workspaceId),
+  }));
 }
 
 export async function setSessionWake(sessionId: string, enabled: boolean): Promise<CollabSession> {
@@ -409,41 +493,103 @@ export async function loadMessages(sessionId: string): Promise<CollabMessages> {
   return got;
 }
 
+/** The user takes back a message still queued for its receiver. */
+export async function withdrawMessage(id: string): Promise<CollabMessage> {
+  const res = await req<{ message: CollabMessage }>(`/messages/${encodeURIComponent(id)}/withdraw`, jsonInit('POST'));
+  putMessage(res.message);
+  return res.message;
+}
+
+/** A message sent or moved on: in the lists of its receiver and its sender
+ * the page read. */
+function putMessage(msg: CollabMessage): void {
+  useCollab.setState((s) => {
+    const by = { ...s.messagesBySession };
+    const to = by[msg.toSessionId];
+    if (to) by[msg.toSessionId] = { ...to, received: upsertMessage(to.received, msg) };
+    const from = by[msg.fromSessionId];
+    if (from) by[msg.fromSessionId] = { ...from, sent: upsertMessage(from.sent, msg) };
+    return { messagesBySession: by };
+  });
+}
+
 /** m put in list (in its place, else first). */
 function upsertMessage(list: readonly CollabMessage[], m: CollabMessage): CollabMessage[] {
   return list.some((x) => x.id === m.id) ? list.map((x) => (x.id === m.id ? m : x)) : [m, ...list];
 }
 
-export async function publishManagedConfig(input: {
-  files: Array<{ path: string; content: string }>;
-  summary?: string;
-  confirmExecutableMcp?: boolean;
-  confirmationToken?: string;
-}): Promise<{ published: boolean; confirmation?: PendingExecMcpConfirmation }> {
+/** What a save of the managed config's folders came to: a version, none
+ * (nothing changed, or a file has a problem: the store's configWorking
+ * says which), or a confirmation to give first. */
+export type ConfigSaveStatus = 'published' | 'unchanged' | 'invalid' | 'confirmation_required';
+
+/** Makes a version of the managed config's folders as they are on disk
+ * (the user saved a file there). An executable MCP server added or changed
+ * is confirmed first: the store's pendingConfirmation, then confirm. */
+export async function saveManagedConfig(input: { confirm?: PendingExecMcpConfirmation; summary?: string } = {}): Promise<ConfigSaveStatus> {
   try {
-    const res = await req<{ release: CollabConfigRelease; files: CollabConfigFile[] }>(`${CONFIG}/publish`, jsonInit('POST', input));
+    const res = await req<{ status: 'published' | 'unchanged' | 'invalid'; release?: CollabConfigRelease; working: CollabConfigWorking }>(
+      `${CONFIG}/save`,
+      jsonInit('POST', {
+        ...(input.summary ? { summary: input.summary } : {}),
+        ...(input.confirm ? { confirmExecutableMcp: true, confirmationToken: input.confirm.confirmationToken } : {}),
+      }),
+    );
+    const rel = res.release;
     useCollab.setState((s) => ({
       pendingConfirmation: null,
-      configFiles: res.files,
-      configReleases: [res.release, ...s.configReleases.filter((r) => r.version !== res.release.version)],
+      configWorking: res.working,
+      configReleases: rel ? [rel, ...s.configReleases.filter((r) => r.version !== rel.version)] : s.configReleases,
     }));
-    return { published: true };
+    return res.status;
   } catch (e) {
     if (e instanceof CollabError && e.code === CONFIRMATION_REQUIRED) {
-      const confirmation: PendingExecMcpConfirmation = {
-        confirmationToken: String(e.data.confirmationToken ?? ''),
-        bundleDigest: String(e.data.bundleDigest ?? ''),
-        executableMcp: Array.isArray(e.data.executableMcp) ? (e.data.executableMcp as ExecutableMcpEntry[]) : [],
-      };
-      useCollab.setState({ pendingConfirmation: confirmation });
-      return { published: false, confirmation };
+      useCollab.setState({
+        pendingConfirmation: {
+          confirmationToken: String(e.data.confirmationToken ?? ''),
+          bundleDigest: String(e.data.bundleDigest ?? ''),
+          executableMcp: Array.isArray(e.data.executableMcp) ? (e.data.executableMcp as ExecutableMcpEntry[]) : [],
+        },
+      });
+      return 'confirmation_required';
     }
     throw e;
   }
 }
 
+/** Reads the managed config's folders on disk again. */
+export async function loadConfigWorking(): Promise<void> {
+  const cfg = await req<{ working?: CollabConfigWorking | null }>(CONFIG);
+  useCollab.setState({ configWorking: cfg.working ?? null });
+}
+
+/** Makes an empty file of the managed config for the editor; its absolute
+ * path on the hub's machine. */
+export async function createConfigFile(path: string): Promise<string> {
+  const res = await req<{ file: string; working: CollabConfigWorking }>(`${CONFIG}/file`, jsonInit('POST', { path }));
+  useCollab.setState({ configWorking: res.working });
+  return res.file;
+}
+
+/** Makes the folders a version is made of, for a page about to show them. */
+export async function ensureConfigFolders(): Promise<void> {
+  await req(`${CONFIG}/folders`, jsonInit('POST'));
+}
+
 export async function activateManagedConfig(nodeIds: string[], version?: string): Promise<CollabNodeActivation[]> {
   const res = await req<{ activations: CollabNodeActivation[] }>(`${CONFIG}/activate`, jsonInit('POST', { nodeIds, version }));
+  useCollab.setState((s) => {
+    const map = new Map(s.nodeActivations.map((a) => [a.nodeId, a]));
+    for (const a of res.activations) map.set(a.nodeId, a);
+    return { nodeActivations: [...map.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId)) };
+  });
+  return res.activations;
+}
+
+/** Stops nodes injecting their active managed config version (each keeps
+ * the versions it retains). */
+export async function deactivateManagedConfig(nodeIds: string[]): Promise<CollabNodeActivation[]> {
+  const res = await req<{ activations: CollabNodeActivation[] }>(`${CONFIG}/deactivate`, jsonInit('POST', { nodeIds }));
   useCollab.setState((s) => {
     const map = new Map(s.nodeActivations.map((a) => [a.nodeId, a]));
     for (const a of res.activations) map.set(a.nodeId, a);
@@ -467,11 +613,30 @@ export async function giveBackView(viewId: string): Promise<void> {
   dropTakeover(viewId);
 }
 
-/** Keeps the view taken over and stops telling of it on this page. */
-export const keepView = dropTakeover;
+/** Keeps the view taken over: its card goes, and the panel still offers to
+ * give it back. */
+export function keepView(viewId: string): void {
+  useCollab.setState((s) =>
+    s.takeovers[viewId] ? { takeovers: { ...s.takeovers, [viewId]: { ...s.takeovers[viewId], kept: true } } } : s,
+  );
+}
 
 export function dismissNotification(id: string): void {
   useCollab.setState((s) => ({ notifications: s.notifications.filter((n) => n.id !== id) }));
+}
+
+/** Dismisses every notification; those it dismissed, to put back. */
+export function dismissAllNotifications(): CollabNotification[] {
+  const gone = useCollab.getState().notifications;
+  useCollab.setState({ notifications: [] });
+  return gone;
+}
+
+/** Puts notifications back (an Undo), after any that came meanwhile. */
+export function restoreNotifications(list: readonly CollabNotification[]): void {
+  useCollab.setState((s) => ({
+    notifications: [...s.notifications, ...list.filter((n) => !s.notifications.some((x) => x.id === n.id))].slice(0, 12),
+  }));
 }
 
 export function clearPendingConfirmation(): void {
@@ -526,6 +691,15 @@ function dropOpening(id: string): void {
     delete openings[id];
     return { openings };
   });
+}
+
+/** Lets a chat made before its workspace's Collaboration MCP was on
+ * collaborate: its agent, if it runs, starts again with the collaboration
+ * server (restarted); else it gets it at its next start. */
+export async function enableChatCollab(machine: string, chat: string, workspace: string): Promise<{ restarted: boolean }> {
+  const r = await request(`/api/m/${encodeURIComponent(machine)}/p/chat/collab`, jsonInit('POST', { chat, workspace }));
+  const res = await answer<{ restarted?: boolean }>(r, failure);
+  return { restarted: res.restarted === true };
 }
 
 /** Stops an agent: its chat's agent process ends, the chat stays, closed. */
@@ -621,19 +795,8 @@ export function collabMessage(_m: string, raw: unknown): void {
       break;
     }
     case 'message': {
-      // A message sent or moved on: the lists of its receiver and its
-      // sender the page read.
       const msg = data.message as CollabMessage | undefined;
-      if (msg) {
-        useCollab.setState((s) => {
-          const by = { ...s.messagesBySession };
-          const to = by[msg.toSessionId];
-          if (to) by[msg.toSessionId] = { ...to, received: upsertMessage(to.received, msg) };
-          const from = by[msg.fromSessionId];
-          if (from) by[msg.fromSessionId] = { ...from, sent: upsertMessage(from.sent, msg) };
-          return { messagesBySession: by };
-        });
-      }
+      if (msg) putMessage(msg);
       break;
     }
     case 'session_updated': {
@@ -664,6 +827,7 @@ export function collabMessage(_m: string, raw: unknown): void {
                 state: typeof data.state === 'string' ? data.state : x.state,
                 running: data.running === true,
                 nickname: typeof data.nickname === 'string' ? data.nickname : undefined,
+                mcp: data.mcp && typeof data.mcp === 'object' ? (data.mcp as CollabMcpLink) : x.mcp,
               }
             : x,
         ),
@@ -695,6 +859,17 @@ export function collabMessage(_m: string, raw: unknown): void {
       if (sessionId) {
         useCollab.setState((s) => ({ sessions: s.sessions.filter((x) => x.sessionId !== sessionId) }));
       }
+      break;
+    }
+    case 'workspace_removed': {
+      if (typeof data.nodeId === 'string' && typeof data.workspaceId === 'string') dropWorkspace(data.nodeId, data.workspaceId);
+      break;
+    }
+    case 'config_working': {
+      const working = data.working as CollabConfigWorking | undefined;
+      if (working && Array.isArray(working.files)) useCollab.setState({ configWorking: working });
+      // The hub's own version of a save waits for a confirmation.
+      if (data.confirm === true) useCollab.setState((s) => ({ configConfirmAsked: s.configConfirmAsked + 1 }));
       break;
     }
     case 'config_published': {

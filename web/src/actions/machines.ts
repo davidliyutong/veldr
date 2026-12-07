@@ -3,6 +3,7 @@
 import * as L from '../term/layout';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
+import { unfollow } from '../state/followed';
 import { backendText, type MachineState } from '../lib/machine';
 import { t } from '../i18n';
 import { codeText, failureCode, jsonBody, jsonInit, request } from '../lib/api';
@@ -61,10 +62,10 @@ async function putEnabled(m: string, enabled: boolean) {
 /** Starts, restarts or stops a machine's terminal core
  * (POST /api/m/{id}/hc/{action}) without asking; one action at a time per
  * machine. Failures are reported. */
-async function runCore(m: string, action: 'start' | 'restart' | 'stop') {
+async function runCore(m: string, action: 'start' | 'restart' | 'stop'): Promise<boolean> {
   const s = useStore.getState();
   const machine = s.machines[m]?.label ?? m;
-  if (s.hcBusy[m]) return;
+  if (s.hcBusy[m]) return false;
   s.setHcBusy(m, true);
   try {
     const res = await request(`/api/m/${encodeURIComponent(m)}/hc/${action}`, { method: 'POST' });
@@ -72,8 +73,10 @@ async function runCore(m: string, action: 'start' | 'restart' | 'stop') {
     s.toast(t(action === 'stop' ? 'core.stopped' : action === 'restart' ? 'core.restarted' : 'core.started', { machine }));
     // A started core is followed again.
     if (action !== 'stop') terms.subscribe(m);
+    return true;
   } catch (e) {
     report(e);
+    return false;
   } finally {
     useStore.getState().setHcBusy(m, false);
   }
@@ -162,19 +165,24 @@ export function createMachineActions(self: MachineActionDeps) {
       );
     },
 
-    /** Removes an SSH machine from the hub's machines after asking. */
+    /** Removes an SSH machine from the hub's machines after asking. A
+     * connected one offers to stop its terminal service first: once it is
+     * removed nothing in the app can end the terminals it left running. A
+     * stop that fails keeps the machine, so that it can be tried again. */
     async removeMachine(m: string) {
       const st = useStore.getState().machines[m];
       const machine = st?.label ?? m;
-      if (
-        !(await confirmDialog({
-          title: t('confirm.removeMachineTitle', { machine }),
-          message: t('confirm.removeMachine', { target: st?.target ?? machine }),
-          confirm: t('confirm.remove'),
-          danger: true,
-        }))
-      )
-        return;
+      const ask = {
+        title: t('confirm.removeMachineTitle', { machine }),
+        message: t('confirm.removeMachine', { target: st?.target ?? machine }),
+        confirm: t('confirm.remove'),
+        danger: true,
+      };
+      if (st?.status === 'ready' && !st.code) {
+        const res = await confirmCheckDialog({ ...ask, check: t('confirm.disableStopCore'), checked: false });
+        if (!res) return;
+        if (res.checked && !(await runCore(m, 'stop'))) return;
+      } else if (!(await confirmDialog(ask))) return;
       try {
         const res = await request(`/api/m/${encodeURIComponent(m)}`, { method: 'DELETE' });
         if (!res.ok) throw new Error(t('machine.removeFailed', { machine, detail: await machineError(res) }));
@@ -189,17 +197,23 @@ export function createMachineActions(self: MachineActionDeps) {
       const s = useStore.getState();
       const list = ids.map((id) => s.machines[id]).filter((st) => st?.kind === 'ssh');
       if (list.length <= 1) return list[0] && self.removeMachine(list[0].id);
-      if (
-        !(await confirmDialog({
-          title: t('confirm.removeMachinesTitle', { n: list.length }),
-          message: t('confirm.removeMachines', { machines: quotedNames(list.map((st) => st.label)) }),
-          confirm: t('confirm.remove'),
-          danger: true,
-        }))
-      )
-        return;
+      const ask = {
+        title: t('confirm.removeMachinesTitle', { n: list.length }),
+        message: t('confirm.removeMachines', { machines: quotedNames(list.map((st) => st.label)) }),
+        confirm: t('confirm.remove'),
+        danger: true,
+      };
+      const connected = (st: MachineState) => st.status === 'ready' && !st.code;
+      let stop = false;
+      if (list.some(connected)) {
+        const res = await confirmCheckDialog({ ...ask, check: t('confirm.disableStopCores'), checked: false });
+        if (!res) return;
+        stop = res.checked;
+      } else if (!(await confirmDialog(ask))) return;
       let removed = 0;
       for (const st of list) {
+        // One whose terminal service could not be stopped stays.
+        if (stop && connected(st) && !(await runCore(st.id, 'stop'))) continue;
         try {
           const res = await request(`/api/m/${encodeURIComponent(st.id)}`, { method: 'DELETE' });
           if (!res.ok) throw new Error(t('machine.removeFailed', { machine: st.label, detail: await machineError(res) }));
@@ -209,6 +223,27 @@ export function createMachineActions(self: MachineActionDeps) {
         }
       }
       if (removed) useStore.getState().toast(t('machine.removedMany', { n: removed }));
+    },
+
+    /** Stops following a machine ("Show Terminals" undone): its workspaces
+     * leave the sidebar until it is shown again, its terminals run on. */
+    hideTerminals(m: string) {
+      unfollow(m);
+      terms.forget(m);
+    },
+
+    /** Sends a terminal's program an interrupt, as Ctrl+C does. */
+    async interruptTerminal(m: string, terminal: string) {
+      await terms.call(m, 'terminal.interrupt', { terminal }).catch(report);
+    },
+
+    /** Ends terminals' programs now (no undo: the user held the item that
+     * said so, or confirmed); their panes go with them. Those that could
+     * not be ended are said. */
+    async endTerminals(m: string, terminals: string[]) {
+      const done = await Promise.all(terminals.map((a) => terms.kill(m, a)));
+      const failed = done.filter((ok) => !ok).length;
+      if (failed) useStore.getState().toast(t('terms.endFailedN', { n: failed }), undefined, undefined, 'error');
     },
 
     /** Renames an SSH machine. */

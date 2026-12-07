@@ -377,6 +377,14 @@ describe('Remote Access: users and access', () => {
     await act(async () => {
       q<HTMLButtonElement>('[data-pair-request-row="req-1"] [data-action="approve"]')!.click();
     });
+    // It asks first, naming the device and the user it gets the access of.
+    const approve = useDialog.getState().current;
+    expect(approve?.kind === 'confirm' && approve.message).toContain('Bob');
+    expect(calls.some((c) => c.url === '/api/access/pair-requests/req-1/approve')).toBe(false);
+    await act(async () => {
+      if (approve?.kind === 'confirm') approve.resolve(true);
+    });
+    await act(async () => new Promise((r) => setTimeout(r, 0)));
     expect(q('[data-pair-request-row="req-1"]')).toBeNull();
     expect(calls.some((c) => c.url === '/api/access/pair-requests/req-1/approve' && (c.body as { user: string }).user === 'bob')).toBe(
       true,

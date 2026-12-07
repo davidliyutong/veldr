@@ -9,6 +9,7 @@
 // Uses canonical CSS design tokens only (zero hardcoded hex/rgb colors) and
 // resolves labels via hasMessage(k) ? t(k) : depsEn[k] so it works both before
 // and after depsEn/depsZhCN are spread into web/src/i18n/{en,zh-CN}.ts.
+import { confirmDialog } from '../../dialog';
 import { useCallback, useEffect, useState, type CSSProperties } from 'react';
 import { AlertTriangle, CheckCircle2, RefreshCw, RotateCcw, ShieldAlert, SlidersHorizontal } from 'lucide-react';
 import { providerName, useProviders } from '../../ai/providers';
@@ -682,7 +683,21 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
                           className="ghost sm"
                           disabled={!canMutate || isRollingBack}
                           data-dep-rollback-btn={dep.id}
-                          onClick={() => void onRollback(dep.id)}
+                          onClick={async () => {
+                            // The pin, who made it and why are lost: said first.
+                            const ok = await confirmDialog({
+                              title: dt('deps.override.rollbackTitle', { dep: depLabel(dep.id) }),
+                              message: dt('deps.override.rollbackConfirm', {
+                                dep: depLabel(dep.id),
+                                version: dep.effectiveVersion,
+                                by: pinned.pinnedBy,
+                                reason: pinned.reason ? ` (${pinned.reason})` : '',
+                              }),
+                              confirm: dt('deps.override.rollback'),
+                              danger: true,
+                            });
+                            if (ok) void onRollback(dep.id);
+                          }}
                         >
                           <RotateCcw /> {isRollingBack ? dt('deps.override.rollingBack') : dt('deps.override.rollback')}
                         </button>

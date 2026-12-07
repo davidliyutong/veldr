@@ -30,7 +30,11 @@ import {
 import type { Metrics, ProcessInfo, ProcessesReply } from '../plugins/monitor/api';
 import { fetchMetrics, fetchProcesses, useMonitor } from '../plugins/monitor/state';
 import { MachineHoverMonitor, MonitorStatusItem } from '../plugins/monitor/StatusItem';
-import { TaskManagerPanel } from '../plugins/monitor/TaskManagerPanel';
+import { processNames, TaskManagerPanel } from '../plugins/monitor/TaskManagerPanel';
+import { APP_NAME } from '../brand';
+import { isItem, useMenu } from '../contextMenu';
+import { t } from '../i18n';
+import { isMac } from '../keys';
 import { inPanel } from './inPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -273,6 +277,8 @@ describe('monitor UI components', () => {
   let root: Root;
 
   beforeEach(() => {
+    // The list's view and sort are remembered: each test starts afresh.
+    localStorage.clear();
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {
@@ -546,6 +552,216 @@ describe('monitor UI components', () => {
     // The list refreshes shortly after the signal (sendProcessSignal's
     // timer), within this test rather than the next one.
     await vi.waitFor(() => expect(lists()).toBe(before + 1), { timeout: 5000 });
+  });
+
+  it("holds a kill under the pointer without the question; with it, Don't ask again leaves the setting one click away", async () => {
+    await act(async () => {
+      root.render(inPanel(TaskManagerPanel));
+    });
+    const signals = () => vi.mocked(globalThis.fetch).mock.calls.filter(([url]) => String(url).endsWith('/signal')).length;
+    // monitor.confirmKill off: the hover kill is held; a click alone sends nothing.
+    const kill = host.querySelector<HTMLButtonElement>('[data-pid="201"] [data-monitor-kill]')!;
+    expect(kill).not.toBeNull();
+    await act(async () => {
+      kill.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+      kill.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }));
+      kill.click();
+    });
+    expect(signals()).toBe(0);
+
+    // With the question: Don't ask again turns it off and says where it is.
+    useSettings.setState((st) => ({ values: { ...st.values, 'monitor.confirmKill': { value: true, source: 'default' } } }));
+    useStore.setState({ toasts: [] });
+    const { useDialog } = await import('../dialog');
+    const killNow = [...host.querySelectorAll<HTMLButtonElement>('[data-pid="201"] .monitor-proc-actions button')].at(-1)!;
+    await act(async () => killNow.click());
+    const ask = useDialog.getState().current;
+    expect(ask?.kind).toBe('confirm');
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(true, true);
+    });
+    await vi.waitFor(() => expect(signals()).toBe(1));
+    const toast = useStore.getState().toasts.find((x) => x.action)!;
+    expect(toast.action?.label).toBe('Open Settings');
+    act(() => toast.action!.run());
+    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'monitor', row: 'monitor.confirmKill' });
+    useStore.getState().openSettings(false);
+  });
+
+  describe('processes selected together', () => {
+    const mod = isMac ? { metaKey: true } : { ctrlKey: true };
+    const row = (pid: number) => host.querySelector<HTMLElement>(`[data-pid="${pid}"]`)!;
+    const click = (pid: number, init: MouseEventInit = {}) =>
+      act(async () => void row(pid).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init })));
+    const picked = () =>
+      [...host.querySelectorAll<HTMLElement>('.monitor-proc-row[aria-selected="true"]')]
+        .map((r) => Number(r.dataset.pid))
+        .sort((a, b) => a - b);
+    const signalled = () =>
+      vi
+        .mocked(globalThis.fetch)
+        .mock.calls.filter(([url]) => String(url).endsWith('/signal'))
+        .map(([, init]) => JSON.parse(String((init as RequestInit).body)) as { pid: number; signal: string });
+    const bar = () => host.querySelector<HTMLElement>('.monitor-tm-selection');
+
+    it('selects one with a click, a range with Shift, one more with ⌘/Ctrl; Escape clears', async () => {
+      await act(async () => root.render(inPanel(TaskManagerPanel)));
+      await click(100);
+      expect(picked()).toEqual([100]);
+      // One shows its details; several, the bar of them.
+      expect(host.querySelector('.monitor-tm-detail')).not.toBeNull();
+      expect(bar()).toBeNull();
+      await click(201, { shiftKey: true });
+      expect(picked()).toEqual([100, 200, 201]);
+      expect(host.querySelector('.monitor-tm-detail')).toBeNull();
+      expect(bar()?.textContent).toContain(t('ui.selection.count', { n: 3 }));
+      await click(300, mod);
+      expect(picked()).toEqual([100, 200, 201, 300]);
+      await click(200, mod);
+      expect(picked()).toEqual([100, 201, 300]);
+      const list = host.querySelector<HTMLElement>('.monitor-tm-scroll')!;
+      await act(async () => void list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+      expect(picked()).toEqual([]);
+      await act(async () => void list.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true, ...mod })));
+      expect(picked()).toEqual([1, 100, 200, 201, 300]);
+      await act(async () => void list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+      expect(picked()).toHaveLength(1);
+    });
+
+    it('ends them after one question naming them, never PID 1; a held bar button and a press that cannot hold', async () => {
+      const { useDialog } = await import('../dialog');
+      await act(async () => root.render(inPanel(TaskManagerPanel)));
+      await click(1);
+      await click(201, { shiftKey: true });
+      expect(picked()).toEqual([1, 100, 200, 201]);
+      // monitor.confirmKill off: ending several under the pointer is held.
+      const terminate = bar()!.querySelector<HTMLButtonElement>('[data-monitor-end="TERM"]')!;
+      expect(terminate.textContent).toBe(t('monitor.tm.terminateN', { n: 3 }));
+      // A click no press came before (assistive technology) asks instead.
+      await act(async () => terminate.click());
+      const ask = useDialog.getState().current;
+      expect(ask).toMatchObject({
+        kind: 'confirm',
+        danger: true,
+        title: t('monitor.tm.confirmManyTitle', { signal: 'SIGTERM', n: 3 }),
+        message: t('monitor.tm.confirmManyMessage', {
+          signal: 'SIGTERM',
+          n: 3,
+          machine: 'GPU Server',
+          names: 'sshd (100), bash (200), python3 (201)',
+        }),
+      });
+      expect(signalled()).toEqual([]);
+      const lists = () => vi.mocked(globalThis.fetch).mock.calls.filter(([url]) => String(url).endsWith('/processes')).length;
+      const before = lists();
+      await act(async () => {
+        if (ask?.kind === 'confirm') ask.resolve(true);
+      });
+      await vi.waitFor(() => expect(signalled()).toHaveLength(3));
+      // One refresh after them all (250 ms on), within this test rather than the next one.
+      await act(async () => new Promise((r) => setTimeout(r, 400)));
+      expect(lists()).toBeGreaterThan(before);
+      expect(
+        signalled()
+          .map((s) => s.pid)
+          .sort((a, b) => a - b),
+      ).toEqual([100, 200, 201]);
+      expect(signalled().every((s) => s.signal === 'TERM')).toBe(true);
+      await vi.waitFor(() => expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('monitor.tm.signalSentN', { signal: 'SIGTERM', n: 3 })));
+    });
+
+    it('always asks, and says so, when one of them is the product’s own', async () => {
+      const own: ProcessInfo = {
+        ...sampleProcs[2]!,
+        pid: 400,
+        ppid: 1,
+        name: 'node',
+        command: `/home/a/.${APP_NAME.toLowerCase()}/bin/${APP_NAME} node`,
+      };
+      const reply = { ...sampleProcReply, processes: [...sampleProcs, own], total: sampleProcs.length + 1 };
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url.endsWith('/metrics')) return new Response(JSON.stringify(sampleMetrics), { status: 200 });
+          if (url.endsWith('/processes')) return new Response(JSON.stringify(reply), { status: 200 });
+          if (url.endsWith('/signal')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          return new Response('{}', { status: 404 });
+        }),
+      );
+      const { useDialog } = await import('../dialog');
+      await act(async () => root.render(inPanel(TaskManagerPanel)));
+      await click(300);
+      await click(400, mod);
+      // Not held: a plain button that asks.
+      const kill = [...bar()!.querySelectorAll<HTMLButtonElement>('button')].find(
+        (b) => b.textContent === t('monitor.tm.killN', { n: 2 }),
+      )!;
+      expect(kill.hasAttribute('data-monitor-end')).toBe(false);
+      await act(async () => kill.click());
+      const ask = useDialog.getState().current;
+      expect(ask?.kind === 'confirm' && ask.message).toContain(t('monitor.tm.ownProcesses', { app: APP_NAME, names: 'node (400)' }));
+      await act(async () => {
+        if (ask?.kind === 'confirm') ask.resolve(false);
+      });
+      expect(signalled()).toEqual([]);
+      // Alone too, though the question is off and the kill is held.
+      await click(400);
+      const held = row(400).querySelector<HTMLButtonElement>('[data-monitor-kill]')!;
+      expect(held).not.toBeNull();
+      await act(async () => held.click());
+      const asked = useDialog.getState().current;
+      expect(asked?.kind === 'confirm' && asked.message).toContain(t('monitor.tm.ownProcess', { app: APP_NAME }));
+      await act(async () => {
+        if (asked?.kind === 'confirm') asked.resolve(false);
+      });
+      expect(signalled()).toEqual([]);
+    });
+
+    it('acts on all of them from a row’s menu, with counted, held items, and copies them', async () => {
+      const writeText = vi.fn(() => Promise.resolve());
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+      await act(async () => root.render(inPanel(TaskManagerPanel)));
+      await click(200);
+      await click(201, { shiftKey: true });
+      await act(
+        async () => void row(201).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+      );
+      const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      expect(items.map((e) => e.label)).toEqual([
+        t('monitor.tm.copyRows', { n: 2 }),
+        t('monitor.tm.copyPids', { n: 2 }),
+        t('monitor.tm.terminateN', { n: 2 }),
+        t('monitor.tm.killN', { n: 2 }),
+      ]);
+      expect(items.find((e) => e.label === t('monitor.tm.killN', { n: 2 }))?.hold).toBe(t('monitor.tm.endsN', { n: 2 }));
+      await act(async () => items[1]!.run!());
+      expect(writeText).toHaveBeenLastCalledWith('200 201');
+      await act(async () => items[0]!.run!());
+      const tsv = (writeText.mock.calls.at(-1) as unknown as [string])[0].split('\n');
+      expect(tsv[0]!.split('\t')).toEqual([
+        t('monitor.tm.colPid'),
+        t('monitor.tm.colUser'),
+        t('monitor.tm.colName'),
+        t('monitor.tm.colCpu'),
+        t('monitor.tm.colMem'),
+        t('monitor.tm.colCommand'),
+      ]);
+      expect(tsv.slice(1).map((l) => l.split('\t')[0])).toEqual(['200', '201']);
+      expect(tsv[2]!.split('\t').at(-1)).toBe('python3 train.py --gpu 0');
+      // A right click outside the selection is that row's own menu.
+      await act(
+        async () => void row(300).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+      );
+      expect((useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label)).toContain(t('monitor.tm.copyPid'));
+      expect(picked()).toEqual([300]);
+      useMenu.setState({ menu: undefined });
+    });
+
+    it('names a few and counts the rest', () => {
+      const procs = [1, 2, 3, 4, 5, 6, 7].map((pid) => ({ pid, name: `p${pid}` }));
+      expect(processNames(procs.slice(0, 2))).toBe('p1 (1), p2 (2)');
+      expect(processNames(procs)).toBe(t('monitor.tm.andMore', { list: 'p1 (1), p2 (2), p3 (3), p4 (4), p5 (5)', n: 2 }));
+    });
   });
 
   it('does not abort or restart polling when opening or closing the status bar popover, and does not fetch when pausing Task Manager', async () => {

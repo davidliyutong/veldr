@@ -1,11 +1,10 @@
 // The vault panel's access log: who asked for what and how it ended,
 // filtered by machine and outcome, by day.
-import { useState } from 'react';
 import { History } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { hasMessage, t } from '../../i18n';
 import { processText, useVault, type VaultAccess } from './api';
-import { Badge, EmptyState, Select, type Tone } from '../../ui';
+import { Badge, EmptyState, Select, usePersistentState, type Tone } from '../../ui';
 
 type Outcome = 'ok' | 'asked' | 'refused' | 'info';
 
@@ -52,23 +51,29 @@ function whoText(a: VaultAccess, label: (m: string) => string): string {
     .join(' · ');
 }
 
+/** How many accesses the list draws; the rest are said to be there. */
+const MAX_SHOWN = 300;
+
 /** The accesses kept in the vault's access log, by day, filtered by
  * machine (or pages) and outcome. */
 export function AccessLog() {
   const log = useVault((s) => s.log);
   const session = useVault((s) => s.session);
   const machines = useStore((s) => s.machines);
-  const [machine, setMachine] = useState('');
-  const [outcome, setOutcome] = useState('');
+  // Its filters are kept for the next visit.
+  const [kept, setMachine] = usePersistentState('vault.log.machine', '');
+  const [outcome, setOutcome] = usePersistentState('vault.log.outcome', '');
+  const ids = [...new Set(log.map((a) => a.m || PAGE))];
+  // A machine kept whose accesses are no longer in the log filters nothing.
+  const machine = kept && log.length && !ids.includes(kept) ? '' : kept;
   const shown = log.filter(
     (a) => (!machine || (machine === PAGE ? !a.m : a.m === machine)) && (!outcome || (OUTCOME[a.result] ?? 'refused') === outcome),
   );
   const days = new Map<string, VaultAccess[]>();
-  for (const a of shown.slice(0, 300)) {
+  for (const a of shown.slice(0, MAX_SHOWN)) {
     const d = new Date(a.time).toLocaleDateString();
     days.set(d, [...(days.get(d) ?? []), a]);
   }
-  const ids = [...new Set(log.map((a) => a.m || PAGE))];
   const label = (m: string) => machines[m]?.label ?? m;
   return (
     <>
@@ -132,6 +137,11 @@ export function AccessLog() {
               </ul>
             </section>
           ))}
+          {shown.length > MAX_SHOWN && (
+            <p className="muted small" data-log-cut="">
+              {t('vault.log.cut', { shown: MAX_SHOWN, total: shown.length })}
+            </p>
+          )}
         </div>
       )}
     </>

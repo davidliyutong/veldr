@@ -1,15 +1,18 @@
 // The settings of the hub's remote publishing (section "remote",
 // docs/features/46-remote-mode.md): whether paired devices reach it over
 // SSH (client.sock and `<slug> dial`), its WSS direct endpoint, and how
-// unknown devices may pair. The same for the desktop app's built-in hub and
+// unknown devices may pair, and the name its devices show it by
+// (remote.name, kernel/hublink/hubname.ts). The same for the desktop app's built-in hub and
 // `serve`; kernel/hublink/publisher.ts applies them as they change. Every
 // one is an administrator's (Placement.admin): an operator cannot open the
 // hub to the network.
 import { isAbsolute } from 'node:path';
+import { MAX_OFFER_NAME } from '#shared/proto/pairing/offer.ts';
 import { advertisedRefusal, cloudUrlRefusal, MAX_ADVERTISED, parseListenAddress } from '../hublink/listen.ts';
 import { bool, defineModule, enumOf, stringList, text } from './settings/index.ts';
 
 export const RemoteKey = {
+  Name: 'remote.name',
   Ssh: 'remote.ssh',
   WssListen: 'remote.wss.listen',
   WssCert: 'remote.wss.cert',
@@ -51,11 +54,15 @@ const advertiseRefusal = (list: string[]): string | undefined => {
   return undefined;
 };
 
+/** remote.name is at most what a pairing offer carries of a name. */
+const nameRefusal = (v: string): string | undefined => (v.length > MAX_OFFER_NAME ? `at most ${MAX_OFFER_NAME} characters` : undefined);
+
 const base = { owner: 'backend', admin: true, section } as const;
 
 export const REMOTE = defineModule({
   sections: [{ id: section, order: 80, domain: 'remote' }],
   settings: {
+    [RemoteKey.Name]: text({ ...base, default: '', order: 5, check: nameRefusal }),
     [RemoteKey.Ssh]: enumOf(SSH_MODES, { ...base, default: SshMode.Auto, order: 10 }),
     [RemoteKey.WssListen]: text({
       ...base,

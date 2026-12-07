@@ -88,7 +88,7 @@ async function newRig(o: VscodeMachineOptions = {}): Promise<Rig> {
 
 const layout = (rr: Rig): Layout => layoutOf({ home: rr.home, run: rr.dirs.run, host: rr.dirs.host });
 
-function readPid(rr: Rig): { pid: number; owner: number; version: string; started: number } | null {
+function readPid(rr: Rig): { pid: number; owner: number; version: string; started: number; start?: string } | null {
   try {
     return JSON.parse(readFileSync(layout(rr).pidFile, 'utf8'));
   } catch {
@@ -656,6 +656,46 @@ extendedDescribe('the process', () => {
     expect(readPid(rr)).toEqual({ ...running, owner: process.pid });
   });
 
+  // A pid file whose number names another program by now (the system
+  // restarted, numbers came round) never gets that program signalled: not
+  // by an orphan's reaping, the node's end, a stop or a start, whether the
+  // record says when its process started (a start that is not the
+  // program's) or is of an earlier release (no start, and nothing of its
+  // group listens on the socket). Only the record goes.
+  test('a stale pid file ends no other process', async () => {
+    const rr = await newRig();
+    await installRelease(rr, tempDir());
+    const l = layout(rr);
+    const other = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' });
+    children.push(other);
+    const dead = spawn('/bin/sh', ['-c', 'exit 0']);
+    await new Promise((res) => dead.once('exit', res));
+    const cs0 = new CodeServer(l, { home: rr.home, logger: discard, environ: () => ({}), timing: { termMs: 500 } });
+    const stale = { pid: other.pid!, version: VERSION, started: 1 };
+    for (const rec of [{ ...stale, start: 'not-its-start' }, stale]) {
+      writeFileSync(l.pidFile, JSON.stringify({ ...rec, owner: dead.pid }));
+      await cs0.reapOrphan();
+      expect(existsSync(l.pidFile)).toBe(false);
+      writeFileSync(l.pidFile, JSON.stringify({ ...rec, owner: process.pid }));
+      await cs0.close();
+      expect(existsSync(l.pidFile)).toBe(false);
+      writeFileSync(l.pidFile, JSON.stringify({ ...rec, owner: process.pid }));
+      await cs0.stop();
+      expect(existsSync(l.pidFile)).toBe(false);
+      expect(alive(other.pid!)).toBe(true);
+    }
+    writeFileSync(l.pidFile, JSON.stringify({ ...stale, owner: process.pid }));
+    await cs(rr.session, { action: 'start' });
+    const started = readPid(rr)!;
+    expect(started.pid).not.toBe(other.pid);
+    expect(alive(other.pid!)).toBe(true);
+    // The record of the one it started says when that started, and that
+    // one is ended by the record.
+    expect(started.start).toBeString();
+    expect((await cs(rr.session, { action: 'stop' })).cs!.running).toBe(false);
+    expect(alive(started.pid)).toBe(false);
+  });
+
   // A process on the socket that does not serve VS Code (its installation
   // moved away) is replaced, even without a pid file: found as the socket's
   // peer.
@@ -693,7 +733,10 @@ extendedDescribe('extensions', () => {
     expect(got.exts[1]).toEqual({ target: 'pub.other' });
     expect(got.args.slice(0, 4)).toEqual(['--user-data-dir', l.data, '--extensions-dir', l.ext]);
     expect(got.args.at(-1)).toBe('--force');
-    // The staged VSIX is gone.
+    // The VSIX was staged beside the releases, where their retention
+    // removes what an install broken off left; it is gone.
+    expect(posix.dirname(got.exts[0].target)).toBe(l.root);
+    expect(posix.basename(got.exts[0].target)).toMatch(/^\.upload-\d+-[0-9a-f]+\.vsix$/);
     expect(existsSync(got.exts[0].target)).toBe(false);
     // The installer's failure is the error, with its output.
     const failed = await upload(rr.session, { action: 'install-ext', path: 'x.vsix', args: ['fail'] }, vsix);

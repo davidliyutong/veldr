@@ -134,6 +134,8 @@ describe('vault authenticators', () => {
   let create: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
+    // The panel's tab and the log's filters are remembered: each test starts afresh.
+    localStorage.clear();
     calls = [];
     guard = guardOf();
     creds = [];

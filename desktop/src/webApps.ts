@@ -287,6 +287,23 @@ export class ProfileWhitelist {
     return { ok: true, profiles: this.list() };
   }
 
+  /** Clears a profile's site data (cookies, storage, cache) with `clear`
+   * given its partition: the Default profile's (`''`, `persist:browser`) or
+   * a profile the whitelist has after a refresh from `/api/web-apps`; any
+   * other id clears nothing. */
+  async clearData(profileId: string, clear: (partition: string) => Promise<void>): Promise<boolean> {
+    if (profileId === '') {
+      await clear(BROWSER_PARTITION);
+      return true;
+    }
+    const part = profilePartition(profileId);
+    if (!part) return false;
+    const synced = await this.sync();
+    if (!synced.ok || !this.allowed.has(profileId)) return false;
+    await clear(part);
+    return true;
+  }
+
   /** Refreshes the whitelist from `/api/web-apps` and clears/deletes the
    * partition for `profileId` provided it is no longer in the active whitelist. */
   async deletePartition(profileId: string): Promise<boolean> {

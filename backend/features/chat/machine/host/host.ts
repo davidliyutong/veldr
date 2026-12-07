@@ -13,6 +13,7 @@ import * as chat from '#shared/proto/chatproto/index.ts';
 import { inode } from '#machine/sockets.ts';
 import type { Adapter, ClientInfo, McpServer, Session } from '../adapter.ts';
 import { AgentProcesses, signalGroup } from '../agentproc.ts';
+import { GROUPS_DIR, GroupLedger, sweepGroups } from '../groups.ts';
 import { isEmbeddedRuntime } from '../runtime.ts';
 import { Chat, errorOf, now, perr } from './chat.ts';
 import { Environment, agentEnv, isDir, userHome, type Env } from './env.ts';
@@ -28,6 +29,7 @@ import {
 import {
   archiveChatOp,
   closeChatOp,
+  collabChatOp,
   deleteChatOp,
   forgetChat,
   loadJournalChats,
@@ -85,7 +87,9 @@ export class Host {
   readonly o: HostTiming;
   readonly opts: HostOptions;
   readonly logger: Logger;
-  readonly procs = new AgentProcesses();
+  /** Every program the host starts, each group on record in the run
+   * directory while it has a process (../groups.ts). */
+  readonly procs: AgentProcesses;
   readonly client: ClientInfo;
   journal!: Journal;
   private readonly environment: Environment;
@@ -138,6 +142,9 @@ export class Host {
     this.o = { ...HOST_TIMING, ...o.timing };
     this.logger = o.logger;
     this.client = o.client;
+    this.procs = new AgentProcesses({
+      ledger: new GroupLedger({ dir: posix.join(o.run, GROUPS_DIR), logger: o.logger, lookMs: this.o.groupsLook }),
+    });
     const hostEnv = o.hostEnv ?? (process.env as Env);
     this.environment = new Environment({
       logger: o.logger,
@@ -277,6 +284,7 @@ export class Host {
       closeChat: (id) => closeChatOp(this.chatsHost, id),
       deleteChat: (id) => deleteChatOp(this.chatsHost, id),
       archiveChat: (id, on) => archiveChatOp(this.chatsHost, id, on),
+      collabChat: (id) => collabChatOp(this.chatsHost, id),
       sessions: (req, sig) => sessionsOp(this.opsHost, req, sig),
       seen: (req) => seenOp(this.opsHost, req),
       configure: (req) => configureOp(this.opsHost, req),
@@ -360,6 +368,9 @@ export class Host {
       throw e;
     }
     this.logf(`serving ${path} for ${o.base} (version ${VERSION}, pid ${process.pid}, ${this.chats.size} chats)`);
+    // What a host that was killed left running: the groups of its agents,
+    // ended while they are provably theirs (../groups.ts).
+    this.track(sweepGroups({ dir: posix.join(o.run, GROUPS_DIR), logger: this.logger, timing: { termMs: this.o.groupsTerm } }));
     o.onHost?.(this);
     loaded = true;
     for (const conn of starting) if (!conn.destroyed) acceptConnection(this.rpcHost, conn);
@@ -394,6 +405,9 @@ export class Host {
     served.server.close();
     removeSocket();
     await stopAllAgents(this.boundsHost, this.fast);
+    // On the terminal core's signal no wait: it kills the host soon, and a
+    // record left goes with the next sweep.
+    await this.procs.close(this.fast ? 0 : 1000);
     this.abort.abort();
     if (this.quietTimer) clearTimeout(this.quietTimer);
     for (const conn of this.refusing) conn.destroy();

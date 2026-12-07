@@ -7,8 +7,9 @@
 // Each can be renamed in place (the pencil, or F2 on its row), which leaves
 // its version and scene alone, or deleted. The list follows the hub's
 // broadcasts (state.ts applyWhiteboardMessage).
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Pencil, PenTool, Plus, SearchX, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ExternalLink, Pencil, PenTool, Plus, SearchX, Trash2 } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { canOperateResource, useAccess } from '../../access';
 import { storage } from '../../brand';
 import { relativeTime } from '../../conversation/format';
@@ -16,10 +17,24 @@ import { locale, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { EmptyState, ErrorState, List, ListRow, LoadingState, Switch } from '../../ui';
+import {
+  EmptyState,
+  ErrorState,
+  InlineRename,
+  List,
+  ListRow,
+  LoadingState,
+  SelectionBar,
+  Switch,
+  renameClick,
+  useSelection,
+  usePersistentState,
+  type RowSelection,
+} from '../../ui';
 import { normalizeTitle, WHITEBOARD_MAX_TITLE_CHARS, whiteboardErrorText, type WhiteboardSummary, type WorkspaceRef } from './api';
 import {
   deleteWhiteboard,
+  deleteWhiteboards,
   isBoundToWorkspace,
   loadWhiteboards,
   openExistingWhiteboard,
@@ -79,10 +94,10 @@ export function WhiteboardsPanel() {
   const order = useWhiteboards((s) => s.order);
   const loaded = useWhiteboards((s) => s.loaded);
   const [error, setError] = useState<string>();
-  const [query, setQuery] = useState('');
+  // The filter's text, kept in this browser as the switch is.
+  const [query, setQuery] = usePersistentState('whiteboard.panel.filter', '');
   const [hereOnly, setHereOnly] = useState(readHereOnly);
   const [renaming, setRenaming] = useState<string>();
-  const listRef = useRef<HTMLDivElement>(null);
 
   const load = useCallback(() => {
     setError(undefined);
@@ -113,16 +128,41 @@ export function WhiteboardsPanel() {
     storage.set(PANEL_HERE_ONLY_KEY, on ? '1' : '0');
   };
 
-  const onListKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.altKey || e.ctrlKey || e.metaKey || renaming) return;
-    const rows = [...(listRef.current?.querySelectorAll<HTMLElement>(ROW) ?? [])];
-    const at = rows.indexOf(document.activeElement as HTMLElement);
-    let next: number;
-    if (e.key === 'ArrowDown') next = Math.min(rows.length - 1, at + 1);
-    else if (e.key === 'ArrowUp') next = Math.max(0, at - 1);
-    else return;
-    e.preventDefault();
-    rows[next]?.focus();
+  // Boards selected together (⌘/Ctrl- and Shift-clicks, which open none):
+  // the bar, a row's menu and Delete remove them after one question.
+  const shownKey = shown.map((b) => b.id).join(' ');
+  const ids = useMemo(() => shown.map((b) => b.id), [shownKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const boardsOf = (picked: string[]) => shown.filter((b) => picked.includes(b.id));
+  const sel = useSelection({
+    ids,
+    enabled: !readOnly,
+    onDelete: (picked) => void deleteWhiteboards(boardsOf(picked)),
+    onRename: (id) => setRenaming(id),
+  });
+  const listRef = sel.listProps.ref;
+  const menuOf = (b: WhiteboardSummary): MenuEntry[] => {
+    const picked = sel.menu(b.id);
+    if (picked.length > 1)
+      return readOnly
+        ? []
+        : [
+            {
+              label: t('whiteboard.deleteN', { n: picked.length }),
+              icon: <Trash2 />,
+              danger: true,
+              run: () => void deleteWhiteboards(boardsOf(picked)),
+            },
+          ];
+    const out: MenuEntry[] = [];
+    if (m) out.push({ label: t('whiteboard.panel.open'), icon: <ExternalLink />, run: () => void openExistingWhiteboard(m, b.id) });
+    if (!readOnly)
+      out.push({ label: t('whiteboard.panel.rename'), icon: <Pencil />, hint: 'F2', run: () => setRenaming(b.id) }, 'sep', {
+        label: t('whiteboard.deleteBoard'),
+        icon: <Trash2 />,
+        danger: true,
+        run: () => void deleteWhiteboard(b.id, b.title),
+      });
+    return out;
   };
 
   const now = Date.now();
@@ -158,8 +198,16 @@ export function WhiteboardsPanel() {
       ) : shown.length === 0 ? (
         <EmptyState icon={<SearchX />}>{t('whiteboard.panel.noMatch')}</EmptyState>
       ) : (
-        <div ref={listRef} className="whiteboard-rows" onKeyDown={onListKeyDown}>
-          <List flush label={t('whiteboard.panel.title')}>
+        <div className="whiteboard-rows" {...sel.listProps}>
+          {!readOnly && sel.count > 1 && (
+            <SelectionBar count={sel.count} onClear={sel.clear}>
+              <button type="button" className="sm danger" onClick={() => void deleteWhiteboards(boardsOf(sel.selected))}>
+                <Trash2 />
+                <span>{t('whiteboard.deleteN', { n: sel.count })}</span>
+              </button>
+            </SelectionBar>
+          )}
+          <List flush multiselectable label={t('whiteboard.panel.title')}>
             {shown.map((b) => (
               <BoardRow
                 key={b.id}
@@ -167,6 +215,9 @@ export function WhiteboardsPanel() {
                 now={now}
                 where={b.workspaces.map(wsLabel)}
                 readOnly={readOnly}
+                selection={sel.rowProps(b.id)}
+                many={sel.targets(b.id).length > 1}
+                onMenu={(e) => openMenu(e, menuOf(b))}
                 renaming={renaming === b.id}
                 onOpen={m ? () => void openExistingWhiteboard(m, b.id) : undefined}
                 onRename={() => setRenaming(b.id)}
@@ -192,6 +243,9 @@ function BoardRow({
   now,
   where,
   readOnly,
+  selection,
+  many,
+  onMenu,
   renaming,
   onOpen,
   onRename,
@@ -202,6 +256,10 @@ function BoardRow({
   /** The workspaces it belongs to, as the user reads them. */
   where: string[];
   readOnly: boolean;
+  selection: RowSelection;
+  /** One of several boards selected: its buttons are the bar's. */
+  many: boolean;
+  onMenu(e: React.MouseEvent): void;
   renaming: boolean;
   /** Undefined without a machine to open it on. */
   onOpen?: () => void;
@@ -209,30 +267,51 @@ function BoardRow({
   onRenamed(refocus: boolean): void;
 }) {
   const title = board.title || t('whiteboard.untitled');
+  // How the rename field closed: Enter and Escape give the row the keyboard back.
+  const closedBy = useRef<'key' | 'blur'>('blur');
   const when = relativeTime(board.updatedAt / 1000, now, locale);
   const place = where.length === 0 ? t('whiteboard.workspacesNone') : where.length === 1 ? where[0] : `${where[0]} +${where.length - 1}`;
   return (
     <ListRow
+      {...selection}
       data-board-id={board.id}
       hoverActions
+      onContextMenu={onMenu}
+      // The title's text renames; the click before it has shown the board.
+      onTitleDoubleClick={(e) => {
+        if (readOnly || !renameClick(e)) return;
+        e.stopPropagation();
+        onRename();
+      }}
       icon={<PenTool />}
       title={title}
       meta={[when, place].join(' · ')}
-      editor={renaming ? <RenameField board={board} onDone={onRenamed} /> : undefined}
+      editor={
+        renaming ? (
+          <InlineRename
+            value={board.title}
+            className="whiteboard-row-rename"
+            maxLength={WHITEBOARD_MAX_TITLE_CHARS}
+            placeholder={t('whiteboard.untitled')}
+            label={t('whiteboard.renamePlaceholder')}
+            // An emptied title is the untitled board's again.
+            onClose={(by) => (closedBy.current = by)}
+            onDone={(v) => {
+              const next = v === undefined ? undefined : normalizeTitle(v);
+              const saved = next !== undefined && next !== board.title ? renameWhiteboard(board.id, next) : Promise.resolve();
+              void Promise.resolve(saved).then(() => onRenamed(closedBy.current === 'key'));
+            }}
+          />
+        ) : undefined
+      }
       onOpen={onOpen ?? (() => {})}
       openProps={{
         'data-whiteboard-row': '',
         disabled: !onOpen,
         title: [title, ...where].join(' · '),
-        onKeyDown: (e) => {
-          if (e.key === 'F2' && !readOnly) {
-            e.preventDefault();
-            onRename();
-          }
-        },
       }}
       actions={
-        !readOnly && !renaming ? (
+        !readOnly && !renaming && !many ? (
           <>
             <button
               type="button"
@@ -255,42 +334,6 @@ function BoardRow({
           </>
         ) : undefined
       }
-    />
-  );
-}
-
-/** The row's title being edited: Enter or leaving it renames, Escape keeps the title. */
-function RenameField({ board, onDone }: { board: WhiteboardSummary; onDone(refocus: boolean): void }) {
-  const [value, setValue] = useState(board.title);
-  const done = useRef(false);
-  const finish = async (commit: boolean, refocus: boolean) => {
-    if (done.current) return;
-    done.current = true;
-    const next = normalizeTitle(value);
-    if (commit && next !== board.title) await renameWhiteboard(board.id, next);
-    onDone(refocus);
-  };
-  return (
-    <input
-      className="whiteboard-row-rename"
-      autoFocus
-      value={value}
-      maxLength={WHITEBOARD_MAX_TITLE_CHARS}
-      placeholder={t('whiteboard.untitled')}
-      aria-label={t('whiteboard.renamePlaceholder')}
-      onFocus={(e) => e.currentTarget.select()}
-      onChange={(e) => setValue(e.target.value)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          void finish(true, true);
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          void finish(false, true);
-        }
-      }}
-      onBlur={() => void finish(true, false)}
     />
   );
 }

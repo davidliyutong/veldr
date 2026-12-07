@@ -142,7 +142,11 @@ const forkBody = z.object({
   title: opt,
   maxBytes: optMaxBytes,
   workspace: opt,
+  side: z.boolean().nullish(),
 });
+
+/** The body of POST collab. */
+const collabBody = z.object({ chat: opt, workspace: opt });
 
 const switchBody = z.object({
   chat: opt,
@@ -523,7 +527,7 @@ export function routes(
 
   /** Forks a chat (optionally up to upToSeq) into a new chat. */
   api.post('/fork', ctx.mutating('fork'), async (c) => {
-    let b: z.output<typeof forkBody> = { chat: '', upToSeq: undefined, title: '', maxBytes: undefined, workspace: '' };
+    let b: z.output<typeof forkBody> = { chat: '', upToSeq: undefined, title: '', maxBytes: undefined, workspace: '', side: undefined };
     const raw = Buffer.from(await readBody(c.req.raw, MAX_BODY))
       .toString('utf8')
       .trim();
@@ -533,7 +537,7 @@ export function routes(
         if (!r.success) throw r.error;
         b = r.data;
       } catch {
-        throw badRequest('the body: {chat, upToSeq?, title?, workspace?}');
+        throw badRequest('the body: {chat, upToSeq?, title?, workspace?, side?}');
       }
     }
     const id = b.chat || query(c, 'chat');
@@ -544,7 +548,9 @@ export function routes(
     if (title && Buffer.byteLength(title) > 512) throw badRequest('title: too long');
     const { env, vault } = await resolveWorkspaceEnv(c, b.workspace);
     c.var.audit.chat = id;
-    if (upToSeq) c.var.audit.upToSeq = upToSeq;
+    const side = b.side === true;
+    if (upToSeq && !side) c.var.audit.upToSeq = upToSeq;
+    if (side) c.var.audit.side = true;
     let kind = board.watch.snapshot().machines[c.var.machine.id]?.states.find((s) => s.id === id)?.kind;
     if (!kind) {
       try {
@@ -571,7 +577,8 @@ export function routes(
       {
         op: chat.Op.Fork,
         chat: id,
-        ...(upToSeq ? { upToSeq } : {}),
+        ...(upToSeq && !side ? { upToSeq } : {}),
+        ...(side ? { side: true } : {}),
         ...(title ? { title } : {}),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
         ...(env ? { env } : {}),
@@ -639,6 +646,53 @@ export function routes(
     c.var.audit.switched_chat = newId;
     if (collab) registerCollab(c, b.workspace, res.chat!);
     return c.json({ chat: res.chat, ...(vault ? { vault } : {}) });
+  });
+
+  /** Lets a chat made while its workspace's Collaboration MCP was off
+   * collaborate (docs/features/47-agent-collab.md): in a workspace whose
+   * switch is on now, by a caller who may collaborate there. The chat host
+   * keeps it with the chat and starts its agent again with the
+   * collaboration server if it runs (chatproto Op.Collab; restarted), and
+   * the chat is registered as the agent session of its id. A chat host of
+   * an earlier build cannot (409 chat_host_outdated). */
+  api.post('/collab', ctx.mutating('collab'), async (c) => {
+    let b: z.output<typeof collabBody>;
+    try {
+      const r = collabBody.safeParse(JSON.parse(Buffer.from(await readBody(c.req.raw, MAX_BODY)).toString('utf8')));
+      if (!r.success) throw r.error;
+      b = r.data;
+    } catch {
+      throw badRequest('the body: {chat, workspace}');
+    }
+    if (!chat.validChatID(b.chat)) throw badRequest("chat: a chat's id");
+    if (!b.workspace || Buffer.byteLength(b.workspace) > 128 || /[\x00-\x1f\x7f]/.test(b.workspace))
+      throw badRequest('workspace: a workspace id');
+    c.var.audit.chat = b.chat;
+    c.var.audit.workspace = b.workspace;
+    if (!collabChats?.enabled(c.var.machine.id, b.workspace))
+      throw new Fail('collab_mcp_disabled', 409, "the workspace's Collaboration MCP is off");
+    if (!collaborates(c, b.workspace)) throw new Fail('forbidden', 403, 'the caller may not collaborate here');
+    let res: Awaited<ReturnType<typeof ask>>;
+    try {
+      res = await ask(c, { op: chat.Op.Collab, chat: b.chat }, { start: true });
+    } catch (e) {
+      // A host of an earlier build knows no such op.
+      if (e instanceof Fail && e.code === chat.Code.BadRequest)
+        throw new Fail('chat_host_outdated', 409, "the machine's chat host is of an earlier build");
+      throw e;
+    }
+    const made = res.chat;
+    if (!made || made.id !== b.chat) throw failOf(protocolError("the chat host's answer has no chat"));
+    collabChats.started(c, {
+      machine: c.var.machine.id,
+      workspace: b.workspace,
+      id: b.chat,
+      kind: typeof made.kind === 'string' ? made.kind : '',
+      cwd: typeof made.cwd === 'string' ? made.cwd : '',
+    });
+    c.var.audit.collab = true;
+    c.var.audit.restarted = res.restarted === true;
+    return c.json({ chat: made, restarted: res.restarted === true });
   });
 
   /** Exports a chat's conversation as a bounded Markdown digest (default) or

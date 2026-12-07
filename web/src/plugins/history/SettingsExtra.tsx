@@ -1,5 +1,5 @@
 // The end of the terminal history plugin's page in Settings: for the
-// machine shown, how many snapshots of terminal output it keeps and their
+// machine whose scope the page shows (else the workspace's), how many snapshots of terminal output it keeps and their
 // size, whether the terminal core restores screens itself (its own
 // restore_screen, which this app only reads), and a button that removes
 // the snapshots after asking.
@@ -30,9 +30,9 @@ export function listTotals(l: HistoryList): { count: number; bytes: number } {
   return { count, bytes };
 }
 
-export function HistorySettingsExtra({ viewOnly }: PluginSettingsProps) {
-  const m = useStore((s) => s.machineId);
-  const machine = useStore((s) => (s.machineId ? (s.machines[s.machineId]?.label ?? s.machineId) : ''));
+export function HistorySettingsExtra({ viewOnly, machine: scope }: PluginSettingsProps) {
+  const m = useStore((s) => scope ?? s.machineId);
+  const machine = useStore((s) => (m ? (s.machines[m]?.label ?? m) : ''));
   const [list, setList] = useState<HistoryList>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);

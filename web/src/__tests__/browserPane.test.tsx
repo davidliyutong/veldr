@@ -104,6 +104,44 @@ describe('a forwarded page', () => {
     });
   }
 
+  it('offers where the failure is fixed: Port Forwards for too many, the machine for one offline', async () => {
+    fakeBrowserApi({ forward: () => json({ error: 'too_many', message: 'x' }, 400) });
+    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
+    await flush();
+    await click(h.host.querySelector('[data-testid="browser-open-forwards"]'));
+    expect(useStore.getState().panel).toBe('browser.forwards');
+    h.unmount();
+    fakeBrowserApi({ forward: () => json({ error: 'offline', message: 'x' }, 409) });
+    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
+    await flush();
+    expect(h.host.querySelector('[data-testid="browser-open-forwards"]')).toBeNull();
+    await click(h.host.querySelector('[data-testid="browser-machine-settings"]'));
+    expect(useStore.getState().settingsTab?.view).toMatchObject({ machine: 'a' });
+    useStore.getState().openSettings(false);
+  });
+
+  it("has its own items in its pane's and tab's menus: reload, the address, outside the app, DevTools", async () => {
+    fakeBrowserApi();
+    h = await mountPane({ url: 'http://localhost:3000/docs', m: 'a', port: 3000 }, { asked: true });
+    await flush();
+    const { browserPaneMenu } = await import('../plugins/browser/paneMenu');
+    const view = { id: 'p1', plugin: 'browser', kind: 'page', url: 'http://localhost:3000/docs', m: 'a', port: 3000 };
+    const entries = browserPaneMenu('a', view);
+    expect(entries.map((e) => (e === 'sep' ? '-' : e.label))).toEqual([
+      t('browser.reload'),
+      t('browser.copyAddress'),
+      t('browser.openOutside'),
+      t('browser.devtools'),
+    ]);
+    const writes: string[] = [];
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (x: string) => void writes.push(x) } });
+    await act(async () => (entries[1] as { run(): void }).run());
+    // The address as the user means it, not the forward's.
+    expect(writes).toEqual(['http://localhost:3000/docs']);
+    await act(async () => (entries[0] as { run(): void }).run());
+    expect(desktop!.browserReloads).toEqual(['a|p1']);
+  });
+
   it('is reloaded by the command via host().browser.reload', async () => {
     fakeBrowserApi();
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });

@@ -40,6 +40,17 @@ export function temporaryListenError(err: unknown): boolean {
   return code === 'EMFILE' || code === 'ENFILE' || code === 'ECONNABORTED' || code === 'ETIMEDOUT';
 }
 
+/** Where a privileged port (below 1024) is forwarded when free: 80 on 10080. */
+export const PRIVILEGED_PORT_OFFSET = 10_000;
+
+/** The local port a forward of `port` tries first: the same number, and for a
+ * privileged one, which is the system's to give, `PRIVILEGED_PORT_OFFSET` above
+ * it (as the hub's `preferredLocal`); 0 when it is no port. */
+export function preferredLocalPort(port: number): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return 0;
+  return port >= 1024 ? port : port + PRIVILEGED_PORT_OFFSET;
+}
+
 /** Binds strictly on `127.0.0.1` and `::1` (matching P3a `listenLoopback`). */
 export async function listenLocalLoopback(pref: number, opts?: ListenLoopbackOptions): Promise<LoopbackListening> {
   const attempt = async (port: number, strict: boolean): Promise<LoopbackListening> => {
@@ -65,9 +76,10 @@ export async function listenLocalLoopback(pref: number, opts?: ListenLoopbackOpt
     }
     return attempt(pref, true);
   }
-  if (pref >= 1024) {
+  const first = preferredLocalPort(pref);
+  if (first) {
     try {
-      return await attempt(pref, false);
+      return await attempt(first, false);
     } catch {
       // fall through to ephemeral port
     }

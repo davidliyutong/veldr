@@ -295,6 +295,15 @@ export interface DatabasesApi {
 
 export const DatabasesService = createServiceToken<DatabasesApi>('databases');
 
+// ---- SearchService ----
+
+export interface SearchApi {
+  /** Find in Folder: Project Search shown, searching dir of machine m. */
+  findInFolder(m: string, dir: string): void;
+}
+
+export const SearchService = createServiceToken<SearchApi>('search');
+
 // ---- ChatImportService ----
 
 export interface ChatImportTarget {
@@ -309,3 +318,21 @@ export interface ChatImportApi {
 }
 
 export const ChatImportService = createServiceToken<ChatImportApi>('chat.import');
+
+// ---- CollabLinkService ----
+
+/** A chat pane, for what Agent Collaboration says of it in its header. */
+export interface CollabChatIndicatorProps {
+  m: string;
+  chat: string;
+  /** The pane's key (view:<id>): where the chat is shown. */
+  pane: string;
+}
+
+export interface CollabLinkApi {
+  /** Whether the chat's agent has its collaboration MCP server, and what it
+   * reaches through it; draws nothing for a chat that does not collaborate. */
+  ChatIndicator: ComponentType<CollabChatIndicatorProps>;
+}
+
+export const CollabLinkService = createServiceToken<CollabLinkApi>('collab.link');

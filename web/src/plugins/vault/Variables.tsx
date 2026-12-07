@@ -1,7 +1,12 @@
 // The vault panel's variables: the list (never their values, except one
 // revealed on request), user-defined groups with ungrouped fallback, what
 // machines may read each, changes of several at once and the editor in a
-// dialog.
+// dialog. Variables are chosen with their boxes (Shift takes a range) or
+// with ⌘/Ctrl- and Shift-clicks on their rows (ui/useSelection.ts): the
+// rows shown only, so a filter or a folded group takes rows out of the
+// choice; Escape clears it, ⌘/Ctrl+A takes every row, Delete removes the
+// chosen after one question. A double click on a name, or F2, renames it
+// in place.
 import { useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
@@ -32,7 +37,8 @@ import { FreshPassphrase } from './fields';
 import { openVaultExport, openVaultImport } from './dialogs';
 import { ways, widens, withFresh } from './proof';
 import { machineItems } from './shared';
-import { Badge, CopyButton, Dialog, EmptyState, Switch } from '../../ui';
+import { Badge, CopyButton, Dialog, EmptyState, InlineRename, Switch, renameClick, useSelection } from '../../ui';
+import { clickSelection, rangeOf } from '../../ui/selection';
 
 const FILTER_ALL = '__all__';
 const FILTER_UNGROUPED = '__ungrouped__';
@@ -46,8 +52,7 @@ export function Variables({ session }: { session: boolean }) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<VaultVariable | 'new' | undefined>();
   const [editingGroup, setEditingGroup] = useState<VaultGroup | 'new' | undefined>();
-  const [picked, setPicked] = useState<string[]>([]);
-  const [anchor, setAnchor] = useState<string>();
+  const [renaming, setRenaming] = useState<string>();
   const [bulkAccess, setBulkAccess] = useState(false);
   const [bulkGroup, setBulkGroup] = useState(false);
   const [bulkErr, setBulkErr] = useState('');
@@ -96,9 +101,6 @@ export function Variables({ session }: { session: boolean }) {
     return sections;
   }, [showGroupedSections, groups, shown, groupIds, query]);
 
-  // The selection holds variables that are still there.
-  const selected = picked.filter((n) => variables.some((v) => v.name === n));
-  const shownNames = shown.map((v) => v.name);
   const visibleNames = useMemo(
     () =>
       showGroupedSections
@@ -106,30 +108,51 @@ export function Variables({ session }: { session: boolean }) {
         : shown.map((v) => v.name),
     [showGroupedSections, groupedSections, collapsed, shown],
   );
-  const allShown = shownNames.length > 0 && shownNames.every((n) => selected.includes(n));
-  const someShown = shownNames.some((n) => selected.includes(n));
+  const canChange = session && !viewOnly;
+  // The choice holds rows that are shown: one a filter or a folded group
+  // hides leaves it, so nothing is deleted or changed out of sight. The
+  // filter and the bar are outside the rows: a press there keeps it.
+  const sel = useSelection({
+    ids: visibleNames,
+    selectOnClick: true,
+    keepOutside: true,
+    onDelete: canChange ? (names) => void removeNames(names) : undefined,
+    onRename: canChange ? (name) => setRenaming(name) : undefined,
+  });
+  const selected = sel.selected;
+  const allShown = visibleNames.length > 0 && selected.length === visibleNames.length;
+  const someShown = selected.length > 0;
 
   /** A row's checkbox: shift extends from the last one clicked in visible order. */
   const toggle = (name: string, on: boolean, range: boolean) => {
-    const from = anchor ? visibleNames.indexOf(anchor) : -1;
-    const to = visibleNames.indexOf(name);
-    const names = range && from >= 0 && to >= 0 ? visibleNames.slice(Math.min(from, to), Math.max(from, to) + 1) : [name];
-    setPicked((p) => (on ? [...p.filter((n) => !names.includes(n)), ...names] : p.filter((n) => !names.includes(n))));
-    setAnchor(name);
+    const cur = sel.state;
+    const names = range && cur.anchor ? rangeOf(visibleNames, cur.anchor, name) : [name];
+    const rest = cur.selection.filter((n) => !names.includes(n));
+    sel.set({ selection: on ? [...rest, ...names] : rest, cursor: name, anchor: name });
   };
 
-  const removeSelected = async () => {
+  /** Deletes variables after one question that names them: one request
+   * (the pages reload once); those another page removed first are not
+   * failures. */
+  const removeNames = async (names: string[]) => {
+    if (!names.length) return;
     const ok = await confirmDialog({
-      title: t('vault.bulk.deleteTitle', { n: selected.length }),
-      message: t('vault.bulk.deleteMessage', { names: selected.join(', ') }),
-      confirm: t('vault.delete'),
+      title: t('vault.bulk.deleteTitle', { n: names.length }),
+      message: t('vault.bulk.deleteMessage', { names: names.join(', ') }),
+      confirm: t('vault.bulk.deleteConfirm', { n: names.length }),
       danger: true,
     });
     if (!ok) return;
-    setBulkErr(await eachVariable(selected, (n) => vaultApi.remove(n)));
-    setPicked([]);
+    try {
+      await vaultApi.removeMany(names);
+      setBulkErr('');
+    } catch (e) {
+      setBulkErr(errorText(e));
+    }
+    sel.clear();
     await loadVault();
   };
+  const removeSelected = () => removeNames(selected);
 
   const removeGroup = async (group: VaultGroup) => {
     const ok = await confirmDialog({
@@ -149,6 +172,21 @@ export function Variables({ session }: { session: boolean }) {
   };
 
   const toggleCollapse = (id: string) => setCollapsed((c) => ({ ...c, [id]: !c[id] }));
+
+  const rowOf = (v: VaultVariable) => ({
+    v,
+    session,
+    selected: sel.isSelected(v.name),
+    onSelect: (on: boolean, range: boolean) => toggle(v.name, on, range),
+    // A click on the row with ⌘/Ctrl or Shift chooses, as its box does; a
+    // plain click on a row changes nothing (its boxes hold the choice).
+    onPick: (ev: React.MouseEvent) => {
+      if (clickSelection(ev) !== 'only') sel.click(ev, v.name);
+    },
+    onEdit: () => setEditing(v),
+    renaming: renaming === v.name,
+    onRename: canChange ? (on: boolean) => setRenaming(on ? v.name : undefined) : undefined,
+  });
 
   return (
     <>
@@ -271,7 +309,7 @@ export function Variables({ session }: { session: boolean }) {
       ) : (
         <>
           {shown.length > 0 && (
-            <div className="vault-select-bar" data-selected={selected.length}>
+            <div className="vault-select-bar" data-selected={selected.length} data-selection-keep="">
               <input
                 type="checkbox"
                 aria-label={t('vault.bulk.selectAll')}
@@ -280,13 +318,7 @@ export function Variables({ session }: { session: boolean }) {
                 ref={(el) => {
                   if (el) el.indeterminate = someShown && !allShown;
                 }}
-                onChange={(e) =>
-                  setPicked((p) =>
-                    e.target.checked
-                      ? [...p.filter((n) => !shownNames.includes(n)), ...shownNames]
-                      : p.filter((n) => !shownNames.includes(n)),
-                  )
-                }
+                onChange={(e) => (e.target.checked ? sel.selectAll() : sel.clear())}
               />
               {selected.length > 0 && (
                 <>
@@ -322,14 +354,9 @@ export function Variables({ session }: { session: boolean }) {
                     title={session ? undefined : t('vault.needSession')}
                     onClick={() => void removeSelected()}
                   >
-                    <Trash2 /> {t('vault.delete')}
+                    <Trash2 /> {t('vault.bulk.deleteConfirm', { n: selected.length })}
                   </button>
-                  <button
-                    className="icon sm"
-                    title={t('vault.bulk.clear')}
-                    aria-label={t('vault.bulk.clear')}
-                    onClick={() => setPicked([])}
-                  >
+                  <button className="icon sm" title={t('vault.bulk.clear')} aria-label={t('vault.bulk.clear')} onClick={sel.clear}>
                     <X />
                   </button>
                 </>
@@ -337,92 +364,80 @@ export function Variables({ session }: { session: boolean }) {
             </div>
           )}
           {bulkErr && <div className="callout error">{bulkErr}</div>}
-          {showGroupedSections ? (
-            groupedSections.length === 0 ? (
-              <EmptyState>{t('vault.noMatch')}</EmptyState>
+          <div className="vault-rows" {...sel.listProps}>
+            {showGroupedSections ? (
+              groupedSections.length === 0 ? (
+                <EmptyState>{t('vault.noMatch')}</EmptyState>
+              ) : (
+                <div className="vault-groups">
+                  {groupedSections.map((sec) => {
+                    const isCollapsed = !!collapsed[sec.id];
+                    return (
+                      <section key={sec.id} className="vault-group-section" data-group-section={sec.id}>
+                        <div className="vault-group-head">
+                          <button
+                            type="button"
+                            className="vault-group-toggle"
+                            aria-expanded={!isCollapsed}
+                            onClick={() => toggleCollapse(sec.id)}
+                          >
+                            {isCollapsed ? <ChevronRight /> : <ChevronDown />}
+                            {sec.group && <Folder />}
+                            <span className="ellipsis" title={sec.description}>
+                              {sec.title}
+                            </span>
+                            <span className="muted small">{sec.items.length}</span>
+                          </button>
+                          {sec.group && session && (
+                            <div className="vault-group-actions">
+                              <button
+                                type="button"
+                                className="icon sm"
+                                data-action="edit-group"
+                                title={t('vault.group.rename')}
+                                aria-label={t('vault.group.rename')}
+                                onClick={() => setEditingGroup(sec.group)}
+                              >
+                                <Pencil />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon sm danger"
+                                data-action="delete-group"
+                                title={t('vault.group.delete')}
+                                aria-label={t('vault.group.delete')}
+                                onClick={() => void removeGroup(sec.group!)}
+                              >
+                                <Trash2 />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        {!isCollapsed &&
+                          (sec.items.length === 0 ? (
+                            <div className="vault-group-empty muted small">{t('vault.group.empty')}</div>
+                          ) : (
+                            <ul className="vault-list">
+                              {sec.items.map((v) => (
+                                <Row key={v.name} {...rowOf(v)} />
+                              ))}
+                            </ul>
+                          ))}
+                      </section>
+                    );
+                  })}
+                </div>
+              )
+            ) : shown.length === 0 ? (
+              <EmptyState>{query.trim() ? t('vault.noMatch') : t('vault.group.empty')}</EmptyState>
             ) : (
-              <div className="vault-groups">
-                {groupedSections.map((sec) => {
-                  const isCollapsed = !!collapsed[sec.id];
-                  return (
-                    <section key={sec.id} className="vault-group-section" data-group-section={sec.id}>
-                      <div className="vault-group-head">
-                        <button
-                          type="button"
-                          className="vault-group-toggle"
-                          aria-expanded={!isCollapsed}
-                          onClick={() => toggleCollapse(sec.id)}
-                        >
-                          {isCollapsed ? <ChevronRight /> : <ChevronDown />}
-                          {sec.group && <Folder />}
-                          <span className="ellipsis" title={sec.description}>
-                            {sec.title}
-                          </span>
-                          <span className="muted small">{sec.items.length}</span>
-                        </button>
-                        {sec.group && session && (
-                          <div className="vault-group-actions">
-                            <button
-                              type="button"
-                              className="icon sm"
-                              data-action="edit-group"
-                              title={t('vault.group.rename')}
-                              aria-label={t('vault.group.rename')}
-                              onClick={() => setEditingGroup(sec.group)}
-                            >
-                              <Pencil />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon sm danger"
-                              data-action="delete-group"
-                              title={t('vault.group.delete')}
-                              aria-label={t('vault.group.delete')}
-                              onClick={() => void removeGroup(sec.group!)}
-                            >
-                              <Trash2 />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                      {!isCollapsed &&
-                        (sec.items.length === 0 ? (
-                          <div className="vault-group-empty muted small">{t('vault.group.empty')}</div>
-                        ) : (
-                          <ul className="vault-list">
-                            {sec.items.map((v) => (
-                              <Row
-                                key={v.name}
-                                v={v}
-                                session={session}
-                                selected={selected.includes(v.name)}
-                                onSelect={(on, range) => toggle(v.name, on, range)}
-                                onEdit={() => setEditing(v)}
-                              />
-                            ))}
-                          </ul>
-                        ))}
-                    </section>
-                  );
-                })}
-              </div>
-            )
-          ) : shown.length === 0 ? (
-            <EmptyState>{query.trim() ? t('vault.noMatch') : t('vault.group.empty')}</EmptyState>
-          ) : (
-            <ul className="vault-list">
-              {shown.map((v) => (
-                <Row
-                  key={v.name}
-                  v={v}
-                  session={session}
-                  selected={selected.includes(v.name)}
-                  onSelect={(on, range) => toggle(v.name, on, range)}
-                  onEdit={() => setEditing(v)}
-                />
-              ))}
-            </ul>
-          )}
+              <ul className="vault-list">
+                {shown.map((v) => (
+                  <Row key={v.name} {...rowOf(v)} />
+                ))}
+              </ul>
+            )}
+          </div>
         </>
       )}
       {editing && (
@@ -448,7 +463,7 @@ export function Variables({ session }: { session: boolean }) {
           onDone={(err) => {
             setBulkGroup(false);
             setBulkErr(err ?? '');
-            if (!err) setPicked([]);
+            if (!err) sel.clear();
           }}
         />
       )}
@@ -501,13 +516,21 @@ function Row({
   session,
   selected,
   onSelect,
+  onPick,
   onEdit,
+  renaming,
+  onRename,
 }: {
   v: VaultVariable;
   session: boolean;
   selected: boolean;
   onSelect(on: boolean, range: boolean): void;
+  /** A click on the row outside its controls. */
+  onPick(ev: React.MouseEvent): void;
   onEdit(): void;
+  renaming: boolean;
+  /** Starts or ends renaming in place; undefined where names cannot change. */
+  onRename?(on: boolean): void;
 }) {
   const guard = useVault((s) => s.guard);
   const [value, setValue] = useState<string>();
@@ -553,8 +576,34 @@ function Row({
       setErr(errorText(e));
     }
   };
+  /** Renames in place: the name only, kept as an identifier. Under the
+   * verify-every-Allow rule a name a linked preset waits for needs the
+   * user's word: an authenticator's here, else the editor asks for the
+   * passphrase. */
+  const rename = async (to: string) => {
+    const r = await withFresh({
+      guard,
+      purpose: { for: 'change', request: v.name },
+      needed: false,
+      send: (fresh) => vaultApi.set(v.name, { to }, fresh),
+    });
+    if (r.done) return void (await loadVault());
+    if (r.reason === 'passphrase') return onEdit();
+    throw new Error(t('vault.proof.cancelled'));
+  };
   return (
-    <li className={`vault-row${selected ? ' selected' : ''}`} data-name={v.name}>
+    <li
+      className={`vault-row${selected ? ' selected' : ''}`}
+      data-name={v.name}
+      data-sel-id={v.name}
+      onClick={(e) => {
+        if (!(e.target as HTMLElement).closest('button, input, a, form, .vault-value')) onPick(e);
+      }}
+      // A Shift-click chooses rows; it does not select their text.
+      onMouseDown={(e) => {
+        if (e.shiftKey && !(e.target as HTMLElement).closest('input, textarea')) e.preventDefault();
+      }}
+    >
       <input
         type="checkbox"
         className="vault-row-check"
@@ -565,7 +614,29 @@ function Row({
       />
       <div className="vault-row-main">
         <div className="vault-row-head">
-          <code className="vault-name ellipsis">{v.name}</code>
+          {renaming && onRename ? (
+            <InlineRename
+              value={v.name}
+              className="vault-name-edit"
+              label={t('vault.name')}
+              maxLength={128}
+              empty="cancel"
+              unchanged="cancel"
+              validate={(name) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? undefined : t('vault.error.invalid_name'))}
+              commit={(name) => rename(name).catch((e: unknown) => Promise.reject(new Error(errorText(e))))}
+              onDone={() => onRename(false)}
+            />
+          ) : (
+            <code
+              className="vault-name ellipsis"
+              title={onRename ? t('vault.renameHint') : undefined}
+              onDoubleClick={(e) => {
+                if (onRename && renameClick(e)) onRename(true);
+              }}
+            >
+              {v.name}
+            </code>
+          )}
           <CopyButton text={v.name} label={t('vault.copyName')} className="vault-copy" data-action="copy-name" />
           {v.injectOnly && <Badge>{t('vault.injectOnly.badge')}</Badge>}
         </div>

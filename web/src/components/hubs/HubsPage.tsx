@@ -2,15 +2,18 @@
 // the hubs this app has paired with and this computer's own, each with its
 // connection, whether it may notify in the background, and a way to switch
 // this window to it, connect it again or remove it (after a confirmation:
-// pairing again needs a new code an administrator approves). A hub is
-// paired from the hub switcher, where this page points.
+// pairing again needs a new code an administrator approves), also from its
+// menu, which copies its address too; a request the shell refuses says so.
+// A hub is paired from the hub switcher, where this page points.
 import { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, Trash2 } from 'lucide-react';
+import { Copy, RefreshCw, Trash2 } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
 import { host, hostCaps } from '../../host';
 import type { HubListSnapshot, PairedHubSummary } from '../../host/contract';
 import { t } from '../../i18n';
-import { Badge, EmptyState, List, ListRow, LoadingState, StatusBadge, StatusDot, Switch } from '../../ui';
+import { useStore } from '../../state/store';
+import { Badge, copyWithFeedback, EmptyState, List, ListRow, LoadingState, StatusBadge, StatusDot, Switch } from '../../ui';
 import type { CorePageProps } from '../settings/pages';
 import { addressSummary, applyHubStatusEvent, hubStatus, stateLabel } from './HubSwitcher';
 
@@ -32,16 +35,25 @@ export function HubsPage({ viewOnly }: CorePageProps) {
     return host().hubs.onStatus((ev) => setSnap((prev) => (prev ? applyHubStatusEvent(prev, ev) : prev)));
   }, [refresh]);
 
-  const run = async (id: string, fn: () => Promise<unknown>) => {
+  /** Runs a request of the shell's for hub `id`; a refusal (false) or an
+   * error says what could not be done (`failed`), never silently. */
+  const run = async (id: string, fn: () => Promise<unknown>, failed: string) => {
     if (busy) return;
     setBusy(id);
     try {
-      await fn();
+      const ok = await fn().catch(() => false);
+      if (ok === false) useStore.getState().toast(failed, undefined, undefined, 'error');
       await refresh();
     } finally {
       setBusy(null);
     }
   };
+  const hubName = (hub: PairedHubSummary) => hub.name || hub.id;
+  const switchTo = (id: string, name: string) => run(id, () => host().hubs.switchWindowHub(id), t('hubs.failed.switch', { hub: name }));
+  const reconnect = (hub: PairedHubSummary) =>
+    run(hub.id, () => host().hubs.reconnect(hub.id), t('hubs.failed.reconnect', { hub: hubName(hub) }));
+  const notify = (hub: PairedHubSummary, on: boolean) =>
+    run(hub.id, () => host().hubs.setNotifications(hub.id, on), t('hubs.failed.notifications', { hub: hubName(hub) }));
   const remove = async (hub: PairedHubSummary) => {
     const name = hub.name || hub.id;
     if (
@@ -53,10 +65,31 @@ export function HubsPage({ viewOnly }: CorePageProps) {
       }))
     )
       return;
-    await run(hub.id, () => host().hubs.remove(hub.id));
+    await run(hub.id, () => host().hubs.remove(hub.id), t('hubs.failed.remove', { hub: name }));
   };
 
   const active = snap?.activeHubId ?? 'local';
+  /** A paired hub's menu: what its row offers, and its address to copy. */
+  const hubMenu = (hub: PairedHubSummary, unsupported: boolean): MenuEntry[] => [
+    ...(!unsupported && active !== hub.id && hub.state === 'connected'
+      ? [{ label: t('hubs.page.switch'), disabled: !!busy, run: () => void switchTo(hub.id, hubName(hub)) }]
+      : []),
+    ...(!unsupported && hub.state !== 'connected'
+      ? [{ label: t('hubs.retry'), icon: <RefreshCw />, disabled: !!busy, run: () => void reconnect(hub) }]
+      : []),
+    ...(!unsupported
+      ? [
+          {
+            label: t(hub.notifications ? 'hubs.page.notificationsOff' : 'hubs.page.notificationsOn'),
+            disabled: viewOnly || !!busy,
+            run: () => void notify(hub, !hub.notifications),
+          },
+        ]
+      : []),
+    { label: t('hubs.page.copyAddress'), icon: <Copy />, run: () => void copyWithFeedback(addressSummary(hub.address)) },
+    'sep',
+    { label: t('hubs.remove'), icon: <Trash2 />, danger: true, disabled: viewOnly || !!busy, run: () => void remove(hub) },
+  ];
   return (
     <div className="settings-section" data-hubs-page="">
       <h2 className="settings-page-title">{t('settings.section.hubs')}</h2>
@@ -74,12 +107,7 @@ export function HubsPage({ viewOnly }: CorePageProps) {
             selected={active === 'local'}
             actions={
               active !== 'local' && (
-                <button
-                  type="button"
-                  className="sm"
-                  disabled={!!busy}
-                  onClick={() => void run('local', () => host().hubs.switchWindowHub('local'))}
-                >
+                <button type="button" className="sm" disabled={!!busy} onClick={() => void switchTo('local', t('hubs.local'))}>
                   {t('hubs.page.switch')}
                 </button>
               )
@@ -95,6 +123,7 @@ export function HubsPage({ viewOnly }: CorePageProps) {
                 title={hub.name || hub.id}
                 meta={[addressSummary(hub.address), hub.build].filter(Boolean).join(' · ')}
                 selected={active === hub.id}
+                onContextMenu={(e) => openMenu(e, hubMenu(hub, unsupported))}
                 badge={
                   <>
                     {active === hub.id && <Badge tone="accent">{t('hubs.active')}</Badge>}
@@ -113,26 +142,16 @@ export function HubsPage({ viewOnly }: CorePageProps) {
                         disabled={viewOnly || !!busy}
                         title={t('hubs.notificationsToggle')}
                         aria-label={t('hubs.page.notifications', { hub: hub.name || hub.id })}
-                        onChange={(on) => void run(hub.id, () => host().hubs.setNotifications(hub.id, on))}
+                        onChange={(on) => void notify(hub, on)}
                       />
                     )}
                     {!unsupported && active !== hub.id && hub.state === 'connected' && (
-                      <button
-                        type="button"
-                        className="sm"
-                        disabled={!!busy}
-                        onClick={() => void run(hub.id, () => host().hubs.switchWindowHub(hub.id))}
-                      >
+                      <button type="button" className="sm" disabled={!!busy} onClick={() => void switchTo(hub.id, hubName(hub))}>
                         {t('hubs.page.switch')}
                       </button>
                     )}
                     {!unsupported && hub.state !== 'connected' && (
-                      <button
-                        type="button"
-                        className="sm"
-                        disabled={!!busy}
-                        onClick={() => void run(hub.id, () => host().hubs.reconnect(hub.id))}
-                      >
+                      <button type="button" className="sm" disabled={!!busy} onClick={() => void reconnect(hub)}>
                         <RefreshCw aria-hidden /> {t('hubs.retry')}
                       </button>
                     )}

@@ -12,6 +12,33 @@ import { FileExplorerService, serviceRegistry } from '../platform';
 import { runGit } from './state';
 import type { RepoInfo } from './api';
 
+/** The web page of a remote's repository (its host's, as GitHub and GitLab
+ * serve them) for its URL: https and http as they are, scp-like
+ * (git@host:owner/repo) and ssh:// ones on https; none for a path or any
+ * other kind, and never with a credential. */
+export function remoteWebUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  const strip = (p: string) => p.replace(/\.git\/?$/, '').replace(/\/+$/, '');
+  let host: string;
+  let path: string;
+  const scp = /^(?:[\w.-]+@)?([\w.-]+):(?!\/\/)([^\s]+)$/.exec(url);
+  if (/^(?:https?|ssh|git\+ssh):\/\//i.test(url)) {
+    let u: URL;
+    try {
+      u = new URL(url.replace(/^git\+ssh:/i, 'ssh:'));
+    } catch {
+      return undefined;
+    }
+    host = u.hostname;
+    path = u.pathname;
+    if (/^https?:$/i.test(u.protocol)) return `${u.protocol}//${u.host}${strip(path)}`;
+  } else if (scp && !url.startsWith('/')) {
+    host = scp[1];
+    path = '/' + scp[2].replace(/^\/+/, '');
+  } else return undefined;
+  return host && strip(path) ? `https://${host}${strip(path)}` : undefined;
+}
+
 async function copyRemoteText(text: string) {
   const explorer = serviceRegistry.get(FileExplorerService);
   if (explorer) return explorer.copyText(text);
@@ -45,6 +72,7 @@ export function Remotes({
   const menu = (e: React.MouseEvent, remote: string): MenuEntry[] => {
     const anchor = e.currentTarget;
     const url = info?.remoteUrls?.[remote];
+    const web = remoteWebUrl(url);
     return [
       {
         label: t('git.graph.fetchRemote', { remote }),
@@ -58,6 +86,7 @@ export function Remotes({
         run: () => void pushTo(m, root, anchor, only(remote), branch!),
       },
       'sep',
+      ...(web ? [{ label: t('git.remote.openInBrowser'), run: () => void window.open(web, '_blank', 'noopener,noreferrer') }] : []),
       { label: t('git.remote.copyUrl'), disabled: !url, run: () => void copyRemoteText(url!) },
       { label: t('git.graph.copyName'), run: () => void copyRemoteText(remote) },
     ];

@@ -16,6 +16,7 @@ import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import { HCCode } from '#shared/proto/agentproto/index.ts';
 import { carriedFile, ExecutableFile, type Carried } from '../exefile.ts';
 import { tryLock, unlock } from '../sys/fs.ts';
+import { stopHolderAt } from './holder.ts';
 import { InternalCoreServer } from './server.ts';
 
 export const PTY_HOLDER_BIN = 'pty-holder';
@@ -140,7 +141,8 @@ export class InternalCore {
     }
   }
 
-  /** Removes machine.exec pty-holder sockets older than STALE_EXEC_MS. */
+  /** Ends machine.exec pty-holders older than STALE_EXEC_MS and removes
+   * their sockets. */
   private async pruneExec(): Promise<void> {
     const dir = join(this.o.dirs.run, 'pty-exec');
     let names: string[];
@@ -152,7 +154,11 @@ export class InternalCore {
     for (const n of names) {
       const p = join(dir, n);
       const st = await lstat(p).catch(() => null);
-      if (st?.isSocket() && Date.now() - st.mtimeMs > STALE_EXEC_MS) await rm(p, { force: true });
+      if (!st?.isSocket() || Date.now() - st.mtimeMs <= STALE_EXEC_MS) continue;
+      // Its holder, if one still runs (the node ended during the exec),
+      // ends with its program before the socket goes.
+      await stopHolderAt(p);
+      await rm(p, { force: true });
     }
   }
 

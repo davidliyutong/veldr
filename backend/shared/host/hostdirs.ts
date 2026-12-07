@@ -6,9 +6,11 @@
 //     files. In /run/user/<uid> (tmpfs, one per host) where the system has
 //     it, else <data>/run-<hostid.id>. Long paths use a short private
 //     directory directly under /tmp.
-//   - host, <data>/hosts/<hostid.key>: this host's persistent files that
+//   - host, <data>/hosts/<host>: this host's persistent files that
 //     must not be shared (executables replaced while another host runs
-//     them, code-server's state, logs).
+//     them, code-server's state, logs). A new one is named with the
+//     host's id (hostid.fileKey); one an earlier release named after the
+//     host's name is adopted where it is (hostentry.ts).
 //
 // Everything else in the data directory may be shared: files named per
 // host (databases), or by content (agent builds).
@@ -16,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, realpathSync, type Stats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import * as brand from '#shared/lib/brand.ts';
+import { resolveHostEntry } from './hostentry.ts';
 import * as hostid from './hostid.ts';
 
 /** A namespace's directories on this host. */
@@ -24,7 +27,7 @@ export interface Dirs {
   home: string;
   /** The namespace's data directory, ~/<brand.dataDir(instance)>. */
   base: string;
-  /** base/hosts/<hostid.key>, this host's persistent files. */
+  /** base/hosts/<host>, this host's persistent files (hostDir). */
   host: string;
   /** This host's private runtime directory of base (runDir). */
   run: string;
@@ -55,7 +58,15 @@ export function userHomeDir(): string {
 /** The directories of the data directory base (whose parent is the home),
  * without creating them. */
 export function dirsOf(base: string): Dirs {
-  return { home: dirname(base), base, host: join(base, HOSTS_DIR, hostid.key()), run: runDir(base) };
+  return { home: dirname(base), base, host: hostDir(base), run: runDir(base) };
+}
+
+/** This host's directory of the data directory base: hosts/<its id>, or
+ * the one this machine has there under a key of an earlier release, the
+ * one written last of several (its own time or its node.log's;
+ * hostentry.ts has the rule). */
+export function hostDir(base: string): string {
+  return resolveHostEntry(join(base, HOSTS_DIR), '', '', { stamps: ['/node.log'] }).path;
 }
 
 /** Creates d's directories, private to the user (0700), also when they

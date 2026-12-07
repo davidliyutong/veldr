@@ -29,7 +29,22 @@ test('the routes that change things are guarded', async () => {
     viewAllowed: ['POST /api/m/:id/p/files/stat', 'POST /api/m/:id/p/files/usage'],
   });
   expect(problems).toEqual([]);
-  const want = ['stat', 'usage', 'mkdir', 'mkdirs', 'create', 'rename', 'move', 'copy', 'trash', 'remove', 'write', 'upload', 'reveal'];
+  const want = [
+    'stat',
+    'usage',
+    'mkdir',
+    'mkdirs',
+    'create',
+    'rename',
+    'move',
+    'copy',
+    'trash',
+    'untrash',
+    'remove',
+    'write',
+    'upload',
+    'reveal',
+  ];
   expect(checked.sort()).toEqual(['POST /api/m/:id/upload', ...want.map((a) => `POST /api/m/:id/p/files/${a}`)].sort());
 });
 

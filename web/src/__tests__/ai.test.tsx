@@ -3,6 +3,7 @@ import { useStore } from '../state/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { t } from '../i18n';
+import { setToastSink } from '../ui/toast';
 import { createRoot, type Root } from 'react-dom/client';
 import { defaultTargetLanguage, sliceUtf8Head, sliceUtf8Tail } from '../plugins/ai/api';
 import { CommitButton } from '../plugins/ai/CommitButton';
@@ -260,6 +261,42 @@ describe('CommitButton', () => {
       await new Promise((r) => setTimeout(r, 0));
     });
     expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'aiproviders', row: 'purpose.ai.commit' });
+  });
+
+  it('puts back a message the user had written by Undo', async () => {
+    const apply = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ task: 'commit', provider: 'openai', model: 'gpt-4.1-mini', text: 'feat: generated', durationMs: 20 }), {
+        status: 200,
+      }),
+    );
+    const shown: Array<{ msg: string; action?: { label: string; run(): void } }> = [];
+    setToastSink((msg, action) => (shown.push({ msg, action }), shown.length));
+    try {
+      await act(async () => {
+        root.render(
+          createElement(CommitButton, {
+            machine: 'local',
+            repo: '/repo',
+            stagedCount: 2,
+            stagedFingerprint: '1\nM:a.ts',
+            draft: 'fix: my own words',
+            amend: false,
+            busy: false,
+            onApplyDraft: apply,
+          }),
+        );
+      });
+      await act(async () => (host.querySelector('button') as HTMLButtonElement).click());
+      await flush();
+      expect(apply).toHaveBeenLastCalledWith('feat: generated');
+      expect(shown.at(-1)).toMatchObject({ msg: t('ai.commit.replaced'), action: { label: t('ui.undo') } });
+      await act(async () => shown.at(-1)!.action!.run());
+      await flush();
+      expect(apply).toHaveBeenLastCalledWith('fix: my own words');
+    } finally {
+      setToastSink(undefined);
+    }
   });
 
   it('applies generated message directly when state is unchanged and surfaces truncated banner', async () => {

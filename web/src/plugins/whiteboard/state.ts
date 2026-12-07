@@ -4,9 +4,11 @@
 // layout tabs storing `boardId` only, rename and delete them.
 import { create } from 'zustand';
 import { actions } from '../../actions';
+import { quotedNames } from '../../actions/context';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
+import { runBatch } from '../../ui/runBatch';
 import {
   whiteboardApi,
   WhiteboardChange,
@@ -74,6 +76,12 @@ export function noteBoardDeleted(boardId: string): void {
 /** Notes that a pane shows board `boardId` now (the landing's recent boards). */
 export function noteBoardOpened(boardId: string, at = Date.now()): void {
   useWhiteboards.setState({ opened: openedMap(rememberOpened(boardId, at)) });
+}
+
+/** Remove from Recent: this browser forgets that it opened the board (the
+ * board stays, listed by when it changed). */
+export function forgetBoardOpened(boardId: string): void {
+  useWhiteboards.setState({ opened: openedMap(forgetRecent(new Set([boardId]))) });
 }
 
 export function loadWhiteboards(): Promise<WhiteboardSummary[]> {
@@ -208,6 +216,33 @@ export async function renameWhiteboard(boardId: string, title: string): Promise<
     useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
     return undefined;
   }
+}
+
+/** Deletes several boards once the user confirms, in one question that
+ * says how many and names them; one call per board, the failures said
+ * once. Resolves to the boards deleted. */
+export async function deleteWhiteboards(boards: readonly { id: string; title: string }[]): Promise<string[]> {
+  if (!boards.length) return [];
+  if (boards.length === 1) return (await deleteWhiteboard(boards[0].id, boards[0].title)) ? [boards[0].id] : [];
+  const ok = await confirmDialog({
+    title: t('whiteboard.deleteNTitle', { n: boards.length }),
+    message: t('whiteboard.deleteNConfirm', { names: quotedNames(boards.map((b) => b.title || t('whiteboard.untitled'))) }),
+    confirm: t('whiteboard.deleteNButton', { n: boards.length }),
+    danger: true,
+  });
+  if (!ok) return [];
+  const r = await runBatch(boards, (b) => whiteboardApi.remove(b.id));
+  for (const b of r.done) noteBoardDeleted(b.id);
+  if (r.failed.length)
+    useStore
+      .getState()
+      .toast(
+        t('ui.batch.failed', { failed: r.failed.length, n: boards.length, error: whiteboardErrorText(r.failed[0].error) }),
+        undefined,
+        undefined,
+        'error',
+      );
+  return r.done.map((b) => b.id);
 }
 
 /** Deletes a board once the user confirms; whether it is gone. */
