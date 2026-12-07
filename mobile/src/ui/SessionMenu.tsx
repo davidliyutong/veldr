@@ -412,7 +412,16 @@ export function RowSessionMenu({
   const rowKey = agent?.key ?? term?.key;
   const list = target.list;
   if (list && rowKey && !target.attention) {
-    actions.push({ id: 'select', icon: <CircleCheck />, label: t('select.start'), run: () => startSelecting(list, rowKey) });
+    actions.push({
+      id: 'select',
+      icon: <CircleCheck />,
+      label: t('select.start'),
+      // The sheet leaves first so selection gets its own history entry over the list.
+      run: () => {
+        afterLeaving(() => startSelecting(list, rowKey));
+        return false;
+      },
+    });
   }
   // A permission: each of its options, as the chat's card offers them.
   if (item?.kind === 'approval' && item.approvalId) {

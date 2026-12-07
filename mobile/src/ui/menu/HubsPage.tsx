@@ -217,6 +217,7 @@ export function HubsPage() {
   const account = useMobileStore((s) => s.account);
   const pairings = useMobileStore((s) => s.pairings);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   // Why the page opened in place of a notification's or a link's Hub, said
   // until the page is left.
@@ -292,7 +293,11 @@ export function HubsPage() {
               disabled={refreshing}
               onClick={() => {
                 setRefreshing(true);
-                void auth.handleRefreshDirectoryHubs().finally(() => setRefreshing(false));
+                setRefreshError(null);
+                void auth
+                  .handleRefreshDirectoryHubs()
+                  .catch((err: unknown) => setRefreshError(errorText(err)))
+                  .finally(() => setRefreshing(false));
               }}
             >
               <RefreshCw className={refreshing ? 'spin' : undefined} />
@@ -300,6 +305,7 @@ export function HubsPage() {
           }
         >
           <div data-testid="published-hubs-card">
+            {refreshError && <Note tone="error">{refreshError}</Note>}
             <Rows label={t('hubs.publishedTitle')}>
               {hub.directoryHubs.map((d) => {
                 const paired = pairings.find((p) => p.accountId === account.id && p.hubId === d.hubId);
@@ -316,13 +322,15 @@ export function HubsPage() {
                     meta={[d.online ? t('hubs.online') : t('hubs.offline'), paired ? t('hubs.pairedBadge') : t('hubs.notPairedHint')].join(
                       ' · ',
                     )}
-                    onOpen={paired ? () => navigate({ page: 'menu', menu: 'hub', hubId: paired.hubId }) : undefined}
+                    onOpen={() =>
+                      paired ? navigate({ page: 'menu', menu: 'hub', hubId: paired.hubId }) : navigate({ page: 'menu', menu: 'pair' })
+                    }
                     data-row={`published:${d.hubId}`}
                   />
                 );
               })}
             </Rows>
-            {hub.directoryHubs.length === 0 && <Note>{t('hubs.publishedEmpty')}</Note>}
+            {hub.directoryHubs.length === 0 && !refreshError && <Note>{t('hubs.publishedEmpty')}</Note>}
           </div>
         </Group>
       )}

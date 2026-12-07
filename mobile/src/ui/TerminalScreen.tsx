@@ -37,7 +37,7 @@ import type { BarSendKey } from '../terminal/keybar.ts';
 import { barKeyInput, StickyModifiers } from '../terminal/keys.ts';
 import { PhoneTermLink } from '../terminal/link.ts';
 import { installSoftKeyboard } from '../terminal/softKeyboard.ts';
-import { setFitted, useTerminalView } from '../terminal/view.ts';
+import { getRememberedTerminalFont, setFitted, setRememberedTerminalFont, useTerminalView } from '../terminal/view.ts';
 import { errorText } from './errorText.ts';
 import { KeyBar } from './KeyBar.tsx';
 import './terminal.css';
@@ -124,6 +124,7 @@ class PhoneTerminal {
 
   constructor(o: PhoneTerminalOptions) {
     this.o = o;
+    this.userFont = getRememberedTerminalFont(o.m, o.terminal);
     this.link = linkFor(o.ops);
     this.link.onInputError = (err) => o.onError(errorText(err));
     const { m, terminal } = o;
@@ -323,22 +324,29 @@ class PhoneTerminal {
       this.prev = this.remote();
       this.sizing = true;
     } else {
-      this.giveBack();
+      this.giveBack(true);
       this.sizing = false;
     }
     this.apply();
   }
 
   /** Asks the core for the size the terminal had before the phone sized it. */
-  private giveBack(): void {
+  private giveBack(interactive = false): void {
     const prev = this.prev;
     this.prev = undefined;
-    if (!prev) return;
+    if (!prev || !this.o.ops.connected) return;
     this.expected = { ...prev, until: Date.now() + EXPECT_MS };
     try {
-      void this.o.ops.resizeTerminal(this.o.m, this.o.terminal, prev.cols, prev.rows).promise.catch(() => {});
-    } catch {
-      // a full queue: the size stays the phone's
+      void this.o.ops.resizeTerminal(this.o.m, this.o.terminal, prev.cols, prev.rows).promise.then(
+        (r) => {
+          if (interactive && !this.disposed && !r.ok) this.o.onError(errorText(r.error));
+        },
+        (err: unknown) => {
+          if (interactive && !this.disposed) this.o.onError(errorText(err));
+        },
+      );
+    } catch (err) {
+      if (interactive && !this.disposed) this.o.onError(errorText(err));
     }
   }
 
@@ -416,6 +424,7 @@ class PhoneTerminal {
     }
     if (phase === 'end') {
       this.zoomFrom = undefined;
+      if (this.userFont !== null) setRememberedTerminalFont(this.o.m, this.o.terminal, this.font || this.userFont);
       return;
     }
     this.zoomNext = { scale, x, y };
@@ -427,6 +436,7 @@ class PhoneTerminal {
       this.userFont = z.font * next.scale;
       const before = this.font;
       this.apply();
+      setRememberedTerminalFont(this.o.m, this.o.terminal, this.font);
       if (this.font === before && next.scale !== 1) return;
       const r = view.getBoundingClientRect();
       view.scrollLeft = z.fx * host.offsetWidth - (next.x - r.left);

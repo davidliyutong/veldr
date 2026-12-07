@@ -226,6 +226,45 @@ describe('rows selected together', () => {
     await until(() => useSelectMode.getState().list === null);
   });
 
+  it('exits selection mode on browser Back without leaving the Home or Uncertain page', async () => {
+    await mount();
+    await holdRow(row(container!, `chat:m1:${DONE}`)!);
+    await sheetAction('select');
+    await until(() => container!.querySelector('.m-sheet') === null && useSelectMode.getState().list === 'home');
+    expect(foot()).not.toBeNull();
+
+    // Browser Back exits selection and stays on HomePage.
+    act(() => window.history.back());
+    await until(() => useSelectMode.getState().list === null);
+    expect(useMobileStore.getState().nav).toEqual([{ page: 'home' }]);
+    expect(foot()).toBeNull();
+    expect(container!.querySelector('.m-home')).not.toBeNull();
+
+    // Same on UncertainPage: Back exits selection and keeps UncertainPage open.
+    act(() => {
+      useMobileStore.setState({
+        uncertainActions: [
+          {
+            id: 'u1',
+            kind: 'chat',
+            targetId: DONE,
+            summary: 'hello',
+            payload: { machineId: 'm1', chatId: DONE, text: 'hello' },
+            sentAt: Date.now() - 1000,
+            disconnectedAt: Date.now(),
+          },
+        ],
+      });
+      navigate({ page: 'uncertain' });
+    });
+    await until(() => row(container!, 'uncertain:u1') !== null);
+    await holdRow(row(container!, 'uncertain:u1')!);
+    await until(() => useSelectMode.getState().list === 'uncertain');
+    act(() => window.history.back());
+    await until(() => useSelectMode.getState().list === null);
+    expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'uncertain' });
+  });
+
   it('mark seen at once, stop agents asked first while one works naming them, and end terminals only when held', async () => {
     const { fake } = await mount();
     act(() => useSelectMode.setState({ list: 'home', selection: { selection: [`chat:m1:${DONE}`, `chat:m1:${WAITING}`, 'term:m1:t1'] } }));

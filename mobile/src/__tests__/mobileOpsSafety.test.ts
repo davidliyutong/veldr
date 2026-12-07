@@ -458,4 +458,34 @@ describe('Reconnect Safety Invariant (PLAN.md §8.4)', () => {
     await expect(inFlightB.promise).rejects.toThrow(MobileActionUncertainError);
     expect(client.getUncertainActions().map((u) => u.summary)).toEqual(['msg B']);
   });
+
+  it('dropQueued drains queued ops across all queues as failed without quarantining or leaking onto the next Hub', async () => {
+    const client = new MobileOpsClient();
+    const ctrl = client.listMachines();
+    const term = client.sendTerminalInput('m1', 't1', 'echo hi\r');
+    const poll = client.tailTranscript('m1', 'claude~11111111-1111-4111-8111-111111111111~0', 5_000);
+
+    expect(client.controlQueueStats.size).toBe(1);
+    expect(client.terminalQueueStats.size).toBe(1);
+    expect(client.pollQueueStats.size).toBe(1);
+
+    client.dropQueued('hub_changed');
+
+    await expect(ctrl.promise).rejects.toThrow(/hub_changed/);
+    await expect(term.promise).rejects.toThrow(/hub_changed/);
+    await expect(poll.promise).rejects.toThrow(/hub_changed/);
+    expect(ctrl.action.state).toBe('failed');
+    expect(term.action.state).toBe('failed');
+    expect(poll.action.state).toBe('failed');
+    expect(client.controlQueueStats.size).toBe(0);
+    expect(client.terminalQueueStats.size).toBe(0);
+    expect(client.pollQueueStats.size).toBe(0);
+    // Dropped queued ops must NOT be falsely quarantined as uncertain.
+    expect(client.getUncertainActions()).toEqual([]);
+
+    // Attaching a new Hub's link must receive zero ops from the previous Hub.
+    const nextHub = createFakeLink();
+    client.attachLink(nextHub.link);
+    expect(nextHub.sent).toEqual([]);
+  });
 });

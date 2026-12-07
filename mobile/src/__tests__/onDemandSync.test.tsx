@@ -628,6 +628,43 @@ describe('the app reading a Hub', () => {
     // Nothing of the chat was attached for it.
     expect(fake.sent.some((s) => s.op === 'chat.subscribe')).toBe(false);
   });
+
+  it('shows an error state with Retry instead of "No panes open" when machines.list or terminal.layout fails', async () => {
+    const fake = await mountConnected();
+    act(() => navigate({ page: 'menu', menu: 'root' }));
+    await openRow(container!, 'refresh');
+    await act(async () => {
+      for (const s of fake.sent) {
+        if (s.op === 'inbox.subscribe') s.resolve({ subscribed: true });
+        else if (s.op === 'inbox.list') s.resolve({ machines: {} });
+        else if (s.op === 'machines.list') s.refuse('forbidden');
+      }
+    });
+    // Back on HomePage: shows ErrorState rather than empty state.
+    act(() => useMobileStore.getState().setNav(HOME_STACK));
+    expect(container!.querySelector('.ui-error')?.textContent).toContain(t('error.forbidden'));
+    expect(container!.textContent).not.toContain(t('home.emptyTitle'));
+
+    // Clicking Retry triggers a fresh sync; when machines.list succeeds but terminal.layout fails (non-no_core), shows ErrorState.
+    const before = fake.sent.length;
+    await act(async () => {
+      (container!.querySelector('.ui-error button') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      for (const s of fake.sent.slice(before)) {
+        if (s.op === 'inbox.subscribe') s.resolve({ subscribed: true });
+        else if (s.op === 'inbox.list') s.resolve({ machines: {} });
+        else if (s.op === 'machines.list') s.resolve([{ id: 'm1', label: 'Studio', kind: 'local', status: 'ready' }]);
+      }
+    });
+    await act(async () => {
+      for (const s of fake.sent.slice(before)) {
+        if (s.op === 'terminal.layout') s.refuse('timeout');
+      }
+    });
+    expect(container!.querySelector('.ui-error')?.textContent).toContain(t('error.timeout'));
+    expect(container!.textContent).not.toContain(t('home.emptyTitle'));
+  });
 });
 
 describe('where the user was on a Hub', () => {

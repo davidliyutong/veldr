@@ -5,6 +5,7 @@ import { Plus, Server, Settings2 } from 'lucide-react';
 import { StatusDot } from '../../../web/src/ui/Badge.tsx';
 import { ListRow } from '../../../web/src/ui/ListRow.tsx';
 import { useApp } from '../app/context.ts';
+import { writeLastChosenHubId } from '../app/helpers.ts';
 import { navigate, navigateBack } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
 import { hubLabel, shortHubFingerprint } from '../model/hubName.ts';
@@ -46,11 +47,13 @@ export function HubSwitcher() {
                   .join(' · ')}
                 selected={active}
                 onOpen={() => {
+                  writeLastChosenHubId(p.hubId);
                   // Another Hub: the switch itself goes back to its home list
                   // (app/navigation.ts); it connects when it can (a Hub of the
                   // Cloud needs the account signed in).
                   if (!active) {
                     hub.disconnectActiveHub(false);
+                    hub.opsRef.current?.dropQueued('hub_changed');
                     hub.opsRef.current?.replaceUncertainActions([]);
                     setActiveHub(p.hubId);
                     void hub.connectToHub(p);

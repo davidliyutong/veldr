@@ -9,6 +9,7 @@ import { Dialog } from '../../../../web/src/ui/Dialog.tsx';
 import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
 import { Switch } from '../../../../web/src/ui/Switch.tsx';
 import { useApp } from '../../app/context.ts';
+import { writeLastChosenHubId } from '../../app/helpers.ts';
 import { navigateBack } from '../../app/navigation.ts';
 import { t } from '../../i18n/index.ts';
 import { hubKeyFingerprint, hubLabel, ownHubName, shortHubFingerprint } from '../../model/hubName.ts';
@@ -133,6 +134,12 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
   const transport = useMobileStore((s) => s.transportKind);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [renaming, setRenaming] = useState(false);
+  const [keyCopy, setKeyCopy] = useState<'copied' | 'failed' | null>(null);
+  useEffect(() => {
+    if (!keyCopy) return;
+    const timer = setTimeout(() => setKeyCopy(null), 1500);
+    return () => clearTimeout(timer);
+  }, [keyCopy]);
   const leaseMinutes = useLeaseMinutes(active);
   const state = useHubState(pairing ?? ({ hubId, accountId: LOCAL_ACCOUNT_ID } as HubPairingRecord));
   if (!pairing) {
@@ -184,7 +191,14 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
                   {t('hubs.disconnect')}
                 </button>
               ) : (
-                <button type="button" className="primary" onClick={() => void hub.connectToHub(pairing)}>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => {
+                    writeLastChosenHubId(pairing.hubId);
+                    void hub.connectToHub(pairing);
+                  }}
+                >
                   {t('hubs.connect')}
                 </button>
               )
@@ -198,7 +212,29 @@ export function HubPage({ hubId }: { readonly hubId: string }) {
 
       <Group title={t('hubs.security')}>
         <Rows>
-          <ListRow icon={<KeyRound />} title={t('hubs.pinnedKeyTitle')} meta={hubKeyFingerprint(pairing.hubPubkey)} data-row="key" />
+          <ListRow
+            icon={<KeyRound />}
+            title={t('hubs.pinnedKeyTitle')}
+            meta={
+              keyCopy === 'copied'
+                ? t('session.copied')
+                : keyCopy === 'failed'
+                  ? t('session.copyFailed')
+                  : hubKeyFingerprint(pairing.hubPubkey)
+            }
+            onOpen={() => {
+              const fp = hubKeyFingerprint(pairing.hubPubkey);
+              if (!navigator.clipboard?.writeText) {
+                setKeyCopy('failed');
+                return;
+              }
+              void navigator.clipboard.writeText(fp).then(
+                () => setKeyCopy('copied'),
+                () => setKeyCopy('failed'),
+              );
+            }}
+            data-row="key"
+          />
         </Rows>
       </Group>
 

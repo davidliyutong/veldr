@@ -45,6 +45,17 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     // A chat id as the chat host makes them ('c' + 16 hex digits).
     const send = await ops.sendChatMessage('c0123456789abcdef', 'hello from the phone', 'm1').promise;
     expect(send).toMatchObject({ ok: false, error: 'offline' });
+    // Side chat (`/btw`): reaches the Hub's chat fork route (`side: true`) and validates params.
+    const side = await ops.sideChat('m1', 'c0123456789abcdef', 'Quick question').promise;
+    expect(side).toMatchObject({ ok: false, error: 'offline' });
+    expect(side.error).not.toBe('device_class_denied');
+    const sideNoTitle = await ops.sideChat('m1', 'c0123456789abcdef').promise;
+    expect(sideNoTitle).toMatchObject({ ok: false, error: 'offline' });
+    await expect(ops.invoke('chat.side', { machineId: 'm1', chatId: '' }).promise).resolves.toMatchObject({ ok: false, error: 'usage' });
+    await expect(ops.invoke('chat.side', { machineId: 'm1', chatId: 'c0123456789abcdef', title: 123 }).promise).resolves.toMatchObject({
+      ok: false,
+      error: 'usage',
+    });
     const terms = await ops.listTerminals('m1').promise;
     expect(terms).toMatchObject({ ok: false, error: 'machine_offline' });
 

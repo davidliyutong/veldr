@@ -151,6 +151,7 @@ export function App({
     userDisconnectedRef: hub.userDisconnectedRef,
     autoConnectKeyRef: hub.autoConnectKeyRef,
     setMfaPending: hub.setMfaPending,
+    setCloudAuthState: hub.setCloudAuthState,
     setDirectoryHubs: hub.setDirectoryHubs,
     setNotifyPerm: hub.setNotifyPerm,
     loadPairings: hub.loadPairings,

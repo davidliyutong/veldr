@@ -37,8 +37,9 @@ import { hubScope, useMobileStore } from '../state/mobileStore.ts';
 import type { HubPairingRecord, MobileNamespaceStore } from '../storage/index.ts';
 import type { PairingProgress } from '../ui/menu/PairPage.tsx';
 import { customHubName } from '../model/hubName.ts';
-import { canAttemptConnect } from './helpers.ts';
+import { canAttemptConnect, readLastChosenHubId, writeLastChosenHubId } from './helpers.ts';
 import { showPairing } from './hubNames.ts';
+import type { CloudAuthState } from './useMobileHub.ts';
 
 export interface UsePairingAndAuthDeps {
   readonly cloud: MobileCloudClient | null;
@@ -53,6 +54,7 @@ export interface UsePairingAndAuthDeps {
   readonly userDisconnectedRef: MutableRefObject<boolean>;
   readonly autoConnectKeyRef: MutableRefObject<string | null>;
   readonly setMfaPending: (v: boolean) => void;
+  readonly setCloudAuthState: (state: CloudAuthState) => void;
   readonly setDirectoryHubs: (hubs: readonly CloudDirectoryHub[]) => void;
   readonly setNotifyPerm: (perm: LocalNotificationPermission) => void;
   readonly loadPairings: (accountId: string | null) => Promise<HubPairingRecord[]>;
@@ -74,6 +76,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     userDisconnectedRef,
     autoConnectKeyRef,
     setMfaPending,
+    setCloudAuthState,
     setDirectoryHubs,
     setNotifyPerm,
     loadPairings,
@@ -92,6 +95,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     async (user: CloudUser) => {
       if (!cloud) return;
       setMfaPending(false);
+      setCloudAuthState('ok');
       userDisconnectedRef.current = false;
       autoConnectKeyRef.current = null;
       disconnectActiveHub(false);
@@ -100,11 +104,16 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
       const [saved, hubs] = await Promise.all([loadPairings(user.id), cloud.listDirectoryHubs().catch(() => [])]);
       setPairings(saved);
       setDirectoryHubs(hubs);
-      if (saved.length > 0) setActiveHub(saved[0]!.hubId);
+      if (saved.length > 0) {
+        const preferred = readLastChosenHubId();
+        const initial = preferred && saved.some((p) => p.hubId === preferred) ? preferred : saved[0]!.hubId;
+        setActiveHub(initial);
+      }
     },
     [
       cloud,
       setMfaPending,
+      setCloudAuthState,
       userDisconnectedRef,
       autoConnectKeyRef,
       disconnectActiveHub,
@@ -184,6 +193,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
       }
     }
     setMfaPending(false);
+    setCloudAuthState('signed_out');
     setDirectoryHubs([]);
     setAccount(null);
     const direct = await loadPairings(null);
@@ -193,15 +203,17 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
 
   const handleRefreshDirectoryHubs = useCallback(async () => {
     if (!cloud || !useMobileStore.getState().account) return;
-    const hubs = await cloud.listDirectoryHubs().catch(() => []);
+    const hubs = await cloud.listDirectoryHubs();
     setDirectoryHubs(hubs);
   }, [cloud, setDirectoryHubs]);
 
   /** Shows a Hub just paired as the active one. */
   const showPairedHub = async (hubId: string) => {
+    writeLastChosenHubId(hubId);
     setPairings(await loadPairings(useMobileStore.getState().account?.id ?? null));
     if (hubId !== useMobileStore.getState().activeHubId) {
       disconnectActiveHub(false);
+      opsRef.current?.dropQueued('hub_changed');
       opsRef.current?.replaceUncertainActions([]);
       setActiveHub(hubId);
     }
@@ -223,6 +235,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
           onProgress,
           connect: connectWss,
         });
+        if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
         await showPairedHub(pairing.hubId);
         void connectToHub(pairing);
         return;
@@ -243,6 +256,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
         qr,
         deviceName,
       });
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       let confirmedSession = claimed.session;
       if (confirmedSession.status !== 'confirmed') {
@@ -255,9 +269,11 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
           signal: ac.signal,
         });
       }
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       // The QR payload names no Hub: the directory does, for a published one.
       const listed = (await cloud.listDirectoryHubs().catch(() => [])).find((h) => h.hubId === qr.hubId && h.hubPubkey === qr.hubPubkey);
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       const finalized = await finalizeConfirmedPairing({
         store: storage,
         accountId: account.id,
@@ -267,6 +283,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
         ...(listed ? { hubName: listed.name } : {}),
         pushPubkey: claimed.pushKey.publicKeyB64Url,
       });
+      if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       await showPairedHub(qr.hubId);
       onProgress({ stage: CloudPairingStage.Confirmed });
       if (canAttemptConnect(finalized, account, cloud, false)) {
@@ -279,9 +296,9 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     }
   };
 
-  const handleCancelPair = () => {
+  const handleCancelPair = useCallback(() => {
     pairingAbortRef.current?.abort();
-  };
+  }, [pairingAbortRef]);
 
   /** Names a paired Hub on this phone; an empty name shows the Hub's own again. */
   const handleRenameHub = async (pairing: HubPairingRecord, name: string) => {
@@ -307,6 +324,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
       opsRef.current?.replaceUncertainActions([]);
     }
     await storage.purgeHubNamespace(pairing.accountId, hubId);
+    if (readLastChosenHubId() === hubId) writeLastChosenHubId(null);
     // What the web UI's modules keep of its terminals and chats (the preview's
     // forms, drafts, inputs, reading positions) goes with it.
     forgetClientScope(hubScope(pairing.accountId, hubId));

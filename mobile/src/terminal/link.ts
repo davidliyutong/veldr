@@ -102,6 +102,10 @@ export class PhoneTermLink implements TermLink {
   write(stream: number, data: Uint8Array, automatic = false): void {
     const b = this.streams.get(stream);
     if (!b || !data.length) return;
+    if (!this.ops.connected) {
+      if (!automatic) this.onInputError?.('not_connected');
+      return;
+    }
     if (automatic) return quietly(() => this.ops.answerTerminal(b.m, b.terminal, stream, data));
     for (let i = 0; i < data.length; i += INPUT_CHUNK) {
       const part = data.length > INPUT_CHUNK ? data.slice(i, i + INPUT_CHUNK) : data;

@@ -225,3 +225,26 @@
 .m-content > .ui-error {
   margin: 12px var(--page-x);
 }
+/* Session-level error strip with dismiss control (SessionPages.tsx). */
+.m-session-error {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--touch-ctl);
+  padding: 4px calc(var(--page-x) - 4px) 4px var(--page-x);
+  border-bottom: var(--ds-metric-divider) solid var(--line);
+  background: var(--bg-1);
+  color: var(--error);
+  font-size: var(--fs-md);
+  line-height: 1.35;
+}
+.m-session-error-text {
+  flex: 1;
+  min-width: 0;
+}
+.m-session-error > button.icon {
+  flex: none;
+  min-width: var(--touch-ctl);
+  height: var(--touch-ctl);
+}

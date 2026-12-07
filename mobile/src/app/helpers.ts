@@ -1,8 +1,33 @@
 // Pure helper functions and constants for the Mobile PWA shell.
 import { CloudApiError, type CloudUser, type MobileCloudClient } from '../auth/index.ts';
+import { APP_SLUG } from '../brand.ts';
 import { t } from '../i18n/index.ts';
 import { LOCAL_ACCOUNT_ID, type HubPairingRecord, type MobileNamespaceStore, type UncertainActionRecord } from '../storage/index.ts';
 import { CLOUD_REVOCATION_CODES, MobileNoiseError, MobileTransportError } from '../transport/index.ts';
+
+/** Where the Hub the user last chose on this phone is kept (localStorage). */
+export const LAST_CHOSEN_HUB_KEY = `${APP_SLUG}.mobile.lastChosenHubId`;
+
+/** The Hub id the user last explicitly chose, or null. */
+export function readLastChosenHubId(): string | null {
+  try {
+    const v = typeof localStorage === 'undefined' ? null : localStorage.getItem(LAST_CHOSEN_HUB_KEY);
+    return v && v.trim() ? v.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Remembers (or clears) the Hub id the user explicitly chose. */
+export function writeLastChosenHubId(hubId: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (hubId && hubId.trim()) localStorage.setItem(LAST_CHOSEN_HUB_KEY, hubId.trim());
+    else localStorage.removeItem(LAST_CHOSEN_HUB_KEY);
+  } catch {
+    // private window without storage
+  }
+}
 
 export interface PendingDeepLink {
   readonly hubId?: string;

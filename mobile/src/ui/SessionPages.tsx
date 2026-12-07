@@ -8,7 +8,7 @@
 // until the user opens it. The chat's view, the terminal's and
 // the agent's preview are chunks of their own, loaded under this bar.
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { CornerUpLeft, Maximize2, MessageSquareText, Minimize2, SquareTerminal } from 'lucide-react';
+import { CornerUpLeft, Maximize2, MessageSquareText, Minimize2, SquareTerminal, X } from 'lucide-react';
 import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
 import { Badge } from '../../../web/src/ui/Badge.tsx';
 import { LoadingState } from '../../../web/src/ui/States.tsx';
@@ -86,6 +86,19 @@ export async function openSideChat(ops: MobileOpsClient | null, machineId: strin
   if (!sent.ok) throw refused(sent.error);
 }
 
+/** A dismissable error banner for the active session page. */
+function SessionError({ message, onDismiss }: { readonly message: string | null; readonly onDismiss: () => void }) {
+  if (!message) return null;
+  return (
+    <div className="m-session-error" role="alert">
+      <span className="m-session-error-text">{message}</span>
+      <button type="button" className="icon" aria-label={t('banner.dismiss')} title={t('banner.dismiss')} onClick={onDismiss}>
+        <X />
+      </button>
+    </div>
+  );
+}
+
 export function ChatSession({
   machineId,
   chatId,
@@ -115,6 +128,10 @@ export function ChatSession({
   );
   const sideOf = state?.sideOf;
   const origin = useMobileStore((s) => (sideOf ? s.chatStates[machineId]?.[sideOf] : undefined));
+  const setQueueError = hub.setQueueError;
+  useEffect(() => {
+    setQueueError(null);
+  }, [setQueueError, machineId, chatId]);
   return (
     <Page
       scroll={false}
@@ -154,11 +171,7 @@ export function ChatSession({
         />
       }
     >
-      {hub.queueError && (
-        <p className="m-session-error" role="alert">
-          {hub.queueError}
-        </p>
-      )}
+      <SessionError message={hub.queueError} onDismiss={() => hub.setQueueError(null)} />
       {hub.opsRef.current && (
         <Suspense fallback={<LoadingState />}>
           <ChatPage
@@ -304,6 +317,10 @@ export function TerminalSession({
   }, [key, rec, preview, machineId, terminal]);
   // A hold lasts while the page shows: entered again, the preview shows as its form says.
   useEffect(() => () => holdPreview(machineId, terminal, false), [machineId, terminal]);
+  const setQueueError = hub.setQueueError;
+  useEffect(() => {
+    setQueueError(null);
+  }, [setQueueError, machineId, terminal]);
   return (
     <Page
       scroll={false}
@@ -333,11 +350,7 @@ export function TerminalSession({
         />
       }
     >
-      {hub.queueError && (
-        <p className="m-session-error" role="alert">
-          {hub.queueError}
-        </p>
-      )}
+      <SessionError message={hub.queueError} onDismiss={() => hub.setQueueError(null)} />
       {ops && (
         <Suspense fallback={<LoadingState />}>
           <TerminalScreen

@@ -6,6 +6,7 @@ import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react';
 import { Camera, X } from 'lucide-react';
 import { PAIRING_OFFER_SCHEME } from '../../../../backend/shared/proto/pairing/offer.ts';
 import { Spinner } from '../../../../web/src/ui/Spinner.tsx';
+import { APP_SLUG } from '../../brand.ts';
 import { useApp } from '../../app/context.ts';
 import { navigateBack } from '../../app/navigation.ts';
 import { CloudPairingStage, DirectPairingStage, type DirectPairingProgress } from '../../auth/index.ts';
@@ -53,10 +54,34 @@ function progressText(progress: PairingProgress): string | null {
   }
 }
 
+/** Where the pairing device name is kept on this phone (localStorage). */
+export const DEVICE_NAME_KEY = `${APP_SLUG}.mobile.deviceName`;
+
+function readSavedDeviceName(): string {
+  try {
+    const v = typeof localStorage === 'undefined' ? null : localStorage.getItem(DEVICE_NAME_KEY);
+    if (v && v.trim()) return v.trim().slice(0, 64);
+  } catch {
+    // private window without storage
+  }
+  return t('pair.deviceNameDefault');
+}
+
+function writeSavedDeviceName(name: string): void {
+  const trimmed = name.trim().slice(0, 64);
+  if (!trimmed) return;
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(DEVICE_NAME_KEY, trimmed);
+  } catch {
+    // private window without storage
+  }
+}
+
 export function PairPage() {
   const { auth } = useApp();
+  const { handleCancelPair } = auth;
   const [text, setText] = useState('');
-  const [deviceName, setDeviceName] = useState(t('pair.deviceNameDefault'));
+  const [deviceName, setDeviceName] = useState(() => readSavedDeviceName());
   const [pairing, setPairing] = useState(false);
   const [progress, setProgress] = useState<PairingProgress | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -64,11 +89,16 @@ export function PairPage() {
   const [scanning, setScanning] = useState(false);
   const canScan = qrScanSupported();
 
+  // Leaving PairPage mid-pairing aborts the in-flight pairing so a later
+  // approval cannot silently switch the active Hub in the background.
+  useEffect(() => () => handleCancelPair(), [handleCancelPair]);
+
   const start = async (raw: string) => {
     setError(null);
     setNotice(null);
     setProgress(null);
     setPairing(true);
+    writeSavedDeviceName(deviceName);
     try {
       await auth.handlePair(raw, deviceName, setProgress);
       setText('');

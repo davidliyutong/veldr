@@ -167,6 +167,12 @@ export function readStack(v: unknown): NavStack | null {
 /** The key of the app's state in a history entry's state. */
 export const HISTORY_KEY = 'mobileNav';
 
+/** The key of an active row selection in a history entry's state. */
+export const SELECT_HISTORY_KEY = 'mobileSelect';
+
+const isSelectState = (state: unknown): boolean =>
+  isObject(state) && typeof state[SELECT_HISTORY_KEY] === 'string' && state[SELECT_HISTORY_KEY] !== '';
+
 /** What NavHistory needs of the browser's History (window.history). */
 export interface HistoryLike {
   readonly state: unknown;
@@ -183,13 +189,33 @@ export class NavHistory {
   private readonly target: EventTarget;
   private readonly get: () => NavStack;
   private readonly set: (stack: NavStack) => void;
+  private readonly onSelectExit?: () => void;
   /** The depth a traversal asked for (go) and not done yet: the history
    * moves later, and leaving again meanwhile counts from there. */
   private pending: number | null = null;
+  /** 1 while a selection-mode history entry sits on top of the current stack. */
+  private selectDepth = 0;
+  private pendingSelectPop = false;
+  private reenterSelect: string | null = null;
   private readonly onPop = (ev: Event) => {
     this.pending = null;
+    const wasPoppingSelect = this.pendingSelectPop;
+    this.pendingSelectPop = false;
     const state = (ev as PopStateEvent).state as unknown;
-    this.set((isObject(state) && readStack(state[HISTORY_KEY])) || HOME_STACK);
+    const stack = (isObject(state) && readStack(state[HISTORY_KEY])) || HOME_STACK;
+    if (wasPoppingSelect && this.reenterSelect) {
+      const nextList = this.reenterSelect;
+      this.reenterSelect = null;
+      this.selectDepth = 1;
+      this.history.pushState(this.entryState(null, stack, nextList), '');
+      this.set(stack);
+      return;
+    }
+    this.reenterSelect = null;
+    const selecting = isSelectState(state);
+    this.selectDepth = selecting ? 1 : 0;
+    if (!selecting) this.onSelectExit?.();
+    this.set(stack);
   };
 
   constructor(opts: {
@@ -198,11 +224,14 @@ export class NavHistory {
     readonly target: EventTarget;
     readonly get: () => NavStack;
     readonly set: (stack: NavStack) => void;
+    /** Called when Back pops out of a selection-mode history entry. */
+    readonly onSelectExit?: () => void;
   }) {
     this.history = opts.history;
     this.target = opts.target;
     this.get = opts.get;
     this.set = opts.set;
+    this.onSelectExit = opts.onSelectExit;
   }
 
   /** Begins keeping the stack: the history's entry is the stack it holds
@@ -212,9 +241,12 @@ export class NavHistory {
   start(initial: NavStack = HOME_STACK, url?: string): NavStack {
     const state = this.history.state;
     const kept = isObject(state) ? readStack(state[HISTORY_KEY]) : null;
+    this.selectDepth = 0;
+    this.pendingSelectPop = false;
+    this.reenterSelect = null;
     this.target.addEventListener('popstate', this.onPop);
     if (kept && initial.length <= 1) {
-      if (url !== undefined) this.history.replaceState(this.entryState(state, kept), '', url);
+      if (url !== undefined || isSelectState(state)) this.history.replaceState(this.entryState(state, kept), '', url);
       this.set(kept);
       return kept;
     }
@@ -232,12 +264,50 @@ export class NavHistory {
     this.target.removeEventListener('popstate', this.onPop);
   }
 
+  /** Records entering row selection as a history entry over the current page
+   * so Android's back exits selection instead of leaving the page or app. */
+  pushSelect(list: string): void {
+    if (this.pendingSelectPop) {
+      this.reenterSelect = list;
+      return;
+    }
+    if (this.selectDepth > 0) {
+      this.history.replaceState(this.entryState(this.history.state, this.get(), list), '');
+      return;
+    }
+    this.selectDepth = 1;
+    this.history.pushState(this.entryState(null, this.get(), list), '');
+  }
+
+  /** Drops the selection history entry when selection ended without Back
+   * (Cancel, or an action completed on the selected rows). */
+  popSelect(): void {
+    if (this.reenterSelect) {
+      this.reenterSelect = null;
+      return;
+    }
+    if (this.selectDepth === 0) return;
+    const from = this.depth();
+    const to = Math.max(0, from - 1);
+    this.selectDepth = 0;
+    if (to >= from) return;
+    this.pending = to;
+    this.pendingSelectPop = true;
+    this.history.go(to - from);
+  }
+
   /** Enters entry: a history entry of its own. */
   push(entry: NavEntry): void {
     const cur = this.get();
     const next = pushEntry(cur, entry);
     if (next === cur) return;
-    this.history.pushState(this.entryState(null, next), '');
+    if (this.selectDepth > 0) {
+      this.selectDepth = 0;
+      this.onSelectExit?.();
+      this.history.replaceState(this.entryState(null, next), '');
+    } else {
+      this.history.pushState(this.entryState(null, next), '');
+    }
     this.set(next);
   }
 
@@ -257,11 +327,14 @@ export class NavHistory {
 
   /** The depth shown, or the one a traversal under way leads to. */
   private depth(): number {
-    return this.pending ?? this.get().length - 1;
+    return this.pending ?? this.get().length - 1 + this.selectDepth;
   }
 
   /** The history entry's state with the stack, keeping what others put there. */
-  private entryState(state: unknown, stack: NavStack): Record<string, unknown> {
-    return { ...(isObject(state) ? state : {}), [HISTORY_KEY]: stack };
+  private entryState(state: unknown, stack: NavStack, select?: string): Record<string, unknown> {
+    const out: Record<string, unknown> = { ...(isObject(state) ? state : {}), [HISTORY_KEY]: stack };
+    if (select) out[SELECT_HISTORY_KEY] = select;
+    else delete out[SELECT_HISTORY_KEY];
+    return out;
   }
 }

@@ -5,6 +5,7 @@
 import { useEffect } from 'react';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { HOME_STACK, NavHistory, popTo, pushEntry, type NavEntry } from './nav.ts';
+import { stopSelecting, useSelectMode } from './selectMode.ts';
 
 let bound: NavHistory | null = null;
 
@@ -47,18 +48,30 @@ export function useNavHistory(): void {
       target: window,
       get: () => store().nav,
       set: (stack) => store().setNav(stack),
+      onSelectExit: () => {
+        if (useSelectMode.getState().list !== null) stopSelecting();
+      },
     });
     h.start(store().nav, plainUrl());
     bound = h;
+    let selectList = useSelectMode.getState().list;
+    if (selectList) h.pushSelect(selectList);
+    const offSelect = useSelectMode.subscribe((s) => {
+      if (s.list === selectList) return;
+      selectList = s.list;
+      if (selectList) h.pushSelect(selectList);
+      else h.popSelect();
+    });
     let hub = store().activeHubId;
     const off = useMobileStore.subscribe((s) => {
       if (s.activeHubId === hub) return;
       const was = hub;
       hub = s.activeHubId;
       // Another Hub's places are not this one's.
-      if (was !== null && s.nav.length > 1) navigateHome();
+      if (was !== null && (s.nav.length > 1 || useSelectMode.getState().list !== null)) navigateHome();
     });
     return () => {
+      offSelect();
       off();
       h.stop();
       if (bound === h) bound = null;

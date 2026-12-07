@@ -12,6 +12,8 @@ import { zhCN } from '../i18n/zh-CN.ts';
 import { MobileActionUncertainError, type MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { APPEARANCE_KEY } from '../app/appearance.ts';
+import { LAST_CHOSEN_HUB_KEY } from '../app/helpers.ts';
+import { DEVICE_NAME_KEY } from '../ui/menu/PairPage.tsx';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 import { pairingErrorText } from '../ui/pairingText.ts';
 import { navigate } from '../app/navigation.ts';
@@ -65,6 +67,9 @@ afterEach(() =>
       container = null;
     },
     () => setLocale('en'),
+    () => useMobileStore.getState().resetNamespaceData(),
+    () => localStorage.removeItem(DEVICE_NAME_KEY),
+    () => localStorage.removeItem(LAST_CHOSEN_HUB_KEY),
     // Each cleanup runs, also after one that failed.
     () => teardown(...cleanups.splice(0).reverse()),
   ),
@@ -1148,6 +1153,244 @@ describe('pairing by code, without a cloud account', () => {
     await until(() => rig.server.activeSessionCount === 0);
     expect(hub.view().state).toBe('claimed');
     expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toEqual([]);
+  });
+
+  it('aborts an in-flight pairing on PairPage unmount so a later approval never switches the active Hub', async () => {
+    const rig = hubRig(cleanups);
+    const hub = rig.issueCode();
+    const { store, root } = await renderSignedOut({ connectWss: rig.connectTransport });
+    await pastePairing(root, rig.offerLink());
+    await until(() => root.querySelector('.pair-fingerprint') !== null);
+
+    // Leave PairPage while waiting for approval: unmounting aborts the pairing.
+    act(() => navigate({ page: 'menu', menu: 'hubs' }));
+    await until(() => rig.server.activeSessionCount === 0);
+
+    // Approving afterwards must not create a pairing or switch the active Hub.
+    await act(async () => {
+      await hub.approve();
+    });
+    expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toEqual([]);
+    expect(useMobileStore.getState().activeHubId).toBeNull();
+  });
+
+  it('remembers the pairing device name in localStorage across PairPage remounts', async () => {
+    const rig = hubRig(cleanups);
+    const { root } = await renderSignedOut({ connectWss: rig.connectTransport });
+    act(() => navigate({ page: 'menu', menu: 'pair' }));
+    const input = root.querySelector('#mobile-qr-device') as HTMLInputElement;
+    const payload = root.querySelector('#mobile-qr-payload') as HTMLTextAreaElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'My Pocket iPhone');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(payload, 'not-a-valid-offer');
+      payload.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      (root.querySelector('form button[type="submit"]') as HTMLButtonElement).click();
+    });
+    expect(localStorage.getItem(DEVICE_NAME_KEY)).toBe('My Pocket iPhone');
+
+    // Navigate away and back to PairPage: saved device name is restored.
+    act(() => navigate({ page: 'menu', menu: 'hubs' }));
+    act(() => navigate({ page: 'menu', menu: 'pair' }));
+    expect((root.querySelector('#mobile-qr-device') as HTMLInputElement).value).toBe('My Pocket iPhone');
+  });
+
+  it('preserves published Cloud hubs on refresh failure with an error note, opens PairPage on unpaired hub tap, and copies pinned key on HubPage', async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const pubkey = base64UrlEncode(new Uint8Array(32).fill(9));
+    await store.savePairing({
+      accountId: DEV_USER.id,
+      hubId: 'hub_paired',
+      hubName: 'Work Hub',
+      hubPubkey: pubkey,
+      deviceId: 'dev_1',
+      deviceName: 'Phone',
+      directEndpoints: [],
+      pushRoutingId: null,
+      pushPubkey: null,
+      pairedAt: 1,
+      revoked: false,
+    });
+    let failDirectory = false;
+    const cloud = new MobileCloudClient({
+      baseUrl: 'https://cloud.example.test',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/info')) return Response.json({ name: 'Cloud', version: '1', setup_required: false });
+        if (url.endsWith('/api/auth/me')) return Response.json({ user: DEV_USER });
+        if (url.endsWith('/v1/directory/hubs')) {
+          if (failDirectory) return Response.json({ error: 'timeout' }, { status: 504 });
+          return Response.json({
+            hubs: [
+              {
+                hubId: 'hub_paired',
+                name: 'Work Hub',
+                hubPubkey: pubkey,
+                published: true,
+                endpoints: [],
+                version: '1',
+                online: true,
+                lastSeenAt: 1,
+              },
+              {
+                hubId: 'hub_unpaired',
+                name: 'Lab Hub',
+                hubPubkey: pubkey,
+                published: true,
+                endpoints: [],
+                version: '1',
+                online: true,
+                lastSeenAt: 1,
+              },
+            ],
+          });
+        }
+        return Response.json({ error: 'not_found' }, { status: 404 });
+      },
+    });
+
+    startAt(at({ page: 'menu', menu: 'hubs' }));
+    useMobileStore.setState({
+      locale: 'en',
+      account: null,
+      pairings: [],
+      activeHubId: null,
+      connectionStatus: 'disconnected',
+      uncertainActions: [],
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    await act(async () => {
+      mountedRoot!.render(<App cloud={cloud} store={store} autoConnect={false} />);
+      await Promise.resolve();
+    });
+    await until(() => row(container!, 'published:hub_unpaired') !== null);
+
+    // Refresh failure keeps existing list and shows error note.
+    failDirectory = true;
+    await act(async () => {
+      button(container!, t('hubs.refresh'))!.click();
+      await Promise.resolve();
+    });
+    await until(() => container!.textContent!.includes(t('error.timeout')));
+    expect(row(container!, 'published:hub_unpaired')).not.toBeNull();
+
+    // Tapping unpaired published hub opens PairPage.
+    await act(async () => {
+      (row(container!, 'published:hub_unpaired')!.querySelector('.ui-row-main') as HTMLButtonElement).click();
+    });
+    expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'menu', menu: 'pair' });
+
+    // On HubPage, tapping the pinned key fingerprint row copies it and shows feedback.
+    let copied = '';
+    const origClip = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => void (copied = text) },
+    });
+    cleanups.push(() => {
+      if (origClip) Object.defineProperty(navigator, 'clipboard', origClip);
+      else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+    });
+    act(() => navigate({ page: 'menu', menu: 'hub', hubId: 'hub_paired' }));
+    await until(() => row(container!, 'key') !== null);
+    await act(async () => {
+      (row(container!, 'key')!.querySelector('.ui-row-main') as HTMLButtonElement).click();
+      await Promise.resolve();
+    });
+    expect(copied).toBe(keyFingerprint(base64UrlDecode(pubkey)));
+    expect(row(container!, 'key')!.textContent).toContain(t('session.copied'));
+  });
+
+  it('dismisses session queueError and resets it when switching to another session', async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    let ops: MobileOpsClient | null = null;
+    startAt(at({ page: 'chat', machineId: 'm1', chatId: 'c1' }));
+    useMobileStore.setState({
+      locale: 'en',
+      account: null,
+      pairings: [],
+      activeHubId: 'hub_err',
+      connectionStatus: 'disconnected',
+      uncertainActions: [],
+      machines: [{ id: 'm1', label: 'Studio', kind: 'local', status: 'ready' }],
+      chatStates: {
+        m1: {
+          c1: {
+            id: 'c1',
+            kind: 'claude',
+            title: 'One',
+            cwd: '/w/app',
+            state: 'working',
+            status: 'working',
+            unread: false,
+            updated: new Date().toISOString(),
+            seq: 1,
+          },
+          c2: {
+            id: 'c2',
+            kind: 'claude',
+            title: 'Two',
+            cwd: '/w/app',
+            state: 'idle',
+            status: 'idle',
+            unread: false,
+            updated: new Date().toISOString(),
+            seq: 1,
+          },
+        },
+      },
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    await act(async () => {
+      mountedRoot!.render(<App cloud={null} store={store} autoConnect={false} onOpsClientReady={(c) => (ops = c)} />);
+    });
+    const fake = createFakeLink();
+    act(() => {
+      ops!.attachLink(fake.link);
+      useMobileStore.getState().setConnection({ status: 'connected' });
+    });
+
+    // Trigger a queueError via ChatSessionMenu -> Stop the turn failing.
+    act(() => navigate({ page: 'sessionMenu' }));
+    await until(() => container!.querySelector('[data-action="stop"]') !== null);
+    await act(async () => {
+      (container!.querySelector('[data-action="stop"] .ui-row-main') as HTMLButtonElement).click();
+    });
+    const cancelOp = fake.sent.find((s) => s.op === 'chat.cancel')!;
+    await act(async () => {
+      cancelOp.lose('disconnected');
+      await Promise.resolve();
+    });
+    await until(() => container!.querySelector('.m-session-error') !== null);
+    expect(container!.querySelector('.m-session-error')!.textContent).toContain(t('error.outcome_unknown'));
+
+    // Dismiss button clears it.
+    await act(async () => {
+      (container!.querySelector('.m-session-error button') as HTMLButtonElement).click();
+    });
+    expect(container!.querySelector('.m-session-error')).toBeNull();
+
+    // Trigger again, then switch to chat c2: queueError resets automatically.
+    await until(() => useMobileStore.getState().nav.at(-1)?.page === 'chat');
+    act(() => navigate({ page: 'sessionMenu' }));
+    await until(() => container!.querySelector('[data-action="stop"]') !== null);
+    await act(async () => {
+      (container!.querySelector('[data-action="stop"] .ui-row-main') as HTMLButtonElement).click();
+    });
+    const cancelOp2 = fake.sent.filter((s) => s.op === 'chat.cancel').at(-1)!;
+    await act(async () => {
+      cancelOp2.lose('disconnected');
+      await Promise.resolve();
+    });
+    await until(() => container!.querySelector('.m-session-error') !== null);
+    act(() => navigate({ page: 'chat', machineId: 'm1', chatId: 'c2' }));
+    await until(() => container!.querySelector('.m-session-error') === null);
   });
 
   it('says why a pairing cannot start: a self-signed-only Hub, a cloud payload while signed out', async () => {

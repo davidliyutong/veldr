@@ -34,6 +34,7 @@ import {
 } from '../model/workspaces.ts';
 import { NO_CORE, type MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore, type MobileAppState } from '../state/mobileStore.ts';
+import { errorText } from '../ui/errorText.ts';
 import type { PendingApprovalProbe } from './approvalProbe.ts';
 import { basePage } from './nav.ts';
 import { navigate } from './navigation.ts';
@@ -101,6 +102,7 @@ export function useHubSync({
   setQueueError,
 }: UseHubSyncDeps) {
   const setSyncing = useMobileStore((s) => s.setSyncing);
+  const setSyncError = useMobileStore((s) => s.setSyncError);
   const setMachines = useMobileStore((s) => s.setMachines);
   const setMachineLayout = useMobileStore((s) => s.setMachineLayout);
   const setMachineCore = useMobileStore((s) => s.setMachineCore);
@@ -157,21 +159,26 @@ export function useHubSync({
           if (reply.ok) {
             setMachineCore(machineId, true);
             setMachineLayout(machineId, parseHubLayout(reply.result));
+            setSyncError(null);
           } else if (reply.error === NO_CORE) {
             // No terminal core runs there, and the read started none: no
             // session is open on the machine.
             setMachineCore(machineId, false);
             setMachineLayout(machineId, []);
+          } else if (opsRef.current === ops && ops.connected) {
+            setSyncError(errorText(reply.error));
           }
         })
-        .catch(() => {})
+        .catch((err: unknown) => {
+          if (opsRef.current === ops && ops.connected) setSyncError(errorText(err));
+        })
         .finally(() => {
           if (watchedMachineRef.current !== machineId && opsRef.current === ops && ops.connected) {
             ignore(() => ops.unwatchTerminals(machineId));
           }
         });
     },
-    [opsRef, syncedMachinesRef, watchedMachineRef, setMachineLayout, setMachineCore, readAtRef, unconfirmedMachinesRef],
+    [opsRef, syncedMachinesRef, watchedMachineRef, setMachineLayout, setMachineCore, setSyncError, readAtRef, unconfirmedMachinesRef],
   );
 
   useEffect(() => {
@@ -224,17 +231,28 @@ export function useHubSync({
         approvalProbe.reset();
       }
       setSyncing(true);
+      setSyncError(null);
       try {
+        let machinesErr: unknown = null;
+        let inboxErr: unknown = null;
         const [, machinesReply, inboxReply] = await Promise.all([
           ops.subscribeInbox().promise.catch(() => null),
-          ops.listMachines().promise.catch(() => null),
-          ops.listInbox().promise.catch(() => null),
+          ops.listMachines().promise.catch((err: unknown) => {
+            machinesErr = err;
+            return null;
+          }),
+          ops.listInbox().promise.catch((err: unknown) => {
+            inboxErr = err;
+            return null;
+          }),
         ]);
 
         if (inboxReply?.ok) {
           const snapshot = parseChatStatesSnapshot(inboxReply.result);
           setAllChatStates(snapshot);
           for (const [mId, byId] of Object.entries(snapshot)) noteChats(mId, Object.values(byId));
+        } else if (opsRef.current === ops && ops.connected) {
+          setSyncError(errorText(inboxReply ? inboxReply.error : inboxErr));
         }
 
         if (machinesReply?.ok && Array.isArray(machinesReply.result)) {
@@ -243,6 +261,8 @@ export function useHubSync({
           for (const m of list) {
             if (m.status === 'ready') syncMachine(m.id, true);
           }
+        } else if (opsRef.current === ops && ops.connected) {
+          setSyncError(errorText(machinesReply ? machinesReply.error : machinesErr));
         }
         // The machine the user is among is followed again on a new session.
         const m = watchedMachineRef.current;
@@ -268,6 +288,7 @@ export function useHubSync({
       watchedMachineRef,
       noteChats,
       setSyncing,
+      setSyncError,
       setAllChatStates,
       setMachines,
       syncMachine,

@@ -6,7 +6,7 @@
 // The workspaces' rows are selected together (a row's sheet's Select): the
 // bar then counts them, and the actions on them are at the foot.
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, CircleHelp, QrCode, Server } from 'lucide-react';
+import { ChevronDown, CircleHelp, QrCode, Server, UserRound } from 'lucide-react';
 import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
 import { StatusDot } from '../../../web/src/ui/Badge.tsx';
 import { Dialog } from '../../../web/src/ui/Dialog.tsx';
@@ -14,7 +14,7 @@ import { HoldButton } from '../../../web/src/ui/HoldButton.tsx';
 import { ListRow } from '../../../web/src/ui/ListRow.tsx';
 import { Spinner } from '../../../web/src/ui/Spinner.tsx';
 import { useAsyncAction } from '../../../web/src/ui/useAsyncAction.ts';
-import { EmptyState, LoadingState } from '../../../web/src/ui/States.tsx';
+import { EmptyState, ErrorState, LoadingState } from '../../../web/src/ui/States.tsx';
 import { APP_NAME } from '../brand.ts';
 import { useApp } from '../app/context.ts';
 import { navigate } from '../app/navigation.ts';
@@ -196,6 +196,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
   const activeHubId = useMobileStore((s) => s.activeHubId);
   const status = useMobileStore((s) => s.connectionStatus);
   const syncing = useMobileStore((s) => s.syncing);
+  const syncError = useMobileStore((s) => s.syncError);
   const uncertain = useMobileStore((s) => s.uncertainActions);
   const pendingApprovals = useMobileStore((s) => s.pendingApprovals);
   const coreless = useMobileStore((s) => s.coreless);
@@ -248,6 +249,46 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
   );
 
   if (pairings.length === 0 && !connected) {
+    if (!hub.bootHydrated) {
+      return (
+        <Page bar={bar} className="m-home">
+          <LoadingState />
+        </Page>
+      );
+    }
+    if (hub.hasStoredCloudPairings && hub.cloud) {
+      if (hub.cloudAuthState === 'checking') {
+        return (
+          <Page bar={bar} className="m-home">
+            <LoadingState />
+          </Page>
+        );
+      }
+      if (hub.cloudAuthState === 'unreachable') {
+        return (
+          <Page bar={bar} className="m-home">
+            <ErrorState onRetry={() => void hub.retryCloudBoot()}>{t('home.cloudUnreachable')}</ErrorState>
+          </Page>
+        );
+      }
+      if (hub.cloudAuthState === 'signed_out') {
+        return (
+          <Page bar={bar} className="m-home">
+            <EmptyState
+              icon={<UserRound />}
+              action={
+                <button type="button" className="primary" onClick={() => navigate({ page: 'menu', menu: 'hubs' })}>
+                  {t('auth.signIn')}
+                </button>
+              }
+            >
+              <div className="m-empty-title">{t('home.signInTitle')}</div>
+              <div>{t('home.signInHint')}</div>
+            </EmptyState>
+          </Page>
+        );
+      }
+    }
     return (
       <Page bar={bar} className="m-home">
         <EmptyState
@@ -424,16 +465,20 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
 
       {!hasRows &&
         (connected && !syncing ? (
-          <EmptyState
-            action={
-              <button type="button" onClick={() => navigate({ page: 'menu', menu: 'notOpen' })}>
-                {t('menu.notOpen')}
-              </button>
-            }
-          >
-            <div className="m-empty-title">{t('home.emptyTitle')}</div>
-            <div>{t('home.emptyHint')}</div>
-          </EmptyState>
+          syncError ? (
+            <ErrorState onRetry={() => void hub.syncAllHubData(true)}>{syncError}</ErrorState>
+          ) : (
+            <EmptyState
+              action={
+                <button type="button" onClick={() => navigate({ page: 'menu', menu: 'notOpen' })}>
+                  {t('menu.notOpen')}
+                </button>
+              }
+            >
+              <div className="m-empty-title">{t('home.emptyTitle')}</div>
+              <div>{t('home.emptyHint')}</div>
+            </EmptyState>
+          )
         ) : status === 'connecting' || status === 'reconnecting' || syncing ? (
           <LoadingState>{pairing ? t('home.loading', { hub: hubLabel(pairing) }) : undefined}</LoadingState>
         ) : (

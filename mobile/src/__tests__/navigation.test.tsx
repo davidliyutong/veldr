@@ -22,6 +22,7 @@ import {
   popTo,
   pushEntry,
   readStack,
+  SELECT_HISTORY_KEY,
   type HistoryLike,
   type NavEntry,
   type NavStack,
@@ -196,6 +197,51 @@ describe('the stack in the history', () => {
     const k = keeper(other);
     k.nav.start();
     expect(k.stack()).toEqual(HOME_STACK);
+  });
+
+  it('pushes and pops a selection-mode history entry so Back exits selection without leaving the page', () => {
+    const mem = memoryHistory();
+    let stack: NavStack = HOME_STACK;
+    let exited = 0;
+    const nav = new NavHistory({
+      history: mem.history,
+      target: mem.target,
+      get: () => stack,
+      set: (s) => (stack = s),
+      onSelectExit: () => exited++,
+    });
+    nav.start();
+    nav.push(MENU);
+    expect(mem.index).toBe(1);
+
+    // Entering selection pushes an entry on top of MENU.
+    nav.pushSelect('notOpen');
+    expect(mem.index).toBe(2);
+    expect((mem.history.state as Record<string, unknown>)[SELECT_HISTORY_KEY]).toBe('notOpen');
+
+    // Back pops selection and keeps MENU.
+    mem.history.go(-1);
+    mem.settle();
+    expect(exited).toBe(1);
+    expect(stack).toEqual([HOME, MENU]);
+    expect(mem.index).toBe(1);
+
+    // Entering selection and cancelling pops the selection history entry cleanly.
+    nav.pushSelect('notOpen');
+    expect(mem.index).toBe(2);
+    nav.popSelect();
+    mem.settle();
+    expect(mem.index).toBe(1);
+    expect(stack).toEqual([HOME, MENU]);
+
+    // Pushing a new place while selecting replaces the selection entry and exits selection.
+    nav.pushSelect('notOpen');
+    expect(mem.index).toBe(2);
+    nav.push(APPEARANCE);
+    expect(exited).toBe(3);
+    expect(mem.index).toBe(2);
+    expect((mem.history.state as Record<string, unknown>)[SELECT_HISTORY_KEY]).toBeUndefined();
+    expect(stack).toEqual([HOME, MENU, APPEARANCE]);
   });
 });
 

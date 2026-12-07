@@ -72,6 +72,8 @@ export interface MobileAppState {
   noiseVerified: boolean;
   leaseExpiresAt: number | null;
   syncing: boolean;
+  /** Error text from the last hub sync read failure (cleared on retry/success or hub switch). */
+  syncError: string | null;
 
   // Live Hub data (strictly cleared on Hub / Account switch)
   machines: readonly HubMachineState[];
@@ -119,6 +121,7 @@ export interface MobileAppState {
     leaseExpiresAt?: number | null;
   }) => void;
   setSyncing: (syncing: boolean) => void;
+  setSyncError: (err: string | null) => void;
 
   setMachines: (machines: readonly HubMachineState[]) => void;
   upsertMachine: (machine: HubMachineState) => void;
@@ -162,6 +165,7 @@ export interface MobileAppState {
 function emptyHubData() {
   return {
     syncing: false,
+    syncError: null as string | null,
     machines: [] as readonly HubMachineState[],
     layouts: {} as Readonly<Record<string, readonly ParsedLayoutWorkspace[]>>,
     coreless: {} as Readonly<Record<string, true>>,
@@ -245,6 +249,9 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   },
   setSyncing(syncing) {
     set({ syncing });
+  },
+  setSyncError(syncError) {
+    set({ syncError });
   },
 
   setMachines(machines) {

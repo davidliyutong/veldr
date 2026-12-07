@@ -6,6 +6,7 @@
 // repeats.
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ClipboardPaste, KeyboardOff } from 'lucide-react';
+import { APP_SLUG } from '../brand.ts';
 import { t } from '../i18n/index.ts';
 import { FIXED_ROW, PAGES, type BarIcon, type BarKey, type BarSendKey } from '../terminal/keybar.ts';
 import { holdToRepeat, type StickyModifiers } from '../terminal/keys.ts';
@@ -101,9 +102,39 @@ function Key({ k, mods, onKey, onAction, disabled }: { readonly k: BarKey } & Ke
   );
 }
 
+/** Where the second row's last shown page index is kept on this phone (localStorage). */
+export const KEYBAR_PAGE_KEY = `${APP_SLUG}.mobile.keybarPage`;
+
+function readKeyBarPage(): number {
+  try {
+    const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(KEYBAR_PAGE_KEY);
+    if (raw === null) return 0;
+    const n = Number.parseInt(raw, 10);
+    return Number.isInteger(n) && n >= 0 && n < PAGES.length ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeKeyBarPage(page: number): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(KEYBAR_PAGE_KEY, String(page));
+  } catch {
+    // private window without storage
+  }
+}
+
 export function KeyBar(props: KeyBarProps) {
   const pagesRef = useRef<HTMLDivElement>(null);
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState<number>(() => readKeyBarPage());
+  useEffect(() => {
+    const el = pagesRef.current;
+    if (!el || page === 0) return;
+    const target = el.children[page] as HTMLElement | undefined;
+    if (target) el.scrollLeft = target.offsetLeft;
+    // Restore persisted page position on mount only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // The page shown: the last one starting before the middle of the row (a
   // page wider than the screen scrolls through before the next).
   const onScroll = () => {
@@ -115,6 +146,7 @@ export function KeyBar(props: KeyBarProps) {
       if ((c as HTMLElement).offsetLeft <= mid) shown = i;
     });
     setPage(shown);
+    writeKeyBarPage(shown);
   };
   return (
     <div className="m-keybar" role="toolbar" aria-label={t('terminal.keys')}>

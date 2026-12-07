@@ -26,6 +26,7 @@ import {
 } from '../storage/index.ts';
 import type { BrowserWebRtcConnectOptions, BrowserWebRtcTransport, HublinkChannel } from '../transport/index.ts';
 import { HOME_STACK } from '../app/nav.ts';
+import { LAST_CHOSEN_HUB_KEY, writeLastChosenHubId } from '../app/helpers.ts';
 import { navigate } from '../app/navigation.ts';
 import { createFakeLink } from './fakeLink.ts';
 import { hubRig, type Cleanups, type HubRig } from './hubRig.ts';
@@ -70,6 +71,7 @@ afterEach(() =>
       await teardown(...cleanups.splice(0).reverse());
     },
     () => vi.useRealTimers(),
+    () => localStorage.removeItem(LAST_CHOSEN_HUB_KEY),
     () => void delete (document as { visibilityState?: unknown }).visibilityState,
   ),
 );
@@ -257,6 +259,22 @@ describe('which Hub the phone reconnects to', () => {
     expect(lab.urls).toHaveLength(1);
     expect(state().connectionStatus).toBe('disconnected');
   });
+
+  it('prefers the Hub the user last explicitly chose at boot over lastConnectedAt', async () => {
+    const lab = hubRig(cleanups);
+    const home = hubRig(cleanups);
+    const phone = await phonePairedWith([
+      ['lab', lab],
+      ['home', home],
+    ]);
+    // lab has newer lastConnectedAt (5000 vs 4999), but user explicitly chose home.
+    writeLastChosenHubId(home.identity.hubId);
+    await mount(phone.store, phone.connectWss);
+    await until(() => state().connectionStatus === 'connected');
+    expect(state().activeHubId).toBe(home.identity.hubId);
+    expect(home.urls).toEqual(['wss://home.test/hublink']);
+    expect(lab.urls).toEqual([]);
+  });
 });
 
 describe('connecting again with backoff', () => {
@@ -290,20 +308,40 @@ describe('connecting again with backoff', () => {
     expect(state().statusMessage).toBeNull();
   });
 
-  it('keeps retrying an unreachable Hub without end, at most 30 s apart', async () => {
-    const phone = await phonePairedWith([['lab', hubRig(cleanups)]]);
+  it('keeps retrying an unreachable Hub without end, at most 30 s apart', { timeout: 15_000 }, async () => {
+    // Pure in-memory store and rejected connectWss: disable wall-clock drift so
+    // parallel CPU load cannot shift the exact backoff timer schedule.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const keys = await generateMobileDeviceKeyBundle(LOCAL_ACCOUNT_ID);
+    await store.saveDeviceKeys(keys);
+    await store.savePairing({
+      accountId: LOCAL_ACCOUNT_ID,
+      hubId: 'hub_unreachable',
+      hubName: 'lab',
+      hubPubkey: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8',
+      deviceId: 'dev_unreachable',
+      deviceName: 'Phone',
+      directEndpoints: [{ kind: 'wss', url: 'wss://lab.test/hublink', priority: 0 }],
+      pushRoutingId: null,
+      pushPubkey: null,
+      pairedAt: 100,
+      revoked: false,
+    });
     let attempts = 0;
-    await mount(phone.store, () => {
+    await mount(store, () => {
       attempts++;
       return Promise.reject(new Error('tls_or_network_error'));
     });
-    await until(() => attempts === 1 && state().connectionStatus === 'reconnecting');
+    await elapse(0);
+    expect(attempts).toBe(1);
+    expect(state().connectionStatus).toBe('reconnecting');
     expect(state().statusMessage).toBe(t('status.hubUnreachable'));
     // 1, 2, 4, 8, 16, then 30 s apart.
     for (const wait of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]) {
       await elapse(wait);
     }
-    await until(() => attempts === 9);
+    expect(attempts).toBe(9);
     await elapse(29_000);
     expect(attempts).toBe(9);
     expect(state().connectionStatus).toBe('reconnecting');
@@ -507,6 +545,55 @@ describe('a cloud pairing over WebRTC', () => {
     await elapse(120_000);
     expect(phone.calls).toHaveLength(1);
     expect(state().connectionStatus).toBe('revoked');
+  });
+
+  it('shows a sign-in prompt on 401 when Cloud-paired Hubs exist instead of first-run pairing', async () => {
+    const lab = hubRig(cleanups);
+    const phone = await cloudPhone(lab);
+    const signedOutCloud = new MobileCloudClient({
+      baseUrl: 'https://cloud.example.test',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/info')) return Response.json({ name: 'Cloud', version: '1', setup_required: false });
+        if (url.endsWith('/api/auth/me')) return Response.json({ error: 'unauthorized' }, { status: 401 });
+        return Response.json({ error: 'not_found' }, { status: 404 });
+      },
+    });
+    await mount(phone.store, phone.connectWss, { cloud: signedOutCloud, connectRtc: phone.connectRtc });
+    await until(() => container!.textContent!.includes(t('home.signInTitle')));
+    expect(container!.textContent).not.toContain(t('home.pairTitle'));
+    await act(async () => button(container!, t('auth.signIn'))!.click());
+    expect(state().nav.at(-1)).toEqual({ page: 'menu', menu: 'hubs' });
+  });
+
+  it('shows Cloud unreachable when boot auth fails on network error and retries on online', async () => {
+    const lab = hubRig(cleanups);
+    const phone = await cloudPhone(lab);
+    let online = false;
+    let meCalls = 0;
+    const flakyCloud = new MobileCloudClient({
+      baseUrl: 'https://cloud.example.test',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (!online) throw new TypeError('network down');
+        if (url.endsWith('/api/info')) return Response.json({ name: 'Cloud', version: '1', setup_required: false });
+        if (url.endsWith('/api/auth/me')) {
+          meCalls++;
+          return Response.json({ user: USER });
+        }
+        if (url.endsWith('/v1/directory/hubs')) return Response.json({ hubs: [] });
+        return Response.json({ error: 'not_found' }, { status: 404 });
+      },
+    });
+    await mount(phone.store, phone.connectWss, { cloud: flakyCloud, connectRtc: phone.connectRtc });
+    await until(() => container!.textContent!.includes(t('home.cloudUnreachable')));
+    expect(container!.textContent).not.toContain(t('home.pairTitle'));
+
+    // Network comes back: online event retries Cloud auth and connects to the stored Cloud Hub.
+    online = true;
+    await fire(window, 'online');
+    await until(() => meCalls >= 1 && state().connectionStatus === 'connected');
+    expect(state().activeHubId).toBe(lab.identity.hubId);
   });
 });
 

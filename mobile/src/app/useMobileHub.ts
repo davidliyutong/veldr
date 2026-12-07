@@ -23,7 +23,7 @@
 //     attaches its chat again itself (ChatPage, ../chat/source.ts), and a
 //     terminal's view its terminal (TerminalScreen, ../terminal/link.ts).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MobileCloudClient, type CloudDirectoryHub, type CloudServerInfo, type ConnectWss } from '../auth/index.ts';
+import { CloudApiError, MobileCloudClient, type CloudDirectoryHub, type CloudServerInfo, type ConnectWss } from '../auth/index.ts';
 import { loadMobileRuntimeConfig, type MobileRuntimeConfig } from '../config.ts';
 import { t } from '../i18n/index.ts';
 import type { AgentStatus } from '../model/workspaces.ts';
@@ -53,6 +53,7 @@ import {
   FOREGROUND_PING_TIMEOUT_MS,
   persistConnectedSession,
   readInitialDeepLink,
+  readLastChosenHubId,
   reconnectDelay,
   STABLE_SESSION_MS,
   type PendingDeepLink,
@@ -66,6 +67,9 @@ import { useHubSync } from './useHubSync.ts';
 
 /** Opens the WebRTC transport to a cloud pairing's Hub. */
 export type ConnectRtc = (opts: BrowserWebRtcConnectOptions) => Promise<BrowserWebRtcTransport>;
+
+/** Outcome of checking Cloud sign-in (`/api/auth/me`) at boot or retry. */
+export type CloudAuthState = 'checking' | 'ok' | 'signed_out' | 'unreachable';
 
 export interface UseMobileHubOptions {
   readonly injectedCloud?: MobileCloudClient | null;
@@ -106,6 +110,12 @@ export function useMobileHub({
   const [mfaPending, setMfaPending] = useState(false);
   const [directoryHubs, setDirectoryHubs] = useState<readonly CloudDirectoryHub[]>([]);
   const [bootHydrated, setBootHydrated] = useState(false);
+  const [hasStoredCloudPairings, setHasStoredCloudPairings] = useState(false);
+  const [cloudAuthState, setCloudAuthState] = useState<CloudAuthState>('checking');
+  const cloudAuthStateRef = useRef<CloudAuthState>(cloudAuthState);
+  cloudAuthStateRef.current = cloudAuthState;
+  const cloudBootGenRef = useRef(0);
+  const cloudBootInFlightRef = useRef(false);
   const [notifyPerm, setNotifyPerm] = useState<LocalNotificationPermission>(() => getNotificationPermission());
   const [queueError, setQueueError] = useState<string | null>(null);
 
@@ -148,10 +158,12 @@ export function useMobileHub({
    * and those of the signed-in cloud account. */
   const loadPairings = useCallback(
     async (accountId: string | null): Promise<HubPairingRecord[]> => {
-      const [direct, viaCloud] = await Promise.all([
+      const [direct, viaCloud, all] = await Promise.all([
         storage.listPairingsForAccount(LOCAL_ACCOUNT_ID),
         accountId ? storage.listPairingsForAccount(accountId) : Promise.resolve([]),
+        storage.listAllPairings(),
       ]);
+      setHasStoredCloudPairings(all.some((p) => p.accountId !== LOCAL_ACCOUNT_ID));
       return [...direct, ...viaCloud].sort((a, b) => b.pairedAt - a.pairedAt);
     },
     [storage],
@@ -287,59 +299,109 @@ export function useMobileHub({
     setQueueError,
   });
 
+  const pickInitialHubId = useCallback((list: readonly HubPairingRecord[]): string | null => {
+    if (list.length === 0) return null;
+    const preferred = readLastChosenHubId();
+    if (preferred && list.some((p) => p.hubId === preferred)) return preferred;
+    return list[0]!.hubId;
+  }, []);
+
+  const runCloudBoot = useCallback(
+    async (isInitial: boolean) => {
+      if (!isInitial && cloudBootInFlightRef.current) return;
+      const gen = ++cloudBootGenRef.current;
+      const active = () => gen === cloudBootGenRef.current;
+      cloudBootInFlightRef.current = true;
+      if (isInitial) setBootHydrated(false);
+      try {
+        if (isInitial) {
+          const shown = await loadPairings(useMobileStore.getState().account?.id ?? null);
+          if (!active()) return;
+          setPairings(shown);
+          if (!useMobileStore.getState().activeHubId && shown.length > 0) setActiveHub(pickInitialHubId(shown));
+        }
+
+        if (!cloud) {
+          setCloudInfo(null);
+          setMfaPending(false);
+          setDirectoryHubs([]);
+          setCloudAuthState('ok');
+          setBootHydrated(true);
+          return;
+        }
+
+        setCloudAuthState('checking');
+        const [info, meResult] = await Promise.all([
+          cloud.getInfo().catch(() => null),
+          cloud.getMe().then(
+            (me) => ({ ok: true as const, me }),
+            (err: unknown) => ({ ok: false as const, err }),
+          ),
+        ]);
+        if (!active()) return;
+        if (info) setCloudInfo(info);
+        else if (isInitial) setCloudInfo(null);
+
+        if (!meResult.ok) {
+          setMfaPending(false);
+          setCloudAuthState(
+            meResult.err instanceof CloudApiError && (meResult.err.status === 401 || meResult.err.status === 403)
+              ? 'signed_out'
+              : 'unreachable',
+          );
+          setBootHydrated(true);
+          return;
+        }
+
+        if (!meResult.me) {
+          setMfaPending(false);
+          setCloudAuthState('signed_out');
+          setBootHydrated(true);
+          return;
+        }
+
+        if (meResult.me.mfa_pending) {
+          setMfaPending(true);
+          setCloudAuthState('signed_out');
+          setBootHydrated(true);
+          return;
+        }
+
+        setMfaPending(false);
+        setCloudAuthState('ok');
+        opsRef.current?.replaceUncertainActions([]);
+        setAccount(meResult.me.user);
+        const [saved, hubs] = await Promise.all([loadPairings(meResult.me.user.id), cloud.listDirectoryHubs().catch(() => [])]);
+        if (!active()) return;
+        setPairings(saved);
+        setDirectoryHubs(hubs);
+        if (saved.length > 0) {
+          setActiveHub(pickInitialHubId(saved));
+        }
+        setBootHydrated(true);
+      } catch {
+        if (active()) {
+          setCloudAuthState(cloud ? 'unreachable' : 'ok');
+          setBootHydrated(true);
+        }
+      } finally {
+        if (active()) cloudBootInFlightRef.current = false;
+      }
+    },
+    [cloud, loadPairings, pickInitialHubId, setAccount, setPairings, setActiveHub],
+  );
+
+  const retryCloudBoot = useCallback(() => runCloudBoot(false), [runCloudBoot]);
+
   // On mount / cloud change: load direct pairings first, then query Cloud `/api/info` and `/api/auth/me`.
   useEffect(() => {
     if (!cloudResolved) return;
-    let active = true;
-    setBootHydrated(false);
-    void (async () => {
-      const shown = await loadPairings(useMobileStore.getState().account?.id ?? null);
-      if (!active) return;
-      setPairings(shown);
-      if (!useMobileStore.getState().activeHubId && shown.length > 0) setActiveHub(shown[0]!.hubId);
-
-      if (!cloud) {
-        setCloudInfo(null);
-        setMfaPending(false);
-        setDirectoryHubs([]);
-        setBootHydrated(true);
-        return;
-      }
-
-      const [info, me] = await Promise.all([cloud.getInfo().catch(() => null), cloud.getMe().catch(() => null)]);
-      if (!active) return;
-      setCloudInfo(info);
-
-      if (!me) {
-        setMfaPending(false);
-        setBootHydrated(true);
-        return;
-      }
-
-      if (me.mfa_pending) {
-        setMfaPending(true);
-        setBootHydrated(true);
-        return;
-      }
-
-      setMfaPending(false);
-      opsRef.current?.replaceUncertainActions([]);
-      setAccount(me.user);
-      const [saved, hubs] = await Promise.all([loadPairings(me.user.id), cloud.listDirectoryHubs().catch(() => [])]);
-      if (!active) return;
-      setPairings(saved);
-      setDirectoryHubs(hubs);
-      if (saved.length > 0) {
-        setActiveHub(saved[0]!.hubId);
-      }
-      setBootHydrated(true);
-    })().catch(() => {
-      if (active) setBootHydrated(true);
-    });
+    void runCloudBoot(true);
     return () => {
-      active = false;
+      cloudBootGenRef.current++;
+      cloudBootInFlightRef.current = false;
     };
-  }, [cloudResolved, cloud, loadPairings, setAccount, setPairings, setActiveHub]);
+  }, [cloudResolved, runCloudBoot]);
 
   // A cloud pairing without a name of its Hub's own is named by the
   // directory's entry of its Hub, until the Hub tells its name itself.
@@ -367,12 +429,21 @@ export function useMobileHub({
   }, [cloud, account?.id, mfaPending]);
 
   const namespaceAccountId = activeNamespace({ pairings, activeHubId, account })?.accountId ?? null;
+  const prevNamespaceRef = useRef<string | null>(null);
 
   // Hydrate isolated `(accountId, hubId)` session & UI state whenever active account/Hub changes.
   useEffect(() => {
+    const nextNs = namespaceAccountId && activeHubId ? `${namespaceAccountId}:${activeHubId}` : null;
+    // Synchronously drop queued ops whenever switching away from a previous Hub
+    // so ops queued while disconnected can NEVER leak across Hub boundaries.
+    if (prevNamespaceRef.current !== null && prevNamespaceRef.current !== nextNs) {
+      opsRef.current?.dropQueued('hub_changed');
+    }
+    prevNamespaceRef.current = nextNs;
     // Synchronously clear previous namespace's uncertain actions so switching
     // (accountId, hubId) can NEVER leak actions across namespace boundaries.
     opsRef.current?.replaceUncertainActions([]);
+    setQueueError(null);
     if (!namespaceAccountId || !activeHubId) {
       setUncertainActions([]);
       return;
@@ -481,6 +552,7 @@ export function useMobileHub({
       connectingHubRef.current = pairing.hubId;
 
       if (pairing.hubId !== useMobileStore.getState().activeHubId) {
+        opsRef.current?.dropQueued('hub_changed');
         opsRef.current?.replaceUncertainActions([]);
         setActiveHub(pairing.hubId);
       }
@@ -676,6 +748,10 @@ export function useMobileHub({
       const deepHubId = pendingDeepLinkRef.current?.hubId;
       let chosen: HubPairingRecord | undefined = deepHubId ? connectable.find((p) => p.hubId === deepHubId) : undefined;
       if (!chosen) {
+        const preferredId = readLastChosenHubId();
+        if (preferredId) chosen = connectable.find((p) => p.hubId === preferredId);
+      }
+      if (!chosen) {
         const sessions = await Promise.all(
           connectable.map(async (p) => ({
             pairing: p,
@@ -711,7 +787,11 @@ export function useMobileHub({
    * died meanwhile must answer a PING in short order, else it is dropped
    * and the active Hub connected anew; without a session, connect now. */
   const resumeConnection = useCallback(() => {
-    if (!autoConnect || userDisconnectedRef.current || !pageActive()) return;
+    if (!autoConnect || !pageActive()) return;
+    if (cloud && !useMobileStore.getState().account && cloudAuthStateRef.current === 'unreachable') {
+      void retryCloudBoot();
+    }
+    if (userDisconnectedRef.current) return;
     const session = sessionRef.current;
     if (session) {
       if (checkingSessionRef.current) return;
@@ -738,7 +818,7 @@ export function useMobileHub({
     clearReconnectTimer();
     reconnectAttemptsRef.current = 0;
     void connectToHubRef.current(pairing, { isReconnect: true });
-  }, [autoConnect, cloud, mfaPending, clearReconnectTimer, dropSession, setConnection]);
+  }, [autoConnect, cloud, mfaPending, clearReconnectTimer, dropSession, setConnection, retryCloudBoot]);
 
   /** The page goes away (frozen, cached or closed): the session ends with a
    * GOAWAY so the Hub frees its slot at once; nothing retries meanwhile. */
@@ -837,6 +917,11 @@ export function useMobileHub({
     storage,
     connectWss,
     cloudInfo,
+    bootHydrated,
+    hasStoredCloudPairings,
+    cloudAuthState,
+    setCloudAuthState,
+    retryCloudBoot,
     mfaPending,
     setMfaPending,
     directoryHubs,

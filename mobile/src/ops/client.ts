@@ -308,6 +308,24 @@ export class MobileOpsClient {
   }
 
   /**
+   * Drains every still-queued operation (control, terminal and poll) as failed
+   * without quarantining it into `uncertain` — used when switching hubs so
+   * ops enqueued while disconnected for the previous hub can never flush onto
+   * the next hub.
+   */
+  dropQueued(reason = 'hub_changed'): void {
+    const settledAt = this.now();
+    for (const queue of [this.controlQueue, this.terminalQueue, this.pollQueue]) {
+      for (const entry of queue.drainAll()) {
+        entry.action.state = 'failed';
+        entry.action.error = reason;
+        entry.action.settledAt = settledAt;
+        entry.reject(new Error(`Dropped queued op (${reason})`));
+      }
+    }
+  }
+
+  /**
    * Executes a mobile operation through the strict v1 allowlist and bounded queues.
    * Rejects immediately with `MobileOpForbiddenError` for any disallowed op (files, vault,
    * VS Code, GUI, generic HTTP forwarding, etc.).

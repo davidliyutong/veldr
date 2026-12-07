@@ -26,12 +26,22 @@ vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.t
 vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
 vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
+import { forgetClientScope, setClientScope } from '../../../web/src/lib/clientScope.ts';
 import { paneHandle } from '../../../web/src/state/panes.ts';
+import { t } from '../i18n/index.ts';
 import { MobileOpsClient } from '../ops/index.ts';
 import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
 import { attachHistoryLines, READABLE_FONT_PX } from '../terminal/fit.ts';
 import { REPEAT_DELAY_MS } from '../terminal/keys.ts';
-import { setFitted } from '../terminal/view.ts';
+import { PhoneTermLink } from '../terminal/link.ts';
+import {
+  clearRememberedTerminalFonts,
+  getRememberedTerminalFont,
+  MAX_ZOOM_ENTRIES,
+  setFitted,
+  setRememberedTerminalFont,
+} from '../terminal/view.ts';
+import { KEYBAR_PAGE_KEY } from '../ui/KeyBar.tsx';
 import { TerminalScreen } from '../ui/TerminalScreen.tsx';
 import { createFakeLink, type FakeLink, type SentOp } from './fakeLink.ts';
 import { stage, view } from './vtStage.ts';
@@ -70,15 +80,25 @@ const flush = async (ms = 0) => {
 };
 
 let overflow: boolean | undefined;
+let lastError: string | null = null;
 
 async function mount(): Promise<HTMLTextAreaElement> {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   overflow = undefined;
+  lastError = null;
   await act(async () => {
     root!.render(
-      <TerminalScreen ops={ops} machineId={M} terminal={T} title="shell" connected onError={() => {}} onOverflow={(o) => (overflow = o)} />,
+      <TerminalScreen
+        ops={ops}
+        machineId={M}
+        terminal={T}
+        title="shell"
+        connected
+        onError={(msg) => (lastError = msg)}
+        onOverflow={(o) => (overflow = o)}
+      />,
     );
   });
   await flush();
@@ -144,6 +164,8 @@ afterEach(() =>
       container = undefined;
     },
     () => setFitted(sessionKey(M, T), false),
+    () => clearRememberedTerminalFonts(),
+    () => localStorage.removeItem(KEYBAR_PAGE_KEY),
     () => unstage(),
     () => vi.useRealTimers(),
   ),
@@ -394,5 +416,91 @@ describe('the session’s end', () => {
     // Attached again, with a new first paint; nothing typed is sent again.
     expect(next.sent.some((s) => s.op === 'terminal.subscribe')).toBe(true);
     expect(next.sent.some((s) => s.op === 'terminal.input')).toBe(false);
+  });
+
+  it('does not queue offline soft-keyboard input into terminalQueue or quarantine it as uncertain', async () => {
+    const localOps = new MobileOpsClient();
+    const link = new PhoneTermLink(localOps);
+    const errors: unknown[] = [];
+    link.onInputError = (e) => errors.push(e);
+    const fake1 = createFakeLink();
+    localOps.attachLink(fake1.link);
+    const attachPromise = link.attach({ machine: M, terminal: T, cols: 0, rows: 0, history: 0 }, { output: () => {}, closed: () => {} });
+    const sub = fake1.sent.find((s) => s.op === 'terminal.subscribe')!;
+    fake1.emit({ v: 1, event: 'terminal.attached', data: { machineId: M, terminal: T, s: 11, cols: 80, rows: 24 } });
+    sub.resolve({ stream: 11, cols: 80, rows: 24 });
+    await attachPromise;
+
+    // Detach the link without closing the stream map first (simulating a race
+    // where write runs while disconnected): write must return early.
+    const origConnected = Object.getOwnPropertyDescriptor(MobileOpsClient.prototype, 'connected')!;
+    Object.defineProperty(localOps, 'connected', { configurable: true, get: () => false });
+    try {
+      link.write(11, enc('offline text'));
+    } finally {
+      Object.defineProperty(localOps, 'connected', origConnected);
+    }
+    expect(localOps.terminalQueueStats.size).toBe(0);
+    expect(fake1.sent.filter((s) => s.op === 'terminal.input')).toEqual([]);
+    expect(errors).toEqual(['not_connected']);
+    localOps.detachLink('disconnected');
+    expect(localOps.getUncertainActions()).toEqual([]);
+    link.dispose();
+  });
+
+  it('does not queue giveBack resize when unmounting after the Hub link was detached, and reports interactive restore errors', async () => {
+    await mount();
+    await attach();
+    await act(async () => setFitted(sessionKey(M, T), true));
+    await flush(50);
+
+    // Interactive restore failure reports an error.
+    await act(async () => setFitted(sessionKey(M, T), false));
+    const restoreOp = fake.sent.filter((s) => s.op === 'terminal.resize').at(-1)!;
+    await act(async () => {
+      restoreOp.refuse('forbidden');
+      await Promise.resolve();
+    });
+    expect(lastError).toBe(t('error.forbidden'));
+
+    // Fit again, then detach Hub A's link before unmount: unmount must not queue resize for Hub B.
+    await act(async () => setFitted(sessionKey(M, T), true));
+    await flush(50);
+    await act(async () => ops.detachLink('switch'));
+    await act(async () => root!.unmount());
+    root = undefined;
+    expect(ops.controlQueueStats.size).toBe(0);
+    const hubB = createFakeLink();
+    await act(async () => ops.attachLink(hubB.link));
+    expect(hubB.sent.filter((s) => s.op === 'terminal.resize')).toEqual([]);
+  });
+
+  it('remembers pinch-zoom text size per terminal within a bounded LRU and forgets it on Hub removal', async () => {
+    setClientScope('local/hub_zoom');
+    setRememberedTerminalFont(M, T, 16);
+    await mount();
+    await attach();
+    const host = container!.querySelector<HTMLElement>('.m-term-host')!;
+    // 100 cols at 16 px -> cell width 10 px -> host width 1000 px (larger than default 10 px font's 600 px).
+    expect(Number.parseFloat(host.style.width)).toBe(100 * Math.round(16 * 0.6));
+
+    // Bounded to MAX_ZOOM_ENTRIES (32) within the Hub's client scope.
+    setClientScope('local/hub_zoom');
+    for (let i = 0; i < MAX_ZOOM_ENTRIES + 5; i++) setRememberedTerminalFont(M, `extra_${i}`, 14);
+    expect(getRememberedTerminalFont(M, T)).toBeNull();
+    expect(getRememberedTerminalFont(M, `extra_${MAX_ZOOM_ENTRIES + 4}`)).toBe(14);
+
+    // Forgetting the Hub's client scope clears its remembered sizes.
+    forgetClientScope('local/hub_zoom');
+    expect(getRememberedTerminalFont(M, `extra_${MAX_ZOOM_ENTRIES + 4}`)).toBeNull();
+    setClientScope('');
+  });
+
+  it('remembers the KeyBar page in localStorage across remounts', async () => {
+    localStorage.setItem(KEYBAR_PAGE_KEY, '2');
+    await mount();
+    await attach();
+    const dots = [...container!.querySelectorAll('.m-keybar-dots > span')];
+    expect(dots[2]!.className).toBe('on');
   });
 });
