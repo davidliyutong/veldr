@@ -34,7 +34,7 @@ import {
 } from '../../lib/depsApi';
 import { hasMessage, locale, t } from '../../i18n';
 import { coreVersion } from '../../lib/machine';
-import { ago, Dialog, StatusBadge, type Status } from '../../ui';
+import { Dialog, since, StatusBadge, type Status } from '../../ui';
 import { depsEn, type DepsMessageKey } from '../../i18n/deps.en';
 import { registerPageItems } from './pages';
 
@@ -143,7 +143,7 @@ function providerStatus(p: HubProviderDoctorItem): Status {
 function When({ iso, words }: { iso: string; words?: (when: string) => string }) {
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return null;
-  const when = ago(ms);
+  const when = since(ms);
   return (
     <time dateTime={iso} title={new Date(ms).toLocaleString(locale)}>
       {words ? words(when) : when}

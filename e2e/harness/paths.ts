@@ -24,6 +24,8 @@ export const paths = {
   /** The built web UI, which the desktop app serves from its own
    * resources (<PREFIX>UI_DIR). */
   ui: join(repoRoot, 'web', 'dist'),
+  /** The Mobile PWA's static build (scripts/e2e.sh), as it is deployed. */
+  mobile: join(dir, 'mobile'),
   /** The same hub built again as another, newer build: it takes the
    * nodes over from the first. */
   hubNewer: join(dir, 'hub-newer'),

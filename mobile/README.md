@@ -13,8 +13,9 @@ Pure static React + Vite Progressive Web App (`mobile/`) for monitoring and oper
 - **Same-site `HttpOnly` cookie sessions (`src/auth/cloudClient.ts`):** all Cloud API requests use `credentials: 'include'`. Session tokens are never stored in `localStorage` or `sessionStorage`.
 - **Non-extractable device keys in IndexedDB (`src/storage/keys.ts`, `idb.ts`):** device Noise IK X25519, PoP signing (`ES256`/`Ed25519`), and HPKE Web Push X25519 private keys are strictly non-extractable at runtime and persisted as PKCS#8 ciphertexts wrapped under a per-bundle non-extractable `AES-256-GCM` wrapping `CryptoKey` (bypassing WebKit/Safari Bug #312279 without exposing raw private key bytes to JavaScript). All state is isolated per `(accountId, hubId)` namespace.
 - **Cross-browser camera QR scanner (`src/ui/QrScanner.tsx`):** uses native `BarcodeDetector` when supported and falls back to pure-JS `jsqr` decoding over an offscreen canvas so camera scanning works on iOS/iPadOS Safari, macOS Safari, Firefox, and Chrome.
-- **End-to-end encrypted Web Push (`src/sw.ts`, `src/push/`):** Service Worker locally decrypts HPKE ciphertexts from the Hub using the phone's non-extractable push key, falling back to a generic reminder on any decryption error.
-- **Restricted mobile operation surface (`src/ops/`):** paired phones (`device_class: "mobile"`) are limited by the Hub to the attention inbox, agent chats, and terminals.
+- **End-to-end encrypted lock-screen notifications (`src/sw.ts`, `src/push/`, [53](../docs/features/53-mobile-pwa.md#notifications)):** for Hubs paired through the Cloud, the phone registers its Web Push subscription with the Cloud and tells each Hub the routing id over its own session (again on every connection while they are on; a subscription the browser replaces is renewed by the Service Worker); the Service Worker decrypts the Hub's HPKE ciphertexts with the phone's non-extractable push key, words them in the app's language (kept in IndexedDB for it; the browser's until the user chose one), and falls back to a generic reminder on any decryption error. A Hub paired directly (direct WSS) sends no lock-screen notifications: the app tells of its agents only while it is open.
+- **Restricted mobile operation surface (`src/ops/`):** paired phones (`device_class: "mobile"`) are limited by the Hub to the attention inbox (with the coding agents' sessions in terminals: their transcripts and the choice of a session), agent chats, and terminals. A transcript's long poll has a queue of its own, so it never holds a command's place.
+- **Screens (`src/App.tsx`, `src/app/nav.ts`, `src/ui/`, [53](../docs/features/53-mobile-pwa.md#screens)):** a home list (what waits for you, then the chats, agents and terminals open in the Hub's panes), a menu (Hubs and pairing, chats not open, notifications, appearance, about) and full-screen chat and terminal pages, each place an entry of the browser's history so that the back gesture leaves one at a time. A terminal page is the web UI's terminal (`../web/src/vt`: Ghostty's emulator as WebAssembly, served from the PWA's origin and loaded with the page's chunk), shown at the size the desktop gives it in readable text, the view following the cursor, unless the user fits it to the phone (one tap in its bar), with a key bar over the keyboard ([53](../docs/features/53-mobile-pwa.md#terminals)). A terminal running a coding agent CLI opens as the agent's preview: the web UI's terminal preview (`../web/src/components/terminalPreview`) over the terminal, its transcript drawn as a chat with a bar that types into the CLI, folded onto the terminal while the agent waits there ([53](../docs/features/53-mobile-pwa.md#the-agents-preview)). The app draws with the web UI's design tokens, controls and UI kit (`../web/src`) at the touch sizes and defines no color of its own; `backend/scripts/css-tokens.ts --check` (in `make check`) holds its stylesheets to that. Appearance (light or dark, color theme, language, terminal text size) is kept on the phone.
 
 ## Deployment Modes
 
@@ -47,7 +48,7 @@ make mobile-cf-config
 make mobile-deploy
 ```
 
-In this mode the PWA hides the Cloud sign-in card and pairs directly with Hubs exposing a browser-trusted WSS endpoint (`remote.wss.listen` + trusted TLS certificate, such as Let's Encrypt or Tailscale HTTPS).
+In this mode the PWA hides the Cloud sign-in card and pairs directly with Hubs exposing a browser-trusted WSS endpoint (`remote.wss.listen` + trusted TLS certificate, such as Let's Encrypt or Tailscale HTTPS). Without the Cloud's relay there are no lock-screen notifications.
 
 #### Environment Variables for `scripts/mobile-cf-config.sh`
 
@@ -78,14 +79,15 @@ Confirm `/config.json` returns `{"cloudUrl": "https://cloud.example.com"}` (or `
    }
    ```
    (Use `{}` for direct WSS-only mode; alternatively pass `VITE_CLOUD_API_URL=https://cloud.example.com` at build time.)
-2. Build the main app and Service Worker (`mobile/dist/`):
+2. Build the main app and Service Worker (`mobile/dist/`). The app draws its chats with the web UI's modules (`web/src`), whose packages are `web/`'s: install both (`make deps`, or `pnpm -C web install` beside `pnpm -C mobile install`):
    ```bash
    pnpm -C mobile build
    ```
+   The first screen loads `index-*.js`, `index-*.css` and the web UI's messages in the phone's language (a chunk per language); a chat's page and what Markdown, code and formulas need are chunks of their own, loaded when a chat first needs them.
 3. Serve `mobile/dist/` over **HTTPS** with:
    - **SPA fallback:** rewrite unknown non-file paths to `/index.html`.
    - **Security & caching headers** matching [public/\_headers](public/_headers):
-     - `Content-Security-Policy`: `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; connect-src 'self' https: wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests`
+     - `Content-Security-Policy`: `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; connect-src 'self' https: wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests`
      - `Strict-Transport-Security: max-age=31536000; includeSubDomains`
      - `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`
      - `Permissions-Policy: camera=(self), microphone=(), geolocation=(), payment=(), usb=()` (required for the camera QR scanner)
@@ -107,7 +109,10 @@ From the repository root:
 make dev-cloud
 make dev-mobile
 
-# Run unit tests for cloud/, cloud/web/, and mobile/
+# The PWA's unit tests run with the repository's (extended ones: make test-extended)
+make test
+
+# Unit tests for cloud/ and cloud/web/
 make test-cloud
 ```
 
@@ -115,9 +120,13 @@ Package-level commands:
 
 ```bash
 pnpm -C mobile dev            # Vite dev server on :5175 (proxies /api and /v1 to 127.0.0.1:8787)
+# /fixture.html?scene=home|menu|switcher|appearance|notOpen|hub|pair|chat|terminal|terminalTui|terminalFit|sessionMenu|unpaired&theme=dark|light&lang=zh
+#   (terminal scenes: &page=0..3 the key bar's page, &mods=ctrl|ctrl2 a modifier held once or locked)
+#   on the dev server only: the screens on made-up data (src/fixture/main.tsx), to look at them
 pnpm -C mobile build          # Typecheck + build app bundle and dist/sw.js
-pnpm -C mobile test           # Vitest suite (noise, WebRTC/WSS, pairing, storage, QR scanner, SW push)
-pnpm -C mobile typecheck      # tsc --noEmit for app and Service Worker tsconfigs
+pnpm -C mobile test           # Vitest suite (noise, WebRTC/WSS, pairing, storage, QR scanner, SW push, sync, terminal and key bar); `pnpm -C mobile test <name>` for one file
+EXTENDED_TESTS=1 pnpm -C mobile test  # with the extended tests (src/__tests__/extended.ts: real waits)
+pnpm -C mobile typecheck      # tsc --noEmit for the app, Service Worker and tests tsconfigs
 pnpm -C mobile format:check   # Prettier check
 ```
 

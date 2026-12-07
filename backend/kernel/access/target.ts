@@ -11,8 +11,9 @@ export interface RequestTarget {
   /** Backend operation category for device-class gating (undefined: a path
    * no route serves, which only desktop clients reach, to its 404). */
   operation?: Operation;
-  /** Whether a GET/HEAD to this path is allowed for tag-scoped users who hold
-   * at least one grant on some resource (to load UI shell / capabilities / ws). */
+  /** Whether this path is allowed for tag-scoped users who hold at least one
+   * grant on some resource: a GET/HEAD that loads the UI shell, capabilities
+   * or ws, and a phone's own push target and presence. */
   isBootstrapRead: boolean;
 }
 
@@ -46,7 +47,9 @@ const PLUGIN_SUB_OPS: Record<string, Operation> = {
   'chat/host': 'machines',
 };
 
-function pluginOperation(plugin: string, sub?: string): Operation | undefined {
+/** The operation category of a plugin's routes (of sub's, below a
+ * machine's), undefined for a plugin of none. */
+export function pluginOperation(plugin: string, sub?: string): Operation | undefined {
   return (sub !== undefined ? PLUGIN_SUB_OPS[`${plugin}/${sub}`] : undefined) ?? PLUGIN_OPS[plugin];
 }
 
@@ -138,8 +141,10 @@ export function requestTarget(method: string, path: string, access: Access): Req
       tags: access.tagsFor('plugin', plugin),
       operation: pluginOperation(plugin),
       // The chat page's WebSocket serves every machine's chats and checks each
-      // attach and command against its machine (caller.ts), as /api/v1/term.
-      isBootstrapRead: isRead && path === '/api/p/chat/ws',
+      // attach and command against its machine (caller.ts), as /api/v1/term;
+      // the chats' states are the snapshot of what /ws tells of them, each
+      // machine's for a caller that may view that machine's chats.
+      isBootstrapRead: isRead && (path === '/api/p/chat/ws' || path === '/api/p/chat/states'),
     };
   }
 
@@ -156,6 +161,14 @@ export function requestTarget(method: string, path: string, access: Access): Req
     path.startsWith('/api/remote/')
   ) {
     return { tags: [], operation: 'access', isBootstrapRead: false };
+  }
+
+  // A paired phone's own push target and whether it shows its app
+  // (kernel/devices/routes.ts): part of the attention it is told of, set by
+  // any of its users that holds a grant, as the shell is read; the routes
+  // take the device from the session.
+  if (path === '/api/push/target' || path === '/api/push/presence') {
+    return { tags: [], operation: 'attention', isBootstrapRead: true };
   }
 
   // Core Hub endpoints

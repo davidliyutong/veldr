@@ -1,2 +1,4 @@
 [test]
 root = "."
+# Removes the temporary directories the tests made when the run ends.
+preload = ["./shared/testdata/preload.ts"]

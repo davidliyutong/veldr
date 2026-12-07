@@ -302,6 +302,15 @@ export class HubCloudConnector implements HubCloudActions {
     };
   }
 
+  /** Where the hub posts its phones' encrypted notifications: the push relay
+   * of the Cloud `remote.cloud.url` names, with the hub's credentials there;
+   * null while none is configured or the hub is not signed in to it. For the
+   * hub's own use only: routes never return it. */
+  pushRelay(): { readonly url: string; readonly token: string } | null {
+    if (!this.cloudUrl || !this.creds || normalizeCloudUrl(this.creds.url) !== this.cloudUrl) return null;
+    return { url: `${this.cloudUrl}/v1/push/relay`, token: this.creds.token };
+  }
+
   /** Starts the Cloud device-code login flow and polls in the background until approved, denied, expired or cancelled. */
   startLogin(): Promise<CloudLoginPending> {
     return this.login.start();

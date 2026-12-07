@@ -44,21 +44,24 @@ test:
 	pnpm -C web test
 	pnpm -C desktop test
 	pnpm -C site test
+	pnpm -C mobile test
 
-# Unit tests for the Cloud Worker, Cloud Portal, and Mobile PWA.
+# Unit tests for the Cloud Worker and Cloud Portal (the Mobile PWA's run in
+# make test).
 test-cloud:
 	pnpm -C cloud test
 	pnpm -C cloud/web test
-	pnpm -C mobile test
 
 # The extended tests of every suite (backend/shared/testdata/extended.ts,
-# web/src/__tests__/extended.ts, desktop/src/extended.ts), which make test
-# skips: those that wait on real time, programs, compiles or large inputs.
+# web/src/__tests__/extended.ts, desktop/src/extended.ts,
+# mobile/src/__tests__/extended.ts), which make test skips: those that wait on
+# real time, programs, compiles or large inputs.
 test-extended:
 	cd backend && EXTENDED_TESTS=1 bun test
 	EXTENDED_TESTS=1 pnpm -C web test
 	EXTENDED_TESTS=1 pnpm -C desktop test
 	pnpm -C site test
+	EXTENDED_TESTS=1 pnpm -C mobile test
 
 check:
 	scripts/check.sh

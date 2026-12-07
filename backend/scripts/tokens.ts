@@ -88,6 +88,10 @@ export interface Tokens {
   /** Lengths of the chrome in CSS pixels at the root font size, written
    * in rem so that the UI font size setting scales them. */
   size: Record<string, number>;
+  /** What a finger presses (the Mobile PWA): its root font size, and the
+   * lengths of its rows, bars, controls and keys in CSS pixels at that
+   * root, written in rem. */
+  touch: { root: number; size: Record<string, number> };
   font: { root: number; size: Record<string, number> };
 }
 
@@ -168,9 +172,11 @@ export function parse(text: string): Tokens {
     'terminal',
     'metric',
     'size',
+    'touch',
     'font',
   ]);
   const font = object(raw.font ?? {}, 'font', ['root', 'size']);
+  const touch = object(raw.touch ?? {}, 'touch', ['root', 'size']);
   const term = object(raw.terminal ?? {}, 'terminal', ['light', 'dark']);
   if (!Array.isArray(raw.themes ?? [])) throw new Error('themes is not a list');
   if (!Array.isArray(raw.materials ?? [])) throw new Error('materials is not a list');
@@ -191,6 +197,7 @@ export function parse(text: string): Tokens {
     terminal: { light: terminal(term.light, 'terminal.light'), dark: terminal(term.dark, 'terminal.dark') },
     metric: group(raw.metric, 'metric', number),
     size: group(raw.size, 'size', number),
+    touch: { root: touch.root === undefined ? 0 : number(touch.root, 'touch.root'), size: group(touch.size, 'touch.size', number) },
     font: { root: font.root === undefined ? 0 : number(font.root, 'font.root'), size: group(font.size, 'font.size', number) },
   };
   const groups: Record<string, object> = {
@@ -202,6 +209,7 @@ export function parse(text: string): Tokens {
     syntax: t.syntax,
     metric: t.metric,
     size: t.size,
+    'touch.size': t.touch.size,
     'font.size': t.font.size,
   };
   for (const g of keys(groups)) {
@@ -211,9 +219,10 @@ export function parse(text: string): Tokens {
   }
   for (const [n, c] of Object.entries(t.syntax))
     if (c.light.alpha !== 1 || c.dark.alpha !== 1) throw new Error(`syntax.${n}: syntax colors are opaque`);
-  for (const g of [t.metric, t.size, t.font.size])
+  for (const g of [t.metric, t.size, t.touch.size, t.font.size])
     for (const [n, v] of Object.entries(g)) if (v <= 0) throw new Error(`${n} must be positive`);
   if (t.font.root <= 0) throw new Error('font.root must be positive');
+  if (t.touch.root <= 0) throw new Error('touch.root must be positive');
   if (t.themes.length === 0) throw new Error('themes has no themes');
   const seen = new Set<string>();
   for (const th of t.themes) {
@@ -309,6 +318,10 @@ export function renderCSS(t: Tokens): string {
       for (const n of keys(t.metric)) b += `  --ds-metric-${kebab(n)}: ${num(t.metric[n]!)}px;\n`;
       for (const n of keys(t.size)) b += `  --ds-size-${kebab(n)}: ${rem(t.size[n]!, t.font.root)};\n`;
       for (const n of keys(t.font.size)) b += `  --ds-font-size-${kebab(n)}: ${rem(t.font.size[n]!, t.font.root)};\n`;
+      // The touch sizes are in rem of the touch root, the root font size
+      // of the pages that set it (the Mobile PWA).
+      b += `  --ds-touch-root: ${num(t.touch.root)}px;\n`;
+      for (const n of keys(t.touch.size)) b += `  --ds-touch-${kebab(n)}: ${rem(t.touch.size[n]!, t.touch.root)};\n`;
     }
     b += '}\n';
   };

@@ -97,9 +97,18 @@
   opacity: 0.72;
   transition: opacity 0.12s;
 }
-.conv-queued-item:hover .conv-queued-actions,
 .conv-queued-item:focus-within .conv-queued-actions {
   opacity: 1;
+}
+@media (hover: hover) {
+  .conv-queued-item:hover .conv-queued-actions {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .conv-queued-actions {
+    opacity: 1;
+  }
 }
 
 /* ---- Attached workspace file chips (#5) ---- */
@@ -144,9 +153,11 @@
   background: transparent;
   color: var(--fg-mute);
 }
-.conv-file-chip-remove:hover {
-  background: var(--bg-3);
-  color: var(--fg);
+@media (hover: hover) {
+  .conv-file-chip-remove:hover {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
 }
 .conv-file-chip-remove > .lucide {
   width: 11px;
@@ -219,10 +230,15 @@
   color: var(--fg-dim);
   cursor: pointer;
 }
-.conv-plus-btn:hover:not(:disabled),
 .conv-plus-btn[aria-expanded='true'] {
   background: var(--bg-2);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .conv-plus-btn:hover:not(:disabled) {
+    background: var(--bg-2);
+    color: var(--fg);
+  }
 }
 .conv-plus-btn:disabled {
   cursor: default;
@@ -251,8 +267,10 @@
   text-align: left;
   cursor: pointer;
 }
-.conv-plus-item:hover {
-  background: var(--bg-3);
+@media (hover: hover) {
+  .conv-plus-item:hover {
+    background: var(--bg-3);
+  }
 }
 .conv-plus-item > .lucide {
   flex: none;
@@ -403,11 +421,17 @@
   color: var(--fg-dim);
   cursor: pointer;
 }
-.conv-ctx-ring-btn:hover,
 .conv-ctx-ring-btn[aria-expanded='true'] {
   background: var(--bg-2);
   border-color: var(--line-2);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .conv-ctx-ring-btn:hover {
+    background: var(--bg-2);
+    border-color: var(--line-2);
+    color: var(--fg);
+  }
 }
 .conv-ring-svg {
   width: 16px;
@@ -552,8 +576,10 @@
   font-size: var(--fs-xs);
   cursor: pointer;
 }
-.conv-ctx-compact-link:hover {
-  text-decoration: underline;
+@media (hover: hover) {
+  .conv-ctx-compact-link:hover {
+    text-decoration: underline;
+  }
 }
 .conv-compact-desc {
   color: var(--fg-dim);

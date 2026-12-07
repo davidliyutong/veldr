@@ -40,9 +40,11 @@
   cursor: pointer;
   pointer-events: auto;
 }
-.conv-minimap-earlier:hover:not(:disabled) {
-  background: var(--bg-3);
-  color: var(--fg);
+@media (hover: hover) {
+  .conv-minimap-earlier:hover:not(:disabled) {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
 }
 .conv-minimap-earlier:disabled {
   cursor: default;
@@ -80,8 +82,10 @@
   cursor: pointer;
   pointer-events: auto;
 }
-.conv-minimap-mark:hover {
-  background: transparent;
+@media (hover: hover) {
+  .conv-minimap-mark:hover {
+    background: transparent;
+  }
 }
 .conv-minimap-mark::before {
   content: '';
@@ -104,10 +108,15 @@
   background: var(--accent);
   opacity: 0.9;
 }
-.conv-minimap-mark:hover::before,
 .conv-minimap-mark:focus-visible::before {
   width: 12px;
   opacity: 1;
+}
+@media (hover: hover) {
+  .conv-minimap-mark:hover::before {
+    width: 12px;
+    opacity: 1;
+  }
 }
 .conv-minimap-mark:focus-visible {
   outline: 1px solid var(--focus-ring);

@@ -11,10 +11,15 @@ const backendZod = resolve(import.meta.dirname, '../backend/node_modules/zod');
 
 export default defineConfig({
   plugins: [react()],
-  ...(existsSync(backendZod) ? { resolve: { alias: { zod: backendZod } } } : {}),
+  // One React and one copy of each store for the app and the web UI's modules it draws with.
+  resolve: {
+    dedupe: ['react', 'react-dom', 'zustand', 'lucide-react'],
+    ...(existsSync(backendZod) ? { alias: { zod: backendZod } } : {}),
+  },
   test: {
     environment: 'jsdom',
     globals: false,
     include: ['src/__tests__/**/*.test.{ts,tsx}'],
+    setupFiles: ['src/__tests__/setup.ts'],
   },
 });

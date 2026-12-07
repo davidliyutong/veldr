@@ -1,7 +1,9 @@
 // Mobile Operations Client with:
 //   1. Strict versioned mobile v1 allowlist enforcement (`assertAllowedMobileOp`)
-//   2. Separate bounded queues for `control` commands and `terminal` inputs,
-//      each with a bounded number of operations in flight
+//   2. Separate bounded queues for `control` commands, `terminal` inputs and
+//      `poll` transcript pages (whose long poll waits seconds for the next),
+//      each with a bounded number of operations in flight; an operation
+//      given an AbortSignal leaves its queue, or the link, when it aborts
 //   3. Reconnect Safety Invariant (PLAN.md §8.4):
 //        On disconnect, EVERY in-flight (and unsent queued) approval, chat submission,
 //        or terminal input whose outcome is unknown transitions to `uncertain` state
@@ -19,6 +21,7 @@ import {
   queueKindOf,
   type MobileAllowedOp,
   type MobileMutatingCategory,
+  type MobileQueueKind,
 } from './allowlist.ts';
 import { HubOpError, type MobileOpEvent, type MobileOpLink } from './hubLink.ts';
 import { BoundedQueue, type BoundedQueueStats, type QueueOverflowPolicy } from './queues.ts';
@@ -27,9 +30,14 @@ export const DEFAULT_CONTROL_QUEUE_MAX_ITEMS = 64;
 export const DEFAULT_CONTROL_QUEUE_MAX_BYTES = 256 * 1024;
 export const DEFAULT_TERMINAL_QUEUE_MAX_ITEMS = 128;
 export const DEFAULT_TERMINAL_QUEUE_MAX_BYTES = 64 * 1024;
-/** Operations of a queue the link carries at once; the rest wait queued. */
+export const DEFAULT_POLL_QUEUE_MAX_ITEMS = 4;
+export const DEFAULT_POLL_QUEUE_MAX_BYTES = 16 * 1024;
+/** Operations of a queue the link carries at once; the rest wait queued.
+ * A transcript's: the long poll of the preview on screen and a page read
+ * beside it (an earlier page); a preview that goes aborts its own. */
 export const DEFAULT_CONTROL_MAX_IN_FLIGHT = 16;
 export const DEFAULT_TERMINAL_MAX_IN_FLIGHT = 64;
+export const DEFAULT_POLL_MAX_IN_FLIGHT = 2;
 
 /** How an operation ended: `ok` with its result, or refused by the Hub
  * (`ok: false`, `error` its code). */
@@ -68,19 +76,32 @@ export interface MobileOpsClientOptions {
   readonly terminalOverflowPolicy?: QueueOverflowPolicy;
   readonly controlMaxInFlight?: number;
   readonly terminalMaxInFlight?: number;
+  readonly pollMaxInFlight?: number;
   readonly now?: () => number;
   readonly initialUncertain?: readonly UncertainActionRecord[];
   readonly onUncertainChange?: (items: readonly UncertainActionRecord[]) => void;
   readonly onEvent?: (event: MobileWireEvent) => void;
 }
 
-type QueueKind = 'control' | 'terminal';
+type QueueKind = MobileQueueKind;
 
 interface OutboundEntry {
   readonly action: TrackedAction;
   readonly queue: QueueKind;
   readonly resolve: (reply: MobileWireReply) => void;
   readonly reject: (err: Error) => void;
+  /** Ends a read the caller no longer waits for. */
+  readonly signal?: AbortSignal;
+}
+
+/** An operation its caller aborted (its AbortSignal): it left its queue,
+ * or the link was told to end it. */
+export class MobileOpAbortedError extends Error {
+  readonly code = 'aborted' as const;
+  constructor() {
+    super('aborted');
+    this.name = 'AbortError';
+  }
 }
 
 export class MobileActionUncertainError extends Error {
@@ -99,13 +120,41 @@ export class MobileActionUncertainError extends Error {
 function inferUncertainOp(item: UncertainActionRecord): MobileAllowedOp {
   if (item.kind === 'chat') return 'chat.send';
   if (item.kind === 'terminal') return 'terminal.input';
+  if (item.kind === 'session') return 'agents.choose';
   if (typeof item.payload.questionId === 'string') return 'chat.answer';
   return item.payload.decision === 'deny' ? 'chat.deny' : 'chat.approve';
+}
+
+/** A terminal's input as an operation carries it: text when it is UTF-8,
+ * else its bytes in base64. */
+export function terminalPayload(data: string | Uint8Array): { readonly data: string } | { readonly bytes: string } {
+  if (typeof data === 'string') return { data };
+  try {
+    return { data: new TextDecoder('utf-8', { fatal: true }).decode(data) };
+  } catch {
+    let bin = '';
+    for (let i = 0; i < data.length; i += 0x8000) bin += String.fromCharCode(...data.subarray(i, i + 0x8000));
+    return { bytes: btoa(bin) };
+  }
+}
+
+/** How a terminal's input reads in the list of actions of unknown outcome:
+ * its text with control characters in caret notation (^C, ^[ for Esc). */
+function inputSummary(p: { readonly data: string } | { readonly bytes: string }): string {
+  if (!('data' in p)) return `⟨${Math.floor((p.bytes.length * 3) / 4)} B⟩`;
+  let out = '';
+  for (const ch of p.data) {
+    const c = ch.codePointAt(0)!;
+    out += ch === '\r' || ch === '\n' ? '↵' : c < 0x20 ? `^${String.fromCharCode(c + 64)}` : c === 0x7f ? '^?' : ch;
+    if (out.length >= 64) break;
+  }
+  return out.slice(0, 64);
 }
 
 export class MobileOpsClient {
   private readonly controlQueue: BoundedQueue<OutboundEntry>;
   private readonly terminalQueue: BoundedQueue<OutboundEntry>;
+  private readonly pollQueue: BoundedQueue<OutboundEntry>;
   private readonly maxInFlight: Readonly<Record<QueueKind, number>>;
   private readonly now: () => number;
   private readonly onUncertainChange?: (items: readonly UncertainActionRecord[]) => void;
@@ -113,6 +162,8 @@ export class MobileOpsClient {
 
   private link: MobileOpLink | null = null;
   private seq = 0;
+  private readonly eventFns = new Set<(event: MobileWireEvent) => void>();
+  private readonly connectionFns = new Set<(up: boolean) => void>();
 
   private readonly inFlight = new Map<string, OutboundEntry>();
   private readonly uncertain = new Map<string, UncertainActionRecord>();
@@ -125,6 +176,7 @@ export class MobileOpsClient {
     this.maxInFlight = {
       control: Math.max(1, opts?.controlMaxInFlight ?? DEFAULT_CONTROL_MAX_IN_FLIGHT),
       terminal: Math.max(1, opts?.terminalMaxInFlight ?? DEFAULT_TERMINAL_MAX_IN_FLIGHT),
+      poll: Math.max(1, opts?.pollMaxInFlight ?? DEFAULT_POLL_MAX_IN_FLIGHT),
     };
 
     this.controlQueue = new BoundedQueue<OutboundEntry>({
@@ -141,6 +193,13 @@ export class MobileOpsClient {
       overflowPolicy: opts?.terminalOverflowPolicy ?? 'reject',
     });
 
+    this.pollQueue = new BoundedQueue<OutboundEntry>({
+      name: 'poll',
+      maxItems: DEFAULT_POLL_QUEUE_MAX_ITEMS,
+      maxBytes: DEFAULT_POLL_QUEUE_MAX_BYTES,
+      overflowPolicy: 'reject',
+    });
+
     if (opts?.initialUncertain) {
       for (const item of opts.initialUncertain) {
         this.uncertain.set(item.id, item);
@@ -153,12 +212,37 @@ export class MobileOpsClient {
     return this.link !== null;
   }
 
+  /** Calls fn with every event of the Hub after the constructor's onEvent;
+   * returns the stop. */
+  onEvents(fn: (event: MobileWireEvent) => void): () => void {
+    this.eventFns.add(fn);
+    return () => void this.eventFns.delete(fn);
+  }
+
+  /** Calls fn when a session's link is attached (true) or ends (false),
+   * before what was in flight on it fails; returns the stop. */
+  onConnection(fn: (up: boolean) => void): () => void {
+    this.connectionFns.add(fn);
+    return () => void this.connectionFns.delete(fn);
+  }
+
   get controlQueueStats(): BoundedQueueStats {
     return this.controlQueue.stats();
   }
 
   get terminalQueueStats(): BoundedQueueStats {
     return this.terminalQueue.stats();
+  }
+
+  get pollQueueStats(): BoundedQueueStats {
+    return this.pollQueue.stats();
+  }
+
+  /** The operations of a queue the link carries now. */
+  inFlightOf(kind: QueueKind): number {
+    let n = 0;
+    for (const e of this.inFlight.values()) if (e.queue === kind) n++;
+    return n;
   }
 
   get inFlightCount(): number {
@@ -197,7 +281,9 @@ export class MobileOpsClient {
 
     this.link = link;
     link.onEvent((ev) => {
-      if (this.link === link) this.onEvent?.(ev);
+      if (this.link !== link) return;
+      this.onEvent?.(ev);
+      for (const fn of [...this.eventFns]) fn(ev);
     });
     link.onClose((reason) => {
       if (this.link === link) {
@@ -208,6 +294,7 @@ export class MobileOpsClient {
     // Only actions queued while connecting can flush; uncertain actions are
     // strictly quarantined and NEVER flushed automatically.
     this.flushQueues();
+    for (const fn of [...this.connectionFns]) fn(true);
   }
 
   /** Detaches the current link and triggers reconnect-safety quarantine for in-flight mutating ops. */
@@ -225,9 +312,10 @@ export class MobileOpsClient {
   invoke(
     rawOp: string,
     params: Record<string, unknown> = {},
-    meta?: { readonly targetId?: string; readonly summary?: string },
+    meta?: { readonly targetId?: string; readonly summary?: string; readonly signal?: AbortSignal },
   ): { readonly action: TrackedAction; readonly promise: Promise<MobileWireReply> } {
     const op = assertAllowedMobileOp(rawOp);
+    const signal = meta?.signal;
     const category = mutatingCategoryOf(op);
     const id = `mop_${++this.seq}_${this.now()}`;
     const createdAt = this.now();
@@ -258,18 +346,47 @@ export class MobileOpsClient {
       queue: queueKind,
       resolve: resolveFn,
       reject: rejectFn,
+      ...(signal ? { signal } : {}),
     };
 
-    const queue = queueKind === 'terminal' ? this.terminalQueue : this.controlQueue;
+    if (signal?.aborted) {
+      action.state = 'failed';
+      action.error = 'aborted';
+      rejectFn(new MobileOpAbortedError());
+      return { action, promise };
+    }
+    const queue = this.queueOf(queueKind);
     const { dropped } = queue.enqueue(entry, size);
     for (const d of dropped) {
       d.action.state = 'failed';
       d.action.error = 'dropped_queue_overflow';
       d.reject(new Error(`Dropped queued op ${d.action.id} due to queue overflow`));
     }
+    signal?.addEventListener('abort', () => this.abort(entry), { once: true });
 
     this.flushQueues();
     return { action, promise };
+  }
+
+  /** Ends an operation its caller aborted: out of its queue, or off the
+   * link (which tells the Hub to end it), its place given to the next. */
+  private abort(entry: OutboundEntry): void {
+    const { action } = entry;
+    if (action.state === 'queued') {
+      if (!this.queueOf(entry.queue).remove(entry)) return;
+    } else if (action.state === 'in_flight') {
+      if (this.inFlight.get(action.id) !== entry) return;
+      this.inFlight.delete(action.id);
+    } else return;
+    action.state = 'failed';
+    action.error = 'aborted';
+    action.settledAt = this.now();
+    entry.reject(new MobileOpAbortedError());
+    this.flushQueues();
+  }
+
+  private queueOf(kind: QueueKind): BoundedQueue<OutboundEntry> {
+    return kind === 'terminal' ? this.terminalQueue : kind === 'poll' ? this.pollQueue : this.controlQueue;
   }
 
   // ---- Convenience typed v1 mobile operations ----
@@ -295,7 +412,28 @@ export class MobileOpsClient {
     return this.invoke('chat.list', { machineId });
   }
 
-  subscribeChat(machineId: string, chatId: string, opts?: { readonly from?: number; readonly tail?: number }) {
+  /** Reads one page of a chat's stored events, before or after a sequence
+   * number (GET …/p/chat/events): the way to its history that replays nothing. */
+  readChat(machineId: string, chatId: string, page: { readonly before?: number; readonly after?: number; readonly limit?: number }) {
+    return this.invoke(
+      'chat.read',
+      {
+        machineId,
+        chatId,
+        ...(page.before !== undefined ? { before: page.before } : { after: page.after ?? 0 }),
+        ...(page.limit !== undefined ? { limit: page.limit } : {}),
+      },
+      { targetId: chatId },
+    );
+  }
+
+  /** Attaches a chat for a view (named ref; by default, one per chat): after
+   * from, or cold, its last tail events or a window around a sequence number. */
+  subscribeChat(
+    machineId: string,
+    chatId: string,
+    opts?: { readonly from?: number; readonly tail?: number; readonly around?: number; readonly ref?: string },
+  ) {
     return this.invoke(
       'chat.subscribe',
       {
@@ -303,29 +441,34 @@ export class MobileOpsClient {
         chatId,
         ...(opts?.from !== undefined ? { from: opts.from } : {}),
         ...(opts?.tail !== undefined ? { tail: opts.tail } : {}),
+        ...(opts?.around !== undefined ? { around: opts.around } : {}),
+        ...(opts?.ref !== undefined ? { ref: opts.ref } : {}),
       },
       { targetId: chatId },
     );
   }
 
-  unsubscribeChat(machineId: string, chatId: string) {
-    return this.invoke('chat.unsubscribe', { machineId, chatId }, { targetId: chatId });
+  unsubscribeChat(machineId: string, chatId: string, ref?: string) {
+    return this.invoke('chat.unsubscribe', { machineId, chatId, ...(ref !== undefined ? { ref } : {}) }, { targetId: chatId });
   }
 
-  sendChatMessage(chatId: string, text: string, machineId: string, clientId?: string) {
+  sendChatMessage(chatId: string, text: string, machineId: string, clientId?: string, delivery?: 'queue' | 'steer' | 'interrupt') {
     return this.invoke(
       'chat.send',
-      { machineId, chatId, text, ...(clientId ? { clientId } : {}) },
+      { machineId, chatId, text, ...(clientId ? { clientId } : {}), ...(delivery ? { delivery } : {}) },
       { targetId: chatId, summary: text.slice(0, 80) },
     );
   }
 
+  /** Answers a permission: an option of it (optionId), else its allow or
+   * reject option; cancelled (a deny) cancels it. */
   submitApproval(input: {
     readonly machineId: string;
     readonly chatId: string;
     readonly approvalId: string;
     readonly decision: 'approve' | 'deny';
     readonly optionId?: string;
+    readonly cancelled?: boolean;
     readonly summary?: string;
   }) {
     const op: MobileAllowedOp = input.decision === 'approve' ? 'chat.approve' : 'chat.deny';
@@ -336,6 +479,7 @@ export class MobileOpsClient {
         chatId: input.chatId,
         approvalId: input.approvalId,
         ...(input.optionId ? { optionId: input.optionId } : {}),
+        ...(input.cancelled && op === 'chat.deny' ? { cancelled: true } : {}),
       },
       {
         targetId: input.approvalId,
@@ -371,6 +515,38 @@ export class MobileOpsClient {
     return this.invoke('chat.cancel', { machineId, chatId }, { targetId: chatId });
   }
 
+  /** Sets a configuration option of the chat (its model, effort, mode). */
+  configureChat(machineId: string, chatId: string, config: string, value: string) {
+    return this.invoke('chat.configure', { machineId, chatId, config, value }, { targetId: chatId });
+  }
+
+  /** Withdraws a queued message before the agent took it. */
+  withdrawQueued(machineId: string, chatId: string, message: string) {
+    return this.invoke('chat.withdraw', { machineId, chatId, message }, { targetId: chatId });
+  }
+
+  /** Hands a queued message to the running turn (steer) or ends the turn for it (interrupt). */
+  steerQueued(machineId: string, chatId: string, message: string, delivery: 'steer' | 'interrupt' = 'steer') {
+    return this.invoke('chat.steer', { machineId, chatId, message, delivery }, { targetId: chatId });
+  }
+
+  compactChat(machineId: string, chatId: string, instructions?: string) {
+    return this.invoke('chat.compact', { machineId, chatId, ...(instructions ? { instructions } : {}) }, { targetId: chatId });
+  }
+
+  stopChatTask(machineId: string, chatId: string, task: string) {
+    return this.invoke('chat.stopTask', { machineId, chatId, task }, { targetId: chatId });
+  }
+
+  /** Follows machine m's terminals (their records and events) until unwatchTerminals. */
+  watchTerminals(machineId: string) {
+    return this.invoke('terminal.watch', { machineId });
+  }
+
+  unwatchTerminals(machineId: string) {
+    return this.invoke('terminal.unwatch', { machineId });
+  }
+
   getLayout(machineId: string) {
     return this.invoke('terminal.layout', { machineId });
   }
@@ -399,12 +575,48 @@ export class MobileOpsClient {
     return this.invoke('terminal.focus', { machineId, terminal, focused }, { targetId: terminal });
   }
 
-  sendTerminalInput(machineId: string, terminal: string, data: string) {
+  /** Types into a terminal: text, or the bytes a terminal view encoded
+   * (sent as text when they are UTF-8). */
+  sendTerminalInput(machineId: string, terminal: string, data: string | Uint8Array) {
+    const payload = terminalPayload(data);
+    return this.invoke('terminal.input', { machineId, terminal, ...payload }, { targetId: terminal, summary: inputSummary(payload) });
+  }
+
+  /** Reads a page of a coding agent's transcript on machine m (s: the
+   * route's `<kind>~<session>~<from>[~b]`), waiting up to wait ms for one
+   * not written yet (a long poll, in the poll queue); ended by signal. */
+  tailTranscript(machineId: string, s: string, wait: number, signal?: AbortSignal) {
     return this.invoke(
-      'terminal.input',
-      { machineId, terminal, data },
-      { targetId: terminal, summary: data.replace(/\r?\n/g, '↵').slice(0, 64) },
+      'agents.tail',
+      { machineId, s, ...(wait > 0 ? { wait } : {}) },
+      { targetId: machineId, ...(signal ? { signal } : {}) },
     );
+  }
+
+  /** Whether machine m has the transcript of session (of kind), run in cwd. */
+  resolveSession(machineId: string, kind: string, session: string, cwd?: string) {
+    return this.invoke('agents.resolve', { machineId, kind, session, ...(cwd ? { cwd } : {}) }, { targetId: session });
+  }
+
+  /** The sessions machine m offers for the agent in terminal. */
+  sessionCandidates(machineId: string, terminal: string, signal?: AbortSignal) {
+    return this.invoke('agents.candidates', { machineId, terminal }, { targetId: terminal, ...(signal ? { signal } : {}) });
+  }
+
+  /** The user's choice of the session of the agent in terminal ("": none of
+   * those offered). Its outcome unknown, it is never sent again by itself. */
+  chooseSession(machineId: string, terminal: string, session: string, summary?: string) {
+    return this.invoke('agents.choose', { machineId, terminal, session }, { targetId: terminal, summary: summary ?? (session || '—') });
+  }
+
+  /** The terminal's own answers to its program on stream s (automatic input). */
+  answerTerminal(machineId: string, terminal: string, s: number, bytes: Uint8Array) {
+    return this.invoke('terminal.answer', { machineId, terminal, s, ...terminalPayload(bytes) }, { targetId: terminal });
+  }
+
+  /** Acknowledges n bytes of stream s that the terminal's view drew. */
+  ackTerminal(machineId: string, terminal: string, s: number, n: number) {
+    return this.invoke('terminal.ack', { machineId, terminal, s, n }, { targetId: terminal });
   }
 
   // ---- Explicit user resolution for uncertain actions after reconnect ----
@@ -442,6 +654,7 @@ export class MobileOpsClient {
     // Control commands (inbox/chat/approvals) take priority over terminal input bursts.
     this.flushQueue('control', this.controlQueue);
     this.flushQueue('terminal', this.terminalQueue);
+    this.flushQueue('poll', this.pollQueue);
   }
 
   private flushQueue(kind: QueueKind, queue: BoundedQueue<OutboundEntry>): void {
@@ -468,7 +681,7 @@ export class MobileOpsClient {
       action.settledAt = this.now();
       return true;
     };
-    link.execute(action.op, action.params).then(
+    link.execute(action.op, action.params, entry.signal).then(
       (result) => {
         if (!settled()) return;
         action.state = 'acked';
@@ -519,7 +732,9 @@ export class MobileOpsClient {
   }
 
   private handleDisconnect(reason: string): void {
+    const had = this.link !== null;
     this.link = null;
+    if (had) for (const fn of [...this.connectionFns]) fn(false);
     const disconnectedAt = this.now();
     let uncertainChanged = false;
 
@@ -540,7 +755,7 @@ export class MobileOpsClient {
 
     // 2. Also purge any still-queued mutating actions so reconnecting NEVER fires stale
     //    approvals, chat submits, or terminal inputs automatically!
-    for (const queue of [this.controlQueue, this.terminalQueue]) {
+    for (const queue of [this.controlQueue, this.terminalQueue, this.pollQueue]) {
       for (const entry of queue.drainAll()) {
         if (entry.action.category !== null) {
           this.quarantine(entry, entry.action.createdAt, disconnectedAt);
@@ -560,7 +775,8 @@ export class MobileOpsClient {
 
   private defaultSummary(op: MobileAllowedOp, params: Record<string, unknown>): string {
     if (op === 'chat.send' && typeof params.text === 'string') return params.text.slice(0, 80);
-    if (op === 'terminal.input' && typeof params.data === 'string') return params.data.slice(0, 64);
+    if (op === 'terminal.input' && (typeof params.data === 'string' || typeof params.bytes === 'string'))
+      return inputSummary(typeof params.data === 'string' ? { data: params.data } : { bytes: params.bytes as string });
     if ((op === 'chat.approve' || op === 'chat.deny') && typeof params.approvalId === 'string') {
       return `${op} (${params.approvalId})`;
     }

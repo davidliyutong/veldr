@@ -2,20 +2,22 @@
 // /tmp: macOS limits unix socket paths to 104 bytes), an agent on it, and
 // the hub's side of a session with it (the kernel's Session, so the tests
 // speak the wire as the hub does).
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { realpathSync, rmSync } from 'node:fs';
 import { duplexPair } from 'node:stream';
 import { dirsOf, makeDirs, type Dirs } from '#shared/host/hostdirs.ts';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Session } from '#kernel/machines/transport/session.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { Agent } from './agent.ts';
 import type { MachineSide } from './feature.ts';
 import type { FsCalls } from './fsops.ts';
 
-/** A temporary home directory, removed by its remove(). */
+/** A temporary home directory, removed by its remove(), or else when the
+ * test run ends. */
 export function tempHome(): { home: string; remove(): void } {
-  const home = realpathSync(mkdtempSync('/tmp/hm-'));
+  const home = realpathSync(tempDir('/tmp/hm-'));
   return { home, remove: () => rmSync(home, { recursive: true, force: true, maxRetries: 5 }) };
 }
 

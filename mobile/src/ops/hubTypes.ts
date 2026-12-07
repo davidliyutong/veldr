@@ -5,10 +5,10 @@ export type MobileOpEventName =
   | 'machines.update'
   | 'inbox.update'
   | 'agent.update'
+  | 'chat.attached'
   | 'chat.event'
-  | 'chat.message'
-  | 'chat.approval'
   | 'terminal.update'
+  | 'terminal.attached'
   | 'terminal.output'
   | 'terminal.resize'
   | 'session.notice';
@@ -22,8 +22,9 @@ export interface MobileOpEvent {
 /** What carries mobile operations to a Hub (HubOpsLink; a fake in tests). */
 export interface MobileOpLink {
   /** Carries out op. Operations on one terminal or one chat reach the Hub in
-   * the order they were executed. */
-  execute(op: MobileAllowedOp, params: Readonly<Record<string, unknown>>): Promise<unknown>;
+   * the order they were executed. A read given a signal is ended when it
+   * aborts (the Hub is told to end the request). */
+  execute(op: MobileAllowedOp, params: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown>;
   onEvent(fn: (ev: MobileOpEvent) => void): void;
   onClose(fn: (reason: string) => void): void;
   close(reason?: string): void;

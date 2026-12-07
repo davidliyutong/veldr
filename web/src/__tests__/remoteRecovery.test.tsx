@@ -100,6 +100,7 @@ import { liveKey, resetChats, useChats } from '../plugins/chat/state';
 import { dropEdit } from '../unsaved';
 import { FakeHub, settle } from './fakeTerms';
 import { FakeChatHub } from './chatFake';
+import { teardown } from './teardown';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -136,15 +137,17 @@ beforeEach(() => {
   root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root?.unmount());
-  host?.remove();
-  dropSources();
-  resetViewStates();
-  dropEdit('box', 'view:e1');
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-});
+afterEach(() =>
+  teardown(
+    () => act(async () => root?.unmount()),
+    () => host?.remove(),
+    () => dropSources(),
+    () => resetViewStates(),
+    () => dropEdit('box', 'view:e1'),
+    () => vi.useRealTimers(),
+    () => vi.unstubAllGlobals(),
+  ),
+);
 
 describe('remote host reboot and disable -> re-enable recovery', () => {
   it('reloads an EditorPane stuck on offline/disabled error and restores saved view state + unsaved edits when machine returns to ready', async () => {

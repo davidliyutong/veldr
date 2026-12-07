@@ -8,7 +8,8 @@ import { Keybindings } from '../config/keybindings/index.ts';
 import { Settings } from '../config/settings/index.ts';
 import { createHub } from '../hub.ts';
 import { Guard } from '../http/guard.ts';
-import { defineFeature } from '../feature.ts';
+import { defineFeature, type FeatureContext } from '../feature.ts';
+import type { Peer } from '../http/env.ts';
 import { checkGuarded, localSpec, memoryAudit, sshSpec, testHub, testMachines, waitFor } from '../testing.ts';
 import { hostRoutes } from '#hosts/common/compose.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
@@ -47,10 +48,13 @@ function setupAccessHub(
         onPairApproved: opts.onPairApproved,
       });
   const machines = testMachines([localSpec(), sshSpec('gpu-1'), sshSpec('prod-1')]);
+  /** The demo features' contexts, by id: what they tell the pages. */
+  const plugins = new Map<string, FeatureContext>();
   const demo = defineFeature({
     id: 'files',
     toggle: false,
     setup(ctx) {
+      plugins.set(ctx.id, ctx);
       ctx.machineApi.get('/read', (c) => c.json({ ok: true, machine: c.var.machine.id, level: c.var.level }));
       ctx.machineApi.post('/write', ctx.mutating('write'), (c) => c.json({ ok: true, machine: c.var.machine.id }));
     },
@@ -59,10 +63,16 @@ function setupAccessHub(
     id: 'chat',
     toggle: false,
     setup(ctx) {
+      plugins.set(ctx.id, ctx);
       ctx.machineApi.get('/list', (c) => c.json({ ok: true, level: c.var.level }));
       ctx.machineApi.post('/send', ctx.mutating('send'), (c) => c.json({ ok: true }));
     },
   });
+  // Plugins that only tell the pages things: of a machine (git, the agents'
+  // attention) or of the hub's own (the whiteboards).
+  const quiet = ['git', 'agents', 'whiteboard'].map((id) =>
+    defineFeature({ id, toggle: false, setup: (ctx) => void plugins.set(ctx.id, ctx) }),
+  );
   const hub = createHub({
     guard: new Guard({ allowedOrigins: ['https://ide.example.com'] }),
     audit: audit.audit,
@@ -70,7 +80,7 @@ function setupAccessHub(
     logger: discard,
     machines,
     settings: new Settings('', { modules: [] }),
-    features: [demo, chatDemo],
+    features: [demo, chatDemo, ...quiet],
   });
   const identity = ephemeralHubIdentity();
   const endpoints = opts.endpoints;
@@ -93,6 +103,7 @@ function setupAccessHub(
       desktop?: boolean;
       body?: unknown;
       origin?: string;
+      upgrade?: Peer['upgrade'];
     } = {},
   ) => {
     const headers = new Headers({ Host: '127.0.0.1:7780', ...r.headers });
@@ -108,9 +119,10 @@ function setupAccessHub(
       desktop: r.desktop ?? false,
       user: r.peerUser ?? r.user,
       deviceClass: r.deviceClass,
+      upgrade: r.upgrade,
     });
   };
-  return { hub, access, audit, req, stop, identity };
+  return { hub, access, audit, req, stop, identity, plugins };
 }
 
 describe('access REST routes & live authorization', () => {
@@ -222,7 +234,11 @@ describe('access REST routes & live authorization', () => {
       };
       expect(caps.level).toBeNull();
       expect(caps.machines['gpu-1']).toMatchObject({ level: 'operate', canOperate: true, tags: ['gpu', 'prod'] });
-      expect(caps.machines['prod-1']).toMatchObject({ level: null, canOperate: false, tags: [] });
+      // A machine it holds no level on is none it knows of; one it names, it
+      // is told it holds none on.
+      expect(caps.machines['prod-1']).toBeUndefined();
+      const named = (await (await req('GET', '/api/access/capabilities?machine=prod-1', { user: 'alice' })).json()) as typeof caps;
+      expect(named.machines['prod-1']).toMatchObject({ level: null, canOperate: false, tags: [] });
       expect(caps.tags).toMatchObject({ level: 'operate', canOperate: true });
 
       // /api/config embeds capabilities for bootstrap.
@@ -320,6 +336,79 @@ describe('access REST routes & live authorization', () => {
       const denied = audit.records().filter((r) => r.event === 'denied.device_class');
       expect(denied.length).toBe(6);
       expect(denied[0]).toMatchObject({ user: 'alice', device_class: 'mobile', operation: 'files' });
+    } finally {
+      stop();
+    }
+  });
+
+  // A plugin's message on /ws reaches the pages whose caller may read what it
+  // is of, as a request to the plugin's routes would be let through: of a
+  // machine, its user's grants there; of the hub's own, the plugin's; on a
+  // phone, only the categories a phone reaches (attention, chats). A grant
+  // taken away stops them on the page already open.
+  test("plugin messages on /ws by the page's grants and device class, live", async () => {
+    const { req, access, plugins, stop } = setupAccessHub({
+      grants: [
+        { subject: 'boss', tag: '*', level: 'admin' },
+        { subject: 'alice', tag: 'machine:local', level: 'operate' },
+        { subject: 'alice', tag: 'machine:prod-1', level: 'view' },
+        { subject: 'bob', tag: 'machine:gpu-1', level: 'operate' },
+      ],
+    });
+    try {
+      const open = async (user: string, deviceClass: DeviceClass) => {
+        const got: Array<Record<string, unknown>> = [];
+        let closed = false;
+        const { a, b } = channelPair();
+        const res = await req('GET', '/ws', {
+          peerUser: user,
+          deviceClass,
+          upgrade: (opened) => {
+            b.adopt(opened);
+            return new Response(null);
+          },
+        });
+        expect([user, res.status]).toEqual([user, 200]);
+        a.adopt(() => ({
+          message: (m) => void got.push(JSON.parse(m as string) as Record<string, unknown>),
+          close: () => void (closed = true),
+        }));
+        // What the page heard of the plugins, as "plugin:machine".
+        return { heard: () => got.filter((m) => m.t === 'plugin').map((m) => `${m.plugin}:${m.m}`), closed: () => closed };
+      };
+      const alice = await open('alice', 'desktop');
+      const bob = await open('bob', 'desktop');
+      const phone = await open('boss', 'mobile');
+      const desk = await open('boss', 'desktop');
+      const tell = () => {
+        for (const [plugin, m] of [
+          ['chat', 'local'],
+          ['chat', 'gpu-1'],
+          ['chat', 'prod-1'],
+          ['git', 'local'],
+          ['files', 'gpu-1'],
+          ['agents', 'gpu-1'],
+          ['whiteboard', ''],
+          ['files', ''],
+        ] as const)
+          plugins.get(plugin)!.broadcast({ n: 1 }, m);
+      };
+      tell();
+      await waitFor('the pages to hear', () => desk.heard().length === 8);
+      expect(alice.heard()).toEqual(['chat:local', 'chat:prod-1', 'git:local']);
+      expect(bob.heard()).toEqual(['chat:gpu-1', 'files:gpu-1', 'agents:gpu-1']);
+      expect(phone.heard()).toEqual(['chat:local', 'chat:gpu-1', 'chat:prod-1', 'agents:gpu-1']);
+
+      // Alice's grant on local goes; her page stays (she holds another) and
+      // hears nothing more of local.
+      expect((await req('DELETE', '/api/access/grants?subject=alice&tag=machine:local', { user: 'boss' })).status).toBe(200);
+      tell();
+      await waitFor('the pages to hear again', () => desk.heard().length === 16);
+      expect([alice.closed(), alice.heard()]).toEqual([false, ['chat:local', 'chat:prod-1', 'git:local', 'chat:prod-1']]);
+      // Bob's last one goes: his page closes.
+      expect(access.listGrants().filter((g) => g.subject === 'bob')).toHaveLength(1);
+      expect((await req('DELETE', '/api/access/grants?subject=bob&tag=machine:gpu-1', { user: 'boss' })).status).toBe(200);
+      await waitFor("bob's page to close", () => bob.closed());
     } finally {
       stop();
     }

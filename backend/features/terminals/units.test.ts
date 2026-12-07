@@ -75,8 +75,10 @@ test('parseInbound: absent and null members are empty, a wrong type invalidates 
     display: { bg: '#000' },
     focused: false,
     n: 0,
+    passive: false,
   });
   expect(parseInbound('null')).toMatchObject({ t: '', rid: 0 });
+  expect(parseInbound('{"t":"sub","m":"x","passive":true}')).toMatchObject({ t: 'sub', m: 'x', passive: true });
   expect(parseInbound('{"t":"call","params":null}')!.params).toBeNull();
   for (const bad of [
     '[]',
@@ -86,6 +88,7 @@ test('parseInbound: absent and null members are empty, a wrong type invalidates 
     '{"s":4294967296}',
     '{"cols":1.5}',
     '{"observe":"yes"}',
+    '{"passive":1}',
     '{"display":[]}',
     '{"display":{"bg":1}}',
     '{"display":{"cell":["a"]}}',

@@ -23,18 +23,24 @@ button,
   text-decoration: none;
   line-height: calc(var(--ctl) - 2px);
 }
-button:hover,
-.btn:hover {
-  background: color-mix(in srgb, var(--fg) 8%, var(--bg-3));
+/* Hover styles only where a pointer hovers: a touch screen leaves the last
+   tapped element in :hover, which would keep it lit. */
+@media (hover: hover) {
+  button:hover,
+  .btn:hover {
+    background: color-mix(in srgb, var(--fg) 8%, var(--bg-3));
+  }
 }
 button.ghost {
   background: transparent;
   border-color: transparent;
   color: var(--fg-dim);
 }
-button.ghost:hover:not(:disabled) {
-  background: var(--bg-3);
-  color: var(--fg);
+@media (hover: hover) {
+  button.ghost:hover:not(:disabled) {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
 }
 button.sm,
 .btn.sm {
@@ -83,9 +89,11 @@ button.icon.sm > .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
-.icon:hover:not(:disabled) {
-  color: var(--fg);
-  background: var(--bg-3);
+@media (hover: hover) {
+  .icon:hover:not(:disabled) {
+    color: var(--fg);
+    background: var(--bg-3);
+  }
 }
 /* A toggle among icon buttons that is on. */
 .icon.on,
@@ -182,8 +190,10 @@ select:focus-visible,
   cursor: pointer;
   user-select: none;
 }
-.section-head:hover {
-  color: var(--fg);
+@media (hover: hover) {
+  .section-head:hover {
+    color: var(--fg);
+  }
 }
 .section-head .lucide {
   width: var(--ic-sm);
@@ -194,9 +204,18 @@ select:focus-visible,
   display: flex;
   visibility: hidden;
 }
-.section-head:hover .section-actions,
 .section-head:focus-within .section-actions {
   visibility: visible;
+}
+@media (hover: hover) {
+  .section-head:hover .section-actions {
+    visibility: visible;
+  }
+}
+@media (hover: none) {
+  .section-head .section-actions {
+    visibility: visible;
+  }
 }
 
 /* A note in a panel or a form: info is plain, .warning and .error have a

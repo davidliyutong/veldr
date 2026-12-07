@@ -219,15 +219,21 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         return p;
       };
       const bridge = new Bridge({
-        // Only pages for which VS Code is on show it.
-        broadcast: (ev) => ctx.pages.broadcast(ev, (p) => ctx.enabledFor(p.client)),
+        // Only pages for which VS Code is on show it, and of those the ones
+        // whose caller may use VS Code on the window's machine.
+        broadcast: (ev) =>
+          ctx.pages.broadcast(
+            ev,
+            (p) => ctx.enabledFor(p.client) && (!p.caller || p.caller.machineLevel(ev.m, 'vscode', 'vscode') !== undefined),
+          ),
         timing,
       });
 
       // VS Code's windows follow the theme chosen in the pages; viewers
-      // (users below operate) cannot use VS Code and do not change it.
+      // (users below operate) cannot use VS Code and do not change it, nor
+      // does a device class without VS Code (a phone).
       ctx.pages.on('theme', (p, m) => {
-        if (atLeast(p.level, 'operate')) bridge.setTheme(m.kind);
+        if (atLeast(p.level, 'operate') && (!p.caller || p.caller.pluginLevel('vscode') !== undefined)) bridge.setTheme(m.kind);
       });
       ctx.agentStream(Op.Bridge, (m, conn) => void bridge.serve(m.id, conn));
       ctx.onForget((id) => {

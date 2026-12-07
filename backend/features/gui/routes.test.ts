@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
-import { Access, type Level } from '#kernel/access/index.ts';
+import { Access, type Grant, type Level } from '#kernel/access/index.ts';
 import { channelPair, CloseCode, type ChannelOpen, type Message } from '#kernel/channel.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
@@ -33,7 +33,7 @@ afterEach(async () => {
 
 /** A hub with program windows (and terminals, wired as the host does)
  * over machines (local and m1 by default, not connected). */
-function guiHub(o: { level?: Level; machines?: Machines; gui?: GUIOptions } = {}) {
+function guiHub(o: { level?: Level; grants?: readonly Grant[]; machines?: Machines; gui?: GUIOptions } = {}) {
   const audit = memoryAudit();
   const settings = testSettings();
   const gui = guiFeature({ timing: { interruptPauseMs: 1, closeGraceMs: 30 }, ...o.gui });
@@ -42,7 +42,7 @@ function guiHub(o: { level?: Level; machines?: Machines; gui?: GUIOptions } = {}
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
+    access: new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
     logger: discard,
     machines,
     settings,
@@ -134,6 +134,44 @@ describe('routes', () => {
     b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));
     await waitFor('the states', () => got.length > 0);
     expect(got).toEqual([{ t: 'gui', state: { m: 'm1', phase: 'starting', windows: [] } }]);
+  });
+
+  // A machine's program windows reach the users who may view them there:
+  // the pages' states and GET /api/gui alike; a phone, which shows no
+  // program windows, gets none.
+  test("by the pages' grants and device class", async () => {
+    const t = guiHub({
+      grants: [
+        { subject: 'owner', tag: '*', level: 'admin' },
+        { subject: 'alice', tag: 'machine:m1', level: 'view' },
+      ],
+    });
+    t.mgr().display(t.machines.get('m1')!);
+    t.mgr().display(t.machines.get('local')!);
+    const page = async (user: string, deviceClass: 'desktop' | 'mobile' = 'desktop') => {
+      const got: Array<Record<string, unknown>> = [];
+      const { a, b } = channelPair();
+      const res = await t.request('GET', '/ws', {
+        user,
+        deviceClass,
+        upgrade: (open) => {
+          b.adopt(open);
+          return new Response(null);
+        },
+      });
+      expect(res.status).toBe(200);
+      a.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string) as Record<string, unknown>) }));
+      return () => got.filter((m) => m.t === 'gui').map((m) => (m.state as { m: string }).m);
+    };
+    const alice = await page('alice');
+    const owner = await page('owner');
+    const phone = await page('owner', 'mobile');
+    await waitFor('the states', () => owner().length === 2);
+    expect([alice(), phone()]).toEqual([['m1'], []]);
+    const listed = async (user: string) =>
+      ((await (await t.request('GET', '/api/gui', { user })).json()) as Array<{ m: string }>).map((s) => s.m);
+    expect(await listed('owner')).toEqual(expect.arrayContaining(['m1', 'local']));
+    expect((await t.request('GET', '/api/gui', { user: 'alice' })).status).toBe(403);
   });
 });
 

@@ -33,6 +33,12 @@ export interface Peer {
   deviceId?: string;
   /** Session-derived 64-char hex vault verify key for authenticated paired-device hublink sessions (PLAN.md §6.8). */
   verifyKey?: string;
+  /** Present on a request over a paired hublink session: sets whether the
+   * client of that session shows its app (a phone's page visible) until the
+   * session ends or it says otherwise; a session starts shown. A phone's
+   * lock-screen notifications are held back while one of its sessions is
+   * shown (kernel/devices/push.ts). */
+  presence?: (foreground: boolean) => void;
   /** Present on a WebSocket upgrade: adopts the connection as a channel
    * and gives the answer the host expects. compress asks for messages
    * compressed (permessage-deflate) where the client offers it. */
@@ -64,6 +70,10 @@ export interface Vars {
   /** The audit event a mutating route's handler chose instead of the
    * route's. */
   event?: string;
+  /** Set by a mutating route's handler that found nothing to change (a
+   * value reported again as it is): its success is not audited, a
+   * refusal or failure still is. */
+  unchanged?: boolean;
 }
 
 export type Env = { Bindings: Peer; Variables: Vars };

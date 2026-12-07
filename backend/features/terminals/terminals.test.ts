@@ -2,8 +2,10 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { checkGuarded, testHub, testMachines, sshSpec, waitFor, sleep } from '#kernel/testing.ts';
+import { Agents, type AgentHost } from './agents.ts';
 import { terminalsFeature } from './hub.ts';
 import { FrameKind } from './messages.ts';
+import type { Rec } from './records.ts';
 import { shells } from './shells.ts';
 import { errKind, rig, type Rig } from './testing.ts';
 
@@ -391,12 +393,20 @@ describe('agents', () => {
     const c = await r.client();
     await c.ready();
     const b = r.backend();
+    const from = Date.now();
     b.agents.apply({ terminal: 't1', agent: 'claude', status: 'working' });
-    expect(await c.agentData()).toMatchObject({ agent_status: 'working' });
+    const began = (await c.agentData()).agent_status_ms as number;
+    // The machine's events carry no time: the hub's clock says when the
+    // status began.
+    expect([began >= from, began <= Date.now()]).toEqual([true, true]);
     // A later subscriber finds it in the record.
     const c2 = await r.client();
     c2.send({ t: 'sub', m: 'x' });
-    expect(((await c2.until('snapshot')).terminals as object[])[0]).toMatchObject({ agent: 'claude', agent_status: 'working' });
+    expect(((await c2.until('snapshot')).terminals as object[])[0]).toMatchObject({
+      agent: 'claude',
+      agent_status: 'working',
+      agent_status_ms: began,
+    });
     b.agents.apply({ terminal: 't1', agent: 'claude', status: 'done' });
     expect((await c.agentData()).agent_status).toBe('done');
     // Focusing the terminal sees it.
@@ -413,8 +423,82 @@ describe('agents', () => {
     expect((await c.agentData()).agent).toBeNull();
     b.agents.apply({ terminal: 't1', agent: '', status: '' }); // nothing to clear: no event
     expect(r.ws.length).toBe(6);
-    expect(r.ws[0]).toEqual({ agent: 'claude', agent_status: 'working', display_agent: 'claude', terminal: 't1', title: '' });
+    expect(r.ws[0]).toEqual({
+      agent: 'claude',
+      agent_status: 'working',
+      agent_status_ms: began,
+      display_agent: 'claude',
+      terminal: 't1',
+      title: '',
+    });
     expect(r.ws[1]).toMatchObject({ agent_status: 'done' });
+    expect(r.ws[5]).toMatchObject({ agent: null, agent_status_ms: null });
+  });
+
+  // Since when a terminal's agent has its status, by the hub's clock
+  // (agent_status_ms, in the record, the agent event and /ws): it moves
+  // with the agent or its status, never with its session alone or a client
+  // seeing an ended turn; an agent detected again after a switch with the
+  // status the clients were told of keeps its time.
+  test('since when an agent has its status', () => {
+    let clock = 1000;
+    const rec: Rec = { address: 't1', state: 'live', cols: 80, rows: 24 };
+    const events: Record<string, unknown>[] = [];
+    const ws: Record<string, unknown>[] = [];
+    const host: AgentHost = {
+      id: 'x',
+      record: (addr) => (addr === 't1' ? rec : undefined),
+      isHidden: () => false,
+      focused: () => false,
+      label: () => {},
+      broadcast: (m) => void events.push((m as { data: Record<string, unknown> }).data),
+      notify: (d) => void ws.push(d as Record<string, unknown>),
+    };
+    const agents = new Agents(host, { now: () => clock });
+    const S1 = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+    /** The status and its time in the record, the last agent event and the last /ws message. */
+    const now = () => [rec.agent_status, rec.agent_status_ms, events.at(-1)?.agent_status_ms, ws.at(-1)?.agent_status_ms];
+    const ev = (status: string, o: object = {}) => ({ terminal: 't1', agent: 'claude', status, ...o });
+
+    agents.apply(ev('working'));
+    expect(now()).toEqual(['working', 1000, 1000, 1000]);
+    clock = 2000;
+    agents.apply(ev('working', { session: S1, session_source: 'pid' }));
+    expect([events.at(-1)?.agent_session, ws.length]).toEqual([S1, 1]);
+    expect(now()).toEqual(['working', 1000, 1000, 1000]);
+    clock = 3000;
+    agents.apply(ev('blocked', { session: S1, session_source: 'pid' }));
+    expect(now()).toEqual(['blocked', 3000, 3000, 3000]);
+    clock = 4000;
+    agents.apply(ev('done', { session: S1, session_source: 'pid' }));
+    expect(now()).toEqual(['done', 4000, 4000, 4000]);
+    clock = 5000;
+    agents.seen('t1');
+    expect(now()).toEqual(['idle', 4000, 4000, 4000]);
+    clock = 6000;
+    agents.apply({ terminal: 't1', agent: 'codex', status: 'idle' });
+    expect(now()).toEqual(['idle', 6000, 6000, 6000]);
+    agents.apply({ terminal: 't1', agent: '', status: '' });
+    expect(['agent_status_ms' in rec, events.at(-1)?.agent_status_ms, ws.at(-1)?.agent_status_ms]).toEqual([false, null, null]);
+
+    // Detected again (after its detection ended: a lost stream or
+    // connection, a switch, the hub observing the machine again): the
+    // status the clients were told of keeps its time, another one begins
+    // now.
+    clock = 7000;
+    agents.apply(ev('blocked'));
+    agents.suspend(true);
+    clock = 8000;
+    const n = ws.length;
+    agents.resume();
+    agents.applyDetected(ev('blocked'));
+    // /ws was told of this block already.
+    expect([...now(), ws.length - n]).toEqual(['blocked', 7000, 7000, 7000, 0]);
+    agents.suspend(true);
+    clock = 9000;
+    agents.resume();
+    agents.applyDetected(ev('working'));
+    expect(now()).toEqual(['working', 9000, 9000, 9000]);
   });
 
   // A done the program reports itself (OSC 7501) outlives the hub: a
@@ -599,6 +683,248 @@ test('an idle backend closes its connection', async () => {
   await waitFor('the machine shows no terminal core', () => r.machines.get('x')!.state().hc === undefined);
   c.send({ t: 'sub', m: 'x' });
   while ((await c.until('backend')).state !== 'ready');
+});
+
+// The hub follows a machine itself (observe: the phones' home list and
+// notifications): its backend connects to a terminal core that runs and
+// detects its agents without any client, starts none, and lets the
+// machine go idleMs after the last observer, telling /ws nothing of its
+// agents; a client that subscribes later has the core brought up as ever.
+describe('the hub observes a machine', () => {
+  const blocked = { terminal: 't1', agent: 'claude', status: 'blocked' };
+
+  test('its agents reach /ws without a client', async () => {
+    let word = blocked;
+    const r = await start({ options: { timing: { idleMs: 50 } }, sim: (s) => (s.onDetect = () => [word]) });
+    expect(r.feature.existing('x')).toBeUndefined();
+    const release = r.feature.observe('x');
+    await waitFor('the agent on /ws', () => r.ws.length === 1);
+    expect(r.ws[0]).toMatchObject({ agent: 'claude', agent_status: 'blocked', terminal: 't1' });
+    // Only asked whether a core runs: none was brought up for the hub.
+    expect(r.sim.actions).toEqual(['status']);
+    expect(r.machines.get('x')!.state().hc?.state).toBe('ready');
+    word = { ...blocked, status: 'working' };
+    r.sim.openDetects()[0].send(word);
+    await waitFor('the change on /ws', () => r.ws.length === 2);
+
+    // Let go: the connection ends idleMs later, and /ws is told nothing.
+    release();
+    await waitFor('the connection closes', () => r.backend().connection() === null);
+    await waitFor('the machine shows no terminal core', () => r.machines.get('x')!.state().hc === undefined);
+    expect(r.sim.openDetects()).toHaveLength(0);
+    await sleep(100);
+    expect(r.ws).toHaveLength(2);
+
+    // Observed again: the same agent found again is no news.
+    const again = r.feature.observe('x');
+    await waitFor('detected again', () => r.sim.detects.length === 2 && !r.backend().agents.isUnconfirmed('t1'));
+    expect(r.ws).toHaveLength(2);
+    again();
+  });
+
+  test('a machine without a terminal core gets none', async () => {
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
+    r.feature.observe('x');
+    await waitFor('asked', () => r.sim.actions.length === 1);
+    await sleep(100);
+    expect(r.sim.actions).toEqual(['status']);
+    expect(r.machines.get('x')!.state().hc).toBeUndefined();
+    // A client starts one, at once.
+    const c = await r.client();
+    await c.ready();
+    expect(r.sim.actions).toContain('start');
+    expect(r.sim.running).toBe(true);
+    // Its leaving changes nothing of the hub's connection.
+    c.send({ t: 'unsub', m: 'x' });
+    await sleep(200);
+    expect(r.backend().connection()).not.toBeNull();
+  });
+
+  test('a client of a connection the hub made has the core brought up', async () => {
+    const r = await start();
+    r.feature.observe('x');
+    await waitFor('connected', () => r.backend().connection() !== null);
+    expect(r.sim.actions).toEqual(['status']);
+    const c = await r.client();
+    await c.ready();
+    await waitFor('ensured', () => r.sim.actions.length === 2);
+    expect(r.sim.actions).toEqual(['status', 'status']);
+  });
+
+  test('a core stopped from the UI is not started again for the hub', async () => {
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } } });
+    const release = r.feature.observe('x');
+    const c = await r.client();
+    await c.ready();
+    expect((await r.tc.request('POST', '/api/m/x/hc/stop')).status).toBe(200);
+    while ((await c.until('backend')).code !== 'stopped');
+    c.send({ t: 'unsub', m: 'x' });
+    await sleep(100);
+    expect([r.sim.running, r.backend().stopped]).toEqual([false, true]);
+    // A client finds it stopped until it is started again.
+    c.send({ t: 'sub', m: 'x' });
+    while ((await c.until('backend')).code !== 'stopped');
+    expect(r.sim.running).toBe(false);
+    release();
+  });
+
+  test('one backend per machine, also after it was removed and added again', async () => {
+    const r = await start({ options: { timing: { idleMs: 50 } } });
+    const a = r.feature.observe('x');
+    const b = r.feature.observe('x');
+    await waitFor('connected', () => r.backend().connection() !== null);
+    const first = r.backend();
+    expect(r.sim.openDetects()).toHaveLength(1);
+    a();
+    a();
+    await sleep(150);
+    expect(first.connection()).not.toBeNull();
+    r.tc.hub.forget('x');
+    await waitFor('its connection closes', () => first.connection() === null);
+    expect(r.feature.existing('x')).not.toBe(first);
+    expect(r.feature.existing('x')!.isHeld()).toBe(true);
+    b();
+    expect(r.feature.existing('x')!.isHeld()).toBe(false);
+  });
+});
+
+// A client that only reads (the phone's home list, reading the layouts)
+// subscribes passively: the hub connects only to a terminal core that runs
+// and starts none for it, and tells it when none runs (no_core, with no
+// terminals); a core started later reaches it as to any subscriber.
+describe('a passive subscription', () => {
+  const passive = (c: Awaited<ReturnType<Rig['client']>>, m = 'x') => c.send({ t: 'sub', m, passive: true });
+  /** The backend messages until one in state (and code). */
+  const until = async (c: Awaited<ReturnType<Rig['client']>>, state: string, code = '') => {
+    for (;;) {
+      const m = await c.until('backend');
+      if (m.state === state && (code === '' || m.code === code)) return m;
+    }
+  };
+
+  test('starts no terminal core, and hears of one started later', async () => {
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
+    const c = await r.client();
+    passive(c);
+    expect(await until(c, 'error')).toMatchObject({ m: 'x', state: 'error', code: 'no_core' });
+    expect(await c.until('snapshot')).toEqual({ t: 'snapshot', m: 'x', terminals: [] });
+    // Only asked whether a core runs; the machine shows none.
+    await sleep(100);
+    expect([r.sim.actions, r.sim.running, r.machines.get('x')!.state().hc]).toEqual([['status'], false, undefined]);
+    // Its calls find no core to answer them.
+    expect(kind(await c.call(1, 'doc.get', { name: 'layout' }))).toBe('unavailable');
+
+    // A core started from the UI reaches it, its terminals with it.
+    expect((await r.tc.request('POST', '/api/m/x/hc/start')).status).toBe(200);
+    await until(c, 'ready');
+    expect((await c.until('snapshot')).terminals).toEqual([expect.objectContaining({ address: 't1' })]);
+    expect(r.backend().connection()).not.toBeNull();
+  });
+
+  test('another client that subscribes starts one, which it hears of', async () => {
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
+    const reader = await r.client();
+    passive(reader);
+    await until(reader, 'error', 'no_core');
+    // A client as ever (the desktop's): the core is brought up for it.
+    const user = await r.client();
+    await user.ready();
+    expect(r.sim.actions).toContain('start');
+    expect(r.sim.running).toBe(true);
+    await until(reader, 'ready');
+    expect((await reader.until('snapshot')).terminals).toEqual([expect.objectContaining({ address: 't1' })]);
+    // The reader alone keeps the connection, which starts nothing when the
+    // core ends: it hears that none runs.
+    user.send({ t: 'unsub', m: 'x' });
+    await waitFor('the machine shows the core while connected', () => r.machines.get('x')!.state().hc?.state === 'ready');
+    const actions = r.sim.actions.length;
+    expect((await r.tc.request('POST', '/api/m/x/hc/stop')).status).toBe(200);
+    await until(reader, 'error', 'no_core');
+    await sleep(100);
+    expect(r.sim.running).toBe(false);
+    expect(r.sim.actions.slice(actions).filter((a) => a !== 'status')).toEqual(['stop']);
+  });
+
+  test('to a core that runs: connected as it runs, without bringing it up', async () => {
+    const r = await start();
+    const c = await r.client();
+    passive(c);
+    await until(c, 'ready');
+    expect((await c.until('snapshot')).terminals).toEqual([expect.objectContaining({ address: 't1' })]);
+    expect((await c.call(1, 'terminal.list')).result).toBeTruthy();
+    // Asked whether one runs, not ensured (no install, no restart onto
+    // this build's).
+    expect(r.sim.actions).toEqual(['status']);
+  });
+
+  test('subscribed again without passive, it has the core brought up', async () => {
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
+    const c = await r.client();
+    passive(c);
+    await until(c, 'error', 'no_core');
+    // passive again changes nothing.
+    passive(c);
+    await sleep(50);
+    expect(r.sim.running).toBe(false);
+    c.send({ t: 'sub', m: 'x' });
+    await until(c, 'ready');
+    expect([r.sim.actions.includes('start'), r.sim.running]).toEqual([true, true]);
+    await waitFor('shown in the machine state', () => r.machines.get('x')!.state().hc?.state === 'ready');
+  });
+
+  test('a core stopped from the UI stays stopped', async () => {
+    const r = await start({ options: { timing: { coreWaitMs: 60_000 } } });
+    const user = await r.client();
+    await user.ready();
+    expect((await r.tc.request('POST', '/api/m/x/hc/stop')).status).toBe(200);
+    while ((await user.until('backend')).code !== 'stopped');
+    user.send({ t: 'unsub', m: 'x' });
+    const c = await r.client();
+    passive(c);
+    await until(c, 'error', 'no_core');
+    await sleep(100);
+    expect([r.sim.running, r.backend().stopped]).toEqual([false, true]);
+  });
+});
+
+// The hub reads a core's documents itself (the layout, for the phones'
+// notifications): over a connection of its own that ends with the read while
+// no client follows the machine, else over the backend's, whose events tell
+// of the documents' changes, and of its coming and going.
+test('the hub reads the cores’ documents and is told of their changes', async () => {
+  const r = await start();
+  const core = r.sim.core!;
+  const layout = { version: 2, selected: 0, workspaces: [] };
+  core.docs.set('layout', layout);
+  const changes: Array<string | undefined> = [];
+  const stop = r.feature.onDocChange((m, name) => m === 'x' && changes.push(name));
+  try {
+    const signal = AbortSignal.timeout(10_000);
+    expect(await r.feature.readDoc('x', 'layout', signal)).toEqual({ doc: { name: 'layout', version: 1, value: layout }, watched: false });
+    await waitFor('its connection ends', () => core.connections === 0);
+    expect(r.feature.existing('x')).toBeUndefined();
+    expect(await r.feature.readDoc('x', 'other', signal)).toEqual({ doc: { name: 'other', version: 0, value: null }, watched: false });
+    await expect(r.feature.readDoc('nope', 'layout', signal)).rejects.toThrow(/unknown machine/);
+
+    const c = await r.client();
+    await c.ready();
+    await waitFor('told that the backend follows the core', () => changes.includes(undefined));
+    changes.length = 0;
+    expect(await r.feature.readDoc('x', 'layout', signal)).toEqual({ doc: { name: 'layout', version: 1, value: layout }, watched: true });
+    core.notify(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'event',
+        params: { seq: 10, type: 'doc', terminal: '', data: { name: 'layout', version: 2 } },
+      }),
+    );
+    await waitFor('told of the change', () => changes.includes('layout'));
+    // The connection goes: nothing follows what was read.
+    core.drop();
+    await waitFor('told that it went', () => changes.includes(undefined));
+  } finally {
+    stop();
+  }
 });
 
 // Disabling a machine whose terminal core was stopped rests its backend

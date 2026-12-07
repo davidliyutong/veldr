@@ -13,6 +13,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+// The desktop app's transcript menu, find, links and machines' images.
+import '../desktopHosts';
 
 const shell = vi.hoisted(() => ({ current: undefined as undefined | { browser?: object } }));
 vi.mock('../host/desktop/bridge', () => ({

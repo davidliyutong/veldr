@@ -9,6 +9,10 @@
 //     teardown (before `instance` stops).
 //   - Tests that mutate UI settings or Web Apps can set `appOptions: { isolated: true }`
 //     (or use the standalone `desktop` fixture) to run an isolated Electron app.
+//   - A test that needs its windows' `Date` fixed sets `appOptions.fixedTime`,
+//     which runs it in an app of its own: Playwright's clock holds for every
+//     window of an app and cannot be taken back. The shared app's clock is
+//     the real one; a test that finds it otherwise fails.
 //   - `term` speaks `/api/v1/term` over hublink (`client.sock` + Noise IK).
 
 import { test as base, expect, type Page } from '@playwright/test';
@@ -29,6 +33,11 @@ export interface AppOptions {
   desktopSettings?: Record<string, unknown>;
   /** Extra env vars for an isolated Electron app (implies isolated). */
   desktopEnv?: Record<string, string>;
+  /** The time (ms since the epoch) at which `Date` stands in the app's
+   * windows from its launch on, its timers running (Playwright's
+   * `clock.setFixedTime`): for data dated at a fixed time. Implies
+   * isolated. */
+  fixedTime?: number;
 }
 
 export interface RemoteClient extends PairedRemote {
@@ -172,7 +181,9 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
     const why = desktopUnavailable();
     info.skip(!!why, why);
     const screenshotMode = desktopScreenshotMode || process.env.E2E_SCREENSHOT_MODE === '1';
-    const isolated = Boolean(appOptions.isolated || appOptions.desktopSettings || appOptions.desktopEnv);
+    const isolated = Boolean(
+      appOptions.isolated || appOptions.desktopSettings || appOptions.desktopEnv || appOptions.fixedTime !== undefined,
+    );
     const d = isolated
       ? await Desktop.launch({
           screenshotMode,
@@ -184,10 +195,20 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
     let paired: (PairedRemote & { win: Page }) | undefined;
     let failed = false;
     try {
+      if (appOptions.fixedTime !== undefined) await d.app.context().clock.setFixedTime(appOptions.fixedTime);
       if (!isolated) {
         await d.resetUiState({ screenshotMode });
       }
       paired = await d.connectRemote(instance, { name: screenshotMode ? 'Lab Hub' : instance.name });
+      if (!isolated) {
+        // The shared app runs on the real clock, whichever tests ran before.
+        const skew = (await paired.win.evaluate(() => Date.now())) - Date.now();
+        if (Math.abs(skew) > 60_000) {
+          // The next test gets a new app.
+          await workerDesktop.invalidate();
+          throw new Error(`the shared desktop app's clock is ${skew} ms off: a test fixed it; give that test appOptions.fixedTime`);
+        }
+      }
       const client: RemoteClient = {
         desktop: d,
         win: paired.win,

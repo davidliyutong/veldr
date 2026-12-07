@@ -11,7 +11,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from 'react';
-import { relativePosix } from '../../components/FilePicker';
+import { relativePosix } from '../../lib/paths';
 import { useDismiss } from '../../components/useDismiss';
 import { t } from '../../i18n';
 import { carriesPaths, draggedPaths, takesPaths } from '../../pathsDrag';

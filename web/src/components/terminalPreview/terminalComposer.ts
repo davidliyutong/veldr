@@ -17,11 +17,13 @@
 import type { ContentBlock } from '../../conversation/model';
 import type { ChatSource, FailureAction } from '../../conversation/source';
 import { t } from '../../i18n';
+import { scopedKey } from '../../lib/clientScope';
 import { sendToTerminal, type SendRejectReason } from './sendToTerminal';
 
 /** The id of a terminal's composer source, by which the composer keeps its
- * draft and the input history its sent prompts. */
-export const terminalComposerId = (m: string, terminal: string): string => `terminal:${m}\n${terminal}`;
+ * draft and the input history its sent prompts (in the client's scope,
+ * lib/clientScope.ts). */
+export const terminalComposerId = (m: string, terminal: string): string => scopedKey(`terminal:${m}\n${terminal}`);
 
 /** What a refusal of a message says. */
 export function sendErrorText(reason: SendRejectReason, agent: string): string {

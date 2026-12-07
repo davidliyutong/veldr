@@ -3,8 +3,15 @@
 // Mobile v1 strictly permits ONLY:
 //   - Machine discovery (`machines.list`)
 //   - Attention Inbox (`inbox.*`)
-//   - Chat read/write, approvals, questions & cancel (`chat.*`)
-//   - Terminal layout/list/subscribe/focus/input/resize (`terminal.*`)
+//   - Chat read/write, approvals, questions, cancel and the composer's other
+//     commands: configuration, the queue, compacting, background tasks (`chat.*`)
+//   - Terminal watch/layout/list/subscribe/focus/input/resize, and a
+//     terminal view's acknowledgements and automatic answers (`terminal.*`)
+//   - The phone's own lock-screen notification target on the Hub, and whether
+//     its app is shown, which holds them back (`push.*`)
+//   - Coding agents' sessions in terminals: their transcripts read (`agents.tail`,
+//     `agents.resolve`), the sessions offered and the user's choice
+//     (`agents.candidates`, `agents.choose`), the terminal preview's
 //
 // Explicitly FORBIDS files, vault, VS Code, GUI windows, port forwarding, and
 // generic HTTP forwarding (default-deny allowlist).
@@ -22,19 +29,32 @@ export type MobileChatOp =
   | 'chat.approve'
   | 'chat.deny'
   | 'chat.answer'
-  | 'chat.cancel';
+  | 'chat.cancel'
+  | 'chat.configure'
+  | 'chat.withdraw'
+  | 'chat.steer'
+  | 'chat.compact'
+  | 'chat.stopTask';
 export type MobileTerminalOp =
+  | 'terminal.watch'
+  | 'terminal.unwatch'
   | 'terminal.layout'
   | 'terminal.list'
   | 'terminal.subscribe'
   | 'terminal.unsubscribe'
   | 'terminal.input'
+  | 'terminal.answer'
+  | 'terminal.ack'
   | 'terminal.resize'
   | 'terminal.focus';
 
-export type MobileAllowedOp = MobileMachineOp | MobileInboxOp | MobileChatOp | MobileTerminalOp;
+export type MobilePushOp = 'push.setTarget' | 'push.clearTarget' | 'push.presence';
 
-export type MobileMutatingCategory = 'approval' | 'chat' | 'terminal';
+export type MobileAgentsOp = 'agents.tail' | 'agents.resolve' | 'agents.candidates' | 'agents.choose';
+
+export type MobileAllowedOp = MobileMachineOp | MobileInboxOp | MobileChatOp | MobileTerminalOp | MobilePushOp | MobileAgentsOp;
+
+export type MobileMutatingCategory = 'approval' | 'chat' | 'terminal' | 'session';
 
 export const MOBILE_V1_ALLOWED_OPS: ReadonlySet<string> = new Set<MobileAllowedOp>([
   'machines.list',
@@ -50,13 +70,29 @@ export const MOBILE_V1_ALLOWED_OPS: ReadonlySet<string> = new Set<MobileAllowedO
   'chat.deny',
   'chat.answer',
   'chat.cancel',
+  'chat.configure',
+  'chat.withdraw',
+  'chat.steer',
+  'chat.compact',
+  'chat.stopTask',
+  'terminal.watch',
+  'terminal.unwatch',
   'terminal.layout',
   'terminal.list',
   'terminal.subscribe',
   'terminal.unsubscribe',
   'terminal.input',
+  'terminal.answer',
+  'terminal.ack',
   'terminal.resize',
   'terminal.focus',
+  'push.setTarget',
+  'push.clearTarget',
+  'push.presence',
+  'agents.tail',
+  'agents.resolve',
+  'agents.candidates',
+  'agents.choose',
 ]);
 
 /** Explicitly named restricted feature domains blocked on mobile v1. */
@@ -138,12 +174,22 @@ export function mutatingCategoryOf(op: MobileAllowedOp): MobileMutatingCategory 
       return 'chat';
     case 'terminal.input':
       return 'terminal';
+    case 'agents.choose':
+      return 'session';
     default:
       return null;
   }
 }
 
-/** Which bounded queue handles this operation (`control` vs `terminal`). */
-export function queueKindOf(op: MobileAllowedOp): 'control' | 'terminal' {
-  return op === 'terminal.input' || op === 'terminal.resize' ? 'terminal' : 'control';
+/** The bounded queues of operations: commands and reads (`control`), what a
+ * terminal's view sends while it is shown (`terminal`), and a transcript's
+ * pages (`poll`): its long poll waits seconds for what is not written yet,
+ * and would hold a command's place that long. */
+export type MobileQueueKind = 'control' | 'terminal' | 'poll';
+
+/** Which bounded queue handles this operation. */
+export function queueKindOf(op: MobileAllowedOp): MobileQueueKind {
+  if (op === 'terminal.input' || op === 'terminal.answer' || op === 'terminal.ack' || op === 'terminal.resize') return 'terminal';
+  if (op === 'agents.tail') return 'poll';
+  return 'control';
 }

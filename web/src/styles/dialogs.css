@@ -83,9 +83,13 @@
 .dir-suggestion .lucide {
   color: var(--fg-mute);
 }
-.dir-suggestion:hover,
 .dir-suggestion.sel {
   background: var(--bg-3);
+}
+@media (hover: hover) {
+  .dir-suggestion:hover {
+    background: var(--bg-3);
+  }
 }
 /* The Add Machine dialog's hosts of ~/.ssh/config: alias, then where it
    connects, dimmed at the right. */
@@ -128,9 +132,13 @@
   padding: 2px 8px;
   min-width: 0;
 }
-.download-row:hover,
 .download-row.sel {
   background: var(--bg-3);
+}
+@media (hover: hover) {
+  .download-row:hover {
+    background: var(--bg-3);
+  }
 }
 .download-row .lucide {
   flex: none;
@@ -156,8 +164,10 @@ button.download-name {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-button.download-name:hover {
-  text-decoration: underline;
+@media (hover: hover) {
+  button.download-name:hover {
+    text-decoration: underline;
+  }
 }
 .dialog-actions {
   display: flex;
@@ -183,10 +193,12 @@ button.primary.danger {
   background: var(--error);
   border-color: var(--error);
 }
-button.primary:hover,
-.btn.primary:hover {
-  background: var(--accent);
-  filter: brightness(1.1);
+@media (hover: hover) {
+  button.primary:hover,
+  .btn.primary:hover {
+    background: var(--accent);
+    filter: brightness(1.1);
+  }
 }
 /* The Save As dialog's folder, browsed below its fields. */
 .save-as-browser {
@@ -223,7 +235,11 @@ button.primary:hover,
 .save-as-row.file {
   color: var(--fg-dim);
 }
-.save-as-row:hover,
 .save-as-row[aria-selected='true'] {
   background: var(--bg-2);
+}
+@media (hover: hover) {
+  .save-as-row:hover {
+    background: var(--bg-2);
+  }
 }

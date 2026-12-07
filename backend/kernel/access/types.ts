@@ -45,8 +45,9 @@ export const OPERATIONS = [
 export type Operation = (typeof OPERATIONS)[number];
 
 /** Operations permitted for mobile clients (v1): the hub's shell, the
- * attention inbox, chat read/write/approval, and the terminal protocol's
- * subscribe/input. Files, vault, VS Code, GUI windows, generic port
+ * attention inbox (with the phone's own push target), chat
+ * read/write/approval, and the terminal protocol's subscribe/input. Files,
+ * vault, VS Code, GUI windows, generic port
  * forwarding, agent collaboration, the machines' management (with the
  * terminal core's and chat host's lifecycle) and hub administration are
  * excluded. */

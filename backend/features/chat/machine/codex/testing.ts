@@ -11,8 +11,7 @@
 // spec/vectors/chat/codex or scripts made here, and a host (a Sink) that
 // records what it gets, so that the adapter's events can be compared with
 // the golden files (testdata/golden) of the same recordings.
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { NAME } from '#shared/lib/brand.ts';
@@ -20,6 +19,7 @@ import type { Logger } from '#shared/lib/log.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { defaultHostSettings, type Event } from '#shared/proto/chatproto/index.ts';
+import { tempDir as runTempDir } from '#shared/testdata/tempdir.ts';
 import { AgentProcesses } from '../agentproc.ts';
 import type { PermissionAnswer, PermissionRequest, QuestionAnswer, QuestionRequest, Sink, StartParams } from '../adapter.ts';
 import type { CodexTiming } from './session.ts';
@@ -99,8 +99,9 @@ export const HANDSHAKE = fixture('01-handshake.jsonl');
 /** The fakes' times: a fake ends at once, or never. */
 export const TEST_TIMING: CodexTiming = { start: 10_000, interruptGrace: 200, usageEvery: 0, grace: 1000, term: 500, drain: 100 };
 
-/** A temporary directory, its path without links. */
-export const tempDir = (prefix = 'codex-'): string => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+/** A temporary directory, its path without links, removed when the test
+ * run ends. */
+export const tempDir = (prefix = 'codex-'): string => realpathSync(runTempDir(prefix));
 
 export type Msg = Record<string, unknown>;
 

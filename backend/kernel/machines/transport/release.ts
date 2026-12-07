@@ -200,15 +200,17 @@ async function gunzipDigest(gz: Buffer): Promise<string> {
 }
 
 /** Downloads url, at most max bytes within timeoutMs, hashing it as it
- * comes. The proxy is the environment's (shared/lib/proxy.ts). */
+ * comes, with o.fetch (the global fetch by default). The proxy is the
+ * environment's (shared/lib/proxy.ts). */
 export async function download(
   url: string,
   max: number,
   timeoutMs: number,
-  signal?: AbortSignal,
+  o: { signal?: AbortSignal; fetch?: typeof fetch } = {},
 ): Promise<{ bytes: Buffer; digest: string }> {
   const timeout = AbortSignal.timeout(timeoutMs);
-  const res = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'follow' });
+  const { signal } = o;
+  const res = await (o.fetch ?? fetch)(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'follow' });
   if (!res.ok || !res.body) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`${url}: ${res.status}`);
@@ -277,6 +279,8 @@ export interface ReleaseOptions {
    * machines' states carry name none of the hub's host). */
   logger?: (line: string) => void;
   now?: () => number;
+  /** The hub's own fetch of the release (the global fetch by default). */
+  fetch?: typeof fetch;
 }
 
 /** A hub's release: its manifest and the archives of every platform. */
@@ -387,7 +391,7 @@ export class Release {
     // unreachable.
     if (this.now() - this.unreachableAt >= FETCH_RETRY_MS) {
       try {
-        const text = (await download(url, MAX_SUMS, SUMS_TIMEOUT_MS)).bytes.toString('utf8');
+        const text = (await download(url, MAX_SUMS, SUMS_TIMEOUT_MS, { fetch: this.o.fetch })).bytes.toString('utf8');
         const m = await this.parse(text, url, `the release's ${SUMS}`, reasons);
         if (m) await this.keep(cached, text);
         return m;
@@ -553,7 +557,7 @@ export class Release {
     }
     let r: { bytes: Buffer; digest: string };
     try {
-      r = await download(url, MAX_ARCHIVE, ARCHIVE_TIMEOUT_MS, signal);
+      r = await download(url, MAX_ARCHIVE, ARCHIVE_TIMEOUT_MS, { signal, fetch: this.o.fetch });
       archiveOK(r);
     } catch (e) {
       if (signal?.aborted) throw e;

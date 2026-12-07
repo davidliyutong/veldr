@@ -1,11 +1,14 @@
 // The coding agents detected in a machine's terminals (op detect, feature
 // 25): merged into the terminal records as agent and agent_status, with
-// the session the agent runs as (agent_session, agent_session_source;
-// feature 35) while the machines resolve sessions. Each change reaches
-// the subscribers of the terminal protocol as an "agent" event and /ws as
-// an agent message, which notifications and sounds follow. A turn that
-// ended (done) counts as seen (idle) once a client has the terminal
-// focused, and that outlives the terminal core through a label.
+// when the hub saw that agent and status begin (agent_status_ms) and the
+// session the agent runs as (agent_session, agent_session_source; feature
+// 35) while the machines resolve sessions. Each change reaches the
+// subscribers of the terminal protocol as an "agent" event and /ws as an
+// agent message, which notifications and sounds follow. A turn that ended
+// (done) counts as seen (idle) once a client has the terminal focused, and
+// that outlives the terminal core through a label. What the hub knows of
+// the agents outlives their detection: its end tells nobody anything, and
+// an agent is told gone (agent_left) only once the hub found it no more.
 import { setTimeout as delay } from 'node:timers/promises';
 import { validSessionIdFor } from '#shared/agents/kinds.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
@@ -81,10 +84,6 @@ export function detectEvent(v: unknown): DetectEvent | undefined {
   return out;
 }
 
-/** Whether an agent message of the status makes the pages notify (a
- * sound, the system's notification): a block or a turn's end. */
-const notifies = (status: string) => status === 'blocked' || status === 'done';
-
 const same = (a: DetectEvent, b: DetectEvent) =>
   a.terminal === b.terminal &&
   a.agent === b.agent &&
@@ -93,16 +92,61 @@ const same = (a: DetectEvent, b: DetectEvent) =>
   (a.session_source ?? '') === (b.session_source ?? '') &&
   (a.session_status ?? '') === (b.session_status ?? '');
 
-/** The agents of one machine's terminals, by address. */
-export class Agents {
-  private readonly byTerminal = new Map<string, DetectEvent>();
-  private readonly host: AgentHost;
+/** Whether b is the agent and status of a as the hub tells them: the same,
+ * or a's ended turn, seen. */
+const continues = (a: DetectEvent, b: DetectEvent) =>
+  a.agent === b.agent && (a.status === b.status || (a.status === 'done' && b.status === 'idle'));
 
-  constructor(host: AgentHost) {
+/** A terminal's agent as the hub knows it: the machine's last word on it,
+ * and since when (ms, the hub's clock) its agent and status are what they
+ * are (the records' agent_status_ms). Neither a change of the session nor
+ * a client seeing an ended turn (done becoming idle) is a change of the
+ * agent's, so neither moves it. */
+export interface KnownAgent extends DetectEvent {
+  since: number;
+}
+
+/** How long what the hub knew of the agents stands once their detection
+ * ended (AgentsTiming): a new detection has redetectGraceMs to report each
+ * agent again, and while the hub goes on observing the machine without one
+ * (its connection or detect stream lost), agentsStaleMs pass before they
+ * count as gone. */
+export interface AgentsTiming {
+  redetectGraceMs: number;
+  agentsStaleMs: number;
+}
+
+/** The agents of one machine's terminals, by address. What the hub knows
+ * of them outlives their detection: when it ends (its stream or the
+ * connection lost, the hub no longer observing the machine, the machines'
+ * sessions switched) nobody is told anything, and the next detection
+ * confirms each agent, or changes it, as news only when it differs (an
+ * agent whose screen it has not read yet, unknown, settles nothing). An
+ * agent it does not report within the grace, or one the hub cannot
+ * observe for agentsStaleMs while it tries, is gone: only then are the
+ * clients told so, an agent message with agent_left. */
+export class Agents {
+  private readonly byTerminal = new Map<string, KnownAgent>();
+  /** The terminals whose agent is known from a detection that ended, until
+   * a new one reports it. */
+  private readonly unconfirmed = new Set<string>();
+  /** What a new detection said of an unconfirmed terminal that settles
+   * nothing yet (an agent whose screen it has not read): applied if nothing
+   * better comes within the grace. */
+  private readonly pending = new Map<string, DetectEvent>();
+  private grace: ReturnType<typeof setTimeout> | undefined;
+  private stale: ReturnType<typeof setTimeout> | undefined;
+  private readonly host: AgentHost;
+  private readonly now: () => number;
+  private readonly timing: AgentsTiming;
+
+  constructor(host: AgentHost, o: { now?: () => number; timing?: Partial<AgentsTiming> } = {}) {
     this.host = host;
+    this.now = o.now ?? Date.now;
+    this.timing = { redetectGraceMs: 10_000, agentsStaleMs: 60_000, ...o.timing };
   }
 
-  get(addr: string): DetectEvent | undefined {
+  get(addr: string): KnownAgent | undefined {
     return this.byTerminal.get(addr);
   }
 
@@ -110,54 +154,107 @@ export class Agents {
     return this.byTerminal.size;
   }
 
-  /** Forgets every agent, telling nobody (a new connection to the core). */
-  reset(): void {
-    this.byTerminal.clear();
+  /** Whether terminal addr's agent waits for a new detection to report it. */
+  isUnconfirmed(addr: string): boolean {
+    return this.unconfirmed.has(addr);
   }
 
   /** Forgets a terminal's agent, telling nobody (it became hidden). */
   forget(addr: string): void {
     this.byTerminal.delete(addr);
+    this.unconfirmed.delete(addr);
+    this.pending.delete(addr);
   }
 
   /** The agents now, by terminal. */
-  entries(): Map<string, DetectEvent> {
+  entries(): Map<string, KnownAgent> {
     return new Map(this.byTerminal);
+  }
+
+  /** The detection of the machine's agents ended: what is known of each
+   * stands, unconfirmed, and nobody is told. While the hub goes on
+   * observing the machine (observing: the connection or the detect stream
+   * was lost, the sessions switched), the agents not confirmed within
+   * agentsStaleMs of the first such end are gone; when it stopped observing
+   * (no client and nothing of the hub follows the machine, the hub stops),
+   * they wait for the next detection. */
+  suspend(observing: boolean): void {
+    clearTimeout(this.grace);
+    this.grace = undefined;
+    this.pending.clear();
+    for (const addr of this.byTerminal.keys()) this.unconfirmed.add(addr);
+    if (!observing) {
+      clearTimeout(this.stale);
+      this.stale = undefined;
+      return;
+    }
+    if (this.unconfirmed.size > 0 && this.stale === undefined) this.stale = setTimeout(() => this.expire(), this.timing.agentsStaleMs);
+  }
+
+  /** A detect stream opened: the agents it does not report within
+   * redetectGraceMs are gone. */
+  resume(): void {
+    clearTimeout(this.grace);
+    this.grace = this.unconfirmed.size > 0 ? setTimeout(() => this.expire(), this.timing.redetectGraceMs) : undefined;
+  }
+
+  /** Settles the unconfirmed agents: with what the new detection said of
+   * them, or as gone. */
+  private expire(): void {
+    clearTimeout(this.grace);
+    clearTimeout(this.stale);
+    this.grace = this.stale = undefined;
+    const left = [...this.unconfirmed];
+    const said = new Map(this.pending);
+    this.unconfirmed.clear();
+    this.pending.clear();
+    for (const addr of left) this.applyDetected(said.get(addr) ?? { terminal: addr, agent: '', status: '' });
   }
 
   /** Records a terminal's agent, status and session (DetectEvent with no
    * agent: none runs there) and tells the clients. */
   apply(ev: DetectEvent): void {
-    this.applyDetected(ev, null);
+    this.applyDetected(ev);
   }
 
-  /** apply for an event of a detect stream; told holds what the clients
-   * were told of the terminals before the stream opened again because the
-   * machines' sessions were switched (null otherwise), and is taken for
-   * each terminal by its first event. An agent found again by such an
-   * event keeps a done the clients saw (idle) and one they were told of,
-   * and a block or a turn's end they were told of reaches /ws no second
-   * time. The machine changes an agent's session in an event of its own,
-   * which carries the status it already reported: such an event changes
-   * only the record's session and reaches only the terminal protocol's
-   * subscribers, as no news. */
-  applyDetected(raw: DetectEvent, told: Map<string, DetectEvent> | null): void {
-    const before = told?.get(raw.terminal);
-    let again = before !== undefined;
-    if (again) {
-      told!.delete(raw.terminal);
-      again = raw.agent !== '' && before!.agent === raw.agent;
-    }
+  /** apply for an event of a detect stream. An agent known from a
+   * detection that ended is the same agent while the new one has not read
+   * its screen (unknown), and keeps its ended turn, seen (idle) or not
+   * (done), when the new one reports the other: the hub cannot tell a turn
+   * that ended while it did not observe from the one it told of. The
+   * machine changes an agent's session in an event of its own, which
+   * carries the status it already reported: such an event changes only the
+   * record's session and reaches only the terminal protocol's subscribers,
+   * as no news. */
+  applyDetected(raw: DetectEvent): void {
     const ev = checkSession(raw);
     const h = this.host;
     if (h.isHidden(ev.terminal) || otherMachine(ev.terminal)) {
       // What runs in a hidden terminal, or on another machine of the
       // terminal core, is not the clients' to know.
-      this.byTerminal.delete(ev.terminal);
+      this.forget(ev.terminal);
       return;
     }
     const prev = this.byTerminal.get(ev.terminal);
-    let quiet = false;
+    if (this.unconfirmed.has(ev.terminal)) {
+      if (prev && ev.agent === prev.agent && ev.status === 'unknown' && prev.status !== 'unknown') {
+        this.pending.set(ev.terminal, ev);
+        return;
+      }
+      this.unconfirmed.delete(ev.terminal);
+      this.pending.delete(ev.terminal);
+      if (this.unconfirmed.size === 0) {
+        clearTimeout(this.grace);
+        clearTimeout(this.stale);
+        this.grace = this.stale = undefined;
+      }
+      if (
+        prev &&
+        ev.agent === prev.agent &&
+        ((prev.status === 'done' && ev.status === 'idle') || (prev.status === 'idle' && ev.status === 'done'))
+      )
+        ev.status = prev.status;
+    }
     const sessionChanged =
       !!prev &&
       prev.agent === ev.agent &&
@@ -170,8 +267,9 @@ export class Agents {
       this.byTerminal.delete(ev.terminal);
     } else if (sessionChanged && sameOrSeenStatus) {
       // Session-only update (or already-seen done carried on a session change):
-      // keep the hub's status and notify only terminal subscribers.
-      const next: DetectEvent = { ...prev };
+      // keep the hub's status and its time, and notify only terminal
+      // subscribers.
+      const next: KnownAgent = { ...prev };
       delete next.session;
       delete next.session_source;
       delete next.session_status;
@@ -182,26 +280,20 @@ export class Agents {
       h.broadcast(this.message(next));
       return;
     } else {
-      // The end of the turn the clients knew of before the switch, seen or
-      // not.
-      if (again && !prev && ev.status === 'done' && (before!.status === 'idle' || before!.status === 'done')) ev.status = before!.status;
       // Seen: the terminal has a client's focus, or (the first word of a
-      // new detection, after the core or the agent started again) the
-      // program still reports the turn a client saw before.
+      // new detection, after the hub, the core or the agent started again)
+      // the program still reports the turn a client saw before.
       if (ev.status === 'done' && (h.focused(ev.terminal) || (!prev && this.seenBefore(ev.terminal)))) ev.status = 'idle';
       if (prev && same(prev, ev)) return;
-      quiet = again && !prev && ev.status === before!.status && notifies(ev.status);
-      this.byTerminal.set(ev.terminal, ev);
+      // The agent's status began when the hub knew it began: an ended turn
+      // seen, or the status found again, keeps it. Else the agent or its
+      // status changed now.
+      const since = prev && continues(prev, ev) ? prev.since : this.now();
+      this.byTerminal.set(ev.terminal, { ...ev, since });
       this.keepSeen(ev.terminal);
     }
     this.merge(ev.terminal);
-    if (quiet) {
-      // The record and the terminal protocol's subscribers get the agent
-      // back; /ws was told of this state already.
-      h.broadcast(this.message(ev));
-      return;
-    }
-    this.notify(ev);
+    this.notify(this.byTerminal.get(ev.terminal) ?? ev);
   }
 
   /** Marks a terminal's ended turn seen (a client focused it): done
@@ -245,16 +337,17 @@ export class Agents {
     this.host.label(addr, { [SEEN_LABEL]: turn });
   }
 
-  /** Writes a terminal's agent, status and session (absent when not known)
-   * into its record. */
+  /** Writes a terminal's agent, status, since when it has that status, and
+   * session (absent when not known) into its record. */
   merge(addr: string): void {
     const t = this.host.record(addr);
     if (!t) return;
     const ev = this.byTerminal.get(addr);
-    if (ev) Object.assign(t, { agent: ev.agent, agent_status: ev.status });
+    if (ev) Object.assign(t, { agent: ev.agent, agent_status: ev.status, agent_status_ms: ev.since });
     else {
       delete t.agent;
       delete t.agent_status;
+      delete t.agent_status_ms;
     }
     if (ev?.session) {
       Object.assign(t, { agent_session: ev.session, agent_session_source: ev.session_source });
@@ -270,10 +363,11 @@ export class Agents {
   /** The terminal protocol's event of a terminal's agent: every member is
    * there, null when unknown, so that a client that merges the event into
    * its record loses a session that ended. */
-  message(ev: DetectEvent): object {
+  message(ev: DetectEvent & { since?: number }): object {
     const data = {
       agent: null as string | null,
       agent_status: null as string | null,
+      agent_status_ms: null as number | null,
       agent_session: null as string | null,
       agent_session_source: null as string | null,
       agent_session_status: null as string | null,
@@ -281,6 +375,7 @@ export class Agents {
     if (ev.agent) {
       data.agent = ev.agent;
       data.agent_status = ev.status;
+      data.agent_status_ms = ev.since ?? null;
       if (ev.session) {
         data.agent_session = ev.session;
         data.agent_session_source = ev.session_source ?? '';
@@ -298,8 +393,12 @@ export class Agents {
     return ev ? this.message(ev) : null;
   }
 
-  /** Sends a terminal's agent change to the subscribers and to /ws. */
-  private notify(ev: DetectEvent): void {
+  /** Sends a terminal's agent change to the subscribers and to /ws. An
+   * agent that is gone (none runs there, its terminal ended, or the hub
+   * found it no more) is told with agent_left: a client of an earlier hub,
+   * which also cleared the agents when it stopped observing the machine,
+   * gets none, and takes its null as no more than that. */
+  private notify(ev: DetectEvent & { since?: number }): void {
     const agent = ev.agent || null;
     const status = ev.agent ? ev.status : null;
     this.host.broadcast(this.message(ev));
@@ -307,9 +406,11 @@ export class Agents {
     this.host.notify({
       agent,
       agent_status: status,
+      agent_status_ms: ev.agent ? (ev.since ?? null) : null,
       display_agent: agent,
       terminal: ev.terminal,
       title: typeof title === 'string' ? title : '',
+      ...(ev.agent ? {} : { agent_left: true }),
     });
   }
 }
@@ -321,19 +422,19 @@ export interface DetectTiming {
   detectRetryMaxMs: number;
   /** A connection that lasted this long resets the retry delay. */
   stableMs: number;
-  /** How long after a stream opened again because sessions were switched
-   * its events are compared with what the clients were told before. */
-  redetectGraceMs: number;
 }
 
 /** Follows the coding agents in the machine's terminals through its agent
  * (op detect) until signal ends, opening the stream again with backoff
- * when it fails, and at once when the agents plugin is switched. A switch makes the machine detect every
- * agent again: what the clients were told of each terminal before is kept
- * (Agents.applyDetected), so that the agents found again do not notify
- * again of a turn's end, or a block, that they were told of, nor bring back
- * a done that was seen. current() tells whether the agents are still this
- * connection's, so that a late end clears nothing of the next one. */
+ * when it fails, and at once when the agents plugin is switched, which
+ * makes the machine detect every agent again. Each stream that opens has
+ * the agents known before reported again (Agents.resume); one that ends
+ * while signal goes on leaves them as they were, unconfirmed
+ * (Agents.suspend), so that the agents found again tell nothing they told
+ * already, and nothing is told meanwhile. The end of signal (the
+ * connection's) is the backend's to tell the agents. current() tells
+ * whether the agents are still this connection's, so that a late end
+ * changes nothing of the next one. */
 export async function followAgents(
   m: Machine,
   agents: Agents,
@@ -346,7 +447,6 @@ export async function followAgents(
   },
 ): Promise<void> {
   const { signal, timing } = o;
-  let told: Map<string, DetectEvent> | null = null;
   let retry = timing.detectRetryMs;
   while (!signal.aborted) {
     const sessions = o.sessions();
@@ -360,7 +460,7 @@ export async function followAgents(
       try {
         const { conn } = await m.open({ op: Op.Detect, ...(sessions ? { sessions } : {}) }, { signal: attempt });
         openedAt = performance.now();
-        const until = Date.now() + timing.redetectGraceMs;
+        if (o.current() && !attempt.aborted) agents.resume();
         const end = () => conn.stream.destroy();
         attempt.addEventListener('abort', end, { once: true });
         if (attempt.aborted) end();
@@ -368,8 +468,7 @@ export async function followAgents(
           while (!attempt.aborted) {
             const ev = detectEvent(await readLine<unknown>(conn.reader));
             if (!ev || attempt.aborted) break;
-            if (told && Date.now() > until) told = null;
-            if (o.current()) agents.applyDetected(ev, told);
+            if (o.current()) agents.applyDetected(ev);
           }
         } finally {
           attempt.removeEventListener('abort', end);
@@ -379,15 +478,8 @@ export async function followAgents(
       } catch {
         // The stream ended or could not open.
       }
-      // What the stream said no longer holds: a new one says it again.
-      if (!change.signal.aborted) told = null;
-      else told ??= new Map();
-      if (o.current()) {
-        for (const [addr, ev] of agents.entries()) {
-          told?.set(addr, ev);
-          agents.apply({ terminal: addr, agent: '', status: '' });
-        }
-      }
+      // What the stream said stands until a new one says it again.
+      if (!signal.aborted && o.current()) agents.suspend(true);
       if (change.signal.aborted || (openedAt !== undefined && performance.now() - openedAt >= timing.stableMs)) {
         retry = timing.detectRetryMs;
       }

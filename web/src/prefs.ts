@@ -7,20 +7,13 @@
 import { create } from 'zustand';
 import { setSetting, settingValue, useSettings, type SettingValue } from './settings';
 import { schemeColors } from './terminal/schemes';
+import type { TermColors } from './vt/appearance';
 
 /** Which way a swipe goes through its items: "standard" picks the next one
  * where a page would scroll down or right; "auto" is standard on macOS only. */
 export type SwipeDirection = 'auto' | 'standard' | 'reversed';
 
-/** A theme's terminal colors: the 16 ANSI colors are black to white, then
- * their bright variants. */
-export interface TermColors {
-  foreground: string;
-  background: string;
-  cursor: string;
-  selection: string;
-  palette: string[];
-}
+export type { TermColors };
 
 /** The settings each field reads. */
 export const prefKeys = {

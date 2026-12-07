@@ -31,6 +31,7 @@
 // newest: a prompt the conversation gains meanwhile (the agent's log
 // growing while the user goes through it) moves nothing under the caret.
 import { useMemo, useRef } from 'react';
+import { inClientScope, onForgetClientScope } from '../lib/clientScope';
 
 /** The most entries a field recalls. */
 export const MAX_ENTRIES = 100;
@@ -87,6 +88,16 @@ export function recordInput(key: string | undefined, text: string, earlier: read
   }
   while (total > MAX_TOTAL_CHARS && list.length > 1) total -= list.shift()!.text.length;
 }
+
+// The inputs of a scope's fields (keyed by their sources' ids, in the
+// client's scope) go with it.
+onForgetClientScope((scope) => {
+  for (const [k, l] of [...sent]) {
+    if (!inClientScope(k, scope)) continue;
+    sent.delete(k);
+    for (const x of l) total -= x.text.length;
+  }
+});
 
 /** Forgets every field's inputs (tests). */
 export function clearInputHistory(): void {

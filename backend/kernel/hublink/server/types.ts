@@ -40,6 +40,26 @@ export const DEFAULT_PAIRING_IDLE_MS = 30_000;
 /** Most Noise IK handshakes at once from one network address (a WSS peer's
  * IP): one peer cannot take the network's handshake budget. */
 export const DEFAULT_MAX_HANDSHAKES_PER_REMOTE = 2;
+/** Time between the liveness probes (L1 PING) of an open session. */
+export const DEFAULT_PROBE_INTERVAL_MS = 30_000;
+/** How long one probe waits for the peer's answer. */
+export const DEFAULT_PROBE_TIMEOUT_MS = 20_000;
+/** Probes in a row without an answer (and without any other frame from the
+ * peer meanwhile) after which the session ends: a dead peer's session is
+ * gone 70 s to 100 s after it went silent. */
+export const DEFAULT_PROBE_MISSES = 2;
+/** How long a new session of a device that replaces its others has to
+ * answer the hub's PING, proving it holds the session's keys, first. */
+export const DEFAULT_REPLACE_CONFIRM_MS = 10_000;
+/** How long a replaced session's transport stays after its GOAWAY was sent. */
+export const GOAWAY_GRACE_MS = 1_000;
+
+/** Whether a new session of device ends its other sessions: a phone's, whose
+ * sessions die unseen when it locks or changes networks. A desktop app keeps
+ * one session per hub itself (`desktop/src/hubs/connections.ts`), while other
+ * clients of a desktop key (scripts, the end-to-end harness) may open several
+ * at once; their dead sessions end by the liveness probes. */
+export const replacesOwnSessions = (device: Pick<PairedDevice, 'deviceClass'>): boolean => device.deviceClass === 'mobile';
 
 /** Why the hub closes a hublink connection or session. */
 export const HublinkCloseReason = {
@@ -56,6 +76,11 @@ export const HublinkCloseReason = {
   /** A pair request with a code ended without pairing. */
   PairingDone: 'pairing_done',
   ServerShutdown: 'server_shutdown',
+  /** A newer session of the same device took its place (sent in GOAWAY,
+   * so the peer, if it is still there, learns why over any transport). */
+  SessionReplaced: 'session_replaced',
+  /** The peer answered no liveness probe (nor a new session's confirmation). */
+  PeerUnresponsive: 'peer_unresponsive',
 } as const;
 
 /** How a connection reached the hub, which decides what an unknown device
@@ -129,6 +154,14 @@ export interface HublinkServerOptions {
   readonly handshakeTimeoutMs?: number;
   /** Idle timeout for unapproved pairing-only sessions in ms. Default: 30000. */
   readonly pairingIdleMs?: number;
+  /** Time between liveness probes of an open session in ms; 0 turns them off. Default: 30000. */
+  readonly probeIntervalMs?: number;
+  /** How long a liveness probe waits in ms. Default: 20000. */
+  readonly probeTimeoutMs?: number;
+  /** Unanswered probes in a row that end a session. Default: 2. */
+  readonly probeMisses?: number;
+  /** How long a replacing session has to answer its confirmation PING in ms. Default: 10000. */
+  readonly replaceConfirmMs?: number;
   /** Dials machine loopback TCP ports for `forward` streams. */
   readonly dialForward?: ForwardDialer;
 }
@@ -145,7 +178,12 @@ export interface ActiveSession {
   activeChannels: number;
   activeForwards: number;
   pairingTimer?: ReturnType<typeof setTimeout>;
+  /** Stops the session's liveness probes. */
+  stopProbe?: () => void;
   /** A pair request with a code was made on this session (one is taken). */
   codeAttempted?: boolean;
+  /** Whether the client shows its app (`PUT /api/push/presence`, Peer.presence);
+   * a session starts shown. */
+  foreground: boolean;
   closed: boolean;
 }

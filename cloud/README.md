@@ -164,7 +164,7 @@ make dev-cloud-worker
 # Run Mobile PWA Vite dev server (:5175, proxying /api and /v1 to :8787)
 make dev-mobile
 
-# Run offline unit tests for Cloud Worker, Cloud Portal, and Mobile PWA
+# Run offline unit tests for Cloud Worker and Cloud Portal (the Mobile PWA's run in make test)
 make test-cloud
 
 # Run offline full-stack L4 test (Mobile + Local Cloud + Mock OIDC + real Hub + Go/Pion WebRTC + Noise IK)

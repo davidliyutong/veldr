@@ -9,12 +9,23 @@
 //     all active hublink sessions of that device disconnect immediately.
 //   - Tracks recently revoked pubkeys in a bounded in-memory ring so reconnecting
 //     revoked peers receive `device_revoked` instead of entering pairing mode.
+//   - Keeps each Cloud-paired phone's push target (its push key from the Cloud
+//     pairing, the routing id the phone reports over its own session), which
+//     goes with the device when it is revoked
+//     (docs/features/53-mobile-pwa.md#notifications).
 import { randomBytes } from 'node:crypto';
 import type { Access } from '../access/index.ts';
 import type { Audit } from '../audit.ts';
 import { Fail } from '../fail.ts';
 import { normalizeX25519Pubkey } from './identity.ts';
-import { MAX_PAIRED_DEVICES, PairedDevicesStore, validateRegisterInput, type PairedDevice, type RegisterDeviceInput } from './store.ts';
+import {
+  MAX_PAIRED_DEVICES,
+  PairedDevicesStore,
+  validateRegisterInput,
+  type DevicePush,
+  type PairedDevice,
+  type RegisterDeviceInput,
+} from './store.ts';
 
 export * from './identity.ts';
 export * from './store.ts';
@@ -23,6 +34,22 @@ export * from './store.ts';
 const MAX_REVOKED_CACHE = 256;
 /** Minimum interval between persisting last_seen touches for one device (ms). */
 const LAST_SEEN_PERSIST_MS = 60_000;
+
+/** A Cloud push routing id (`rt_` and base64url in the Cloud's own). */
+export const PUSH_ROUTING_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** The canonical form of a push key (32-byte X25519, hex or base64[url]): unpadded base64url; null when invalid. */
+export function normalizePushPubkey(raw: string): string | null {
+  const hex = normalizeX25519Pubkey(raw.trim());
+  return hex ? Buffer.from(hex, 'hex').toString('base64url') : null;
+}
+
+/** A device's push target the dispatcher posts to. */
+export interface DevicePushTarget {
+  readonly device: PairedDevice;
+  readonly routingId: string;
+  readonly pushPubkey: string;
+}
 
 export interface PairedDevicesOptions {
   store?: PairedDevicesStore;
@@ -48,11 +75,14 @@ export class PairedDevices {
   /** Insertion-ordered set of recently revoked pubkeys (bounded to MAX_REVOKED_CACHE). */
   private readonly revokedPubkeys = new Set<string>();
   private readonly revokeListeners = new Set<RevokeListener>();
+  private readonly pushById = new Map<string, DevicePush>();
+  private readonly pushListeners = new Set<() => void>();
 
   constructor(opts: PairedDevicesOptions = {}) {
     this.store = opts.store;
     this.now = opts.now ?? (() => Date.now());
     for (const d of opts.devices ?? []) this.putLocal(d);
+    for (const [id, p] of opts.store?.listPush() ?? []) if (this.byId.has(id)) this.pushById.set(id, p);
   }
 
   /** Opens a SQLite-backed live PairedDevices registry at dbPath. */
@@ -97,6 +127,24 @@ export class PairedDevices {
   onRevoke(fn: RevokeListener): () => void {
     this.revokeListeners.add(fn);
     return () => void this.revokeListeners.delete(fn);
+  }
+
+  /** Calls fn after the push targets may have changed (a target set,
+   * cleared or disabled, a device revoked, the registry reloaded); returns
+   * what stops it. */
+  onPushChange(fn: () => void): () => void {
+    this.pushListeners.add(fn);
+    return () => void this.pushListeners.delete(fn);
+  }
+
+  private pushChanged(): void {
+    for (const fn of [...this.pushListeners]) {
+      try {
+        fn();
+      } catch {
+        // a listener's failure is its own
+      }
+    }
   }
 
   list(): PairedDevice[] {
@@ -174,6 +222,7 @@ export class PairedDevices {
     this.byId.delete(id);
     this.byPubkey.delete(existing.pubkey);
     this.lastPersisted.delete(id);
+    this.pushById.delete(id);
     this.rememberRevoked(existing.pubkey);
     this._rev++;
     let disconnected = 0;
@@ -181,6 +230,7 @@ export class PairedDevices {
       const n = fn({ ...existing });
       if (typeof n === 'number' && Number.isFinite(n) && n > 0) disconnected += n;
     }
+    this.pushChanged();
     return { device: { ...existing }, disconnected };
   }
 
@@ -208,8 +258,72 @@ export class PairedDevices {
     if (!this.store) return;
     this.byId.clear();
     this.byPubkey.clear();
+    this.pushById.clear();
     for (const d of this.store.list()) this.putLocal(d);
+    for (const [id, p] of this.store.listPush()) if (this.byId.has(id)) this.pushById.set(id, p);
     this._rev++;
+    this.pushChanged();
+  }
+
+  // ---- Push targets (docs/features/53-mobile-pwa.md#notifications) ----
+
+  /** Device id's push target, if it has a push key. */
+  pushOf(id: string): DevicePush | undefined {
+    const p = this.pushById.get(id);
+    return p ? { ...p } : undefined;
+  }
+
+  private putPush(id: string, push: DevicePush | null): void {
+    this.store?.setPush(id, push);
+    if (push) this.pushById.set(id, push);
+    else this.pushById.delete(id);
+    this.pushChanged();
+  }
+
+  /** Records the push key a mobile device's Cloud pairing carried (any form
+   * normalizePushPubkey takes). A new key drops the routing id, which
+   * belonged to the old one, until the phone reports one again. */
+  setPushKey(id: string, pushPubkey: string): DevicePush {
+    const d = this.byId.get(id);
+    if (!d) throw new Fail('not_found', 404, `unknown paired device ${id}`);
+    if (d.deviceClass !== 'mobile') throw new Fail('device_class_denied', 403, 'push targets are for mobile devices');
+    const key = normalizePushPubkey(pushPubkey);
+    if (!key) throw new Fail('invalid', 400, 'invalid push public key (expected a 32-byte X25519 key)');
+    const prev = this.pushById.get(id);
+    if (prev?.pushPubkey === key) return { ...prev };
+    const next: DevicePush = { pushPubkey: key, routingId: null, enabled: false };
+    this.putPush(id, next);
+    return { ...next };
+  }
+
+  /** Sets (or, with null, clears) the Cloud routing id of a device that has
+   * a push key: what the phone reports of its own subscription. */
+  setPushRoute(id: string, routingId: string | null): DevicePush {
+    const prev = this.pushById.get(id);
+    if (!this.byId.has(id) || !prev) throw new Fail('push_unavailable', 409, 'this device has no push key: pair it through the Cloud');
+    if (routingId !== null && !PUSH_ROUTING_ID_RE.test(routingId)) throw new Fail('invalid', 400, 'invalid push routing id');
+    const next: DevicePush = { pushPubkey: prev.pushPubkey, routingId, enabled: routingId !== null };
+    if (prev.routingId !== next.routingId || prev.enabled !== next.enabled) this.putPush(id, next);
+    return { ...next };
+  }
+
+  /** Stops pushing to device id's subscription routingId, which the Cloud
+   * reported gone; a routing id reported since stays. */
+  disablePush(id: string, routingId: string): void {
+    const prev = this.pushById.get(id);
+    if (!prev || prev.routingId !== routingId || !prev.enabled) return;
+    this.putPush(id, { ...prev, enabled: false });
+  }
+
+  /** The enabled push targets of the paired mobile devices. */
+  pushTargets(): DevicePushTarget[] {
+    const out: DevicePushTarget[] = [];
+    for (const [id, p] of this.pushById) {
+      const device = this.byId.get(id);
+      if (!device || device.deviceClass !== 'mobile' || !p.enabled || !p.routingId) continue;
+      out.push({ device: { ...device }, routingId: p.routingId, pushPubkey: p.pushPubkey });
+    }
+    return out;
   }
 
   /** Wires Access.setOnPairApproved so approving a pending pairing request

@@ -24,7 +24,7 @@ Non-goals: a general design system for other products; theming beyond the tokens
 
 ### The kit (`web/src/ui`)
 
-`web/src/ui/index.ts` exports the components; their styles are in `web/src/ui/ui.css`, imported by the global `styles.css`, so they never depend on a chunk. The kit depends only on `i18n`, `dialogClose` and the Picker, so every part of the UI can use it without an import cycle.
+`web/src/ui/index.ts` exports the components; their styles are in `web/src/ui/ui.css`, imported by the global `styles.css`, so they never depend on a chunk. The kit depends only on `i18n`, `dialogClose` and the Picker, so every part of the UI can use it without an import cycle. The Mobile PWA draws with the same kit, `controls.css` and `dialogs.css` ([53](53-mobile-pwa.md#visual-design)), importing each component's module directly and the web UI's messages before it renders; its stylesheets size the kit for a finger (touch rows, bars and controls) and show its dialogs as sheets at the screen's foot, and define no color of their own.
 
 - **Controls**: `Switch` (a setting or option that applies at once: `role="switch"`; a check box only in forms submitted together and in lists of several choices), `Segmented` (two or three choices side by side, `role="radiogroup"`), `Select` (a choice of more, the Picker's list with descriptions), `Tabs`/`TabPanel` (`role="tablist"` with arrow keys).
 - **States**: `Badge` (a tone), `StatusBadge` and `StatusDot` (a `Status`), `Spinner` (the one animation, `.spin`), `EmptyState`, `LoadingState`, `ErrorState` (with a retry).
@@ -75,7 +75,7 @@ Hooks for tests and code that are not styles are data attributes (`data-plugins-
 
 ### Sizes come from the tokens
 
-Font sizes and corner radii are the tokens' ([24](24-design-tokens.md)): `var(--fs-*)` and the radii `var(--radius-xs)`, `var(--radius-sm)`, `var(--radius)` and `var(--radius-lg)`, or a `calc()` of them. `backend/scripts/css-tokens.ts --check` (in `make check`) fails on a `font-size` or `border-*radius` with a literal length outside the token files (`tokens.css`, `styles/base.css`). Keywords, `0`, and the shapes of a circle (`50%`) and a pill (`999px`) are no sizes; `LITERAL_ALLOWLIST` names the few exceptions and why (a document's type scale in `em` in `markdown.css`; a monospace run a little smaller than the text around it in `conversation.css`).
+Font sizes and corner radii are the tokens' ([24](24-design-tokens.md)): `var(--fs-*)` and the radii `var(--radius-xs)`, `var(--radius-sm)`, `var(--radius)` and `var(--radius-lg)`, or a `calc()` of them. `backend/scripts/css-tokens.ts --check` (in `make check`) fails on a `font-size` or `border-*radius` with a literal length outside the token files (`tokens.css`, `styles/base.css`), in `web/src` and `mobile/src` alike; in `mobile/src` it also fails on a color (hexadecimal, color function or named color), a shadow or a backdrop filter of the stylesheet's own. Keywords, `0`, and the shapes of a circle (`50%`) and a pill (`999px`) are no sizes; `LITERAL_ALLOWLIST` names the few exceptions and why (a document's type scale in `em` in `markdown.css`; a monospace run a little smaller than the text around it in `conversation.css`).
 
 ### Words
 

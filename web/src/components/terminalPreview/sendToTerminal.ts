@@ -14,9 +14,8 @@
 //    we never submit into an exited terminal or a newly-arrived confirmation prompt.
 import { agentStatus } from '../../lib/machine';
 import { paneHandle, type PaneHandle } from '../../state/panes';
-import { useStore } from '../../state/store';
-import { useTerms } from '../../state/terms';
 import { isLive } from '../../term/protocol';
+import { terminalPreviewHost } from './host';
 import { screenShowsMenu } from './screenMenu';
 
 export const BRACKETED_PASTE_START = '\x1b[200~';
@@ -44,8 +43,8 @@ export function checkTerminalSendState(
   m: string,
   terminal: string,
 ): { ok: true; handle: PaneHandle } | { ok: false; reason: SendRejectReason } {
-  if (useStore.getState().viewOnly) return { ok: false, reason: 'view_only' };
-  const record = useTerms.getState().machines[m]?.terminals[terminal];
+  if (terminalPreviewHost.viewOnly()) return { ok: false, reason: 'view_only' };
+  const record = terminalPreviewHost.record(m, terminal);
   if (!record || !isLive(record)) return { ok: false, reason: 'not_live' };
   if (agentStatus(record) === 'blocked') return { ok: false, reason: 'blocked' };
   const handle = paneHandle(m, terminal);

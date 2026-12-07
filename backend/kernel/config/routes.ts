@@ -9,15 +9,18 @@
 // in kernel/ui/routes.ts.
 //
 // Changing a setting needs operate; changing an admin one (what opens the hub
-// to the network: Placement.admin) needs admin on the hub.
+// to the network: Placement.admin) needs admin on the hub. A caller reads the
+// machines' own values (and problems) of the machines it may know of only,
+// over HTTP and on /ws alike, as GET /api/machines lists them.
 import { z } from 'zod';
+import { Caller } from '../access/caller.ts';
 import { atLeast } from '../access/types.ts';
 import { forbidden } from '../fail.ts';
 import type { Ctx } from '../http/env.ts';
 import { jsonBody, type Http } from '../http/app.ts';
 import type { Pages } from '../pages.ts';
 import { ConfigFail, detailed } from './fail.ts';
-import type { Settings } from './settings/index.ts';
+import type { Settings, State } from './settings/index.ts';
 
 export interface SettingsRoutesDeps {
   settings: Settings;
@@ -30,10 +33,32 @@ const change = z
   .object({ key: z.string().default(''), value: z.unknown(), machine: z.string().default('') })
   .refine((b) => b.value !== undefined, { message: 'no value', path: ['value'] });
 
+/** The settings as caller may read them: the machines' own values and
+ * problems of the machines it holds any grant on (none: every one). */
+export function stateFor(state: State, caller: Caller | undefined): State {
+  if (!caller) return state;
+  const may = (m: string) => caller.machineLevel(m, 'hub') !== undefined;
+  const values: State['values'] = {};
+  for (const [key, v] of Object.entries(state.values)) {
+    if (!v.machines) {
+      values[key] = v;
+      continue;
+    }
+    const { machines, ...rest } = v;
+    const kept = Object.fromEntries(Object.entries(machines).filter(([m]) => may(m)));
+    values[key] = Object.keys(kept).length ? { ...rest, machines: kept } : rest;
+  }
+  return { values, problems: state.problems.filter((p) => !p.machine || may(p.machine)) };
+}
+
 /** Serves /api/backend/settings and legacy /api/settings on http and pushes
  * setting changes to pages (/ws); returns what stops the pushes. */
 export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDeps): () => void {
   const { app } = http;
+  /** The settings of owner (both halves without) as the request's caller
+   * may read them. */
+  const read = (c: Ctx, owner?: 'backend') =>
+    stateFor(settings.state(owner), new Caller(http.options.access, c.var.who, c.var.client, c.var.deviceClass));
 
   /** A per-machine change names a machine the hub has, and not the
    * hub's own for settings of remote machines only. */
@@ -61,7 +86,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     c.json({
       sections: settings.sections('backend'),
       definitions: settings.definitions('backend'),
-      ...settings.state('backend'),
+      ...read(c, 'backend'),
       level: c.var.level,
       file: settings.path,
       client: c.var.client,
@@ -75,7 +100,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     requireLevelFor(c, key);
     target(key, machine);
     settings.set(key, machine, value);
-    return c.json(settings.state('backend'));
+    return c.json(read(c, 'backend'));
   });
 
   app.delete('/api/backend/settings', http.mutating('settings.reset'), (c) => {
@@ -86,12 +111,12 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     requireLevelFor(c, key);
     target(key, machine);
     settings.reset(key, machine);
-    return c.json(settings.state('backend'));
+    return c.json(read(c, 'backend'));
   });
 
   app.delete('/api/backend/settings/unknown', http.mutating('settings.remove_unknown'), (c) => {
     c.var.audit.removed = settings.removeUnknown();
-    return c.json(settings.state('backend'));
+    return c.json(read(c, 'backend'));
   });
 
   // Combined settings endpoints: sections, definitions and values for both halves,
@@ -100,7 +125,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     c.json({
       sections: settings.sections(),
       definitions: settings.definitions(),
-      ...settings.state(),
+      ...read(c),
       level: c.var.level,
       file: settings.path,
       client: c.var.client,
@@ -113,7 +138,7 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     requireLevelFor(c, key);
     target(key, machine);
     settings.set(key, machine, value);
-    return c.json(settings.state());
+    return c.json(read(c));
   });
 
   // ?key=&machine=: the global value goes back to the default, a machine's
@@ -125,15 +150,18 @@ export function settingsRoutes(http: Http, { settings, pages }: SettingsRoutesDe
     requireLevelFor(c, key);
     target(key, machine);
     settings.reset(key, machine);
-    return c.json(settings.state());
+    return c.json(read(c));
   });
 
   // Removes the keys of the file no setting has (an earlier or later
   // version's), which are ignored.
   app.delete('/api/settings/unknown', http.mutating('settings.remove_unknown'), (c) => {
     c.var.audit.removed = settings.removeUnknown();
-    return c.json(settings.state());
+    return c.json(read(c));
   });
 
-  return settings.onChange(() => pages.broadcast({ t: 'settings', ...settings.state() }));
+  return settings.onChange(() => {
+    const state = settings.state();
+    pages.each((p) => p.send({ t: 'settings', ...stateFor(state, p.caller) }));
+  });
 }

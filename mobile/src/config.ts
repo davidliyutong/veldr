@@ -5,7 +5,8 @@
 // Cloud Worker via build-time `VITE_CLOUD_API_URL` or runtime `/config.json`,
 // or omit Cloud entirely for direct WSS-only pairing.
 
-import type { FetchLike } from './auth/cloudClient.ts';
+// The Service Worker loads it too: no DOM-only imports.
+type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
 export interface MobileRuntimeConfig {
   /**

@@ -1,5 +1,5 @@
 // Pairing, Cloud authentication (password, MFA, OIDC), directory refresh, and push subscription handlers.
-import { useCallback, useMemo, type MutableRefObject } from 'react';
+import { useCallback, useEffect, useMemo, type MutableRefObject } from 'react';
 import {
   CloudApiError,
   CloudPairingStage,
@@ -19,11 +19,12 @@ import {
 } from '../auth/index.ts';
 import { validateCloudUrl } from '../config.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
-import { subscribeWebPush, unsubscribeWebPush } from '../push/index.ts';
+import { reportPushTarget, subscribeWebPush, unsubscribeWebPush } from '../push/index.ts';
 import { getNotificationPermission, requestLocalNotificationPermission, type LocalNotificationPermission } from '../push/localNotify.ts';
-import { useMobileStore } from '../state/mobileStore.ts';
+import { forgetClientScope } from '../../../web/src/lib/clientScope.ts';
+import { hubScope, useMobileStore } from '../state/mobileStore.ts';
 import type { HubPairingRecord, MobileNamespaceStore } from '../storage/index.ts';
-import type { PairingProgress } from '../ui/HubsView.tsx';
+import type { PairingProgress } from '../ui/menu/PairPage.tsx';
 import { canAttemptConnect } from './helpers.ts';
 
 export interface UsePairingAndAuthDeps {
@@ -69,6 +70,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
 
   const account = useMobileStore((s) => s.account);
   const activeHubId = useMobileStore((s) => s.activeHubId);
+  const connectionStatus = useMobileStore((s) => s.connectionStatus);
   const setAccount = useMobileStore((s) => s.setAccount);
   const setPairings = useMobileStore((s) => s.setPairings);
   const setActiveHub = useMobileStore((s) => s.setActiveHub);
@@ -253,6 +255,9 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
       opsRef.current?.replaceUncertainActions([]);
     }
     await storage.purgeHubNamespace(pairing.accountId, hubId);
+    // What the web UI's modules keep of its terminals and chats (the preview's
+    // forms, drafts, inputs, reading positions) goes with it.
+    forgetClientScope(hubScope(pairing.accountId, hubId));
     const updated = await loadPairings(account?.id ?? null);
     setPairings(updated);
     if (activeHubId === hubId) setActiveHub(updated[0]?.hubId ?? null);
@@ -268,6 +273,32 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     return fromBase || null;
   }, [cloud, cloudInfo]);
 
+  /** Tells the connected Hub hubId where its notifications reach this phone
+   * (or, unless onlyOn, that they reach it no more), from the pairing as
+   * stored now. A Hub not connected is told of a routing id when it next is
+   * (one it keeps after notifications went off meanwhile is refused by the
+   * Cloud, and the Hub disables it); one of an earlier release has no such
+   * route, and sends no notifications. */
+  const syncPushTarget = useCallback(
+    async (hubId: string, onlyOn: boolean) => {
+      const state = useMobileStore.getState();
+      const ops = opsRef.current;
+      if (state.activeHubId !== hubId || state.connectionStatus !== 'connected' || !ops?.connected) return;
+      const listed = state.pairings.find((p) => p.hubId === hubId);
+      // The stored record: the Service Worker may have renewed its routing id.
+      const pairing = listed && (await storage.getPairing(listed.accountId, hubId));
+      if (!pairing || (onlyOn && !pairing.pushRoutingId)) return;
+      await reportPushTarget(ops, pairing).catch(() => {});
+    },
+    [opsRef, storage],
+  );
+
+  // Each session reports it: the routing id may have changed meanwhile (the
+  // Service Worker renews a subscription the browser replaced).
+  useEffect(() => {
+    if (connectionStatus === 'connected' && activeHubId && account) void syncPushTarget(activeHubId, true);
+  }, [connectionStatus, activeHubId, account, syncPushTarget]);
+
   const handleEnablePush = async (pairing: HubPairingRecord) => {
     if (!cloud || !account || !effectiveVapidPublicKey || pairing.accountId !== account.id) return;
     await subscribeWebPush({
@@ -280,6 +311,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     });
     setNotifyPerm(getNotificationPermission());
     setPairings(await loadPairings(account.id));
+    await syncPushTarget(pairing.hubId, false);
   };
 
   const handleDisablePush = async (pairing: HubPairingRecord) => {
@@ -292,6 +324,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
       routingId: pairing.pushRoutingId,
     });
     setPairings(await loadPairings(account.id));
+    await syncPushTarget(pairing.hubId, false);
   };
 
   const handleEnableLocalNotifications = async () => {

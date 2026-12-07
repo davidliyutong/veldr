@@ -144,6 +144,15 @@ export class BoundedQueue<T> {
     return entry.item;
   }
 
+  /** Removes item (an operation aborted while it waited); whether it was there. */
+  remove(item: T): boolean {
+    const i = this.entries.findIndex((e) => e.item === item);
+    if (i < 0) return false;
+    this.totalBytes -= this.entries[i].byteSize;
+    this.entries.splice(i, 1);
+    return true;
+  }
+
   /** Empties the queue and returns all removed items in FIFO order. */
   drainAll(): T[] {
     const removed = this.entries.splice(0, this.entries.length).map((e) => e.item);

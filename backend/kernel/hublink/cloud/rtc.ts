@@ -64,6 +64,13 @@ export function resolveRtcBinary(opts: {
   return exists(candidate) ? candidate : undefined;
 }
 
+/** How long a peer connection may stay `failed` (ICE lost the other side:
+ * a phone that locked or left the network) before the bridge ends it, unless
+ * an ICE restart brings it back meanwhile. The helper ends such a peer itself
+ * after its own, shorter grace (native/rtc); this one covers a helper that
+ * did not. */
+export const RTC_FAILED_GRACE_MS = 20_000;
+
 export interface CloudRtcBridgeDeps {
   readonly hubId: string;
   readonly hublink: HublinkServer;
@@ -71,6 +78,8 @@ export interface CloudRtcBridgeDeps {
   readonly http: CloudHttpClient;
   readonly now: () => number;
   readonly rtcOpenTimeoutMs: number;
+  /** Default: RTC_FAILED_GRACE_MS. */
+  readonly rtcFailedGraceMs?: number;
   readonly rtcBin?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly execPath?: string;
@@ -93,6 +102,8 @@ export class CloudRtcBridge {
   private readonly rtcHelperInjected: boolean;
   private lastTurn?: TurnCredentials;
   private readonly rtcPeers = new Map<string, ActiveRtcPeer>();
+  /** The peers whose connection failed, each ended when its grace runs out. */
+  private readonly failedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(deps: CloudRtcBridgeDeps) {
     this.d = deps;
@@ -251,11 +262,13 @@ export class CloudRtcBridge {
 
       entry.transport = transport;
       transport.onClose(() => {
+        this.clearFailed(key);
         if (this.rtcPeers.delete(key)) {
           entry.closed = true;
           this.d.onStateChange();
         }
       });
+      transport.onStateChange((st) => this.watchFailed(entry, st.connectionState));
 
       // Attach ICE listener BEFORE setRemoteDescription / createAnswer so zero candidates are lost,
       // and hold early candidates until the SDP answer has been sent on the wire so the remote peer
@@ -409,8 +422,34 @@ export class CloudRtcBridge {
     return servers;
   }
 
+  /** Ends a peer whose connection stays `failed` for the grace; one that
+   * connects again (an ICE restart) keeps going. */
+  private watchFailed(entry: ActiveRtcPeer, state: string): void {
+    if (entry.closed) return;
+    if (state === 'connected') {
+      this.clearFailed(entry.key);
+      return;
+    }
+    if (state !== 'failed' || this.failedTimers.has(entry.key)) return;
+    const timer = setTimeout(() => {
+      this.failedTimers.delete(entry.key);
+      this.d.logger(`cloud rtc (${entry.peerId}): the connection failed and did not recover`);
+      this.closePeer(entry, 'rtc_failed');
+    }, this.d.rtcFailedGraceMs ?? RTC_FAILED_GRACE_MS);
+    (timer as { unref?: () => void }).unref?.();
+    this.failedTimers.set(entry.key, timer);
+  }
+
+  private clearFailed(key: string): void {
+    const timer = this.failedTimers.get(key);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.failedTimers.delete(key);
+  }
+
   private closePeer(entry: ActiveRtcPeer, reason: string): void {
     if (entry.closed) return;
+    this.clearFailed(entry.key);
     entry.closed = true;
     entry.pendingIce.length = 0;
     const removed = this.rtcPeers.delete(entry.key);

@@ -1,14 +1,16 @@
 // A caller's authorization on a channel that outlives the request that
-// opened it (the terminal protocol /api/v1/term, the chat page's WebSocket).
-// That request was let through for the channel, not for any machine: the
-// channel asks for the caller's level on the machine each of its messages
-// names, as a request to that machine's routes gets it (target.ts), and
-// re-evaluates what it holds whenever the hub's grants, users or tags change
-// (onChange), so that a grant taken away also ends what a channel opened
-// before it (docs/features/08-web-access-and-security.md).
+// opened it (the terminal protocol /api/v1/term, the chat page's WebSocket,
+// the pages' event channel /ws). That request was let through for the
+// channel, not for any machine: the channel asks for the caller's level on
+// the machine each of its messages names, as a request to that machine's
+// routes gets it (target.ts), and re-evaluates what it holds whenever the
+// hub's grants, users or tags change (onChange), so that a grant taken away
+// also ends what a channel opened before it
+// (docs/features/08-web-access-and-security.md).
 import type { Who } from '../audit.ts';
 import type { Client } from '../http/env.ts';
 import type { Access } from './index.ts';
+import { pluginOperation } from './target.ts';
 import type { DeviceClass, Level, Operation } from './types.ts';
 
 /** The most levels a caller keeps between two changes of the grants: a
@@ -36,16 +38,35 @@ export class Caller {
    * the machine's routes gets it, or with plugin to one of that plugin's
    * routes on the machine (the plugin's tags count too); undefined when no
    * grant gives it one, its user is disabled or its device class may not do
-   * operation. */
-  machineLevel(machine: string, operation: Operation, plugin?: string): Level | undefined {
+   * operation (none: a phone may not). */
+  machineLevel(machine: string, operation: Operation | undefined, plugin?: string): Level | undefined {
+    return this.level(machine, operation, plugin);
+  }
+
+  /** The caller's level now on plugin's routes of the hub's own (below
+   * /api/p/<plugin>, which name no machine), as a request to them gets it:
+   * the plugin's tags and its operation category (target.ts). */
+  pluginLevel(plugin: string): Level | undefined {
+    return this.level(null, pluginOperation(plugin), plugin);
+  }
+
+  /** Whether a message of plugin about machine ("" for one of the hub's own)
+   * may reach the caller: whether a read of the plugin's routes for that
+   * machine, or of the hub's own, would be let through (the /ws plugin
+   * messages, kernel/hub.ts). */
+  mayHear(plugin: string, machine: string): boolean {
+    return (machine ? this.machineLevel(machine, pluginOperation(plugin), plugin) : this.pluginLevel(plugin)) !== undefined;
+  }
+
+  private level(machine: string | null, operation: Operation | undefined, plugin?: string): Level | undefined {
     if (this.access.rev !== this.rev) {
       this.cache.clear();
       this.rev = this.access.rev;
     }
-    const key = `${operation}\0${plugin ?? ''}\0${machine}`;
+    const key = `${operation ?? ''}\0${plugin ?? ''}\0${machine === null ? '\0' : machine}`;
     const known = this.cache.get(key);
     if (known !== undefined) return known ?? undefined;
-    const tags = this.access.tagsFor('machine', machine);
+    const tags = machine === null ? [] : this.access.tagsFor('machine', machine);
     if (plugin) for (const t of this.access.tagsFor('plugin', plugin)) if (!tags.includes(t)) tags.push(t);
     const d = this.access.evaluate({
       user: this.who,

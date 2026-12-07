@@ -4,15 +4,14 @@
 // what it gets; a page's WebSocket over a channel pair whose page can stop
 // taking messages; and a hub with machines gpu (connected) and box
 // (disabled) that runs them.
-import { mkdtempSync, realpathSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { discard } from '#shared/lib/log.ts';
 import { write, type Reader } from '#shared/lib/streamio.ts';
 import { Op, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { MuxStream } from '#shared/proto/mux.ts';
-import { Access, type Grant, type Level } from '#kernel/access/index.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
+import { Access, type DeviceClass, type Grant, type Level } from '#kernel/access/index.ts';
 import { channelPair, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { toggles } from '#kernel/config/toggles.ts';
@@ -536,7 +535,13 @@ export interface Rig {
   request(
     method: string,
     path: string,
-    o?: { body?: string; origin?: string; user?: string; upgrade?: Parameters<Hub['fetch']>[1]['upgrade'] },
+    o?: {
+      body?: string;
+      origin?: string;
+      user?: string;
+      deviceClass?: DeviceClass;
+      upgrade?: Parameters<Hub['fetch']>[1]['upgrade'];
+    },
   ): Promise<Response>;
   /** Calls a route: its status and its answer. */
   call(method: string, path: string, body?: string): Promise<[number, Record<string, unknown>]>;
@@ -561,8 +566,9 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   const machines = testMachines([sshSpec('gpu'), sshSpec('box', 'box', 'box', false)], { dial });
   let offset = 0;
   const feature: ChatFeature = chatFeature({
-    // Never the registry: the tests are offline, the cache a temporary one.
-    sdk: { offline: true, cacheDir: realpathSync(mkdtempSync(join(tmpdir(), 'chat-sdk-'))), ...o.sdk },
+    // Never the registry: the tests are offline, the cache a temporary one
+    // that the end of the test run removes.
+    sdk: { offline: true, cacheDir: realpathSync(tempDir('chat-sdk-')), ...o.sdk },
     timing: { ...FAST, ...o.timing },
     limits: o.limits,
     now: () => Date.now() + offset,
@@ -607,7 +613,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     if (r.origin) headers.set('Origin', r.origin);
     return hub.fetch(
       new Request(`https://${TEST_HOST}${path}`, { method, headers, body: r.body }),
-      testPeer({ user: r.user, upgrade: r.upgrade }),
+      testPeer({ user: r.user, deviceClass: r.deviceClass, upgrade: r.upgrade }),
     );
   };
   const r: Rig = {

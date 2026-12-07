@@ -1,15 +1,15 @@
 // What the host's tests share: a host that serves in the test's process
 // with a fake adapter, whose sessions the test drives, and clients of its
 // socket.
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import type { Duplex } from 'node:stream';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Reader, write } from '#shared/lib/streamio.ts';
 import { Notice, noticeMethod } from '#shared/proto/agentproto/index.ts';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import type {
   Adapter,
   ForkParams,
@@ -600,9 +600,10 @@ export class TestHost {
   finished: Promise<unknown> = Promise.resolve();
 
   constructor(change?: (h: TestHost) => void) {
-    // A short path: a socket's must fit 104 bytes on macOS.
-    this.run = mkdtempSync('/tmp/ch');
-    this.home = mkdtempSync(join(tmpdir(), 'chathost-home-'));
+    // A short path: a socket's must fit 104 bytes on macOS. Both are
+    // removed by cleanup, or else when the test run ends.
+    this.run = tempDir('/tmp/ch');
+    this.home = tempDir('chathost-home-');
     this.base = join(this.home, 'base');
     this.cwd = join(this.home, 'work');
     mkdirSync(this.cwd, { recursive: true, mode: 0o700 });

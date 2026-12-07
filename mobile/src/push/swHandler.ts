@@ -1,4 +1,5 @@
-// Service Worker HPKE Push Decryption & Safe Generic Fallback Handler (PLAN.md §8.4).
+// Service Worker HPKE Push Decryption & Safe Generic Fallback Handler
+// (docs/features/53-mobile-pwa.md#notifications).
 //
 // Decoupled from global `self` so it is both bundled directly into `dist/sw.js`
 // AND thoroughly unit-tested in Vitest/Bun without needing a real browser SW host.
@@ -12,10 +13,13 @@
 
 import { openPushNotification, type PushNotificationPayload, type WebPushWireEnvelope } from '../../../backend/shared/push/payload.ts';
 import { APP_NAME } from '../brand.ts';
+import { en } from '../i18n/en.ts';
 import type { MobileNamespaceStore } from '../storage/idb.ts';
+import { genericNotificationBody, notificationText } from './notificationText.ts';
 
 export const DEFAULT_GENERIC_NOTIFICATION_TITLE = APP_NAME;
-export const DEFAULT_GENERIC_NOTIFICATION_BODY = 'New agent activity — open the app to view details.';
+/** The generic reminder in English (genericNotificationBody words it in the phone's language). */
+export const DEFAULT_GENERIC_NOTIFICATION_BODY = en['push.genericBody'];
 
 export interface ResolvedPushNotification {
   readonly title: string;
@@ -44,12 +48,36 @@ export interface ResolvePushOptions {
   readonly genericBody?: string;
   readonly iconUrl?: string;
   readonly badgeUrl?: string;
+  /** The languages to word the notification in (default: the one chosen in
+   * the app, kept in IndexedDB, else the browser's). */
+  readonly languages?: readonly string[];
 }
 
-function buildGenericFallback(opts?: ResolvePushOptions): ResolvedPushNotification {
+const browserLanguages = (): readonly string[] =>
+  typeof navigator === 'undefined' ? [] : navigator.languages?.length ? navigator.languages : [navigator.language];
+
+/** The languages a notification is worded in: those asked for, else the one
+ * chosen in the app (app/language.ts keeps it in IndexedDB, which the Service
+ * Worker reads, its localStorage it cannot), then the browser's ('auto', or
+ * nothing kept). */
+export async function notificationLanguages(
+  store: Pick<MobileNamespaceStore, 'getLanguage'>,
+  opts?: ResolvePushOptions,
+): Promise<readonly string[]> {
+  if (opts?.languages) return opts.languages;
+  let chosen: string | undefined;
+  try {
+    chosen = await store.getLanguage();
+  } catch {
+    chosen = undefined;
+  }
+  return chosen && chosen !== 'auto' ? [chosen, ...browserLanguages()] : browserLanguages();
+}
+
+function buildGenericFallback(languages: readonly string[], opts?: ResolvePushOptions): ResolvedPushNotification {
   return {
     title: opts?.genericTitle ?? DEFAULT_GENERIC_NOTIFICATION_TITLE,
-    body: opts?.genericBody ?? DEFAULT_GENERIC_NOTIFICATION_BODY,
+    body: opts?.genericBody ?? genericNotificationBody(languages),
     tag: 'generic-alert',
     icon: opts?.iconUrl ?? '/icon-192.png',
     badge: opts?.badgeUrl ?? '/icon-192.png',
@@ -63,11 +91,7 @@ function buildGenericFallback(opts?: ResolvePushOptions): ResolvedPushNotificati
   };
 }
 
-/**
- * Extracts `{ v: 1, eventId, ciphertext }` from either:
- *   1. Cloud Worker standard Web Push envelope (`{ v: 1, eventId, ciphertext }`)
- *   2. iOS 18.4+ Declarative Web Push envelope (`{ web_push: 8030, notification, data: { v: 1, eventId, ciphertext } }`)
- */
+/** Extracts the Cloud's Web Push envelope `{ v: 1, eventId, ciphertext }` (`cloud/src/core/push.ts`). */
 export function extractPushEnvelope(rawText: string | null | undefined): WebPushWireEnvelope | null {
   if (!rawText || typeof rawText !== 'string') return null;
   let parsed: unknown;
@@ -77,13 +101,7 @@ export function extractPushEnvelope(rawText: string | null | undefined): WebPush
     return null;
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const obj = parsed as Record<string, unknown>;
-
-  // Support both direct envelope and iOS 18.4+ declarative wrapper.
-  const candidate =
-    obj.web_push === 8030 && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
-      ? (obj.data as Record<string, unknown>)
-      : obj;
+  const candidate = parsed as Record<string, unknown>;
 
   if (candidate.v !== 1) return null;
   if (typeof candidate.eventId !== 'string' || !candidate.eventId.trim()) return null;
@@ -117,20 +135,21 @@ export async function resolvePushNotificationDisplay(
   store: MobileNamespaceStore,
   opts?: ResolvePushOptions,
 ): Promise<ResolvedPushNotification> {
+  const languages = await notificationLanguages(store, opts);
   const envelope = extractPushEnvelope(rawText);
   if (!envelope) {
-    return buildGenericFallback(opts);
+    return buildGenericFallback(languages, opts);
   }
 
   let keys;
   try {
     keys = await store.listAllPushKeys();
   } catch {
-    return buildGenericFallback(opts);
+    return buildGenericFallback(languages, opts);
   }
 
   if (keys.length === 0) {
-    return buildGenericFallback(opts);
+    return buildGenericFallback(languages, opts);
   }
 
   for (const keyRecord of keys) {
@@ -144,9 +163,10 @@ export async function resolvePushNotificationDisplay(
         ciphertext: envelope.ciphertext,
       });
 
+      const text = notificationText(payload, languages);
       return {
-        title: payload.title,
-        body: payload.body,
+        title: text.title,
+        body: text.body,
         tag: payload.tag,
         icon: opts?.iconUrl ?? '/icon-192.png',
         badge: opts?.badgeUrl ?? '/icon-192.png',
@@ -170,7 +190,7 @@ export async function resolvePushNotificationDisplay(
     }
   }
 
-  return buildGenericFallback(opts);
+  return buildGenericFallback(languages, opts);
 }
 
 export type ShowNotificationFn = (

@@ -4,7 +4,7 @@ import type { Logger } from '#shared/lib/log.ts';
 import { keyFingerprint, PairingErrorCode } from '#shared/proto/hublink/pairing.ts';
 import { isDeviceClass, OWNER_USER, validUserId, type Access, type DeviceClass } from '../../access/index.ts';
 import type { Audit } from '../../audit.ts';
-import { normalizeX25519Pubkey, pubkeyHexToBytes, type HubIdentity, type PairedDevices } from '../../devices/index.ts';
+import { normalizePushPubkey, normalizeX25519Pubkey, pubkeyHexToBytes, type HubIdentity, type PairedDevices } from '../../devices/index.ts';
 import { Fail } from '../../fail.ts';
 import type { OfferEndpoints } from '../remote-types.ts';
 import type { CloudHttpClient } from './http.ts';
@@ -254,6 +254,9 @@ export class CloudQrPairing {
       if (cloudDeviceId) {
         this.d.rememberCloudDeviceMapping(claimedHex, cloudDeviceId);
       }
+      // The phone's push key, kept once the pairing stands (nothing to roll
+      // back); the phone reports its routing id over its session later.
+      this.savePushKey(localDevice.id, localDevice.deviceClass, session.claimedPushPubkey);
 
       this.pendingPairs.delete(sid);
       this.d.audit.log(opts.confirmedBy ? { user: opts.confirmedBy } : { user: userId }, 'device.pair', {
@@ -271,6 +274,21 @@ export class CloudQrPairing {
       };
     } finally {
       this.confirming.delete(sid);
+    }
+  }
+
+  /** Keeps a mobile device's claimed push key when it is a valid X25519 key;
+   * a device without one gets no lock-screen notifications. */
+  private savePushKey(deviceId: string, deviceClass: DeviceClass, claimed: string | null): void {
+    if (deviceClass !== 'mobile' || !claimed) return;
+    if (!normalizePushPubkey(claimed)) {
+      this.d.logger(`cloud pair: device ${deviceId}: its push key is not a 32-byte X25519 key; it gets no notifications`);
+      return;
+    }
+    try {
+      this.d.devices.setPushKey(deviceId, claimed);
+    } catch (e) {
+      this.d.logger(`cloud pair: device ${deviceId}: push key not saved: ${(e as Error).message}`);
     }
   }
 
@@ -341,6 +359,7 @@ function parsePairingSession(raw: unknown): CloudPairingSessionInfo {
     claimedDevicePubkey: typeof raw.claimedDevicePubkey === 'string' ? raw.claimedDevicePubkey : null,
     claimedDeviceClass: raw.claimedDeviceClass === 'desktop' || raw.claimedDeviceClass === 'mobile' ? raw.claimedDeviceClass : null,
     claimedDeviceName: typeof raw.claimedDeviceName === 'string' ? raw.claimedDeviceName : null,
+    claimedPushPubkey: typeof raw.claimedPushPubkey === 'string' ? raw.claimedPushPubkey : null,
     claimedPopVerified: raw.claimedPopVerified === true,
     confirmedDeviceId: typeof raw.confirmedDeviceId === 'string' ? raw.confirmedDeviceId : null,
     expiresAt: typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt) ? raw.expiresAt : 0,

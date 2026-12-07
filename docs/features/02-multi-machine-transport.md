@@ -44,7 +44,7 @@ The UI adds (suggesting the hub host's ssh aliases with only their `HostName` an
 
 ### Terminal core and instances
 
-Connecting starts only the node. The first `/api/v1/term` subscription installs this build's herdr-core where it differs and starts it detached from the agent ([21](21-terminal-core.md), [22](22-terminal-protocol.md); `backend/features/terminals/lifecycle.ts`); the hub does so for any subscriber, a viewer's too. The machine's menu starts, restarts or stops it.
+Connecting starts only the node. The first `/api/v1/term` subscription that is not passive installs this build's herdr-core where it differs and starts it detached from the agent ([21](21-terminal-core.md), [22](22-terminal-protocol.md); `backend/features/terminals/lifecycle.ts`); the hub does so for any subscriber, a viewer's too. The machine's menu starts, restarts or stops it.
 
 `--instance` gives a hub its own namespace unless `--node-instance` says otherwise: its own files on its host and its own state on machines, so daily and development hubs share machines safely ([39](39-nodes.md#namespaces), [40](40-shared-homes.md)).
 

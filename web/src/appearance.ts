@@ -5,36 +5,17 @@
 // desktop app's shell reads the theme from the hub itself.
 
 import { create } from 'zustand';
-import { getPrefs, usePrefs, type Prefs, type TermColors } from './prefs';
+import { getPrefs, usePrefs, type Prefs } from './prefs';
 import { conn } from './lib/conn';
-import { addBundledFaces, monoCssFontFamily, namesBundledFont, uiCssFontFamily, type TermFontWeight } from './terminal/fonts';
+import { addBundledFaces, monoCssFontFamily, namesBundledFont, uiCssFontFamily } from './terminal/fonts';
 import type { Display } from './term/connection';
 import { accentAttribute } from './themes';
 import { backgroundAlpha, materialAttribute } from './materials';
+import { displayColors, type Appearance, type ThemeKind } from './vt/appearance';
 
-export type ThemeKind = 'dark' | 'light';
-
-/** What terminals take from the settings. */
-export interface Appearance {
-  theme: ThemeKind;
-  /** The resolved theme's terminal colors. */
-  colors: TermColors;
-  fontFamily: string;
-  cjkFontFamily: string;
-  fontSize: number;
-  fontWeight: TermFontWeight;
-  /** Rows are this many times the font's own line height. */
-  lineHeight: number;
-  optionIsMeta: boolean;
-  boldIsBright: boolean;
-  cursorStyle: 'block' | 'bar' | 'underline';
-  /** The bar's and underline's thickness, CSS pixels. */
-  cursorWidth: number;
-  cursorBlink: boolean;
-  /** How opaque the terminal's own background is drawn: below 1 while the
-   * desktop app draws a see-through material behind the page. */
-  backgroundAlpha: number;
-}
+// What terminals draw with, and its pure helpers, are the emulator's own
+// (vt/appearance.ts), which other clients give it too.
+export { displayColors, sameAppearanceVisual, type Appearance, type ThemeKind } from './vt/appearance';
 
 const darkQuery = typeof matchMedia === 'undefined' ? undefined : matchMedia('(prefers-color-scheme: dark)');
 
@@ -57,25 +38,6 @@ export function useThemeKind(): ThemeKind {
   const pref = usePrefs((s) => s.prefs.theme);
   const dark = useSystemDark((s) => s.dark);
   return resolveTheme(pref, dark);
-}
-
-/** A color setting as the terminal core takes it (`#rrggbb`). */
-function coreColor(css: string): string | undefined {
-  const m = /^#?([0-9a-f]{6})/i.exec(css.trim());
-  return m ? `#${m[1].toLowerCase()}` : undefined;
-}
-
-/** The colors the terminal core answers programs with: the theme's
- * terminal colors (term/connection.ts Display). */
-export function displayColors(colors: TermColors): Display {
-  const out: Display = {};
-  const fg = coreColor(colors.foreground);
-  const bg = coreColor(colors.background);
-  const cursor = coreColor(colors.cursor);
-  if (fg) out.fg = fg;
-  if (bg) out.bg = bg;
-  if (cursor) out.cursor = cursor;
-  return out;
 }
 
 /** The display of the current theme, for terminals started before a pane
@@ -127,35 +89,6 @@ export function terminalAppearanceKey(p: Prefs, theme: ThemeKind): string {
     p.cursorBlink ? 1 : 0,
     alpha,
   ].join('\0');
-}
-
-/** True when two Appearances produce identical terminal visuals (ignores optionIsMeta). */
-export function sameAppearanceVisual(a: Appearance, b: Appearance): boolean {
-  if (a === b) return true;
-  if (
-    a.theme !== b.theme ||
-    a.fontFamily !== b.fontFamily ||
-    a.cjkFontFamily !== b.cjkFontFamily ||
-    a.fontSize !== b.fontSize ||
-    a.fontWeight !== b.fontWeight ||
-    a.lineHeight !== b.lineHeight ||
-    a.boldIsBright !== b.boldIsBright ||
-    a.cursorStyle !== b.cursorStyle ||
-    a.cursorWidth !== b.cursorWidth ||
-    a.cursorBlink !== b.cursorBlink ||
-    a.backgroundAlpha !== b.backgroundAlpha ||
-    a.colors.foreground !== b.colors.foreground ||
-    a.colors.background !== b.colors.background ||
-    a.colors.cursor !== b.colors.cursor ||
-    a.colors.selection !== b.colors.selection ||
-    a.colors.palette.length !== b.colors.palette.length
-  ) {
-    return false;
-  }
-  for (let i = 0; i < a.colors.palette.length; i++) {
-    if (a.colors.palette[i] !== b.colors.palette[i]) return false;
-  }
-  return true;
 }
 
 /** The terminal appearance the settings ask for. */

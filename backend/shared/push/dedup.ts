@@ -1,17 +1,30 @@
 // Hub-side agent notification deduplication reusing existing Hub & UI semantics:
-//   - Chat watch semantics (`backend/features/chat/watch.ts`):
+//   - Chat events are the hub's chat watch notes (`backend/features/chat/watch.ts`):
 //       * Only `blocked` / `done` (plus explicit `approval` / `mention`) notify.
 //       * Keyed by `${status}@${seq}`; never emits the same status@seq twice.
 //       * Initial snapshot notifies `blocked` only (not pre-existing `done`).
-//       * After a watch gap, `done` at a newer `seq > prevSeq` notifies again.
+//       * The watch tells only transitions, so the same status at a later
+//         sequence number is a later turn and notifies again.
 //   - Terminal agent semantics (`backend/features/terminals/agents.ts` & `web/src/notify.ts`):
 //       * Focused or already-seen `done` turns are treated as `idle` (quiet).
 //       * Redetected agent after session switch with unchanged status is quiet.
 //       * Repeated `blocked` alerts on the same pane/chat are throttled for
 //         `REALERT_MS` (10 minutes) until `markLookedAt` resets the window.
 //   - Bounded `eventId` deduplication cache (24h TTL, max 4096 entries).
+//   - The `eventId` the Cloud sees (the relay's request, the Web Push
+//     envelope) names no hub, machine, chat or terminal: with the hub's key
+//     (eventIdKey, derived from its identity, so the same across restarts)
+//     it is a keyed hash of the event's own name, which the Cloud can
+//     neither read nor guess.
 
+import { createHmac, hkdfSync } from 'node:crypto';
 import { sanitizeEventId, type AgentPushKind } from './payload.ts';
+
+/** The key of the event ids of a hub, from a secret of its own (its
+ * identity's private key): the same across its restarts. */
+export function eventIdKeyOf(secret: Uint8Array): Uint8Array {
+  return new Uint8Array(hkdfSync('sha256', secret, new Uint8Array(0), 'push event id', 32));
+}
 
 /** Re-alert throttle for repeated blocked notifications on the same target (matches web/src/notify.ts). */
 export const REALERT_MS = 10 * 60_000;
@@ -50,8 +63,6 @@ export interface HubAgentStatusEvent {
   readonly eventId?: string;
   /** True during the Hub's initial snapshot load of a machine's chat states. */
   readonly initial?: boolean;
-  /** True when the watch re-attached after a connection gap. */
-  readonly gap?: boolean;
   /** True when a terminal agent was redetected on a reopened detect stream with the same status. */
   readonly redetectedSameStatus?: boolean;
   /** True when a client currently has the terminal/chat focused. */
@@ -127,6 +138,9 @@ function evictOldest<K, V>(map: Map<K, V>, maxSize: number): void {
 
 export interface AgentPushDeduplicatorOptions {
   readonly now?: () => number;
+  /** The hub's key of its event ids (eventIdKeyOf); without one (tests) an
+   * event id is its name. */
+  readonly eventIdKey?: Uint8Array;
   readonly realertMs?: number;
   readonly eventTtlMs?: number;
   readonly maxEntries?: number;
@@ -138,6 +152,7 @@ export interface AgentPushDeduplicatorOptions {
  */
 export class AgentPushDeduplicator {
   private readonly now: () => number;
+  private readonly eventIdKey: Uint8Array | undefined;
   private readonly realertMs: number;
   private readonly eventTtlMs: number;
   private readonly maxEntries: number;
@@ -149,6 +164,7 @@ export class AgentPushDeduplicator {
 
   constructor(opts?: AgentPushDeduplicatorOptions) {
     this.now = opts?.now ?? (() => Date.now());
+    this.eventIdKey = opts?.eventIdKey;
     this.realertMs = opts?.realertMs ?? REALERT_MS;
     this.eventTtlMs = opts?.eventTtlMs ?? EVENT_DEDUP_TTL_MS;
     this.maxEntries = Math.max(16, opts?.maxEntries ?? MAX_DEDUP_ENTRIES);
@@ -171,8 +187,16 @@ export class AgentPushDeduplicator {
     return ev.source === 'chat' ? `chat:${ev.machineId}:${ev.chatId ?? ''}` : `term:${ev.machineId}:${ev.terminal ?? ''}`;
   }
 
-  /** Computes a deterministic, Cloud-safe `eventId` for a notifiable agent status event. */
+  /** Computes a deterministic, Cloud-safe `eventId` for a notifiable agent
+   * status event: its name, keyed (opaque) with the hub's key. */
   computeEventId(ev: HubAgentStatusEvent, kind: AgentPushKind, nowMs: number): string {
+    const name = this.eventName(ev, kind, nowMs);
+    if (!this.eventIdKey) return name;
+    return `e${createHmac('sha256', this.eventIdKey).update(name).digest('base64url').slice(0, 32)}`;
+  }
+
+  /** The event's own name: its hub, session, kind and turn. */
+  private eventName(ev: HubAgentStatusEvent, kind: AgentPushKind, nowMs: number): string {
     if (ev.eventId?.trim()) {
       return sanitizeEventId(ev.eventId);
     }
@@ -180,10 +204,10 @@ export class AgentPushDeduplicator {
       const seq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? Math.trunc(ev.seq) : Math.trunc(nowMs);
       return sanitizeEventId(`chat.${ev.hubId}.${ev.machineId}.${ev.chatId ?? 'unknown'}.${kind}.${seq}`);
     }
+    // Without a turn the transition's time names it: the Cloud keeps an
+    // eventId 24 hours, and a later turn of the terminal must not reuse one.
     const turnPart =
-      typeof ev.turn === 'number' && Number.isFinite(ev.turn) && ev.turn > 0
-        ? `t${Math.trunc(ev.turn)}`
-        : `w${Math.floor(nowMs / Math.max(1, this.realertMs))}`;
+      typeof ev.turn === 'number' && Number.isFinite(ev.turn) && ev.turn > 0 ? `t${Math.trunc(ev.turn)}` : `at${Math.trunc(nowMs)}`;
     return sanitizeEventId(`term.${ev.hubId}.${ev.machineId}.${ev.terminal ?? 'unknown'}.${kind}.${turnPart}`);
   }
 
@@ -240,7 +264,7 @@ export class AgentPushDeduplicator {
       const seq = ev.seq ?? 0;
       const old = this.chatState.get(targetKey);
       const publishedKey = `${kind}@${seq}`;
-      const doneAgain = Boolean(ev.gap) && kind === 'done' && seq > (old?.seq ?? 0);
+      const later = seq > (old?.seq ?? 0);
 
       // Update stored latest state regardless of suppression.
       const nextState: ChatTargetState = {
@@ -258,7 +282,7 @@ export class AgentPushDeduplicator {
         this.chatState.set(targetKey, nextState);
         return { shouldNotify: false, reason: 'initial_done_suppressed', targetKey };
       }
-      if (!ev.initial && old && old.status === kind && !doneAgain && kind !== 'approval' && kind !== 'mention') {
+      if (!ev.initial && old && old.status === kind && !later && kind !== 'approval' && kind !== 'mention') {
         this.chatState.set(targetKey, nextState);
         return { shouldNotify: false, reason: 'same_status_seq', targetKey };
       }

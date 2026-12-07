@@ -9,10 +9,13 @@ import type { Logger } from '#shared/lib/log.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { Access, DEFAULT_GRANTS } from '#kernel/access/index.ts';
-import { accessRoutes } from '#kernel/access/routes.ts';
+import { accessRoutes, knownCapabilities } from '#kernel/access/routes.ts';
 import { open as openAgent } from '#kernel/agent.ts';
 import type { Audit } from '#kernel/audit.ts';
 import { ephemeralHubIdentity, loadOrCreateHubIdentity, PairedDevices, type HubIdentity } from '#kernel/devices/index.ts';
+import { eventIdKeyOf, LAYOUT_DOCUMENT, type FetchLike } from '#shared/push/index.ts';
+import { HubPushNotifier } from '#kernel/devices/push.ts';
+import { AgentWatch } from '#kernel/devices/watch.ts';
 import { deviceRoutes } from '#kernel/devices/routes.ts';
 import { HublinkServer, HubPublisher, type HubCloudActions, type OfferEndpoints, type RemoteStatus } from '#kernel/hublink/index.ts';
 import { remoteRoutes } from '#kernel/hublink/routes.ts';
@@ -43,7 +46,7 @@ import { resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from '#kernel
 import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
 import { DOWNLOAD, TRANSPORT } from '#features/machines/settings.ts';
 import { machinesFeature } from '#features/machines/hub.ts';
-import { terminalsFeature } from '#features/terminals/hub.ts';
+import { terminalsFeature, type TerminalsFeature } from '#features/terminals/hub.ts';
 import { guiFeature } from '#features/gui/hub.ts';
 import { browserFeature } from '#features/browser/hub.ts';
 import { browserProtocol } from '#features/browser/protocol.ts';
@@ -55,7 +58,7 @@ import { vaultFeature } from '#features/vault/hub.ts';
 import { agentsFeature } from '#features/agents/hub.ts';
 import { historyFeature } from '#features/history/hub.ts';
 import { fileTransfersFeature, filesFeature } from '#features/files/hub.ts';
-import { chatFeature } from '#features/chat/hub.ts';
+import { chatFeature, type ChatFeature } from '#features/chat/hub.ts';
 import { aiFeature, type AiOptions } from '#features/ai/hub.ts';
 import { AI_PURPOSES } from '#features/ai/settings.ts';
 import { CHAT_PURPOSES } from '#features/chat/settings.ts';
@@ -224,11 +227,13 @@ export function hostRoutes(
   remoteRoutes(hub.http, o.remote ? { status: () => o.remote!.status(), cloud: o.remote.cloud } : {});
   const stopPairApproval = o.devices ? devices.wireAccessApproval(hub.http.options.access, hub.http.options.audit) : () => {};
   const capabilitiesOf = (c: Ctx) =>
-    hub.http.options.access.capabilitiesFor(c.var.who, c.var.client, {
-      deviceClass: c.var.deviceClass,
-      machineIds: hub.machines.states().map((m) => m.id),
-      pluginIds: o.pluginIds ?? [],
-    });
+    knownCapabilities(
+      hub.http.options.access.capabilitiesFor(c.var.who, c.var.client, {
+        deviceClass: c.var.deviceClass,
+        machineIds: hub.machines.states().map((m) => m.id),
+        pluginIds: o.pluginIds ?? [],
+      }),
+    );
   // Backend-only runtime config (build version, authorization level, capabilities, SSH login support).
   hub.http.app.get('/api/backend/config', (c) =>
     c.json({
@@ -260,6 +265,90 @@ export function hostRoutes(
     stopSettings();
     stopWebApps();
     stopUi();
+  };
+}
+
+/** Sends the Cloud-paired phones lock-screen notifications of the machines'
+ * agents (kernel/devices/push.ts) through the relay of the Cloud the hub is
+ * signed in to, nothing without one, and has the terminals feature observe
+ * the terminal agents of the machines those phones, and the devices with an
+ * open session, may view (kernel/devices/watch.ts). Returns what stops it. */
+export function phoneNotifications(o: {
+  hubId: string;
+  hubName: () => string;
+  devices: PairedDevices;
+  access: Access;
+  relay: () => { readonly url: string; readonly token: string } | null;
+  /** The paired devices with an open hublink session that shows the app. */
+  inUse: () => readonly string[];
+  /** The paired devices with an open hublink session. */
+  online?: () => readonly string[];
+  /** Tells of a device whose sessions, or whether they show the app, changed
+   * (HublinkServer.onPresence): what a phone in use is not told is held for
+   * it until it is not. */
+  onPresence?: (fn: (deviceId: string) => void) => () => void;
+  machines: Machines;
+  /** The chat feature, whose chat states name the chats' notifications and tell when one is seen. */
+  chat?: Pick<ChatFeature, 'onStates'>;
+  /** The terminals feature, whose terminal cores keep the machines' layouts:
+   * only sessions in their unmuted panes are told of; and which observes
+   * the machines' terminal agents for the phones (observe). */
+  terminals?: Pick<TerminalsFeature, 'readDoc' | 'onDocChange'> & Partial<Pick<TerminalsFeature, 'observe'>>;
+  logger: Logger;
+  fetchImpl?: FetchLike;
+  now?: () => number;
+  /** The hub's key of the notifications' event ids (eventIdKeyOf of its identity). */
+  eventIdKey?: Uint8Array;
+}): () => void {
+  const terms = o.terminals;
+  const notifier = new HubPushNotifier({
+    hubId: o.hubId,
+    ...(o.eventIdKey ? { eventIdKey: o.eventIdKey } : {}),
+    hubName: o.hubName,
+    devices: o.devices,
+    access: o.access,
+    relay: o.relay,
+    inUse: o.inUse,
+    ...(o.onPresence ? { onPresence: o.onPresence } : {}),
+    machineLabel: (id) => o.machines.get(id)?.label,
+    ...(terms
+      ? {
+          layouts: {
+            read: (m, signal) => terms.readDoc(m, LAYOUT_DOCUMENT, signal),
+            onChange: (fn) =>
+              terms.onDocChange((m, name) => {
+                if (name === undefined || name === LAYOUT_DOCUMENT) fn(m);
+              }),
+          },
+        }
+      : {}),
+    logger: o.logger,
+    ...(o.fetchImpl ? { fetchImpl: o.fetchImpl } : {}),
+    ...(o.now ? { now: o.now } : {}),
+  });
+  // The chat feature tells a chat's state before its notification.
+  const stopChats = o.chat?.onStates((m, states) => notifier.chatStates(m, states)) ?? (() => {});
+  const stopAgents = o.machines.subscribe({ agent: (ev) => notifier.agent(ev) });
+  // The terminal agents are detected while the phones need them, whether a
+  // client follows their machines or not.
+  const observe = terms?.observe;
+  const watch = observe
+    ? new AgentWatch({
+        devices: o.devices,
+        access: o.access,
+        machines: o.machines,
+        online: o.online ?? (() => []),
+        ...(o.onPresence ? { onSessions: (fn: () => void) => o.onPresence!(() => fn()) } : {}),
+        canNotify: () => o.relay() !== null,
+        observe: (m) => observe(m),
+        logger: o.logger,
+      })
+    : null;
+  return () => {
+    watch?.close();
+    stopAgents();
+    stopChats();
+    notifier.close();
   };
 }
 
@@ -503,6 +592,21 @@ export function composeHub(o: ComposeOptions): Composed {
     sshLogin: controlDir !== '',
     pluginIds: o.features.map((f) => f.id),
   });
+  const stopNotifications = phoneNotifications({
+    hubId: identity.hubId,
+    eventIdKey: eventIdKeyOf(identity.staticKeyPair.privateKey),
+    hubName: () => hostname(),
+    devices,
+    access: hub.http.options.access,
+    relay: () => publisher.cloud.pushRelay(),
+    inUse: () => hublink.foregroundDeviceIds(),
+    online: () => hublink.onlineDeviceIds(),
+    onPresence: (fn) => hublink.onPresence(fn),
+    machines,
+    chat: o.features.find((f): f is ChatFeature => f.id === 'chat' && 'onStates' in f),
+    terminals: o.features.find((f): f is TerminalsFeature => f.id === 'terminals' && 'readDoc' in f),
+    logger,
+  });
 
   return {
     hub,
@@ -563,6 +667,7 @@ export function composeHub(o: ComposeOptions): Composed {
       await watching;
       await unpublished;
       await hublink.close();
+      stopNotifications();
       stopSettingsPush();
       lock?.release();
     },

@@ -81,6 +81,8 @@ export class FakeHC {
   beforeAttach?: () => Promise<void>;
   anyTerminal = true;
   list: unknown = { terminals: [], hidden_finished: 0 };
+  /** The documents doc.get answers (version 1 each), none by default. */
+  readonly docs = new Map<string, unknown>();
   /** The calls it got, events.subscribe and the hello aside. */
   readonly calls: FakeCall[] = [];
   /** "kind:payload" (latin1) of the frames it got on streams. */
@@ -187,6 +189,12 @@ export class FakeHC {
         case 'terminal.list':
           write(reply({ result: this.list }));
           break;
+        case 'doc.get': {
+          const name = typeof p.name === 'string' ? p.name : '';
+          const value = this.docs.get(name);
+          write(reply({ result: { name, version: value === undefined ? 0 : 1, value: value ?? null } }));
+          break;
+        }
         case 'terminal.run':
           write(reply({ result: { address: 't2', ...(Array.isArray(p.argv) ? { argv: p.argv } : {}) } }));
           break;
@@ -236,6 +244,11 @@ export class FakeHC {
   /** The number of streams the client closed. */
   get closes(): number {
     return this.closed.length;
+  }
+
+  /** The number of connections open. */
+  get connections(): number {
+    return this.conns.size;
   }
 }
 

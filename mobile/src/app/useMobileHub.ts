@@ -1,5 +1,27 @@
 // Core hook managing Mobile PWA Hub connections, Noise IK sessions, boot hydration,
 // namespace isolation, reconnect backoff, and notification deep links.
+//
+// The connection to the active Hub is kept as long as the person wants it:
+//   - a first connection that fails and a session that drops reconnect alike,
+//     from 1 s doubling to 30 s, without end, and only while the page is shown
+//     and online (else on its return); only the person disconnecting, a
+//     revocation or what trying again cannot change (unpaired, keys gone, another
+//     protocol, another key) stop it, and a session that another tab took over
+//     (`session_replaced`) waits for this page to come back;
+//   - each WSS endpoint is tried in turn, a handshake closed on one too, then a
+//     cloud pairing's WebRTC;
+//   - the page going away (`pagehide`, `freeze`) ends the session with a
+//     GOAWAY so the Hub frees its slot at once; `hidden` alone (switching apps)
+//     keeps it, and coming back (`visibilitychange`, `pageshow`, `resume`,
+//     `online`) PINGs it, connecting anew when it does not answer;
+//   - the Hub is told when the page is hidden and shown again, which holds
+//     back or releases its lock-screen notifications (../push/presence.ts);
+//   - closing a session on purpose (another Hub, a disconnect) forgets it before
+//     it closes, so its end schedules nothing;
+//   - what the Hub ends while the session goes on (the event channel, the
+//     terminals' channel) is subscribed again with backoff; a chat's source
+//     attaches its chat again itself (ChatPage, ../chat/source.ts), and a
+//     terminal's view its terminal (TerminalScreen, ../terminal/link.ts).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MobileCloudClient, type CloudDirectoryHub, type CloudServerInfo, type ConnectWss } from '../auth/index.ts';
 import { loadMobileRuntimeConfig, type MobileRuntimeConfig } from '../config.ts';
@@ -7,43 +29,66 @@ import { t } from '../i18n/index.ts';
 import type { AgentStatus } from '../model/workspaces.ts';
 import { HubOpsLink, type MobileOpsClient } from '../ops/index.ts';
 import { getNotificationPermission, type LocalNotificationPermission } from '../push/localNotify.ts';
+import { followPresence } from '../push/presence.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MobileNamespaceStore, type HubPairingRecord } from '../storage/index.ts';
-import type { VtScreen } from '../terminal/vtScreen.ts';
+import { probePeer } from '../../../backend/shared/proto/hublink/liveness.ts';
 import {
   connectBrowserWebRtcTransport,
   connectBrowserWssTransport,
+  MobileNoiseError,
+  MobileTransportError,
   openMobileHublinkSession,
+  type BrowserWebRtcConnectOptions,
+  type BrowserWebRtcTransport,
   type MobileHublinkSession,
   type Transport,
 } from '../transport/index.ts';
 import {
   activeNamespace,
-  BASE_RECONNECT_MS,
   canAttemptConnect,
-  MAX_RECONNECT_ATTEMPTS,
-  MAX_RECONNECT_MS,
+  classifyConnectFailure,
+  closedAsReplaced,
+  closedAsRevoked,
+  FOREGROUND_PING_TIMEOUT_MS,
   persistConnectedSession,
   readInitialDeepLink,
+  reconnectDelay,
+  STABLE_SESSION_MS,
   type PendingDeepLink,
 } from './helpers.ts';
+import { PendingApprovalProbe } from './approvalProbe.ts';
+import { keepUiState, restoreUiState } from './uiState.ts';
 import { createMobileOpsClient, dispatchAgentTransitionNotification, type AgentTransitionInput } from './opsEvents.ts';
 import { useHubSync } from './useHubSync.ts';
+
+/** Opens the WebRTC transport to a cloud pairing's Hub. */
+export type ConnectRtc = (opts: BrowserWebRtcConnectOptions) => Promise<BrowserWebRtcTransport>;
 
 export interface UseMobileHubOptions {
   readonly injectedCloud?: MobileCloudClient | null;
   readonly injectedStore?: MobileNamespaceStore;
   readonly onOpsClientReady?: (client: MobileOpsClient) => void;
   readonly injectedConnectWss?: ConnectWss;
+  readonly injectedConnectRtc?: ConnectRtc;
   readonly loadConfig?: () => Promise<MobileRuntimeConfig>;
   readonly autoConnect: boolean;
 }
+
+/** Attaching again backs off afresh once nothing was ended for this long. */
+const REATTACH_QUIET_MS = 60_000;
+
+/** Whether the page is shown and the browser online: the time to connect. */
+const pageActive = (): boolean =>
+  (typeof document === 'undefined' || document.visibilityState === 'visible') &&
+  (typeof navigator === 'undefined' || navigator.onLine !== false);
 
 export function useMobileHub({
   injectedCloud,
   injectedStore,
   onOpsClientReady,
   injectedConnectWss,
+  injectedConnectRtc,
   loadConfig,
   autoConnect,
 }: UseMobileHubOptions) {
@@ -53,6 +98,7 @@ export function useMobileHub({
 
   const storage = useMemo(() => injectedStore ?? new MobileNamespaceStore(), [injectedStore]);
   const connectWss = useMemo<ConnectWss>(() => injectedConnectWss ?? ((url) => connectBrowserWssTransport({ url })), [injectedConnectWss]);
+  const connectRtc = useMemo<ConnectRtc>(() => injectedConnectRtc ?? connectBrowserWebRtcTransport, [injectedConnectRtc]);
 
   const [cloudInfo, setCloudInfo] = useState<CloudServerInfo | null>(null);
   const [mfaPending, setMfaPending] = useState(false);
@@ -68,8 +114,6 @@ export function useMobileHub({
   const setPairings = useMobileStore((s) => s.setPairings);
   const setActiveHub = useMobileStore((s) => s.setActiveHub);
   const setConnection = useMobileStore((s) => s.setConnection);
-  const selectChat = useMobileStore((s) => s.selectChat);
-  const selectTerminal = useMobileStore((s) => s.selectTerminal);
   const setUncertainActions = useMobileStore((s) => s.setUncertainActions);
   const setStatusMessage = useMobileStore((s) => s.setStatusMessage);
 
@@ -113,22 +157,34 @@ export function useMobileHub({
 
   const sessionRef = useRef<MobileHublinkSession | null>(null);
   const pairingAbortRef = useRef<AbortController | null>(null);
-  const connectingRef = useRef(false);
+  /** The Hub a connection is being opened to; null when none is. */
+  const connectingHubRef = useRef<string | null>(null);
+  /** Bumped by every connect and disconnect: an attempt of an earlier one ends. */
+  const connectGenRef = useRef(0);
+  /** The connection is not kept: the person disconnected, or trying again cannot help. */
   const userDisconnectedRef = useRef(false);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAttemptsRef = useRef(0);
+  const connectedAtRef = useRef(0);
+  /** Handshakes in a row the Hub closed giving no reason. */
+  const unexplainedClosesRef = useRef(0);
+  const checkingSessionRef = useRef(false);
+  /** The Hub whose agents' statuses knownAgentStatusRef holds. */
+  const lastSyncedHubRef = useRef<string | null>(null);
+  const reattachRef = useRef(new Map<string, { attempt: number; lastAt: number; timer?: ReturnType<typeof setTimeout> }>());
+  const noticeRef = useRef<(notice: Record<string, unknown>) => void>(() => {});
   const autoConnectKeyRef = useRef<string | null>(null);
   const syncedMachinesRef = useRef<Set<string>>(new Set());
   const layoutReloadTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const initialSyncDoneRef = useRef(false);
   const knownAgentStatusRef = useRef<Map<string, AgentStatus>>(new Map());
   const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastSeenSentRef = useRef<Map<string, number>>(new Map());
-  const vtScreensRef = useRef<Map<string, VtScreen>>(new Map());
   const pendingDeepLinkRef = useRef<PendingDeepLink | null>(readInitialDeepLink());
-  const activeSubChatRef = useRef<{ machineId: string; chatId: string } | null>(null);
-  const activeSubTermRef = useRef<{ machineId: string; terminal: string } | null>(null);
+  const watchedMachineRef = useRef<string | null>(null);
   const syncMachineRef = useRef<(machineId: string) => void>(() => {});
+  const layoutStaleRef = useRef<(machineId: string) => void>(() => {});
+  const refreshLayoutsRef = useRef<() => void>(() => {});
+  const unconfirmedMachinesRef = useRef<Set<string>>(new Set());
   const notifyTransitionRef = useRef<(input: AgentTransitionInput) => void>(() => {});
 
   const clearReconnectTimer = useCallback(() => {
@@ -143,18 +199,40 @@ export function useMobileHub({
     layoutReloadTimersRef.current.clear();
   }, []);
 
+  const clearReattach = useCallback(() => {
+    for (const entry of reattachRef.current.values()) if (entry.timer !== undefined) clearTimeout(entry.timer);
+    reattachRef.current.clear();
+  }, []);
+
+  /** Runs run after a backoff that grows while key keeps being ended. */
+  const scheduleReattach = useCallback((key: string, run: () => void) => {
+    const now = Date.now();
+    const entry = reattachRef.current.get(key) ?? { attempt: 0, lastAt: now };
+    if (now - entry.lastAt > REATTACH_QUIET_MS) entry.attempt = 0;
+    entry.lastAt = now;
+    reattachRef.current.set(key, entry);
+    if (entry.timer !== undefined) return;
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined;
+      run();
+    }, reconnectDelay(entry.attempt++));
+  }, []);
+
   const opsRef = useRef<MobileOpsClient | null>(null);
+  const approvalProbe = useMemo(() => new PendingApprovalProbe(() => opsRef.current), []);
   if (!opsRef.current) {
     opsRef.current = createMobileOpsClient({
       storage,
       opsRef,
-      vtScreensRef,
+      approvalProbe,
       layoutReloadTimersRef,
       initialSyncDoneRef,
       knownAgentStatusRef,
-      lastSeenSentRef,
       syncMachineRef,
+      layoutStaleRef,
+      unconfirmedMachinesRef,
       notifyTransitionRef,
+      noticeRef,
     });
   }
 
@@ -162,30 +240,48 @@ export function useMobileHub({
     if (opsRef.current) onOpsClientReady?.(opsRef.current);
   }, [onOpsClientReady]);
 
+  // The Hub holds back this phone's lock-screen notifications while its app
+  // is shown: it is told when the page is hidden and shown again, while the
+  // active Hub's notifications are on (a Cloud pairing's, switched on).
+  useEffect(() => {
+    const ops = opsRef.current;
+    if (!ops) return;
+    return followPresence(ops, {
+      wanted: () => {
+        const state = useMobileStore.getState();
+        const pairing = state.pairings.find((p) => p.hubId === state.activeHubId);
+        return !!pairing && pairing.accountId !== LOCAL_ACCOUNT_ID && !!pairing.pushRoutingId;
+      },
+    });
+  }, []);
+
   useEffect(() => {
     return () => {
       pairingAbortRef.current?.abort();
       pairingAbortRef.current = null;
       clearReconnectTimer();
       clearLayoutReloadTimers();
+      clearReattach();
       if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
     };
-  }, [clearReconnectTimer, clearLayoutReloadTimers]);
+  }, [clearReconnectTimer, clearLayoutReloadTimers, clearReattach]);
 
   notifyTransitionRef.current = (input) => {
     dispatchAgentTransitionNotification(input, bannerTimerRef);
   };
 
-  const { syncAllHubData, openChatSession, openTerminalSession } = useHubSync({
+  const { syncAllHubData, openChatSession, openTerminalSession, loadMachineChats } = useHubSync({
     opsRef,
     syncedMachinesRef,
     initialSyncDoneRef,
     knownAgentStatusRef,
-    lastSeenSentRef,
-    vtScreensRef,
-    activeSubChatRef,
-    activeSubTermRef,
+    approvalProbe,
+    watchedMachineRef,
     syncMachineRef,
+    layoutStaleRef,
+    refreshLayoutsRef,
+    unconfirmedMachinesRef,
+    notifyTransitionRef,
     setQueueError,
   });
 
@@ -268,9 +364,6 @@ export function useMobileHub({
     // Synchronously clear previous namespace's uncertain actions so switching
     // (accountId, hubId) can NEVER leak actions across namespace boundaries.
     opsRef.current?.replaceUncertainActions([]);
-    vtScreensRef.current.clear();
-    activeSubChatRef.current = null;
-    activeSubTermRef.current = null;
     if (!namespaceAccountId || !activeHubId) {
       setUncertainActions([]);
       return;
@@ -283,145 +376,209 @@ export function useMobileHub({
       const hydrated = sess?.uncertainActions ?? [];
       opsRef.current?.replaceUncertainActions(hydrated);
       setUncertainActions(hydrated);
-      if (ui) {
-        if (ui.selectedChatId) selectChat(ui.selectedChatId);
-        if (ui.selectedTerminalId) selectTerminal(ui.selectedTerminalId);
-      }
+      // Where the user was on this Hub: shown again, and attached once connected.
+      if (ui && !pendingDeepLinkRef.current) restoreUiState(ui);
     });
     return () => {
       active = false;
     };
-  }, [namespaceAccountId, activeHubId, storage, setUncertainActions, selectChat, selectTerminal]);
+  }, [namespaceAccountId, activeHubId, storage, setUncertainActions]);
+
+  // Where the user is on this Hub is kept for the next start (UI state).
+  useEffect(() => {
+    if (!namespaceAccountId || !activeHubId) return;
+    return keepUiState(storage, namespaceAccountId, activeHubId);
+  }, [namespaceAccountId, activeHubId, storage]);
+
+  /** Forgets the session before ending it, so that its end schedules nothing. */
+  const dropSession = useCallback(
+    (reason: string, goaway = false) => {
+      const session = sessionRef.current;
+      sessionRef.current = null;
+      clearLayoutReloadTimers();
+      clearReattach();
+      // A GOAWAY first: the Hub frees the session's slot as soon as it reads it.
+      if (goaway && session && !session.mux.closed) session.mux.goaway(0, reason);
+      opsRef.current?.detachLink(reason);
+      session?.close(reason);
+    },
+    [clearLayoutReloadTimers, clearReattach],
+  );
 
   const disconnectActiveHub = useCallback(
     (userInitiated = false) => {
       if (userInitiated) {
         userDisconnectedRef.current = true;
       }
+      connectGenRef.current++;
+      connectingHubRef.current = null;
       clearReconnectTimer();
-      clearLayoutReloadTimers();
-      activeSubChatRef.current = null;
-      activeSubTermRef.current = null;
-      opsRef.current?.detachLink(userInitiated ? 'user_disconnect' : 'disconnected');
-      sessionRef.current?.close(userInitiated ? 'user_disconnect' : 'disconnected');
-      sessionRef.current = null;
+      dropSession(userInitiated ? 'user_disconnect' : 'disconnected');
       setConnection({ status: 'disconnected', transportKind: null, noiseVerified: false, leaseExpiresAt: null });
     },
-    [clearReconnectTimer, clearLayoutReloadTimers, setConnection],
+    [clearReconnectTimer, dropSession, setConnection],
   );
 
   const connectToHubRef = useRef<(pairing: HubPairingRecord, opts?: { readonly isReconnect?: boolean }) => Promise<void>>(async () => {});
+
+  /** Trying again cannot help: the connection is not kept until the person acts. */
+  const stopReconnecting = useCallback(
+    (status: 'disconnected' | 'revoked', message: string | null) => {
+      userDisconnectedRef.current = true;
+      clearReconnectTimer();
+      setConnection({ status, noiseVerified: false, ...(status === 'revoked' ? { leaseExpiresAt: null } : {}) });
+      setStatusMessage(message);
+    },
+    [clearReconnectTimer, setConnection, setStatusMessage],
+  );
+
+  /** Connects to pairing again after a backoff, while it is the active Hub and
+   * the connection is kept; with the page away or offline, on its return. */
+  const scheduleReconnect = useCallback(
+    (pairing: HubPairingRecord) => {
+      clearReconnectTimer();
+      if (!autoConnect || userDisconnectedRef.current || useMobileStore.getState().activeHubId !== pairing.hubId) {
+        setConnection({ status: 'disconnected', noiseVerified: false });
+        return;
+      }
+      setConnection({ status: 'reconnecting', noiseVerified: false });
+      if (!pageActive()) return;
+      reconnectTimerRef.current = setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (userDisconnectedRef.current || !pageActive()) return;
+        if (useMobileStore.getState().activeHubId !== pairing.hubId) return;
+        void connectToHubRef.current(pairing, { isReconnect: true });
+      }, reconnectDelay(reconnectAttemptsRef.current++));
+    },
+    [autoConnect, clearReconnectTimer, setConnection],
+  );
 
   const connectToHub = useCallback(
     async (pairing: HubPairingRecord, opts?: { readonly isReconnect?: boolean }) => {
       const direct = pairing.accountId === LOCAL_ACCOUNT_ID;
       if (!direct && (!account || !cloud)) return;
-      if (connectingRef.current) return;
-      connectingRef.current = true;
+      // A reconnect to the Hub a connection is being opened to already waits for it.
+      if (opts?.isReconnect && connectingHubRef.current === pairing.hubId) return;
 
       if (!opts?.isReconnect) {
         userDisconnectedRef.current = false;
         reconnectAttemptsRef.current = 0;
+        unexplainedClosesRef.current = 0;
+        setStatusMessage(null);
       }
-      clearReconnectTimer();
       disconnectActiveHub(false);
+      const gen = ++connectGenRef.current;
+      const current = () => gen === connectGenRef.current;
+      connectingHubRef.current = pairing.hubId;
 
       if (pairing.hubId !== useMobileStore.getState().activeHubId) {
         opsRef.current?.replaceUncertainActions([]);
         setActiveHub(pairing.hubId);
       }
       setConnection({ status: opts?.isReconnect ? 'reconnecting' : 'connecting', noiseVerified: false });
-      setStatusMessage(null);
 
+      let leaseExpires: number | null = null;
       try {
         const deviceKeys = await storage.getDeviceKeys(pairing.accountId);
+        if (!current()) return;
         if (!deviceKeys) {
-          userDisconnectedRef.current = true;
-          setConnection({ status: 'disconnected', noiseVerified: false });
-          setStatusMessage(t('status.deviceKeysMissing'));
+          stopReconnecting('disconnected', t('status.deviceKeysMissing'));
           return;
         }
+        const keys = {
+          staticKeyPair: { privateKey: deviceKeys.noisePrivateKey, publicKey: deviceKeys.noisePublicKeyRaw },
+          pinnedHubPubkey: pairing.hubPubkey,
+        };
         const wssUrls = pairing.directEndpoints
           .filter((ep) => ep.kind === 'wss' && ep.url?.startsWith('wss://'))
           .sort((a, b) => a.priority - b.priority)
           .map((ep) => ep.url!);
 
-        let l0: Transport | undefined;
-        let leaseExpires: number | null = null;
+        // Each WSS endpoint in turn, a handshake the Hub closed there too;
+        // then, for a cloud pairing, Cloud-signaled WebRTC. A Hub's refusal
+        // (revoked, unknown, another version or key) ends the attempt.
+        let session: MobileHublinkSession | null = null;
+        let last: unknown = null;
         for (const url of wssUrls) {
+          let l0: Transport;
           try {
             l0 = await connectWss(url);
-            break;
-          } catch {
-            // The next endpoint; then, for a cloud pairing, Cloud-signaled WebRTC.
+          } catch (err) {
+            last = err;
+            continue;
           }
+          if (!current()) {
+            l0.close('superseded');
+            return;
+          }
+          try {
+            session = await openMobileHublinkSession(l0, keys);
+            break;
+          } catch (err) {
+            last = err;
+            if (err instanceof MobileNoiseError && err.code !== 'handshake_closed' && err.code !== 'handshake_timeout') throw err;
+          }
+          if (!current()) return;
         }
-        if (!l0 && (direct || !cloud)) throw new Error(t('status.hubUnreachable'));
-        if (!l0 && cloud) {
-          const rtc = await connectBrowserWebRtcTransport({
+        if (!session && !direct && cloud) {
+          const rtc = await connectRtc({
             cloud,
             hubId: pairing.hubId,
             deviceId: pairing.deviceId,
             onLeaseRenewed(lease) {
-              setConnection({ status: 'connected', leaseExpiresAt: lease.expiresAt });
+              if (current() && sessionRef.current) setConnection({ status: 'connected', leaseExpiresAt: lease.expiresAt });
             },
             onRevoked() {
-              userDisconnectedRef.current = true;
-              clearReconnectTimer();
-              setConnection({ status: 'revoked', noiseVerified: false, leaseExpiresAt: null });
+              if (current()) stopReconnecting('revoked', null);
             },
           });
+          if (!current()) {
+            rtc.close('superseded');
+            return;
+          }
           leaseExpires = rtc.leaseExpiresAt;
-          l0 = rtc;
+          session = await openMobileHublinkSession(rtc, keys);
         }
-
-        const session = await openMobileHublinkSession(l0!, {
-          staticKeyPair: {
-            privateKey: deviceKeys.noisePrivateKey,
-            publicKey: deviceKeys.noisePublicKeyRaw,
-          },
-          pinnedHubPubkey: pairing.hubPubkey,
-        });
+        if (!session) {
+          throw last instanceof MobileNoiseError ? last : new MobileTransportError('hub_unreachable', t('status.hubUnreachable'));
+        }
+        if (!current()) {
+          session.close('superseded');
+          return;
+        }
         if (session.noise.mode !== 'normal') {
-          userDisconnectedRef.current = true;
           session.close('not_paired');
-          setConnection({ status: 'disconnected', noiseVerified: false });
-          setStatusMessage(t('status.notPaired'));
+          stopReconnecting('disconnected', t('status.notPaired'));
           return;
         }
 
         sessionRef.current = session;
-        reconnectAttemptsRef.current = 0;
+        connectedAtRef.current = Date.now();
+        unexplainedClosesRef.current = 0;
         const resolvedTransportKind = session.transportKind === 'wss' ? 'wss' : 'rtc';
         opsRef.current!.attachLink(new HubOpsLink(session, { hubId: pairing.hubId }));
 
         persistConnectedSession(storage, pairing, resolvedTransportKind, leaseExpires, opsRef.current?.getUncertainActions() ?? []);
 
         session.onClose((reason) => {
+          // A session closed on purpose was forgotten first.
           if (sessionRef.current !== session) return;
           sessionRef.current = null;
-          activeSubChatRef.current = null;
-          activeSubTermRef.current = null;
-          const isRevoked = useMobileStore.getState().connectionStatus === 'revoked' || reason === 'device_revoked';
-          if (userDisconnectedRef.current || isRevoked) {
-            setConnection({ status: isRevoked ? 'revoked' : 'disconnected', noiseVerified: false });
+          clearReattach();
+          if (useMobileStore.getState().connectionStatus === 'revoked' || closedAsRevoked(reason)) {
+            stopReconnecting('revoked', null);
             return;
           }
-          // Unexpected drop: schedule bounded exponential backoff reconnect without
-          // resending any quarantined uncertain actions.
-          if (autoConnect && reconnectAttemptsRef.current < MAX_RECONNECT_ATTEMPTS) {
-            const attempt = reconnectAttemptsRef.current++;
-            const delayMs = Math.min(BASE_RECONNECT_MS * 2 ** attempt, MAX_RECONNECT_MS);
-            setConnection({ status: 'reconnecting', noiseVerified: false });
+          if (closedAsReplaced(reason)) {
+            // Another tab or window of this pairing took over: this one waits
+            // to be shown again rather than taking it back and forth.
             clearReconnectTimer();
-            reconnectTimerRef.current = setTimeout(() => {
-              reconnectTimerRef.current = null;
-              if (userDisconnectedRef.current) return;
-              void connectToHubRef.current(pairing, { isReconnect: true });
-            }, delayMs);
-          } else {
             setConnection({ status: 'disconnected', noiseVerified: false });
+            setStatusMessage(t('status.replaced'));
+            return;
           }
+          if (Date.now() - connectedAtRef.current >= STABLE_SESSION_MS) reconnectAttemptsRef.current = 0;
+          scheduleReconnect(pairing);
         });
 
         setConnection({
@@ -430,30 +587,39 @@ export function useMobileHub({
           noiseVerified: true,
           leaseExpiresAt: leaseExpires,
         });
+        setStatusMessage(null);
 
-        void syncAllHubData(false).then(() => {
+        // The same Hub again: what changed meanwhile is read against what the
+        // phone knew, and the transitions it missed are told.
+        const resume = lastSyncedHubRef.current === pairing.hubId;
+        lastSyncedHubRef.current = pairing.hubId;
+        // A chat or terminal shown attaches again by itself (its source, its
+        // page's stream); a deep link opens its page above the home list.
+        void syncAllHubData(resume ? 'resume' : false).then(() => {
           const deep = pendingDeepLinkRef.current;
           if (deep && (!deep.hubId || deep.hubId === pairing.hubId)) {
             pendingDeepLinkRef.current = null;
             if (deep.machineId && deep.chatId) {
-              openChatSession(deep.machineId, deep.chatId, { forceResubscribe: true });
+              openChatSession(deep.machineId, deep.chatId);
             } else if (deep.machineId && deep.terminal) {
-              openTerminalSession(deep.machineId, deep.terminal, { forceResubscribe: true });
+              openTerminalSession(deep.machineId, deep.terminal);
             }
-            return;
-          }
-          const cur = useMobileStore.getState();
-          if (cur.tab === 'chat' && cur.selectedChatMachineId && cur.selectedChatId) {
-            openChatSession(cur.selectedChatMachineId, cur.selectedChatId, { forceResubscribe: true });
-          } else if (cur.tab === 'terminal' && cur.selectedTerminalMachineId && cur.selectedTerminalId) {
-            openTerminalSession(cur.selectedTerminalMachineId, cur.selectedTerminalId, { forceResubscribe: true });
           }
         });
       } catch (err) {
-        setConnection({ status: 'disconnected', noiseVerified: false });
-        setStatusMessage(err instanceof Error ? err.message : String(err));
+        if (!current()) return;
+        const failure = classifyConnectFailure(err, unexplainedClosesRef.current);
+        unexplainedClosesRef.current = failure.unexplainedClose ? unexplainedClosesRef.current + 1 : 0;
+        if (failure.kind === 'revoked') {
+          stopReconnecting('revoked', null);
+        } else if (failure.kind === 'stop') {
+          stopReconnecting('disconnected', failure.message);
+        } else {
+          setStatusMessage(failure.message);
+          scheduleReconnect(pairing);
+        }
       } finally {
-        connectingRef.current = false;
+        if (current()) connectingHubRef.current = null;
       }
     },
     [
@@ -461,9 +627,12 @@ export function useMobileHub({
       cloud,
       storage,
       connectWss,
-      autoConnect,
+      connectRtc,
       clearReconnectTimer,
+      clearReattach,
       disconnectActiveHub,
+      stopReconnecting,
+      scheduleReconnect,
       setActiveHub,
       setConnection,
       setStatusMessage,
@@ -482,7 +651,7 @@ export function useMobileHub({
     if (!autoConnect || !bootHydrated || userDisconnectedRef.current) return;
     if (pairings.length === 0) return;
     const state = useMobileStore.getState();
-    if (state.connectionStatus !== 'disconnected' || sessionRef.current || connectingRef.current) return;
+    if (state.connectionStatus !== 'disconnected' || sessionRef.current || connectingHubRef.current) return;
 
     const connectable = pairings.filter((p) => canAttemptConnect(p, account, cloud, mfaPending));
     if (connectable.length === 0) return;
@@ -515,26 +684,89 @@ export function useMobileHub({
     };
   }, [autoConnect, bootHydrated, pairings, account, cloud, mfaPending, storage, connectToHub]);
 
-  // Reconnect automatically when returning to foreground or regaining network.
+  /** The page is back (shown, online, restored): a session that may have
+   * died meanwhile must answer a PING in short order, else it is dropped
+   * and the active Hub connected anew; without a session, connect now. */
+  const resumeConnection = useCallback(() => {
+    if (!autoConnect || userDisconnectedRef.current || !pageActive()) return;
+    const session = sessionRef.current;
+    if (session) {
+      if (checkingSessionRef.current) return;
+      checkingSessionRef.current = true;
+      void probePeer(session.mux, FOREGROUND_PING_TIMEOUT_MS).then((alive) => {
+        checkingSessionRef.current = false;
+        // Back to the front on a live session: what the desktop opened or
+        // closed meanwhile, unless the layouts were read lately.
+        if (alive && sessionRef.current === session) refreshLayoutsRef.current();
+        if (alive || sessionRef.current !== session || userDisconnectedRef.current) return;
+        const pairing = useMobileStore.getState().pairings.find((p) => p.hubId === useMobileStore.getState().activeHubId);
+        dropSession('ping_timeout');
+        reconnectAttemptsRef.current = 0;
+        if (pairing) void connectToHubRef.current(pairing, { isReconnect: true });
+        else setConnection({ status: 'disconnected', noiseVerified: false });
+      });
+      return;
+    }
+    if (connectingHubRef.current) return;
+    const state = useMobileStore.getState();
+    if (state.connectionStatus === 'revoked' || !state.activeHubId) return;
+    const pairing = state.pairings.find((p) => p.hubId === state.activeHubId);
+    if (!pairing || !canAttemptConnect(pairing, state.account, cloud, mfaPending)) return;
+    clearReconnectTimer();
+    reconnectAttemptsRef.current = 0;
+    void connectToHubRef.current(pairing, { isReconnect: true });
+  }, [autoConnect, cloud, mfaPending, clearReconnectTimer, dropSession, setConnection]);
+
+  /** The page goes away (frozen, cached or closed): the session ends with a
+   * GOAWAY so the Hub frees its slot at once; nothing retries meanwhile. */
+  const suspendConnection = useCallback(() => {
+    clearReconnectTimer();
+    if (!sessionRef.current) return;
+    connectGenRef.current++;
+    dropSession('client_suspended', true);
+    setConnection({ status: 'disconnected', noiseVerified: false });
+  }, [clearReconnectTimer, dropSession, setConnection]);
+
+  // Leaving and coming back. `hidden` alone (another app in front for a
+  // while) keeps the session, which coming back checks.
   useEffect(() => {
     if (!autoConnect || typeof window === 'undefined' || typeof document === 'undefined') return;
-    const maybeReconnect = () => {
-      if (document.visibilityState !== 'visible') return;
-      if (userDisconnectedRef.current || sessionRef.current || connectingRef.current) return;
-      const state = useMobileStore.getState();
-      if (state.connectionStatus !== 'disconnected' || !state.activeHubId) return;
-      const pairing = state.pairings.find((p) => p.hubId === state.activeHubId);
-      if (!pairing || !canAttemptConnect(pairing, state.account, cloud, mfaPending)) return;
-      reconnectAttemptsRef.current = 0;
-      void connectToHub(pairing, { isReconnect: true });
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') resumeConnection();
     };
-    document.addEventListener('visibilitychange', maybeReconnect);
-    window.addEventListener('online', maybeReconnect);
+    const onPageHide = () => suspendConnection();
+    const onBack = () => resumeConnection();
+    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('freeze', onPageHide);
+    document.addEventListener('resume', onBack);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onBack);
+    window.addEventListener('online', onBack);
     return () => {
-      document.removeEventListener('visibilitychange', maybeReconnect);
-      window.removeEventListener('online', maybeReconnect);
+      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('freeze', onPageHide);
+      document.removeEventListener('resume', onBack);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onBack);
+      window.removeEventListener('online', onBack);
     };
-  }, [autoConnect, cloud, mfaPending, connectToHub]);
+  }, [autoConnect, resumeConnection, suspendConnection]);
+
+  // What the Hub ended while the session goes on is attached again.
+  noticeRef.current = (notice) => {
+    if (!sessionRef.current) return;
+    const kind = notice.kind;
+    if (kind === 'inbox.closed' || kind === 'terminal.channelClosed') {
+      // The event channel (or the terminals' one, which follows the
+      // machines): subscribe and read the Hub again.
+      scheduleReattach('refresh', () => {
+        if (sessionRef.current) void syncAllHubData(true);
+      });
+      return;
+    }
+    // A terminal's stream the Hub ended is its view's to attach again
+    // (TerminalScreen: when the machine's terminal core is back).
+  };
 
   // Handle Service Worker & local notification click deep links without tearing down WebRTC.
   useEffect(() => {
@@ -586,12 +818,12 @@ export function useMobileHub({
     setQueueError,
     namespaceAccountId,
     opsRef,
-    vtScreensRef,
     pairingAbortRef,
     userDisconnectedRef,
     autoConnectKeyRef,
     loadPairings,
     syncAllHubData,
+    loadMachineChats,
     openChatSession,
     openTerminalSession,
     disconnectActiveHub,

@@ -38,8 +38,10 @@ export {
   MOBILE_V1_CAPS,
   MobileNoiseError,
   NOISE_PROTOCOL_NAME,
+  handshakeCloseReason,
   openMobileNoiseSession,
   type BrowserPerLaneCiphers,
+  type HandshakeCloseReason,
   type MobileHandshakeErrorCode,
   type MobileHello,
   type MobileNoiseSession,
@@ -69,6 +71,7 @@ export {
 } from './wss.ts';
 
 export {
+  CLOUD_REVOCATION_CODES,
   MAX_LEASE_TTL_MS,
   buildBrowserIceServers,
   connectBrowserWebRtcTransport,

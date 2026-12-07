@@ -1,29 +1,36 @@
-// Hub Push Dispatcher (PLAN.md §8.4):
-//   - Consumes Hub agent status events using `AgentPushDeduplicator` (reusing
-//     existing Hub deduplication semantics).
-//   - Encrypts per-mobile-device notification previews with each paired device's
-//     pairing-exchanged X25519 push public key via RFC 9180 HPKE Base mode.
-//   - Builds BOTH the encrypted Cloud relay payload (`{ routingId, eventId, ciphertext }`)
-//     AND iOS/iPadOS 18.4+ Declarative Web Push generic fallback metadata.
-//   - Posts STRICTLY ONLY `{ routingId, eventId, ciphertext }` to the Cloud Worker
-//     push relay (`POST /v1/push/relay`) — guaranteeing zero plaintext leakage.
+// Hub push dispatcher (docs/features/53-mobile-pwa.md#notifications):
+//   - Decides on Hub agent status events with `AgentPushDeduplicator` (the
+//     Hub's own deduplication semantics).
+//   - Encrypts per-mobile-device notification previews to each paired device's
+//     X25519 push public key via RFC 9180 HPKE Base mode.
+//   - Posts STRICTLY ONLY `{ routingId, eventId, ciphertext }` to the relay of
+//     the Cloud the hub is configured with and signed in to (`POST /v1/push/relay`);
+//     it knows no Cloud address of its own, and sends nothing without one.
 
-import { DOMAIN } from '../lib/brand.ts';
 import { AgentPushDeduplicator, type DedupSuppressReason, type HubAgentStatusEvent } from './dedup.ts';
 import { DEFAULT_HPKE_AEAD_ID, type HpkeAeadId } from './hpke.ts';
 import {
   assertOpaqueCloudRelayPayload,
   buildCloudPushRelayPayload,
-  buildDeclarativeWebPushFallback,
   sanitizeEventId,
   sealPushNotification,
   type AgentPushKind,
   type CloudPushRelayPayload,
-  type DeclarativeWebPushFallback,
   type PushNotificationPayload,
 } from './payload.ts';
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
+
+/** How long one relay request may take before it counts as failed. */
+export const DEFAULT_RELAY_TIMEOUT_MS = 15_000;
+
+/** Where the hub posts relay requests, and its credentials there. */
+export interface PushRelay {
+  /** The Cloud's `POST /v1/push/relay` URL, derived from `remote.cloud.url`. */
+  readonly url: string;
+  /** The hub's Cloud bearer token (`hub-cloud.json`). */
+  readonly token: string;
+}
 
 /** Paired mobile device push routing & HPKE public key record held by the Hub. */
 export interface MobilePushTarget {
@@ -32,7 +39,6 @@ export interface MobilePushTarget {
   readonly routingId: string;
   /** Base64url 32-byte X25519 HPKE public key exchanged during QR pairing. */
   readonly pushPubkey: string;
-  readonly enabled?: boolean;
 }
 
 export interface PreparedDevicePush {
@@ -41,8 +47,6 @@ export interface PreparedDevicePush {
   readonly eventId: string;
   /** Strict `{ routingId, eventId, ciphertext }` object sent to Cloud Worker `POST /v1/push/relay`. */
   readonly relayPayload: CloudPushRelayPayload;
-  /** iOS/iPadOS 18.4+ Declarative Web Push generic fallback metadata (zero plaintext). */
-  readonly declarativeFallback: DeclarativeWebPushFallback;
 }
 
 export type DeviceDeliveryStatus = 'accepted' | 'deduplicated' | 'revoked' | 'disabled' | 'rate_limited' | 'failed';
@@ -57,36 +61,42 @@ export interface DeviceDeliveryResult {
   /** True when the Cloud reported the device/subscription is permanently revoked or expired. */
   readonly shouldDisableTarget: boolean;
   readonly relayPayload: CloudPushRelayPayload;
-  readonly declarativeFallback: DeclarativeWebPushFallback;
 }
 
 export interface DispatchPushResult {
   readonly dispatched: boolean;
-  readonly suppressedReason?: DedupSuppressReason | 'no_targets';
+  readonly suppressedReason?: DedupSuppressReason | 'no_targets' | 'no_relay';
   readonly eventId?: string;
   readonly targetKey: string;
   readonly deliveries: readonly DeviceDeliveryResult[];
 }
 
+/** What decide() made of an event: a notification to deliver, or why not. */
+export type PushDecision =
+  | { readonly notify: true; readonly targetKey: string; readonly eventId: string; readonly payload: PushNotificationPayload }
+  | { readonly notify: false; readonly targetKey: string; readonly eventId?: string; readonly reason: DedupSuppressReason };
+
 export interface HubPushDispatcherOptions {
-  /** Cloud Worker push relay endpoint URL (defaults to `https://api.<DOMAIN>/v1/push/relay`). */
-  readonly cloudRelayUrl?: string;
-  /** Static Bearer token for Cloud Worker auth (or provide `getAuthHeaders`). */
-  readonly authToken?: string;
-  /** Dynamic header provider for Cloud Worker requests. */
-  readonly getAuthHeaders?: () => Promise<Record<string, string>> | Record<string, string>;
+  /** The configured Cloud's relay and the hub's credentials there; null while
+   * no Cloud is configured or the hub is not signed in, and nothing is sent. */
+  readonly relay: () => PushRelay | null;
   /** Custom fetch implementation (defaults to global `fetch`). */
   readonly fetchImpl?: FetchLike;
   /** Clock function (defaults to `Date.now`). */
   readonly now?: () => number;
-  /** App navigate URL embedded in iOS 18.4+ declarative fallback metadata. */
-  readonly navigateUrl?: string;
   /** Optional shared deduplicator instance. */
   readonly deduplicator?: AgentPushDeduplicator;
+  /** The hub's key of its event ids (dedup.ts eventIdKeyOf), for the
+   * deduplicator made without one given. */
+  readonly eventIdKey?: Uint8Array;
   /** HPKE AEAD suite (default: AES-256-GCM). */
   readonly aeadId?: HpkeAeadId;
   /** Bounded concurrent relay requests per dispatch (default: 4, max: 16). */
   readonly maxConcurrency?: number;
+  /** How long one relay request may take (default DEFAULT_RELAY_TIMEOUT_MS). */
+  readonly timeoutMs?: number;
+  /** Ends every relay request in flight (the hub shuts down). */
+  readonly signal?: AbortSignal;
 }
 
 function clampString(value: string, maxLen: number): string {
@@ -95,8 +105,10 @@ function clampString(value: string, maxLen: number): string {
 }
 
 /**
- * Builds the plaintext `PushNotificationPayload` from a notifiable Hub agent status event.
- * This plaintext is encrypted with HPKE before leaving the Hub and is never visible to Cloud.
+ * Builds the plaintext `PushNotificationPayload` from a notifiable Hub agent status event:
+ * codes (kind, agent) and the hub's own names (machine, chat or terminal title), no prose;
+ * the phone words the notification in its language. Encrypted with HPKE before leaving
+ * the Hub and never visible to Cloud.
  */
 export function buildPushNotificationPayload(input: {
   readonly event: HubAgentStatusEvent;
@@ -108,10 +120,7 @@ export function buildPushNotificationPayload(input: {
   const { event, kind, eventId, tag, timestamp } = input;
   const agentLabel = clampString(event.displayAgent || event.agent || 'agent', 64);
   const location = clampString(event.machineLabel || event.machineId, 64);
-  const subjectTitle = event.title ? clampString(event.title, 120) : '';
-
-  const title = clampString(subjectTitle ? `${agentLabel}: ${subjectTitle}` : `${agentLabel} (${location})`, 200);
-  const body = clampString(event.detail || (event.hubName ? `${event.hubName} · ${location} · ${kind}` : `${location} · ${kind}`), 512);
+  const subjectTitle = event.title ? clampString(event.title, 200) : '';
 
   return {
     v: 1,
@@ -125,27 +134,22 @@ export function buildPushNotificationPayload(input: {
     ...(event.displayAgent ? { displayAgent: clampString(event.displayAgent, 64) } : {}),
     ...(event.chatId ? { chatId: event.chatId.slice(0, 128) } : {}),
     ...(event.terminal ? { terminal: event.terminal.slice(0, 128) } : {}),
-    title,
-    body,
+    title: subjectTitle || agentLabel,
+    body: clampString(event.detail || (event.hubName ? `${event.hubName} · ${location}` : location), 512),
     tag: tag.slice(0, 160),
     timestamp,
   };
 }
 
-/**
- * Encrypts a notification payload for a single paired mobile device and constructs
- * BOTH the opaque Cloud relay payload and the iOS 18.4+ declarative fallback metadata.
- */
+/** Encrypts a notification payload for a single paired mobile device and builds its opaque relay payload. */
 export async function prepareDevicePush(input: {
   readonly target: MobilePushTarget;
   readonly payload: PushNotificationPayload;
   readonly aeadId?: HpkeAeadId;
-  readonly navigateUrl?: string;
-  readonly appBadge?: number;
   readonly ephemeralIkm?: Uint8Array;
 }): Promise<PreparedDevicePush> {
-  // Normalize eventId BEFORE sealing so inner payload.eventId, HPKE AEAD AAD,
-  // outer relayPayload.eventId, and declarativeFallback.data.eventId always match.
+  // Normalize eventId BEFORE sealing so inner payload.eventId, HPKE AEAD AAD
+  // and outer relayPayload.eventId always match.
   const eventId = sanitizeEventId(input.payload.eventId);
   const normalizedPayload: PushNotificationPayload = eventId === input.payload.eventId ? input.payload : { ...input.payload, eventId };
 
@@ -162,48 +166,41 @@ export async function prepareDevicePush(input: {
     ciphertext,
   });
 
-  const declarativeFallback = buildDeclarativeWebPushFallback({
-    eventId,
-    ciphertext: relayPayload.ciphertext,
-    navigateUrl: input.navigateUrl,
-    appBadge: input.appBadge,
-  });
-
   return {
     deviceId: input.target.deviceId,
     routingId: relayPayload.routingId,
     eventId: relayPayload.eventId,
     relayPayload,
-    declarativeFallback,
   };
 }
 
 /**
  * Hub-side E2E encrypted push dispatcher.
  * Deduplicates agent status events, encrypts per-device HPKE payloads, and posts
- * ONLY `{ routingId, eventId, ciphertext }` to the Cloud Worker push relay.
+ * ONLY `{ routingId, eventId, ciphertext }` to the configured Cloud's push relay.
+ * A failed request is not retried: the notification is dropped (its event is
+ * past), and the eventId stays deduplicated.
  */
 export class HubPushDispatcher {
-  private readonly cloudRelayUrl: string;
-  private readonly authToken?: string;
-  private readonly getAuthHeaders?: () => Promise<Record<string, string>> | Record<string, string>;
+  private readonly relay: () => PushRelay | null;
   private readonly fetchImpl: FetchLike;
   private readonly now: () => number;
-  private readonly navigateUrl: string;
   private readonly aeadId: HpkeAeadId;
   private readonly maxConcurrency: number;
+  private readonly timeoutMs: number;
+  private readonly signal?: AbortSignal;
   readonly deduplicator: AgentPushDeduplicator;
 
-  constructor(opts?: HubPushDispatcherOptions) {
-    this.cloudRelayUrl = opts?.cloudRelayUrl ?? `https://api.${DOMAIN}/v1/push/relay`;
-    this.authToken = opts?.authToken;
-    this.getAuthHeaders = opts?.getAuthHeaders;
-    this.fetchImpl = opts?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
-    this.now = opts?.now ?? (() => Date.now());
-    this.navigateUrl = opts?.navigateUrl ?? `https://${DOMAIN}/`;
-    this.aeadId = opts?.aeadId ?? DEFAULT_HPKE_AEAD_ID;
-    this.maxConcurrency = Math.max(1, Math.min(16, opts?.maxConcurrency ?? 4));
-    this.deduplicator = opts?.deduplicator ?? new AgentPushDeduplicator({ now: this.now });
+  constructor(opts: HubPushDispatcherOptions) {
+    this.relay = opts.relay;
+    this.fetchImpl = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.now = opts.now ?? (() => Date.now());
+    this.aeadId = opts.aeadId ?? DEFAULT_HPKE_AEAD_ID;
+    this.maxConcurrency = Math.max(1, Math.min(16, opts.maxConcurrency ?? 4));
+    this.timeoutMs = Math.max(1, opts.timeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS);
+    this.signal = opts.signal;
+    this.deduplicator =
+      opts.deduplicator ?? new AgentPushDeduplicator({ now: this.now, ...(opts.eventIdKey ? { eventIdKey: opts.eventIdKey } : {}) });
   }
 
   /** Marks a chat/terminal target as viewed by the user (resets blocked throttle). */
@@ -211,57 +208,62 @@ export class HubPushDispatcher {
     this.deduplicator.markLookedAt(targetKey);
   }
 
-  /** Evaluates an agent status event and dispatches per-device HPKE push payloads to Cloud. */
-  async dispatchAgentEvent(
-    event: HubAgentStatusEvent,
-    targets: readonly MobilePushTarget[],
-    opts?: { readonly appBadge?: number },
-  ): Promise<DispatchPushResult> {
+  /** Decides on an agent status event (synchronously, in the order events
+   * happen) and builds its notification's plaintext when it notifies. */
+  decide(event: HubAgentStatusEvent): PushDecision {
     const decision = this.deduplicator.evaluate(event);
     if (!decision.shouldNotify) {
       return {
-        dispatched: false,
-        suppressedReason: decision.reason,
-        eventId: decision.eventId,
+        notify: false,
         targetKey: decision.targetKey,
-        deliveries: [],
+        reason: decision.reason,
+        ...(decision.eventId ? { eventId: decision.eventId } : {}),
       };
     }
-
-    const activeTargets = targets.filter((t) => t.enabled !== false && t.routingId.trim() && t.pushPubkey.trim());
-    if (activeTargets.length === 0) {
-      return {
-        dispatched: false,
-        suppressedReason: 'no_targets',
-        eventId: decision.eventId,
-        targetKey: decision.targetKey,
-        deliveries: [],
-      };
-    }
-
-    const payload = buildPushNotificationPayload({
-      event,
-      kind: decision.kind,
-      eventId: decision.eventId,
-      tag: decision.tag,
-      timestamp: event.timestamp ?? this.now(),
-    });
-
-    const deliveries = await this.deliverWithBoundedConcurrency(activeTargets, payload, opts?.appBadge);
-    const anyAccepted = deliveries.some((d) => d.status === 'accepted' || d.status === 'deduplicated');
-
     return {
-      dispatched: anyAccepted,
-      eventId: decision.eventId,
+      notify: true,
       targetKey: decision.targetKey,
-      deliveries,
+      eventId: decision.eventId,
+      payload: buildPushNotificationPayload({
+        event,
+        kind: decision.kind,
+        eventId: decision.eventId,
+        tag: decision.tag,
+        timestamp: event.timestamp ?? this.now(),
+      }),
     };
   }
 
+  /** Delivers a notification decide() made to targets through the relay. */
+  async deliver(decision: PushDecision & { notify: true }, targets: readonly MobilePushTarget[]): Promise<DispatchPushResult> {
+    const base = { eventId: decision.eventId, targetKey: decision.targetKey };
+    const relay = this.relay();
+    if (!relay) return { ...base, dispatched: false, suppressedReason: 'no_relay', deliveries: [] };
+    const active = targets.filter((t) => t.routingId.trim() && t.pushPubkey.trim());
+    if (active.length === 0) return { ...base, dispatched: false, suppressedReason: 'no_targets', deliveries: [] };
+    const deliveries = await this.deliverWithBoundedConcurrency(relay, active, decision.payload);
+    return { ...base, dispatched: deliveries.some((d) => d.status === 'accepted' || d.status === 'deduplicated'), deliveries };
+  }
+
+  /** decide(), then deliver() when the event notifies. */
+  async dispatchAgentEvent(event: HubAgentStatusEvent, targets: readonly MobilePushTarget[]): Promise<DispatchPushResult> {
+    const decision = this.decide(event);
+    if (!decision.notify) {
+      return {
+        dispatched: false,
+        suppressedReason: decision.reason,
+        ...(decision.eventId ? { eventId: decision.eventId } : {}),
+        targetKey: decision.targetKey,
+        deliveries: [],
+      };
+    }
+    return this.deliver(decision, targets);
+  }
+
   private async deliverWithBoundedConcurrency(
+    relay: PushRelay,
     targets: readonly MobilePushTarget[],
     payload: PushNotificationPayload,
-    appBadge?: number,
   ): Promise<DeviceDeliveryResult[]> {
     const results: DeviceDeliveryResult[] = new Array(targets.length);
     let nextIndex = 0;
@@ -269,145 +271,73 @@ export class HubPushDispatcher {
     const worker = async () => {
       while (nextIndex < targets.length) {
         const idx = nextIndex++;
-        const target = targets[idx]!;
-        results[idx] = await this.deliverSingleTarget(target, payload, appBadge);
+        results[idx] = await this.deliverSingleTarget(relay, targets[idx]!, payload);
       }
     };
 
-    const workers = Array.from({ length: Math.min(this.maxConcurrency, targets.length) }, () => worker());
-    await Promise.all(workers);
+    await Promise.all(Array.from({ length: Math.min(this.maxConcurrency, targets.length) }, () => worker()));
     return results;
   }
 
   private async deliverSingleTarget(
+    relay: PushRelay,
     target: MobilePushTarget,
     payload: PushNotificationPayload,
-    appBadge?: number,
   ): Promise<DeviceDeliveryResult> {
-    const prepared = await prepareDevicePush({
-      target,
-      payload,
-      aeadId: this.aeadId,
-      navigateUrl: this.navigateUrl,
-      appBadge,
-    });
+    const prepared = await prepareDevicePush({ target, payload, aeadId: this.aeadId });
 
     // Belt-and-suspenders zero-knowledge assertion before serializing to network.
     assertOpaqueCloudRelayPayload(prepared.relayPayload);
+    const result = (
+      status: DeviceDeliveryStatus,
+      extra: { httpStatus?: number; errorCode?: string; shouldDisableTarget?: boolean } = {},
+    ) => ({
+      deviceId: prepared.deviceId,
+      routingId: prepared.routingId,
+      eventId: prepared.eventId,
+      status,
+      ...(extra.httpStatus !== undefined ? { httpStatus: extra.httpStatus } : {}),
+      ...(extra.errorCode !== undefined ? { errorCode: extra.errorCode } : {}),
+      shouldDisableTarget: extra.shouldDisableTarget ?? false,
+      relayPayload: prepared.relayPayload,
+    });
 
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (this.authToken) {
-      headers.Authorization = `Bearer ${this.authToken}`;
-    }
-    if (this.getAuthHeaders) {
-      const extra = await this.getAuthHeaders();
-      for (const [k, v] of Object.entries(extra)) {
-        headers[k] = v;
-      }
-    }
-
+    const timeout = AbortSignal.timeout(this.timeoutMs);
     let res: Response;
+    let bodyJson: Record<string, unknown> | null = null;
     try {
       // Strictly ONLY { routingId, eventId, ciphertext } is serialized on the wire.
-      res = await this.fetchImpl(this.cloudRelayUrl, {
+      res = await this.fetchImpl(relay.url, {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${relay.token}` },
         body: JSON.stringify({
           routingId: prepared.relayPayload.routingId,
           eventId: prepared.relayPayload.eventId,
           ciphertext: prepared.relayPayload.ciphertext,
         }),
+        redirect: 'error',
+        signal: this.signal ? AbortSignal.any([timeout, this.signal]) : timeout,
       });
-    } catch {
-      return {
-        deviceId: prepared.deviceId,
-        routingId: prepared.routingId,
-        eventId: prepared.eventId,
-        status: 'failed',
-        errorCode: 'network_error',
-        shouldDisableTarget: false,
-        relayPayload: prepared.relayPayload,
-        declarativeFallback: prepared.declarativeFallback,
-      };
-    }
-
-    let bodyJson: Record<string, unknown> | null = null;
-    try {
-      const parsed: unknown = await res.json();
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        bodyJson = parsed as Record<string, unknown>;
+      try {
+        const parsed: unknown = await res.json();
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) bodyJson = parsed as Record<string, unknown>;
+      } catch {
+        // Non-JSON response handled via status code below.
       }
     } catch {
-      // Non-JSON response handled via status code below.
+      return result('failed', { errorCode: 'network_error' });
     }
 
     if (res.status >= 200 && res.status < 300) {
-      const deduplicated = bodyJson?.deduplicated === true;
-      return {
-        deviceId: prepared.deviceId,
-        routingId: prepared.routingId,
-        eventId: prepared.eventId,
-        status: deduplicated ? 'deduplicated' : 'accepted',
-        httpStatus: res.status,
-        shouldDisableTarget: false,
-        relayPayload: prepared.relayPayload,
-        declarativeFallback: prepared.declarativeFallback,
-      };
+      return result(bodyJson?.deduplicated === true ? 'deduplicated' : 'accepted', { httpStatus: res.status });
     }
-
     const errorCode = typeof bodyJson?.error === 'string' ? bodyJson.error : `http_${res.status}`;
     if (res.status === 403 && errorCode === 'device_revoked') {
-      return {
-        deviceId: prepared.deviceId,
-        routingId: prepared.routingId,
-        eventId: prepared.eventId,
-        status: 'revoked',
-        httpStatus: res.status,
-        errorCode,
-        shouldDisableTarget: true,
-        relayPayload: prepared.relayPayload,
-        declarativeFallback: prepared.declarativeFallback,
-      };
+      return result('revoked', { httpStatus: res.status, errorCode, shouldDisableTarget: true });
     }
     if (res.status === 410 || res.status === 404) {
-      return {
-        deviceId: prepared.deviceId,
-        routingId: prepared.routingId,
-        eventId: prepared.eventId,
-        status: 'disabled',
-        httpStatus: res.status,
-        errorCode,
-        shouldDisableTarget: true,
-        relayPayload: prepared.relayPayload,
-        declarativeFallback: prepared.declarativeFallback,
-      };
+      return result('disabled', { httpStatus: res.status, errorCode, shouldDisableTarget: true });
     }
-    if (res.status === 429) {
-      return {
-        deviceId: prepared.deviceId,
-        routingId: prepared.routingId,
-        eventId: prepared.eventId,
-        status: 'rate_limited',
-        httpStatus: res.status,
-        errorCode,
-        shouldDisableTarget: false,
-        relayPayload: prepared.relayPayload,
-        declarativeFallback: prepared.declarativeFallback,
-      };
-    }
-
-    return {
-      deviceId: prepared.deviceId,
-      routingId: prepared.routingId,
-      eventId: prepared.eventId,
-      status: 'failed',
-      httpStatus: res.status,
-      errorCode,
-      shouldDisableTarget: false,
-      relayPayload: prepared.relayPayload,
-      declarativeFallback: prepared.declarativeFallback,
-    };
+    return result(res.status === 429 ? 'rate_limited' : 'failed', { httpStatus: res.status, errorCode });
   }
 }

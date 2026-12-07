@@ -43,6 +43,7 @@ import {
 } from '../plugins/ai/diffReviews';
 import { useAi } from '../plugins/ai/state';
 import { useProviders } from '../ai/providers';
+import { teardown } from './teardown';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -238,14 +239,16 @@ beforeEach(() => {
   root = createRoot(host);
 });
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  host.remove();
-  resetDiffReviews();
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-});
+afterEach(() =>
+  teardown(
+    () => act(async () => root.unmount()),
+    () => host.remove(),
+    () => resetDiffReviews(),
+    () => vi.useRealTimers(),
+    () => vi.unstubAllGlobals(),
+    () => vi.restoreAllMocks(),
+  ),
+);
 
 const base = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
 const text = (lines: string[]) => lines.join('\n') + '\n';

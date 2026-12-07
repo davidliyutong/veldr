@@ -21,7 +21,7 @@ import {
   RefreshButton,
   Section,
   StatusBadge,
-  ago,
+  since,
   useAsyncAction,
   type Status,
 } from '../../ui';
@@ -158,7 +158,7 @@ function HostCard({
         t('chat.manage.totalChats', { n: h.totalChats }),
         h.totalBytes !== undefined ? formatSize(h.totalBytes) : undefined,
         h.conns !== undefined ? t('chat.manage.conns', { n: h.conns }) : undefined,
-        Number.isFinite(started) ? t('chat.manage.started', { when: ago(started) }) : undefined,
+        Number.isFinite(started) ? t('chat.manage.started', { when: since(started) }) : undefined,
       ].filter(Boolean)
     : [];
   return (
@@ -311,7 +311,7 @@ function Trusted({ viewOnly, machine }: { viewOnly: boolean; machine: string }) 
                     {f.cwd}
                   </span>
                 }
-                meta={Number.isFinite(at) ? t('chat.manage.trustedAt', { when: ago(at) }) : undefined}
+                meta={Number.isFinite(at) ? t('chat.manage.trustedAt', { when: since(at) }) : undefined}
                 actions={
                   !viewOnly && (
                     <button type="button" className="sm danger" disabled={revoking === f.cwd} onClick={() => void revoke(f.cwd)}>

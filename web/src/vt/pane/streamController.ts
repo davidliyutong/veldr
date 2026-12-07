@@ -1,7 +1,7 @@
 // Stream attachment, backoff retries, first-paint deferral, prelude reattach
 // & input queue, program reopen, scroll memory, and credit acks for TermPane.
 
-import { displayColors, type Appearance } from '../../appearance';
+import { displayColors, type Appearance } from '../appearance';
 import { retryDelay } from '../../lib/retry';
 import { onPrelude, preludeOf, type Prelude } from '../../state/preludes';
 import type { Display } from '../../term/connection';
@@ -138,8 +138,8 @@ export class PaneStreamController {
     term.setCursorDefaults(a.cursorStyle, a.cursorBlink);
     term.setScrollback(this.h.o.scrollback());
     // The core answers programs' color and size queries itself, from what
-    // the viewer told it last.
-    if (this.stream !== undefined && !this.h.o.viewOnly()) {
+    // the viewer that sizes the terminal told it last.
+    if (this.stream !== undefined && !this.h.o.viewOnly() && this.sizes()) {
       const d = this.display();
       const key = JSON.stringify(d);
       if (key !== this.sentDisplay) {
@@ -163,6 +163,11 @@ export class PaneStreamController {
     const metrics = this.h.getMetrics();
     if (metrics) d.cell = [Math.max(1, Math.round(metrics.cw)), Math.max(1, Math.round(metrics.ch))];
     return d;
+  }
+
+  /** Whether the pane sizes its terminal (PaneOptions.sizing). */
+  private sizes(): boolean {
+    return this.h.o.sizing?.() !== false;
   }
 
   canRetryAfterResize(): boolean {
@@ -231,8 +236,13 @@ export class PaneStreamController {
       return paintLimit;
     };
     const observe = this.h.o.viewOnly();
-    const attachCols = grid.cols;
-    const attachRows = grid.rows;
+    // A pane that does not size its terminal attaches without a size, which
+    // both terminal cores take as a viewer that leaves the size as it is
+    // (docs/features/22-terminal-protocol.md), and tells nothing of its
+    // display.
+    const sizes = this.sizes();
+    const attachCols = sizes ? grid.cols : 0;
+    const attachRows = sizes ? grid.rows : 0;
     this.h.setSentGrid({ cols: attachCols, rows: attachRows });
     this.h.o.connection
       .attach(
@@ -241,9 +251,9 @@ export class PaneStreamController {
           terminal: this.h.o.address,
           cols: attachCols,
           rows: attachRows,
-          history: this.h.o.scrollback(),
+          history: this.h.o.history?.() ?? this.h.o.scrollback(),
           observe,
-          display: this.sentDisplayOf(),
+          ...(sizes ? { display: this.sentDisplayOf() } : {}),
         },
         {
           output: (data) => {
@@ -305,12 +315,13 @@ export class PaneStreamController {
           if (this.painting) ensurePaintLimit();
           const curGrid = this.h.getGrid();
           const sentGrid = this.h.getSentGrid();
-          if (!observe && (curGrid.cols !== sentGrid.cols || curGrid.rows !== sentGrid.rows)) {
+          const sizing = !observe && this.sizes();
+          if (sizing && (curGrid.cols !== sentGrid.cols || curGrid.rows !== sentGrid.rows)) {
             this.h.sendResize(s, curGrid.cols, curGrid.rows);
             this.h.getRenderer()?.invalidate();
             this.h.schedule();
           }
-          if (!observe) this.h.scheduleResizeVerify();
+          if (sizing) this.h.scheduleResizeVerify();
           const focusedNow = this.h.isFocused();
           if (focusedNow !== this.h.getFocused()) {
             this.h.onFocusChange();
@@ -318,7 +329,7 @@ export class PaneStreamController {
             this.h.o.connection.focus(s, true);
           }
           // The theme or font may have changed while attaching.
-          if (!observe && JSON.stringify(this.display()) !== this.sentDisplay) this.configure(term);
+          if (sizing && JSON.stringify(this.display()) !== this.sentDisplay) this.configure(term);
           // What was typed while it attached again for a prelude.
           const queue = this.queue ?? [];
           this.dropQueue();
@@ -375,16 +386,24 @@ export class PaneStreamController {
     if (this.h.isDisposed()) return;
     window.clearTimeout(this.preludeTimer);
     this.preludeTimer = window.setTimeout(() => {
-      if (this.h.isDisposed() || this.closedFor || this.attaching || this.stream === undefined) return;
       if (preludeOf(this.h.o.m, this.h.o.address) === this.preludeShown) return;
-      this.h.o.connection.detach(this.stream);
-      this.stream = undefined;
-      this.unacked = 0;
-      this.queue = [];
-      this.queued = 0;
-      this.attach();
-      if (!this.attaching) this.dropQueue();
+      this.reattach();
     }, PRELUDE_SETTLE_MS);
+  }
+
+  /** Attaches again with a new emulator (a prelude to show, more history
+   * asked for): input sent meanwhile waits for the new stream. Returns
+   * whether it attaches again. */
+  reattach(): boolean {
+    if (this.h.isDisposed() || this.closedFor || this.attaching || this.stream === undefined) return false;
+    this.h.o.connection.detach(this.stream);
+    this.stream = undefined;
+    this.unacked = 0;
+    this.queue = [];
+    this.queued = 0;
+    this.attach();
+    if (!this.attaching) this.dropQueue();
+    return this.attaching;
   }
 
   private dropQueue() {

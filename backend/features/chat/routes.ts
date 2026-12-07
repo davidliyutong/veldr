@@ -39,9 +39,10 @@
 //     ({}), refused with busy while a chat works or waits, audited as
 //     chat.host_stop;
 //   - GET    /api/p/chat/hosts: every machine with its chat host
-//     (overview.ts);
-//   - GET    /api/p/chat/states: the chats' states of every machine as the
-//     hub last read them (StatesSnapshot);
+//     (overview.ts), of the machines whose chats the caller may view;
+//   - GET    /api/p/chat/states: the chats' states of every machine whose
+//     chats the caller may view, as the hub last read them (StatesSnapshot;
+//     a discovery read, as the WebSocket);
 //   - GET    /api/p/chat/ws: the page's WebSocket (wire.ts).
 //
 // Errors are {error: code, message} (errors.ts). A viewer (a user below
@@ -739,10 +740,22 @@ export function routes(
     });
   });
 
-  ctx.api.get('/hosts', async (c) =>
-    c.json({ hosts: await overviews(board, c.req.raw.signal, timing.overviewMs, { refresh: query(c, 'refresh') === '1' }) }),
-  );
-  ctx.api.get('/states', (c) => c.json(board.watch.snapshot()));
+  // What serves several machines tells each caller of the machines whose
+  // chats it may view, as their routes would let it (and /ws its states).
+  const mayView = (c: Ctx) => {
+    const caller = ctx.caller(c);
+    return (m: string) => caller.machineLevel(m, 'chat', 'chat') !== undefined;
+  };
+  ctx.api.get('/hosts', async (c) => {
+    const may = mayView(c);
+    const hosts = await overviews(board, c.req.raw.signal, timing.overviewMs, { refresh: query(c, 'refresh') === '1' });
+    return c.json({ hosts: hosts.filter((h) => may(h.machine)) });
+  });
+  ctx.api.get('/states', (c) => {
+    const may = mayView(c);
+    const { machines } = board.watch.snapshot();
+    return c.json({ machines: Object.fromEntries(Object.entries(machines).filter(([m]) => may(m))) });
+  });
   // The page's WebSocket serves every machine's chats: what it may do is
   // its level on the machine each attach and command names, asked then and
   // again when the grants change (page.ts), never the request's.

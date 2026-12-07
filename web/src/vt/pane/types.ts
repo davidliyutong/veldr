@@ -94,6 +94,15 @@ export interface PaneOptions {
   copyOnSelect(): boolean;
   /** terminal.scrollback: lines kept above the screen. */
   scrollback(): number;
+  /** Lines above the screen an attach's first paint asks for; absent, as
+   * many as the scrollback keeps. */
+  history?(): number;
+  /** Whether the pane sizes its terminal to its own size (absent: it does).
+   * One that does not (a phone showing a terminal another client sizes)
+   * shows the grid remoteSize() reports, attaches without a size, sends no
+   * resize and tells the core nothing of its display; remeasure() takes a
+   * change of either. */
+  sizing?(): boolean;
   /** Files pasted: the text to paste (their paths, after uploading). */
   onPasteFiles?(files: File[]): Promise<string | undefined>;
   /** Files dropped from outside the page: the text to paste. The items are

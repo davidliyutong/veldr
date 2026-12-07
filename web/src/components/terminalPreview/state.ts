@@ -1,9 +1,17 @@
 // UI-side local-only state for the Terminal Advanced Preview Roll-Down Curtain.
 // Persisted ONLY in the browser's localStorage under the branded key
 // (`storage('terminalPreview')`); NEVER synced across machines or written into
-// the workspace layout document.
+// the workspace layout document. A terminal's entry is keyed by its machine
+// and address in the client's scope (lib/clientScope.ts: the phone's account
+// and hub; none on the desktop app), and forgotten with it. The curtains
+// folded while their agents wait in the terminal (host.ts blockedFold
+// 'return') are kept in memory only: the form the user picked stays what is
+// stored. So are the curtains a client holds folded until the user opens
+// them (the phone: a session the hub found while the user typed in the
+// terminal).
 import { create } from 'zustand';
 import { storage } from '../../brand';
+import { inClientScope, onForgetClientScope, scopedKey } from '../../lib/clientScope';
 
 /** The curtain's forms, in the order Switch Preview Layout
  * (agents.preview.cycle) steps through them, back to the first after the
@@ -36,7 +44,7 @@ export function clampSplitRatio(ratio: number): number {
 }
 
 export function previewKey(m: string, terminal: string): string {
-  return `${m}\0${terminal}`;
+  return scopedKey(`${m}\0${terminal}`);
 }
 
 /** The forms in the order of the cycle (CurtainMode). */
@@ -89,21 +97,44 @@ function writePersisted(panes: Record<string, PaneCurtainState>): void {
 
 interface PreviewStore {
   panes: Record<string, PaneCurtainState>;
+  /** The curtains folded while their agent waits in the terminal, by
+   * previewKey: shown as cli whatever their form, until unfolded. */
+  folded: Readonly<Record<string, true>>;
+  /** The curtains held folded until the user picks a form, by previewKey:
+   * shown as cli whatever their form. */
+  held: Readonly<Record<string, true>>;
+  /** Sets the form the user picked (and unfolds the curtain, and ends its hold). */
   setMode(m: string, terminal: string, mode: CurtainMode): void;
+  /** Folds the curtain while its agent waits (fold) or ends that (unfold). */
+  fold(m: string, terminal: string, on: boolean): void;
+  /** Holds the curtain folded until the user picks a form (on), or ends that. */
+  hold(m: string, terminal: string, on: boolean): void;
   setSplitRatio(m: string, terminal: string, ratio: number): void;
   toggle(m: string, terminal: string): void;
   clear(m: string, terminal: string): void;
   resetAll(): void;
 }
 
+/** folded without key. */
+function unfolded(folded: Readonly<Record<string, true>>, key: string): Readonly<Record<string, true>> {
+  if (!(key in folded)) return folded;
+  const next = { ...folded };
+  delete next[key];
+  return next;
+}
+
 export const useTerminalPreviewState = create<PreviewStore>((set) => ({
   panes: readPersisted(),
+  folded: {},
+  held: {},
 
   setMode(m, terminal, mode) {
     const k = previewKey(m, terminal);
     set((s) => {
       const prev = s.panes[k];
-      if (prev && prev.mode === mode) return s;
+      const folded = unfolded(s.folded, k);
+      const held = unfolded(s.held, k);
+      if (prev && prev.mode === mode) return folded === s.folded && held === s.held ? s : { folded, held };
       const next: Record<string, PaneCurtainState> = {
         ...s.panes,
         [k]: {
@@ -113,7 +144,23 @@ export const useTerminalPreviewState = create<PreviewStore>((set) => ({
         },
       };
       writePersisted(next);
-      return { panes: next };
+      return { panes: next, folded, held };
+    });
+  },
+
+  fold(m, terminal, on) {
+    const k = previewKey(m, terminal);
+    set((s) => {
+      if (on === k in s.folded) return s;
+      return { folded: on ? { ...s.folded, [k]: true } : unfolded(s.folded, k) };
+    });
+  },
+
+  hold(m, terminal, on) {
+    const k = previewKey(m, terminal);
+    set((s) => {
+      if (on === k in s.held) return s;
+      return { held: on ? { ...s.held, [k]: true } : unfolded(s.held, k) };
     });
   },
 
@@ -165,10 +212,30 @@ export const useTerminalPreviewState = create<PreviewStore>((set) => ({
   },
 
   resetAll() {
-    set({ panes: {} });
+    set({ panes: {}, folded: {}, held: {} });
     storage.remove(TERMINAL_PREVIEW_STORAGE_KEY);
   },
 }));
+
+/** Without the entries of scope (lib/clientScope.ts). */
+function withoutScope<T>(entries: Readonly<Record<string, T>>, scope: string): Record<string, T> | undefined {
+  const keys = Object.keys(entries).filter((k) => inClientScope(k, scope));
+  if (keys.length === 0) return undefined;
+  const next = { ...entries };
+  for (const k of keys) delete next[k];
+  return next;
+}
+
+onForgetClientScope((scope) => {
+  const s = useTerminalPreviewState.getState();
+  const panes = withoutScope(s.panes, scope);
+  const folded = withoutScope(s.folded, scope);
+  const held = withoutScope(s.held, scope);
+  if (panes) writePersisted(panes);
+  if (panes || folded || held) {
+    useTerminalPreviewState.setState({ ...(panes ? { panes } : {}), ...(folded ? { folded } : {}), ...(held ? { held } : {}) });
+  }
+});
 
 /** Reloads persisted state from localStorage (used by tests after manipulating localStorage). */
 export function reloadTerminalPreviewState(): void {

@@ -4,10 +4,15 @@
 //   - Creates 3 ordered, reliable DataChannels matching hublink lanes (`control`, `events`, `bulk`).
 //   - Exchanges SDP offer/answer and trickle ICE candidates through the Cloud Worker
 //     signaling WebSocket (`/v1/signal/:hubId?ticket=...`) with short-lived TURN credentials.
-//   - Maintains the <=5-minute Cloud discovery session lease (`POST /v1/leases/:id/renew`)
-//     and immediately tears down the WebRTC transport if the device or lease is revoked.
+//   - Maintains the <=5-minute Cloud discovery session lease (`POST /v1/leases/:id/renew`):
+//     Cloud revoking the device, its pairing or the account tears the transport down as
+//     revoked (`onRevoked`); a lease that lapsed (a phone asleep past its expiry) or that
+//     cannot be renewed ends it as an ordinary drop, the caller then asks for a new ticket.
+//     Closing the transport revokes its lease on Cloud (best effort).
 //   - Handles per-lane backpressure via DataChannel `bufferedAmount` & `bufferedamountlow`.
-//   - Supports in-process ICE restart (`iceRestart()`) without resetting Noise or upper sessions.
+//   - Supports in-process ICE restart (`iceRestart()`) without resetting Noise or upper sessions,
+//     tried once when the connection stays `disconnected`: while the signaling socket is open
+//     it renegotiates, else (or when the restart does not reconnect in time) the transport ends.
 
 import { CloudApiError, type CloudSessionLease, type MobileCloudClient } from '../auth/cloudClient.ts';
 import { LANE_CLASSES, MIN_MAX_MESSAGE, MobileTransportError, type Lane, type LaneClass, type Transport } from './transport.ts';
@@ -15,6 +20,16 @@ import type { BrowserWebSocketLike, WebSocketFactory } from './wss.ts';
 
 /** Hard upper bound for cloud-discovered session lease TTL (PLAN.md §8.3). */
 export const MAX_LEASE_TTL_MS = 5 * 60_000;
+
+/** What Cloud answers a lease renewal (or a ticket) with when it revoked
+ * this phone's access to the Hub: the device, its pairing or the account
+ * (`cloud/src/core/leases.ts`). Anything else ends the transport as a drop. */
+export const CLOUD_REVOCATION_CODES: ReadonlySet<string> = new Set(['device_revoked', 'pairing_revoked', 'account_disabled']);
+
+/** How long the connection may stay `disconnected` before an ICE restart. */
+const DEFAULT_ICE_RESTART_AFTER_MS = 3_000;
+/** How long an ICE restart has to connect again before the transport ends. */
+const DEFAULT_ICE_RESTART_TIMEOUT_MS = 10_000;
 
 export interface BrowserDataChannelLike {
   readonly label: string;
@@ -66,6 +81,10 @@ export interface BrowserWebRtcConnectOptions {
   readonly createWebSocket?: WebSocketFactory;
   readonly onLeaseRenewed?: (lease: CloudSessionLease) => void;
   readonly onRevoked?: (reason: string) => void;
+  /** How long `disconnected` lasts before an ICE restart. Default: 3 s. */
+  readonly iceRestartAfterMs?: number;
+  /** How long an ICE restart has to connect again. Default: 10 s. */
+  readonly iceRestartTimeoutMs?: number;
 }
 
 export interface BrowserWebRtcTransport extends Transport {
@@ -208,6 +227,12 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
   let leaseRenewedCount = ticketRes.lease?.lease.renewedCount ?? 0;
   let leaseTimer: ReturnType<typeof setTimeout> | null = null;
   let connectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Running while the connection is `disconnected`: first the wait before
+   * the ICE restart, then the restart's deadline. */
+  let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let restarting = false;
+  const iceRestartAfterMs = opts.iceRestartAfterMs ?? DEFAULT_ICE_RESTART_AFTER_MS;
+  const iceRestartTimeoutMs = opts.iceRestartTimeoutMs ?? DEFAULT_ICE_RESTART_TIMEOUT_MS;
 
   const closeListeners = new Set<(reason: string) => void>();
   const channels = {} as Record<LaneClass, BrowserDataChannelLike>;
@@ -222,6 +247,10 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     if (connectTimer !== null) {
       clearTimeout(connectTimer);
       connectTimer = null;
+    }
+    if (disconnectTimer !== null) {
+      clearTimeout(disconnectTimer);
+      disconnectTimer = null;
     }
   };
 
@@ -251,6 +280,9 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     }
     if (notifyRevoked) {
       opts.onRevoked?.(reason);
+    } else if (leaseId) {
+      // The lease ends with the transport; Cloud keeps it no longer than its TTL anyway.
+      void opts.cloud.revokeSessionLease(leaseId).catch(() => {});
     }
     if (!allLanesReady && rejectConnect) {
       const rej = rejectConnect;
@@ -281,22 +313,20 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
       scheduleLeaseRenewal();
       return renewed.lease;
     } catch (err) {
-      if (
-        err instanceof CloudApiError &&
-        (err.code === 'device_revoked' ||
-          err.code === 'lease_revoked' ||
-          err.code === 'lease_expired' ||
-          err.code === 'pairing_revoked' ||
-          err.code === 'account_disabled' ||
-          err.status === 403 ||
-          err.status === 410)
-      ) {
+      if (err instanceof CloudApiError && CLOUD_REVOCATION_CODES.has(err.code)) {
         tearDown(err.code, true);
+        return null;
+      }
+      // The lease lapsed (Cloud answers 410 lease_expired after a phone slept
+      // past its expiry) or cannot be renewed: an ordinary drop, after which
+      // the caller asks for a new ticket and lease.
+      if (err instanceof CloudApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+        tearDown(err.code === 'lease_expired' ? 'lease_expired' : `lease_${err.code}`);
         return null;
       }
       // Transient error: if past expiry, tear down; otherwise retry shortly.
       if (leaseExpiresAt !== null && Date.now() >= leaseExpiresAt) {
-        tearDown('lease_expired', true);
+        tearDown('lease_expired');
         return null;
       }
       if (!closed) {
@@ -449,14 +479,6 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     emitLocalIce(cand);
   };
 
-  pc.onconnectionstatechange = () => {
-    const state = pc.connectionState;
-    if (state === 'failed' || state === 'closed') {
-      const reason = `rtc_connection_${state}`;
-      tearDown(!allLanesReady && state === 'failed' ? formatDiag(reason) : reason);
-    }
-  };
-
   const iceRestart = async (): Promise<void> => {
     if (closed) throw new MobileTransportError('session_closed', 'Cannot ICE-restart a closed WebRTC transport');
     sendSignal({ type: 'ice_restart', sessionId });
@@ -468,6 +490,47 @@ export async function connectBrowserWebRtcTransport(opts: BrowserWebRtcConnectOp
     sendSignal({ type: 'offer', sessionId, sdp: offer.sdp });
     offerSentOnWire = true;
     flushPendingLocalIce();
+  };
+
+  /** The connection lost its path (`disconnected`): after a while, one ICE
+   * restart over the signaling socket while it is open, which has its
+   * deadline to connect again; without the socket, or past the deadline, the
+   * transport ends and the caller connects anew. */
+  const onDisconnected = () => {
+    if (closed || !allLanesReady || disconnectTimer !== null) return;
+    disconnectTimer = setTimeout(() => {
+      disconnectTimer = null;
+      if (closed || restarting) return;
+      if (ws.readyState !== WS_OPEN) {
+        tearDown('rtc_disconnected');
+        return;
+      }
+      restarting = true;
+      disconnectTimer = setTimeout(() => {
+        disconnectTimer = null;
+        tearDown('ice_restart_failed');
+      }, iceRestartTimeoutMs);
+      iceRestart().catch(() => tearDown('ice_restart_failed'));
+    }, iceRestartAfterMs);
+  };
+
+  const onConnected = () => {
+    restarting = false;
+    if (disconnectTimer !== null) {
+      clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    const state = pc.connectionState;
+    if (state === 'failed' || state === 'closed') {
+      const reason = `rtc_connection_${state}`;
+      tearDown(!allLanesReady && state === 'failed' ? formatDiag(reason) : reason);
+      return;
+    }
+    if (state === 'disconnected') onDisconnected();
+    else if (state === 'connected') onConnected();
   };
 
   const transport: BrowserWebRtcTransport = {

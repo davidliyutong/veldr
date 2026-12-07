@@ -2,8 +2,10 @@
 // request or a message on one of the Hub's own routes, carried by the
 // phone's hublink session (`../transport/hublink.ts`, `../transport/bridge.ts`).
 // The Hub serves them as it serves the desktop, behind its guards, and the
-// paired device's class `mobile` admits only the attention, chat, machine
-// discovery and terminal operations (`backend/kernel/access`): a route outside
+// paired device's class `mobile` admits only the attention (with the phone's
+// own push target and the coding agents' sessions: the agents plugin's
+// routes), chat, machine discovery and terminal operations
+// (`backend/kernel/access`): a route outside
 // them is refused `device_class_denied` there, whatever the phone sends.
 //
 // An operation either resolves with its result, or rejects with HubOpError
@@ -27,6 +29,8 @@ import {
 export { HubOpError, LinkLostError, type HubOpsLinkOptions, type MobileOpEvent, type MobileOpEventName, type MobileOpLink };
 
 const DEFAULT_READY_TIMEOUT_MS = 30_000;
+/** How a message sent while a turn runs is delivered (chatproto Delivery). */
+const DELIVERIES: ReadonlySet<string> = new Set(['queue', 'steer', 'interrupt']);
 const DEFAULT_ANSWER_TIMEOUT_MS = 30_000;
 const LAYOUT_DOCUMENT = 'layout';
 
@@ -54,6 +58,28 @@ function optInt(p: Params, key: string, min: number, max: number): number | unde
 }
 
 const seg = (s: string) => encodeURIComponent(s);
+
+/** A transcript's ref of the tail route: <kind>~<session>~<from>[~b]
+ * (backend/features/agents/hub.ts parseTailRef, which checks it again). */
+const TAIL_REF = /^[a-z][a-z0-9-]{0,31}~[A-Za-z0-9_-]{1,160}~\d{1,16}(?:~b)?$/;
+/** The longest a tail waits on the Hub (agentproto TranscriptLimits.maxTailWaitMs). */
+const MAX_TAIL_WAIT_MS = 15_000;
+
+/** What a terminal's input or answer carries: its text (UTF-8), or bytes as
+ * base64 (`bytes`) when they are not text. */
+function inputBytes(p: Params): string | Uint8Array {
+  const b64 = optStr(p, 'bytes');
+  if (b64 === undefined) return str(p, 'data');
+  let bin: string;
+  try {
+    bin = atob(b64);
+  } catch {
+    throw new HubOpError('usage', 'bytes: base64');
+  }
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 
 /** Carries the mobile operation set over a paired Hub's hublink session. */
 export class HubOpsLink implements MobileOpLink {
@@ -94,16 +120,16 @@ export class HubOpsLink implements MobileOpLink {
     this.lost(reason);
   }
 
-  execute(op: MobileAllowedOp, params: Params): Promise<unknown> {
+  execute(op: MobileAllowedOp, params: Params, signal?: AbortSignal): Promise<unknown> {
     if (this.closedReason !== null) return Promise.reject(new LinkLostError(`session closed: ${this.closedReason}`));
     try {
-      return this.dispatch(op, params);
+      return this.dispatch(op, params, signal);
     } catch (e) {
       return Promise.reject(e);
     }
   }
 
-  private dispatch(op: MobileAllowedOp, p: Params): Promise<unknown> {
+  private dispatch(op: MobileAllowedOp, p: Params, signal?: AbortSignal): Promise<unknown> {
     switch (op) {
       case 'machines.list':
         return this.request('GET', '/api/machines');
@@ -128,22 +154,33 @@ export class HubOpsLink implements MobileOpLink {
           `/api/m/${seg(str(p, 'machineId'))}/p/chat/events?chat=${seg(str(p, 'chatId'))}&${q}${limit !== undefined ? `&limit=${limit}` : ''}`,
         );
       }
-      case 'chat.subscribe':
-        return this.chatChannel().subscribe(
-          str(p, 'machineId'),
-          str(p, 'chatId'),
-          optInt(p, 'from', 0, Number.MAX_SAFE_INTEGER) ?? 0,
-          optInt(p, 'tail', 1, 1000),
-        );
-      case 'chat.unsubscribe':
-        return this.chatChannel().unsubscribe(str(p, 'machineId'), str(p, 'chatId'));
+      case 'chat.subscribe': {
+        const m = str(p, 'machineId');
+        const chat = str(p, 'chatId');
+        const ref = optStr(p, 'ref');
+        const at = {
+          from: optInt(p, 'from', 0, Number.MAX_SAFE_INTEGER) ?? 0,
+          tail: optInt(p, 'tail', 1, 1000),
+          around: optInt(p, 'around', 1, Number.MAX_SAFE_INTEGER),
+        };
+        return ref ? this.chatChannel().subscribe(m, chat, at, ref) : this.chatChannel().subscribe(m, chat, at);
+      }
+      case 'chat.unsubscribe': {
+        const ref = optStr(p, 'ref');
+        const m = str(p, 'machineId');
+        const chat = str(p, 'chatId');
+        return ref ? this.chatChannel().unsubscribe(m, chat, ref) : this.chatChannel().unsubscribe(m, chat);
+      }
       case 'chat.send': {
         const text = str(p, 'text');
         const clientId = optStr(p, 'clientId');
+        const delivery = optStr(p, 'delivery');
+        if (delivery !== undefined && !DELIVERIES.has(delivery)) throw new HubOpError('usage', 'delivery: queue, steer or interrupt');
         return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), (id) => ({
           op: 'prompt',
           content: [{ type: 'text', text }],
           clientId: clientId ?? id,
+          ...(delivery ? { delivery } : {}),
         }));
       }
       case 'chat.approve':
@@ -152,8 +189,9 @@ export class HubOpsLink implements MobileOpLink {
         const chat = str(p, 'chatId');
         const request = str(p, 'approvalId');
         const explicitOptionId = optStr(p, 'optionId');
+        const cancelled = op === 'chat.deny' && p.cancelled === true;
         const ch = this.chatChannel();
-        return ch.command(m, chat, () => ch.permissionAnswer(m, chat, request, op === 'chat.approve', explicitOptionId));
+        return ch.command(m, chat, () => ch.permissionAnswer(m, chat, request, op === 'chat.approve', explicitOptionId, cancelled));
       }
       case 'chat.answer': {
         const m = str(p, 'machineId');
@@ -170,26 +208,83 @@ export class HubOpsLink implements MobileOpLink {
       }
       case 'chat.cancel':
         return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), () => ({ op: 'cancel' }));
+      case 'chat.configure': {
+        const config = str(p, 'config');
+        const value = str(p, 'value');
+        return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), () => ({ op: 'set_config', config, value }));
+      }
+      case 'chat.withdraw': {
+        const message = str(p, 'message');
+        return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), () => ({ op: 'cancel_queued', message }));
+      }
+      case 'chat.steer': {
+        const message = str(p, 'message');
+        const delivery = optStr(p, 'delivery') ?? 'steer';
+        if (delivery !== 'steer' && delivery !== 'interrupt') throw new HubOpError('usage', 'delivery: steer or interrupt');
+        return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), () => ({ op: 'steer_queued', message, delivery }));
+      }
+      case 'chat.compact': {
+        const instructions = optStr(p, 'instructions');
+        return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), () => ({
+          op: 'compact',
+          ...(instructions ? { instructions } : {}),
+        }));
+      }
+      case 'chat.stopTask': {
+        const task = str(p, 'task');
+        return this.chatChannel().command(str(p, 'machineId'), str(p, 'chatId'), () => ({ op: 'stop_task', task }));
+      }
+      // Reading a machine's terminals, its layout among them, follows it
+      // passively: the Hub starts no terminal core for it, and says
+      // `no_core` while none runs. Only attaching a terminal (the terminal's
+      // page) has one brought up.
+      case 'terminal.watch': {
+        const m = str(p, 'machineId');
+        return this.termChannel()
+          .ready(m, true)
+          .then(() => ({ watching: true }));
+      }
+      case 'terminal.unwatch': {
+        const m = str(p, 'machineId');
+        return this.term && !this.term.dead ? this.term.unwatch(m) : Promise.resolve({});
+      }
       case 'terminal.layout': {
         const m = str(p, 'machineId');
         const t = this.termChannel();
-        return t.ready(m).then(() => t.call(m, 'doc.get', { name: LAYOUT_DOCUMENT }));
+        return t.ready(m, true).then(() => t.call(m, 'doc.get', { name: LAYOUT_DOCUMENT }));
       }
       case 'terminal.list': {
         const m = str(p, 'machineId');
         const t = this.termChannel();
-        return t.ready(m).then(() => t.call(m, 'terminal.list', {}));
+        return t.ready(m, true).then(() => t.call(m, 'terminal.list', {}));
       }
-      case 'terminal.subscribe':
-        return this.termChannel().attach(
-          str(p, 'machineId'),
-          str(p, 'terminal'),
-          optInt(p, 'cols', 1, 1000) ?? 80,
-          optInt(p, 'rows', 1, 1000) ?? 24,
-          optInt(p, 'history', 0, 5000) ?? 500,
-        );
+      case 'terminal.subscribe': {
+        // 0 × 0: a view that leaves the terminal's size as it is.
+        const cols = optInt(p, 'cols', 0, 1000) ?? 80;
+        const rows = optInt(p, 'rows', 0, 1000) ?? 24;
+        if ((cols === 0) !== (rows === 0)) throw new HubOpError('usage', 'cols and rows: both 0, or both a size');
+        return this.termChannel().attach(str(p, 'machineId'), str(p, 'terminal'), cols, rows, optInt(p, 'history', 0, 5000) ?? 0);
+      }
       case 'terminal.input':
-        return this.termChannel().input(str(p, 'machineId'), str(p, 'terminal'), str(p, 'data'));
+        return this.termChannel().input(str(p, 'machineId'), str(p, 'terminal'), inputBytes(p));
+      case 'terminal.answer': {
+        str(p, 'machineId');
+        str(p, 'terminal');
+        const s = optInt(p, 's', 0, 0xffff_ffff);
+        if (s === undefined) throw new HubOpError('usage', 's: the stream');
+        const data = inputBytes(p);
+        const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+        return this.term && !this.term.dead ? this.term.answer(s, bytes) : Promise.resolve({});
+      }
+      case 'terminal.ack': {
+        str(p, 'machineId');
+        str(p, 'terminal');
+        const s = optInt(p, 's', 0, 0xffff_ffff);
+        const n = optInt(p, 'n', 1, Number.MAX_SAFE_INTEGER);
+        if (s === undefined || n === undefined) throw new HubOpError('usage', 's and n: the stream and the bytes drawn');
+        this.term?.ack(s, n);
+        return Promise.resolve({});
+      }
       case 'terminal.resize': {
         const cols = optInt(p, 'cols', 1, 1000);
         const rows = optInt(p, 'rows', 1, 1000);
@@ -200,15 +295,54 @@ export class HubOpsLink implements MobileOpLink {
         return this.termChannel().focus(str(p, 'machineId'), str(p, 'terminal'), p.focused !== false);
       case 'terminal.unsubscribe':
         return this.termChannel().detach(str(p, 'machineId'), str(p, 'terminal'));
+      // The Hub takes the device from the session, never from the request.
+      case 'push.setTarget':
+        return this.request('PUT', '/api/push/target', { routingId: str(p, 'routingId'), pushPubkey: str(p, 'pushPubkey') });
+      case 'push.clearTarget':
+        return this.request('DELETE', '/api/push/target');
+      // For this session alone: whether the app is shown.
+      case 'push.presence': {
+        if (typeof p.foreground !== 'boolean') throw new HubOpError('usage', 'foreground: a boolean');
+        return this.request('PUT', '/api/push/presence', { foreground: p.foreground });
+      }
+      // The coding agents' sessions (backend/features/agents/hub.ts).
+      case 'agents.tail': {
+        const s = str(p, 's');
+        if (!TAIL_REF.test(s)) throw new HubOpError('usage', 's: <kind>~<session>~<from>[~b]');
+        const wait = optInt(p, 'wait', 0, MAX_TAIL_WAIT_MS) ?? 0;
+        const q = new URLSearchParams({ s, ...(wait > 0 ? { wait: String(wait) } : {}) });
+        return this.request('GET', `/api/m/${seg(str(p, 'machineId'))}/p/agents/tail?${q}`, undefined, signal);
+      }
+      case 'agents.resolve': {
+        const q = new URLSearchParams({ kind: str(p, 'kind'), session: str(p, 'session') });
+        const cwd = optStr(p, 'cwd');
+        if (cwd !== undefined) q.set('cwd', cwd);
+        return this.request('GET', `/api/m/${seg(str(p, 'machineId'))}/p/agents/resolve?${q}`, undefined, signal);
+      }
+      case 'agents.candidates': {
+        const q = new URLSearchParams({ terminal: str(p, 'terminal') });
+        return this.request('GET', `/api/m/${seg(str(p, 'machineId'))}/p/agents/candidates?${q}`, undefined, signal);
+      }
+      case 'agents.choose': {
+        // "": none of the sessions offered.
+        const session = p.session;
+        if (typeof session !== 'string') throw new HubOpError('usage', 'session: a session id, or "" for none');
+        return this.request('POST', `/api/m/${seg(str(p, 'machineId'))}/p/agents/choose`, { terminal: str(p, 'terminal'), session });
+      }
     }
   }
 
   // ---- requests ----
 
-  private async request(method: string, path: string, body?: unknown): Promise<unknown> {
+  private async request(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
     let res;
     try {
-      res = await hublinkRequest(this.session.mux, this.host, { method, path, ...(body !== undefined ? { body } : {}) });
+      res = await hublinkRequest(this.session.mux, this.host, {
+        method,
+        path,
+        ...(body !== undefined ? { body } : {}),
+        ...(signal ? { signal } : {}),
+      });
     } catch (e) {
       if (e instanceof BridgeError && e.code === 'too_large') throw new HubOpError('too_large', e.message);
       throw new LinkLostError(e instanceof Error ? e.message : String(e));
@@ -277,8 +411,10 @@ export class HubOpsLink implements MobileOpLink {
           this.emit('agent.update', { machineId: m.m, ...(m.data as Record<string, unknown>) });
         }
       },
-      () => {
+      (reason) => {
         this.inbox = undefined;
+        // The Hub ended the event channel: the app subscribes again.
+        this.emit('session.notice', { kind: 'inbox.closed', reason });
       },
     ).then((ch) => {
       this.inbox = ch;
@@ -301,6 +437,8 @@ export class HubOpsLink implements MobileOpLink {
   }
 
   emit(event: MobileOpEventName, data: Record<string, unknown>): void {
+    // Nothing after the session ended: its channels' ends are the session's.
+    if (this.closedReason !== null || this.session.mux.closed) return;
     const ev: MobileOpEvent = { v: MOBILE_OP_SET_VERSION, event, data };
     for (const fn of [...this.eventFns]) fn(ev);
   }

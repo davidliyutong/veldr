@@ -1,11 +1,22 @@
 // CSS custom property consistency checker (backend/scripts/css-tokens.ts):
 // comment/string stripping, declaration & var() parsing, allowlist handling,
-// failure reporting, and live verification against the repository's web/src.
+// failure reporting, the Mobile PWA's strict stylesheets, and live
+// verification against the repository's web/src and mobile/src.
 import { afterAll, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { extractDefs, extractLiterals, extractRefs, isLiteralSize, run, scanCssTokens, stripCommentsAndStrings } from './css-tokens.ts';
+import {
+  extractDefs,
+  extractLiterals,
+  extractRefs,
+  extractStrict,
+  hasColorLiteral,
+  isLiteralSize,
+  run,
+  scanCssTokens,
+  stripCommentsAndStrings,
+} from './css-tokens.ts';
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -130,9 +141,67 @@ test('run fails on a literal font size', () => {
   expect(() => run(root)).toThrow(/web\/src\/components\/odd\.css:2: literal font-size: 9px/);
 });
 
-test('repository web/src stylesheets pass the CSS token check', () => {
+test('hasColorLiteral tells colors of a stylesheet’s own from tokens and keywords', () => {
+  for (const v of [
+    '#fff',
+    '#0a0a0a80',
+    'rgba(0, 0, 0, 0.4)',
+    'hsl(0 0% 50%)',
+    'oklch(0.7 0.1 200)',
+    'white',
+    'var(--x, red)',
+    '1px solid Black',
+  ])
+    expect([v, hasColorLiteral(v)]).toEqual([v, true]);
+  for (const v of [
+    'var(--bg)',
+    'transparent',
+    'currentColor',
+    'inherit',
+    'color-mix(in srgb, var(--accent) 16%, transparent)',
+    '1px solid var(--ds-color-red)',
+    'ui-spin 1s linear infinite',
+    'nowrap',
+  ])
+    expect([v, hasColorLiteral(v)]).toEqual([v, false]);
+});
+
+test('extractStrict reports colors, shadows and backdrop filters of a stylesheet’s own, with lines', () => {
+  const css = [
+    '.a {',
+    '  color: var(--fg);',
+    '  background: #000;',
+    '  box-shadow: 0 1px 2px var(--shadow);',
+    '  backdrop-filter: blur(8px);',
+    '  --mine: rgb(1, 2, 3);',
+    '  box-shadow: none;',
+    '}',
+  ].join('\n');
+  expect(extractStrict(css, 'mobile/src/ui/x.css').map((v) => [v.line, v.what, v.property])).toEqual([
+    [3, 'color', 'background'],
+    [4, 'shadow', 'box-shadow'],
+    [5, 'backdrop-filter', 'backdrop-filter'],
+    [6, 'color', '--mine'],
+  ]);
+});
+
+test('the Mobile PWA’s stylesheets are strict, the web UI’s are not', () => {
+  const root = makeFixture({
+    'web/src/tokens.css': ':root { --ds-color-background: #0a0a0a; }\n',
+    'web/src/components/menu.css': '.menu { box-shadow: 0 8px 24px #000; }\n',
+    'mobile/src/ui/home.css': '.home {\n  background: var(--ds-color-background);\n  color: white;\n}\n',
+  });
+  const report = scanCssTokens(root);
+  expect(report.files).toBe(3);
+  expect(report.violations).toEqual([]);
+  expect(report.strict.map((v) => `${v.file}:${v.line}`)).toEqual(['mobile/src/ui/home.css:3']);
+  expect(() => run(root)).toThrow(/mobile\/src\/ui\/home\.css:3: color of its own: color: white/);
+});
+
+test('repository web/src and mobile/src stylesheets pass the CSS token check', () => {
   const repoRoot = join(import.meta.dir, '..', '..');
   const report = run(repoRoot);
   expect(report.files).toBeGreaterThan(20);
   expect(report.violations).toEqual([]);
+  expect(report.strict).toEqual([]);
 });

@@ -75,6 +75,9 @@ export interface CloudPairingSessionInfo {
   readonly claimedDevicePubkey: string | null;
   readonly claimedDeviceClass: DeviceClass | null;
   readonly claimedDeviceName: string | null;
+  /** The X25519 key the claiming phone's notifications are encrypted to (any
+   * form; the hub keeps a valid 32-byte one, docs/features/53-mobile-pwa.md). */
+  readonly claimedPushPubkey: string | null;
   readonly claimedPopVerified: boolean;
   readonly confirmedDeviceId: string | null;
   readonly expiresAt: number;

@@ -63,6 +63,8 @@ vi.mock('../vt/atlas', async (actual) => {
 });
 
 import { vtFromBytes, type Vt } from '../vt/module';
+// The desktop app's menu and clipboard toasts (vt/host.ts).
+import '../desktopHosts';
 import { TermPane, type PaneOptions, type TermLink } from '../vt/pane';
 import { Terminal, newFrame } from '../vt/terminal';
 import { noteScroll } from '../vt/scrollMemory';

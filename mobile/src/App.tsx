@@ -1,27 +1,38 @@
-import { useEffect, useMemo } from 'react';
+// The app's shell: the page the navigation stack shows (the home list, a
+// chat, a terminal) and the layer over it (the menu and its pages, the Hub
+// switcher, a session's actions, the actions of unknown outcome), each
+// entered as an entry of the browser's history (app/nav.ts); the shell is the
+// visual viewport (app/viewport.ts), drawn with the web UI's design tokens,
+// controls and kit (docs/features/53-mobile-pwa.md).
+import '../../web/src/tokens.css';
+import '../../web/src/styles/vars.css';
+import '../../web/src/styles/controls.css';
+import '../../web/src/ui/ui.css';
+import '../../web/src/styles/overlays.css';
+import '../../web/src/styles/dialogs.css';
+import './styles/base.css';
+import './styles/dialog.css';
+import { useEffect, useLayoutEffect, useMemo } from 'react';
 import type { ConnectWss, MobileCloudClient } from './auth/index.ts';
 import type { MobileRuntimeConfig } from './config.ts';
-import { t, type Locale } from './i18n/index.ts';
-import {
-  buildAttentionInbox,
-  buildWorkspaces,
-  normalizeAgentStatus,
-  terminalDisplayName,
-  type WorkspaceAgentItem,
-} from './model/workspaces.ts';
+import { startAppearance } from './app/appearance.ts';
+import { AppContext, type AppServices } from './app/context.ts';
+import { basePage, overlay, type NavEntry } from './app/nav.ts';
+import { navigateBack, useNavHistory } from './app/navigation.ts';
+import { useViewport } from './app/viewport.ts';
+import { t } from './i18n/index.ts';
+import { buildAttentionInbox, buildWorkspaces, terminalDisplayName, type MobileWorkspace } from './model/workspaces.ts';
 import type { MobileOpsClient } from './ops/index.ts';
 import { updateAppBadge } from './push/localNotify.ts';
-import { sessionKey, useMobileStore } from './state/mobileStore.ts';
+import { useMobileStore } from './state/mobileStore.ts';
 import type { MobileNamespaceStore } from './storage/index.ts';
-import { ChatView } from './ui/ChatView.tsx';
-import { HubsView } from './ui/HubsView.tsx';
-import { InboxView } from './ui/InboxView.tsx';
-import { TerminalView } from './ui/TerminalView.tsx';
-import { UncertainBanner } from './ui/UncertainBanner.tsx';
-import { WorkspacesView } from './ui/WorkspacesView.tsx';
-import { BottomNav } from './app/BottomNav.tsx';
-import { HeaderBar } from './app/HeaderBar.tsx';
-import { useMobileHub } from './app/useMobileHub.ts';
+import { HomePage } from './ui/HomePage.tsx';
+import { HubSwitcher } from './ui/HubSwitcher.tsx';
+import { MenuLayer } from './ui/menu/MenuLayer.tsx';
+import { ChatSessionMenu, TerminalSessionMenu } from './ui/SessionMenu.tsx';
+import { ChatSession, TerminalSession } from './ui/SessionPages.tsx';
+import { UncertainPage } from './ui/UncertainPage.tsx';
+import { useMobileHub, type ConnectRtc } from './app/useMobileHub.ts';
 import { usePairingAndAuth } from './app/usePairingAndAuth.ts';
 import { useSessionActions } from './app/useSessionActions.ts';
 
@@ -38,12 +49,53 @@ export interface MobileAppProps {
   readonly onOpsClientReady?: (client: MobileOpsClient) => void;
   /** Opens the transport to a Hub's WSS endpoint. Default: the browser's WebSocket. */
   readonly connectWss?: ConnectWss;
+  /** Opens the WebRTC transport to a cloud pairing's Hub. Default: the browser's RTCPeerConnection. */
+  readonly connectRtc?: ConnectRtc;
   /** Top-level browser navigation hook used for OIDC SSO redirect (default: `window.location.assign`). */
   readonly navigate?: (url: string) => void;
   /** Runtime config loader override used when `cloud` prop is omitted (for tests). */
   readonly loadConfig?: () => Promise<MobileRuntimeConfig>;
   /** Automatically connect to the last connected Hub on boot (default: true). */
   readonly autoConnect?: boolean;
+}
+
+/** The layer over the page, as the stack's top names it. */
+function Layer({
+  entry,
+  page,
+  workspaces,
+}: {
+  readonly entry: Exclude<NavEntry, { page: 'home' | 'chat' | 'terminal' }>;
+  readonly page: NavEntry;
+  readonly workspaces: readonly MobileWorkspace[];
+}) {
+  const chatTitle = useMobileStore((s) =>
+    page.page === 'chat' ? s.chatStates[page.machineId]?.[page.chatId]?.title || t('chat.title') : '',
+  );
+  const termRec = useMobileStore((s) => (page.page === 'terminal' ? s.terminalRecords[page.machineId]?.[page.terminal] : undefined));
+  switch (entry.page) {
+    case 'menu':
+      return <MenuLayer menu={entry.menu} hubId={entry.hubId} />;
+    case 'hubSwitcher':
+      return <HubSwitcher />;
+    case 'uncertain':
+      return <UncertainPage />;
+    case 'sessionMenu':
+      if (page.page === 'chat') {
+        const agent = workspaces.flatMap((w) => w.agents).find((a) => a.chatId === page.chatId && a.machineId === page.machineId);
+        return <ChatSessionMenu machineId={page.machineId} chatId={page.chatId} title={chatTitle || agent?.title || t('chat.title')} />;
+      }
+      if (page.page === 'terminal') {
+        return (
+          <TerminalSessionMenu
+            machineId={page.machineId}
+            terminal={page.terminal}
+            title={termRec ? terminalDisplayName(termRec) : page.terminal}
+          />
+        );
+      }
+      return null;
+  }
 }
 
 export function App({
@@ -53,58 +105,32 @@ export function App({
   pairingPollIntervalMs,
   onOpsClientReady,
   connectWss: injectedConnectWss,
+  connectRtc: injectedConnectRtc,
   navigate,
   loadConfig,
   autoConnect = true,
 }: MobileAppProps) {
-  const {
-    locale,
-    theme,
-    tab,
-    lastActiveSession,
-    account,
-    pairings,
-    activeHubId,
-    connectionStatus,
-    transportKind,
-    noiseVerified,
-    leaseExpiresAt,
-    syncing,
-    machines,
-    layouts,
-    terminalRecords,
-    chatStates,
-    pendingApprovals,
-    locallySeenIds,
-    selectedWorkspaceKey,
-    inbox,
-    liveBanner,
-    selectedChatId,
-    selectedChatMachineId,
-    chatTimelines,
-    chatMessages,
-    chatDrafts,
-    selectedTerminalId,
-    selectedTerminalMachineId,
-    terminalViews,
-    terminals,
-    uncertainActions,
-    statusMessage,
-    setLocaleChoice,
-    toggleTheme,
-    setTab,
-    setActiveHub,
-    selectWorkspace,
-    markInboxSeenLocal,
-    setLiveBanner,
-    setChatDraft,
-  } = useMobileStore();
+  useNavHistory();
+  useViewport();
+  useLayoutEffect(() => startAppearance(), []);
+
+  const locale = useMobileStore((s) => s.locale);
+  const nav = useMobileStore((s) => s.nav);
+  const activeHubId = useMobileStore((s) => s.activeHubId);
+  const machines = useMobileStore((s) => s.machines);
+  const layouts = useMobileStore((s) => s.layouts);
+  const terminalRecords = useMobileStore((s) => s.terminalRecords);
+  const chatStates = useMobileStore((s) => s.chatStates);
+  const pendingApprovals = useMobileStore((s) => s.pendingApprovals);
+  const locallySeenIds = useMobileStore((s) => s.locallySeenIds);
+  const inbox = useMobileStore((s) => s.inbox);
 
   const hub = useMobileHub({
     injectedCloud,
     injectedStore,
     onOpsClientReady,
     injectedConnectWss,
+    injectedConnectRtc,
     loadConfig,
     autoConnect,
   });
@@ -129,13 +155,13 @@ export function App({
     connectToHub: hub.connectToHub,
   });
 
-  const actions = useSessionActions({
+  const session = useSessionActions({
     opsRef: hub.opsRef,
-    vtScreensRef: hub.vtScreensRef,
     setQueueError: hub.setQueueError,
   });
+  const services: AppServices = { hub, auth, session };
 
-  // Derived workspaces & unified attention inbox from live Hub data.
+  // The workspaces of every machine, and what needs the user, from the Hub's data.
   const workspaces = useMemo(
     () =>
       buildWorkspaces({
@@ -145,6 +171,7 @@ export function App({
         chats: chatStates,
         fallbackWorkspaceLabel: t('workspaces.otherName'),
       }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [machines, layouts, terminalRecords, chatStates, locale],
   );
 
@@ -160,6 +187,7 @@ export function App({
     return [...live, ...inbox.filter((i) => !liveIds.has(i.id))];
   }, [activeHubId, workspaces, pendingApprovals, locallySeenIds, inbox]);
 
+  const attention = useMemo(() => derivedInbox.filter((i) => i.kind === 'approval' || i.kind === 'blocked'), [derivedInbox]);
   const unreadAttention = useMemo(
     () => derivedInbox.filter((i) => !i.seen && (i.kind === 'blocked' || i.kind === 'approval' || i.kind === 'done')).length,
     [derivedInbox],
@@ -169,236 +197,30 @@ export function App({
     updateAppBadge(unreadAttention);
   }, [unreadAttention]);
 
-  const activePairing = pairings.find((p) => p.hubId === activeHubId) ?? null;
-  const isConnected = connectionStatus === 'connected';
-  const nextLocale: Locale = locale === 'en' ? 'zh-CN' : 'en';
-
-  const activeChatKey = selectedChatId && selectedChatMachineId ? sessionKey(selectedChatMachineId, selectedChatId) : null;
-  const activeChatTimeline = activeChatKey ? (chatTimelines[activeChatKey] ?? null) : null;
-  const activeChatState = selectedChatId && selectedChatMachineId ? chatStates[selectedChatMachineId]?.[selectedChatId] : undefined;
-  const activeChatWorkspace = useMemo(() => {
-    if (!selectedChatId || !selectedChatMachineId) return null;
-    return workspaces.find((w) => w.agents.some((a) => a.machineId === selectedChatMachineId && a.chatId === selectedChatId)) ?? null;
-  }, [workspaces, selectedChatId, selectedChatMachineId]);
-
-  const activeTermKey = selectedTerminalId && selectedTerminalMachineId ? sessionKey(selectedTerminalMachineId, selectedTerminalId) : null;
-  const activeTermMeta = activeTermKey ? terminalViews[activeTermKey] : undefined;
-  const activeTermRec =
-    selectedTerminalId && selectedTerminalMachineId ? terminalRecords[selectedTerminalMachineId]?.[selectedTerminalId] : undefined;
-  const activeTermWorkspace = useMemo(() => {
-    if (!selectedTerminalId || !selectedTerminalMachineId) return null;
-    return (
-      workspaces.find(
-        (w) =>
-          w.agents.some((a) => a.machineId === selectedTerminalMachineId && a.terminal === selectedTerminalId) ||
-          w.terminals.some((term) => term.machineId === selectedTerminalMachineId && term.terminal === selectedTerminalId),
-      ) ?? null
-    );
-  }, [workspaces, selectedTerminalId, selectedTerminalMachineId]);
-
-  const renderedTerminalLines = useMemo(() => {
-    if (!activeTermKey) return null;
-    const screen = hub.vtScreensRef.current.get(activeTermKey);
-    return screen ? screen.renderLines() : null;
-    // Re-evaluate whenever output/resize increments activeTermMeta.version.
-  }, [activeTermKey, activeTermMeta?.version, hub.vtScreensRef]);
-
-  const sessionTabTarget = lastActiveSession ?? (selectedChatId ? 'chat' : selectedTerminalId ? 'terminal' : 'chat');
+  const page = basePage(nav);
+  const layer = overlay(nav);
+  // A session's menu over no session (a reload left it alone) has nothing to show.
+  useEffect(() => {
+    if (layer?.page === 'sessionMenu' && page.page === 'home') navigateBack();
+  }, [layer, page.page]);
 
   return (
-    <div className="mobile-shell" data-locale={locale}>
-      <HeaderBar
-        locale={locale}
-        theme={theme}
-        activePairing={activePairing}
-        connectionStatus={connectionStatus}
-        transportKind={transportKind}
-        noiseVerified={noiseVerified}
-        statusMessage={statusMessage}
-        liveBanner={liveBanner}
-        onOpenHubs={() => setTab('hubs')}
-        onToggleLocale={() => setLocaleChoice(nextLocale)}
-        onToggleTheme={toggleTheme}
-        onOpenBannerTarget={(b) => {
-          setLiveBanner(null);
-          if (b.source === 'chat' && b.chatId) {
-            hub.openChatSession(b.machineId, b.chatId);
-          } else if (b.source === 'terminal' && b.terminal) {
-            hub.openTerminalSession(b.machineId, b.terminal);
-          }
-        }}
-        onDismissBanner={() => setLiveBanner(null)}
-      />
-
-      <UncertainBanner
-        items={uncertainActions}
-        connected={isConnected}
-        onExplicitRetry={(id) => {
-          try {
-            const { promise } = hub.opsRef.current!.explicitlyResendUncertainAction(id);
-            void promise.catch(() => {});
-          } catch (err) {
-            hub.setQueueError(err instanceof Error ? err.message : String(err));
-          }
-        }}
-        onDismiss={(id) => {
-          hub.opsRef.current!.dismissUncertainAction(id);
-        }}
-      />
-
-      {tab === 'workspaces' && (
-        <WorkspacesView
-          connected={isConnected}
-          connectionStatus={connectionStatus}
-          activeHubName={activePairing?.hubName ?? null}
-          hasPairings={pairings.length > 0}
-          syncing={syncing}
-          machines={machines}
-          workspaces={workspaces}
-          selectedWorkspaceKey={selectedWorkspaceKey}
-          onSelectWorkspace={selectWorkspace}
-          onOpenChat={(agent: WorkspaceAgentItem) => {
-            if (agent.chatId) {
-              hub.openChatSession(agent.machineId, agent.chatId, {
-                workspaceKey: agent.workspaceKey,
-                title: agent.title,
-                agentKind: agent.agent,
-              });
-            }
-          }}
-          onOpenTerminal={(target) => {
-            hub.openTerminalSession(target.machineId, target.terminal, { workspaceKey: target.workspaceKey });
-          }}
-          onRefresh={() => {
-            void hub.syncAllHubData(true);
-          }}
-          onGoHubs={() => setTab('hubs')}
-        />
-      )}
-
-      {tab === 'inbox' && (
-        <InboxView
-          items={derivedInbox}
-          connected={isConnected}
-          notificationPermission={hub.notifyPerm}
-          onEnableNotifications={() => {
-            void auth.handleEnableLocalNotifications();
-          }}
-          onOpenChat={(chatId, machineId) => {
-            const mId = machineId ?? derivedInbox.find((i) => i.chatId === chatId)?.machineId ?? 'local';
-            hub.openChatSession(mId, chatId);
-          }}
-          onOpenTerminal={(termId, machineId) => {
-            const mId = machineId ?? derivedInbox.find((i) => i.terminal === termId)?.machineId ?? 'local';
-            hub.openTerminalSession(mId, termId);
-          }}
-          onMarkSeen={(id) => {
-            markInboxSeenLocal(id);
-            const item = derivedInbox.find((i) => i.id === id);
-            if (isConnected && item?.chatId && item.seq) {
-              try {
-                void hub.opsRef.current!.markInboxSeen(item.machineId, item.chatId, item.seq).promise.catch(() => {});
-              } catch {
-                // ignore if queue full
-              }
-            }
-          }}
-          onQuickApproval={actions.handleQuickApproval}
-        />
-      )}
-
-      {tab === 'chat' && (
-        <ChatView
-          chatId={selectedChatId}
-          title={activeChatState?.title || activeChatTimeline?.title}
-          agentKind={activeChatState?.kind || activeChatTimeline?.agentKind}
-          status={activeChatState ? normalizeAgentStatus(activeChatState.status, activeChatState.state, activeChatState.unread) : undefined}
-          workspaceTitle={activeChatWorkspace?.title}
-          timeline={activeChatTimeline}
-          messages={chatMessages}
-          draft={chatDrafts[selectedChatId ?? 'default'] ?? ''}
-          connected={isConnected}
-          queueError={hub.queueError}
-          onBack={() => {
-            if (activeChatWorkspace) selectWorkspace(activeChatWorkspace.key);
-            setTab('workspaces');
-          }}
-          onDraftChange={(val) => setChatDraft(selectedChatId ?? 'default', val)}
-          onSend={actions.handleSendChat}
-          onCancelTurn={actions.handleCancelTurn}
-          onApprovalDecision={(approvalId, decision, optionId) =>
-            actions.handleApproval(approvalId, decision, selectedChatId ?? 'default', selectedChatMachineId ?? 'local', optionId)
-          }
-          onAnswerQuestion={actions.handleAnswerQuestion}
-        />
-      )}
-
-      {tab === 'terminal' && (
-        <TerminalView
-          terminals={terminals}
-          selectedTerminalId={selectedTerminalId}
-          activeTitle={activeTermRec ? terminalDisplayName(activeTermRec) : undefined}
-          workspaceTitle={activeTermWorkspace?.title}
-          agentKind={typeof activeTermRec?.agent === 'string' && activeTermRec.agent ? activeTermRec.agent : undefined}
-          agentStatus={
-            typeof activeTermRec?.agent === 'string' && activeTermRec.agent ? normalizeAgentStatus(activeTermRec.agent_status) : undefined
-          }
-          subscribed={activeTermMeta?.subscribed}
-          renderedLines={renderedTerminalLines}
-          cols={activeTermMeta?.cols}
-          rows={activeTermMeta?.rows}
-          connected={isConnected}
-          queueError={hub.queueError}
-          onBack={() => {
-            if (activeTermWorkspace) selectWorkspace(activeTermWorkspace.key);
-            setTab('workspaces');
-          }}
-          onSelectTerminal={(id) => {
-            const pane = terminals.find((term) => term.id === id);
-            hub.openTerminalSession(pane?.machineId ?? selectedTerminalMachineId ?? 'local', id);
-          }}
-          onSendInput={actions.handleTerminalInput}
-          onFitPhone={actions.handleFitTerminalToPhone}
-        />
-      )}
-
-      {tab === 'hubs' && (
-        <HubsView
-          cloudEnabled={hub.cloud !== null}
-          cloudInfo={hub.cloudInfo}
-          cloudPublicUrl={auth.cloudPublicUrl}
-          account={account}
-          mfaPending={hub.mfaPending}
-          directoryHubs={hub.directoryHubs}
-          pairings={pairings}
-          activeHubId={activeHubId}
-          namespaceAccountId={hub.namespaceAccountId}
-          leaseExpiresAt={leaseExpiresAt}
-          connected={isConnected}
-          pushConfigured={Boolean(auth.effectiveVapidPublicKey)}
-          onLogin={auth.handleLogin}
-          onVerifyMfa={auth.handleVerifyMfa}
-          onOidcLogin={auth.handleOidcLogin}
-          onLogout={auth.handleLogout}
-          onRefreshDirectoryHubs={auth.handleRefreshDirectoryHubs}
-          onPair={auth.handlePair}
-          onCancelPair={auth.handleCancelPair}
-          onSelectHub={(hubId) => {
-            if (hubId !== activeHubId) {
-              hub.disconnectActiveHub(false);
-              hub.opsRef.current?.replaceUncertainActions([]);
-              setActiveHub(hubId);
-            }
-          }}
-          onConnectHub={(p) => hub.connectToHub(p)}
-          onDisconnectHub={() => hub.disconnectActiveHub(true)}
-          onRemovePairing={auth.handleRemovePairing}
-          onEnablePush={auth.handleEnablePush}
-          onDisablePush={auth.handleDisablePush}
-        />
-      )}
-
-      <BottomNav tab={tab} sessionTabTarget={sessionTabTarget} unreadAttention={unreadAttention} onSelectTab={setTab} />
-    </div>
+    <AppContext.Provider value={services}>
+      <div className="m-shell" data-locale={locale} data-page={page.page}>
+        {page.page === 'home' && <HomePage workspaces={workspaces} machines={machines} attention={attention} />}
+        {page.page === 'chat' && (
+          <ChatSession key={`${page.machineId}:${page.chatId}`} machineId={page.machineId} chatId={page.chatId} workspaces={workspaces} />
+        )}
+        {page.page === 'terminal' && (
+          <TerminalSession
+            key={`${page.machineId}:${page.terminal}`}
+            machineId={page.machineId}
+            terminal={page.terminal}
+            workspaces={workspaces}
+          />
+        )}
+        {layer && <Layer entry={layer} page={page} workspaces={workspaces} />}
+      </div>
+    </AppContext.Provider>
   );
 }

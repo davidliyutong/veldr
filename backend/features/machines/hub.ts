@@ -13,6 +13,9 @@ import { Fail } from '#kernel/fail.ts';
 import { jsonBody } from '#kernel/http/app.ts';
 import { CloseCode } from '#kernel/channel.ts';
 import { validTarget } from '#kernel/machines/spec.ts';
+import type { AgentEvent } from '#kernel/machines/manager.ts';
+import type { Caller } from '#kernel/access/caller.ts';
+import type { Page } from '#kernel/pages.ts';
 import { authCommand } from '#kernel/machines/transport/ssh.ts';
 import type { SpawnPty } from '#kernel/pty.ts';
 import { read as readSSHConfig, type Host } from './sshconfig.ts';
@@ -81,22 +84,50 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
     settings,
     setup(ctx) {
       const { machines, pages } = ctx;
-      const broadcastList = () => pages.broadcast({ t: 'machines', list: machines.states() });
+      // The machines a caller may know of: those it holds any grant on (a
+      // request to one of the machine's routes would get a level), as
+      // GET /api/machines and /ws tell them.
+      const visible = (caller: Caller | undefined, id: string) => !caller || caller.machineLevel(id, 'hub') !== undefined;
+      const listFor = (caller: Caller | undefined) => machines.states().filter((st) => visible(caller, st.id));
+      const broadcastList = () => pages.each((p) => p.send({ t: 'machines', list: listFor(p.caller) }));
 
-      // What a page starts from and follows.
+      // What a page starts from and follows: the machines its caller may
+      // know of, their states, and the agents' events of the machines whose
+      // terminals (a terminal's agent) or chats (a chat's) its caller may
+      // view, as the machine's routes would let it. After a change of the
+      // grants the page gets the list again.
+      const mayKnow = (p: Page, ev: AgentEvent): boolean => {
+        if (!p.caller) return true;
+        const chat = typeof (ev.data as { chat?: unknown } | null)?.chat === 'string' && (ev.data as { chat: string }).chat !== '';
+        return (chat ? p.caller.machineLevel(ev.m, 'chat', 'chat') : p.caller.machineLevel(ev.m, 'terminal')) !== undefined;
+      };
       pages.onOpen((p) => {
-        p.send({ t: 'machines', list: machines.states() });
-        return machines.subscribe({
-          state: (state) => p.send({ t: 'machine', state }),
-          agent: (ev) => p.send({ t: 'agent', m: ev.m, data: ev.data, sound: pages.soundPage() === p }),
+        p.send({ t: 'machines', list: listFor(p.caller) });
+        const off = machines.subscribe({
+          state: (state) => {
+            if (visible(p.caller, state.id)) p.send({ t: 'machine', state });
+          },
+          agent: (ev) => {
+            if (mayKnow(p, ev)) p.send({ t: 'agent', m: ev.m, data: ev.data, sound: pages.soundPage() === p });
+          },
         });
+        const offAccess = p.caller?.onChange(() => p.send({ t: 'machines', list: listFor(p.caller) }));
+        return () => {
+          off();
+          offAccess?.();
+        };
       });
+      // Whether a page may reconnect or park machine id: as the machine's
+      // management (machines, which a phone may not do) at operate, also on
+      // the hub (users below operate are viewers).
+      const mayManage = (p: Page, id: string) =>
+        atLeast(p.level, 'operate') && (!p.caller || atLeast(p.caller.machineLevel(id, 'machines'), 'operate'));
       // Ends the wait before a machine's next connection attempt; not for
       // viewers (users below operate), as an attempt may start an ssh login.
       pages.on('retry', (p, m) => {
         const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
         if (!mc) return;
-        if (!atLeast(p.level, 'operate')) return ctx.audit.log(p.who, 'denied.retry', { machine: m.m });
+        if (!mayManage(p, mc.id)) return ctx.audit.log(p.who, 'denied.retry', { machine: m.m });
         mc.wake();
       });
       // Interrupts an in-flight connection attempt or automatic retry wait,
@@ -104,12 +135,12 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
       pages.on('stop', (p, m) => {
         const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
         if (!mc) return;
-        if (!atLeast(p.level, 'operate')) return ctx.audit.log(p.who, 'denied.stop', { machine: m.m });
+        if (!mayManage(p, mc.id)) return ctx.audit.log(p.who, 'denied.stop', { machine: m.m });
         mc.stop();
       });
 
       const api = ctx.route('/api');
-      api.get('/machines', (c) => c.json(machines.states()));
+      api.get('/machines', (c) => c.json(listFor(ctx.caller(c))));
       api.get('/perf', (c) => c.json(sample()));
 
       // The Host aliases of the hub host's ssh configuration that are no

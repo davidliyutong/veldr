@@ -32,6 +32,10 @@ export const Code = {
    * what the hub tells that client of the machine, whatever its backend
    * does, until a grant lets it. */
   Forbidden: 'forbidden',
+  /** No terminal core runs on the machine, and none is started for the
+   * clients that follow it: told only to a passive subscription (sub with
+   * passive), with a snapshot of no terminals. */
+  NoCore: 'no_core',
 } as const;
 
 /** A text message from a client: absent members and nulls are empty (0,
@@ -54,6 +58,9 @@ export interface Inbound {
   display: Display | null;
   focused: boolean;
   n: number;
+  /** sub: follow the machine only while a terminal core runs, starting
+   * none (a client that only reads, the phone's home list). */
+  passive: boolean;
 }
 
 const isInt = (v: unknown): v is number => Number.isSafeInteger(v);
@@ -118,6 +125,7 @@ export function parseInbound(text: string): Inbound | null {
     display: display(o.display),
     focused: bool('focused'),
     n: int('n'),
+    passive: bool('passive'),
   };
   for (const [k, x] of Object.entries(m)) if (x === undefined && k !== 'params') return null;
   return m as Inbound;

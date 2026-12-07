@@ -1,6 +1,28 @@
-// Hook managing Hub machine/layout/terminal/chat sync and live session subscriptions.
-import { useCallback, useEffect, type MutableRefObject } from 'react';
-import { t } from '../i18n/index.ts';
+// Hook keeping what the phone shows of a Hub in step with it, and only that:
+//   - connecting (and on refresh), the chats' states (`chat/states`), the
+//     machines and, for each ready machine, its layout document, read with
+//     the machine's terminals once (the terminal channel's snapshot) and not
+//     followed further: the home list's workspaces, chats and agents. Every
+//     read of a machine's terminals follows it passively: the Hub starts no
+//     terminal core for it, and a machine where none runs has no session
+//     open (`no_core`, the store's coreless);
+//   - the machine of the terminal page shown is followed (`terminal.watch`:
+//     its terminals' events) until the user leaves the page; the page's
+//     attach alone has its terminal core brought up;
+//   - a machine's whole chat list only for the menu's chats not open
+//     (loadMachineChats);
+//   - a terminal's stream is its page's (TerminalScreen, the terminal's view);
+//   - a machine's layout again, at most once every STALE_LAYOUT_MS, when the
+//     Hub's events tell of a session the phone does not know there (a
+//     terminal agent's or a chat's: one opened in a pane, layoutStale), and
+//     every machine's when the page comes back to the front after a while
+//     (refreshLayouts), at once for one whose terminal agents an earlier
+//     Hub said were gone without saying they left (unconfirmedMachines); no
+//     machine is followed for it.
+// A chat's events are its page's (ChatPage, the chat's source). Read again, a
+// status that changed from the one the phone knew to blocked or done is told
+// as the live events tell theirs: the phone missed it.
+import { useCallback, useEffect, useRef, type MutableRefObject } from 'react';
 import {
   normalizeAgentStatus,
   parseChatState,
@@ -9,120 +31,197 @@ import {
   type AgentStatus,
   type HubChatState,
   type HubMachineState,
-  type HubTerminalRecord,
 } from '../model/workspaces.ts';
-import { BoundedQueueFullError, type MobileOpsClient } from '../ops/index.ts';
-import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
-import { VtScreen } from '../terminal/vtScreen.ts';
+import { NO_CORE, type MobileOpsClient } from '../ops/index.ts';
+import { useMobileStore, type MobileAppState } from '../state/mobileStore.ts';
+import type { PendingApprovalProbe } from './approvalProbe.ts';
+import { basePage } from './nav.ts';
+import { navigate } from './navigation.ts';
+import { noteAgentStatus, type AgentTransitionInput } from './opsEvents.ts';
+
+/** How syncAllHubData reads a Hub: `false` from scratch (another Hub, or the
+ * first time), `true` again (a refresh), `'resume'` again after the session
+ * dropped. Read again, a status that changed from the one the phone knew to
+ * blocked or done is told as the live events tell theirs: the phone missed it. */
+export type HubSyncMode = boolean | 'resume';
+
+/** A machine's layout is read again at most this often for the events that
+ * tell of a session it may hold. */
+export const STALE_LAYOUT_MS = 3000;
+/** Coming back to the front reads the layouts again when they were read
+ * this long ago or longer. */
+export const FOREGROUND_REFRESH_MS = 15_000;
 
 export interface UseHubSyncDeps {
   readonly opsRef: MutableRefObject<MobileOpsClient | null>;
   readonly syncedMachinesRef: MutableRefObject<Set<string>>;
   readonly initialSyncDoneRef: MutableRefObject<boolean>;
   readonly knownAgentStatusRef: MutableRefObject<Map<string, AgentStatus>>;
-  readonly lastSeenSentRef: MutableRefObject<Map<string, number>>;
-  readonly vtScreensRef: MutableRefObject<Map<string, VtScreen>>;
-  readonly activeSubChatRef: MutableRefObject<{ machineId: string; chatId: string } | null>;
-  readonly activeSubTermRef: MutableRefObject<{ machineId: string; terminal: string } | null>;
+  readonly approvalProbe: PendingApprovalProbe;
+  /** The machine whose terminals the phone follows (terminal.watch). */
+  readonly watchedMachineRef: MutableRefObject<string | null>;
   readonly syncMachineRef: MutableRefObject<(machineId: string) => void>;
+  /** Reads a machine's layout again soon (layoutStale). */
+  readonly layoutStaleRef: MutableRefObject<(machineId: string) => void>;
+  /** Reads every ready machine's layout again, unless that was done lately. */
+  readonly refreshLayoutsRef: MutableRefObject<() => void>;
+  /** The machines whose terminal agents are kept unconfirmed (opsEvents.ts):
+   * read again at the next chance, whenever they were read last. */
+  readonly unconfirmedMachinesRef: MutableRefObject<Set<string>>;
+  readonly notifyTransitionRef: MutableRefObject<(input: AgentTransitionInput) => void>;
   readonly setQueueError: (err: string | null) => void;
 }
+
+/** The terminal page shown, under whatever layer is over it. */
+function shownTerminal(s: Pick<MobileAppState, 'nav'>): { readonly machineId: string; readonly terminal: string } | null {
+  const p = basePage(s.nav);
+  return p.page === 'terminal' ? p : null;
+}
+
+const ignore = (run: () => { readonly promise: Promise<unknown> }): void => {
+  try {
+    void run().promise.catch(() => {});
+  } catch {
+    // a full queue: what it asked is asked again with the next read
+  }
+};
 
 export function useHubSync({
   opsRef,
   syncedMachinesRef,
   initialSyncDoneRef,
   knownAgentStatusRef,
-  lastSeenSentRef,
-  vtScreensRef,
-  activeSubChatRef,
-  activeSubTermRef,
+  approvalProbe,
+  watchedMachineRef,
   syncMachineRef,
+  layoutStaleRef,
+  refreshLayoutsRef,
+  unconfirmedMachinesRef,
+  notifyTransitionRef,
   setQueueError,
 }: UseHubSyncDeps) {
   const setSyncing = useMobileStore((s) => s.setSyncing);
   const setMachines = useMobileStore((s) => s.setMachines);
   const setMachineLayout = useMobileStore((s) => s.setMachineLayout);
-  const setMachineTerminals = useMobileStore((s) => s.setMachineTerminals);
+  const setMachineCore = useMobileStore((s) => s.setMachineCore);
   const setAllChatStates = useMobileStore((s) => s.setAllChatStates);
   const applyMachineChatStates = useMobileStore((s) => s.applyMachineChatStates);
-  const selectWorkspace = useMobileStore((s) => s.selectWorkspace);
-  const markInboxSeenLocal = useMobileStore((s) => s.markInboxSeenLocal);
   const setLiveBanner = useMobileStore((s) => s.setLiveBanner);
-  const selectChat = useMobileStore((s) => s.selectChat);
-  const setTab = useMobileStore((s) => s.setTab);
-  const resetChatTimeline = useMobileStore((s) => s.resetChatTimeline);
-  const applyChatTimelineEvent = useMobileStore((s) => s.applyChatTimelineEvent);
-  const selectTerminal = useMobileStore((s) => s.selectTerminal);
-  const setTerminalViewMeta = useMobileStore((s) => s.setTerminalViewMeta);
+  /** When each machine's layout was read last. */
+  const readAtRef = useRef(new Map<string, number>());
+  const connectionStatus = useMobileStore((s) => s.connectionStatus);
+  const watched = useMobileStore((s) => shownTerminal(s)?.machineId ?? null);
 
-  // Sync a single ready machine's layout, terminals, and chats.
+  /** Records the chats' states read from the Hub: their statuses (a change
+   * the phone missed told), and the permission a chat that waits asks. */
+  const noteChats = useCallback(
+    (machineId: string, states: readonly HubChatState[]) => {
+      const deps = { initialSyncDoneRef, knownAgentStatusRef, notifyTransitionRef };
+      for (const st of states) {
+        if (st.state === 'deleted' || st.archived) continue;
+        const status = normalizeAgentStatus(st.status, st.state, st.unread);
+        noteAgentStatus(deps, `chat:${machineId}:${st.id}`, status, {
+          source: 'chat',
+          machineId,
+          chatId: st.id,
+          agent: st.kind,
+          title: st.title,
+        });
+        if (status === 'blocked') approvalProbe.probe(machineId, st.id, st.seq);
+      }
+    },
+    [initialSyncDoneRef, knownAgentStatusRef, notifyTransitionRef, approvalProbe],
+  );
+
+  // Reads a ready machine's layout: its terminals come with it (the
+  // channel's snapshot); a machine the user is not among is not followed
+  // further.
   const syncMachine = useCallback(
     (machineId: string, force = false) => {
       const ops = opsRef.current;
       if (!ops?.connected) return;
       if (!force && syncedMachinesRef.current.has(machineId)) return;
       syncedMachinesRef.current.add(machineId);
-
-      void ops
-        .getLayout(machineId)
-        .promise.then((reply) => {
-          if (reply.ok) setMachineLayout(machineId, parseHubLayout(reply.result));
-        })
-        .catch(() => {});
-
-      void ops
-        .listTerminals(machineId)
-        .promise.then((reply) => {
-          if (!reply.ok) return;
-          const res = reply.result as { terminals?: unknown } | unknown[] | undefined;
-          const list = Array.isArray(res)
-            ? (res as HubTerminalRecord[])
-            : Array.isArray(res?.terminals)
-              ? (res.terminals as HubTerminalRecord[])
-              : [];
-          setMachineTerminals(machineId, list);
-          for (const rec of list) {
-            if (typeof rec.agent === 'string' && rec.agent) {
-              knownAgentStatusRef.current.set(`term:${machineId}:${rec.address}`, normalizeAgentStatus(rec.agent_status));
-            }
+      readAtRef.current.set(machineId, Date.now());
+      // Its terminals' records come anew with the read.
+      unconfirmedMachinesRef.current.delete(machineId);
+      let read;
+      try {
+        read = ops.getLayout(machineId).promise;
+      } catch {
+        syncedMachinesRef.current.delete(machineId);
+        return;
+      }
+      void read
+        .then((reply) => {
+          if (reply.ok) {
+            setMachineCore(machineId, true);
+            setMachineLayout(machineId, parseHubLayout(reply.result));
+          } else if (reply.error === NO_CORE) {
+            // No terminal core runs there, and the read started none: no
+            // session is open on the machine.
+            setMachineCore(machineId, false);
+            setMachineLayout(machineId, []);
           }
         })
-        .catch(() => {});
-
-      void ops
-        .listChats(machineId)
-        .promise.then((reply) => {
-          if (!reply.ok) return;
-          const res = reply.result as { chats?: unknown } | undefined;
-          if (!Array.isArray(res?.chats)) return;
-          const parsed = (res.chats as unknown[]).map(parseChatState).filter((s): s is HubChatState => s !== null);
-          applyMachineChatStates(machineId, parsed, false);
-          for (const st of parsed) {
-            if (st.state !== 'deleted' && !st.archived) {
-              knownAgentStatusRef.current.set(`chat:${machineId}:${st.id}`, normalizeAgentStatus(st.status, st.state, st.unread));
-            }
+        .catch(() => {})
+        .finally(() => {
+          if (watchedMachineRef.current !== machineId && opsRef.current === ops && ops.connected) {
+            ignore(() => ops.unwatchTerminals(machineId));
           }
-        })
-        .catch(() => {});
+        });
     },
-    [opsRef, syncedMachinesRef, knownAgentStatusRef, setMachineLayout, setMachineTerminals, applyMachineChatStates],
+    [opsRef, syncedMachinesRef, watchedMachineRef, setMachineLayout, setMachineCore, readAtRef, unconfirmedMachinesRef],
   );
 
   useEffect(() => {
     syncMachineRef.current = (m) => syncMachine(m, false);
   }, [syncMachine, syncMachineRef]);
 
+  // The reads to come of layouts told stale.
+  const staleTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  useEffect(() => {
+    const timers = staleTimersRef.current;
+    return () => {
+      for (const t of timers.values()) clearTimeout(t);
+      timers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const read = (m: string) => syncMachine(m, true);
+    layoutStaleRef.current = (m) => {
+      const timers = staleTimersRef.current;
+      if (timers.has(m)) return;
+      const wait = Math.max(0, (readAtRef.current.get(m) ?? 0) + STALE_LAYOUT_MS - Date.now());
+      timers.set(
+        m,
+        setTimeout(() => {
+          timers.delete(m);
+          if (opsRef.current?.connected) read(m);
+        }, wait),
+      );
+    };
+    refreshLayoutsRef.current = () => {
+      if (!opsRef.current?.connected) return;
+      for (const machine of useMobileStore.getState().machines) {
+        if (machine.status !== 'ready') continue;
+        const unconfirmed = unconfirmedMachinesRef.current.has(machine.id);
+        if (unconfirmed || Date.now() - (readAtRef.current.get(machine.id) ?? 0) >= FOREGROUND_REFRESH_MS) read(machine.id);
+      }
+    };
+  }, [syncMachine, opsRef, layoutStaleRef, refreshLayoutsRef, unconfirmedMachinesRef]);
+
   const syncAllHubData = useCallback(
-    async (isRefresh = false) => {
+    async (mode: HubSyncMode = false) => {
       const ops = opsRef.current;
       if (!ops?.connected) return;
-      if (isRefresh) {
-        syncedMachinesRef.current.clear();
-      } else {
-        syncedMachinesRef.current.clear();
+      syncedMachinesRef.current.clear();
+      if (mode === false) {
         initialSyncDoneRef.current = false;
         knownAgentStatusRef.current.clear();
+        unconfirmedMachinesRef.current.clear();
+        approvalProbe.reset();
       }
       setSyncing(true);
       try {
@@ -135,13 +234,7 @@ export function useHubSync({
         if (inboxReply?.ok) {
           const snapshot = parseChatStatesSnapshot(inboxReply.result);
           setAllChatStates(snapshot);
-          for (const [mId, byId] of Object.entries(snapshot)) {
-            for (const st of Object.values(byId)) {
-              if (st.state !== 'deleted' && !st.archived) {
-                knownAgentStatusRef.current.set(`chat:${mId}:${st.id}`, normalizeAgentStatus(st.status, st.state, st.unread));
-              }
-            }
-          }
+          for (const [mId, byId] of Object.entries(snapshot)) noteChats(mId, Object.values(byId));
         }
 
         if (machinesReply?.ok && Array.isArray(machinesReply.result)) {
@@ -151,182 +244,83 @@ export function useHubSync({
             if (m.status === 'ready') syncMachine(m.id, true);
           }
         }
+        // The machine the user is among is followed again on a new session.
+        const m = watchedMachineRef.current;
+        if (m) ignore(() => ops.watchTerminals(m));
       } finally {
         setSyncing(false);
-        // Allow initial snapshot messages to settle before enabling live transition alerts.
-        setTimeout(() => {
-          initialSyncDoneRef.current = true;
-        }, 1_000);
+        // A first read: let its snapshot messages settle before the live
+        // transition alerts go on. Read again, they stay on.
+        if (!initialSyncDoneRef.current) {
+          setTimeout(() => {
+            initialSyncDoneRef.current = true;
+          }, 1_000);
+        }
       }
     },
-    [opsRef, syncedMachinesRef, initialSyncDoneRef, knownAgentStatusRef, setSyncing, setAllChatStates, setMachines, syncMachine],
+    [
+      opsRef,
+      syncedMachinesRef,
+      initialSyncDoneRef,
+      knownAgentStatusRef,
+      unconfirmedMachinesRef,
+      approvalProbe,
+      watchedMachineRef,
+      noteChats,
+      setSyncing,
+      setAllChatStates,
+      setMachines,
+      syncMachine,
+    ],
   );
 
+  // Following the machine the user is among, and no other: the terminal
+  // page shown follows its machine, leaving it stops.
+  useEffect(() => {
+    const prev = watchedMachineRef.current;
+    watchedMachineRef.current = watched;
+    const ops = opsRef.current;
+    if (!ops?.connected || connectionStatus !== 'connected' || prev === watched) return;
+    if (prev) ignore(() => ops.unwatchTerminals(prev));
+    if (watched) ignore(() => ops.watchTerminals(watched));
+  }, [watched, connectionStatus, opsRef, watchedMachineRef]);
+
+  /** Reads a machine's chats (all of them, those of no pane too): the
+   * menu's chats not open. Resolves once they are in the store. */
+  const loadMachineChats = useCallback(
+    async (machineId: string): Promise<void> => {
+      const ops = opsRef.current;
+      if (!ops?.connected) return;
+      const reply = await ops.listChats(machineId).promise;
+      const res = reply.ok ? (reply.result as { chats?: unknown } | undefined) : undefined;
+      if (!reply.ok) throw new Error(reply.error ?? 'chat_list_failed');
+      if (!Array.isArray(res?.chats)) return;
+      const parsed = (res.chats as unknown[]).map(parseChatState).filter((st): st is HubChatState => st !== null);
+      applyMachineChatStates(machineId, parsed, false);
+      noteChats(machineId, parsed);
+    },
+    [opsRef, applyMachineChatStates, noteChats],
+  );
+
+  /** Shows a chat: its page attaches it (ChatPage). */
   const openChatSession = useCallback(
-    (
-      machineId: string,
-      chatId: string,
-      opts?: { readonly workspaceKey?: string; readonly title?: string; readonly agentKind?: string; readonly forceResubscribe?: boolean },
-    ) => {
-      if (opts?.workspaceKey) selectWorkspace(opts.workspaceKey);
-      const prev = activeSubChatRef.current;
-      const sameSub = prev && prev.machineId === machineId && prev.chatId === chatId;
-      if (prev && !sameSub && opsRef.current?.connected) {
-        try {
-          void opsRef.current.unsubscribeChat(prev.machineId, prev.chatId).promise.catch(() => {});
-        } catch {
-          // ignore
-        }
-      }
-
-      const existingState = useMobileStore.getState().chatStates[machineId]?.[chatId];
-      selectChat(chatId, machineId);
-      setTab('chat');
+    (machineId: string, chatId: string) => {
+      navigate({ page: 'chat', machineId, chatId });
       setLiveBanner(null);
       setQueueError(null);
-
-      if (!opsRef.current?.connected) return;
-      const key = sessionKey(machineId, chatId);
-      if (sameSub && !opts?.forceResubscribe && useMobileStore.getState().chatTimelines[key]) {
-        const seq = useMobileStore.getState().chatTimelines[key]?.maxSeq ?? existingState?.seq ?? 0;
-        if (seq > (lastSeenSentRef.current.get(key) ?? 0)) {
-          lastSeenSentRef.current.set(key, seq);
-          try {
-            void opsRef.current.markInboxSeen(machineId, chatId, seq).promise.catch(() => {});
-          } catch {
-            // ignore
-          }
-        }
-        return;
-      }
-
-      activeSubChatRef.current = { machineId, chatId };
-      resetChatTimeline(machineId, chatId, {
-        title: opts?.title ?? existingState?.title,
-        agentKind: opts?.agentKind ?? existingState?.kind,
-      });
-
-      try {
-        void opsRef.current
-          .subscribeChat(machineId, chatId, { from: 0, tail: 200 })
-          .promise.then((reply) => {
-            if (!reply.ok) {
-              setQueueError(reply.error ?? 'chat_attach_failed');
-              return;
-            }
-            const res = reply.result as { chat?: Record<string, unknown> } | undefined;
-            if (res?.chat) {
-              applyChatTimelineEvent(machineId, chatId, { t: 'info', chat: res.chat });
-              const seq = typeof res.chat.seq === 'number' ? res.chat.seq : 0;
-              if (seq > 0) {
-                lastSeenSentRef.current.set(key, seq);
-                try {
-                  void opsRef.current?.markInboxSeen(machineId, chatId, seq).promise.catch(() => {});
-                } catch {
-                  // ignore
-                }
-              }
-            }
-          })
-          .catch(() => {});
-      } catch (err) {
-        setQueueError(err instanceof BoundedQueueFullError ? t('chat.queueFull') : String(err));
-      }
     },
-    [
-      opsRef,
-      activeSubChatRef,
-      lastSeenSentRef,
-      selectWorkspace,
-      selectChat,
-      setTab,
-      setLiveBanner,
-      setQueueError,
-      resetChatTimeline,
-      applyChatTimelineEvent,
-    ],
+    [setLiveBanner, setQueueError],
   );
 
+  /** Shows a terminal: its page attaches it. */
   const openTerminalSession = useCallback(
-    (machineId: string, terminal: string, opts?: { readonly workspaceKey?: string; readonly forceResubscribe?: boolean }) => {
-      if (opts?.workspaceKey) selectWorkspace(opts.workspaceKey);
-      const prev = activeSubTermRef.current;
-      const sameSub = prev && prev.machineId === machineId && prev.terminal === terminal;
-      if (prev && !sameSub && opsRef.current?.connected) {
-        try {
-          void opsRef.current.unsubscribeTerminal(prev.machineId, prev.terminal).promise.catch(() => {});
-        } catch {
-          // ignore
-        }
-      }
-
-      selectTerminal(terminal, machineId);
-      setTab('terminal');
+    (machineId: string, terminal: string) => {
+      navigate({ page: 'terminal', machineId, terminal });
       setLiveBanner(null);
       setQueueError(null);
-
-      if (!opsRef.current?.connected) return;
-      const key = sessionKey(machineId, terminal);
-      if (sameSub && !opts?.forceResubscribe && vtScreensRef.current.has(key)) {
-        try {
-          void opsRef.current.focusTerminal(machineId, terminal, true).promise.catch(() => {});
-        } catch {
-          // ignore
-        }
-        markInboxSeenLocal(`term:${machineId}:${terminal}`);
-        return;
-      }
-
-      activeSubTermRef.current = { machineId, terminal };
-
-      // Preserve the terminal's existing size so desktop TUIs do not reflow unexpectedly.
-      const rec = useMobileStore.getState().terminalRecords[machineId]?.[terminal];
-      const cols = typeof rec?.cols === 'number' && rec.cols > 0 ? rec.cols : 80;
-      const rows = typeof rec?.rows === 'number' && rec.rows > 0 ? rec.rows : 24;
-      vtScreensRef.current.set(key, new VtScreen(cols, rows, 400));
-      setTerminalViewMeta(machineId, terminal, { cols, rows, subscribed: false, bumpVersion: true });
-
-      try {
-        void opsRef.current
-          .subscribeTerminal(machineId, terminal, { cols, rows, history: 500 })
-          .promise.then((reply) => {
-            if (!reply.ok) {
-              setQueueError(reply.error ?? 'terminal_attach_failed');
-              return;
-            }
-            const res = reply.result as { cols?: number; rows?: number } | undefined;
-            const actualCols = typeof res?.cols === 'number' && res.cols > 0 ? res.cols : cols;
-            const actualRows = typeof res?.rows === 'number' && res.rows > 0 ? res.rows : rows;
-            const screen = vtScreensRef.current.get(key);
-            if (screen && (actualCols !== screen.cols || actualRows !== screen.rows)) {
-              screen.resize(actualCols, actualRows);
-            }
-            setTerminalViewMeta(machineId, terminal, {
-              cols: actualCols,
-              rows: actualRows,
-              subscribed: true,
-              bumpVersion: true,
-            });
-            markInboxSeenLocal(`term:${machineId}:${terminal}`);
-          })
-          .catch(() => {});
-      } catch (err) {
-        setQueueError(err instanceof BoundedQueueFullError ? t('terminal.queueFull') : String(err));
-      }
     },
-    [
-      opsRef,
-      activeSubTermRef,
-      vtScreensRef,
-      selectWorkspace,
-      selectTerminal,
-      setTab,
-      setLiveBanner,
-      setQueueError,
-      setTerminalViewMeta,
-      markInboxSeenLocal,
-    ],
+    [setLiveBanner, setQueueError],
   );
 
-  return { syncAllHubData, openChatSession, openTerminalSession };
+  return { syncAllHubData, openChatSession, openTerminalSession, loadMachineChats };
 }

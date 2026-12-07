@@ -56,7 +56,13 @@
   状态栏显示传输进度。
 - **远程模式与多用户同时使用**：在常开 Linux 或 macOS 主机上运行无头 hub（`veldr serve`），或发布桌面应用的内置 hub，默认不监听 TCP 端口、也不内置任何硬编码 Cloud 地址；已配对的桌面应用（经 SSH 或 WSS）与 Mobile PWA（经直连 WSS，或经可选自建 Cloud Worker `cloud.xxx.yy` 与同站纯静态 PWA `mobile.xxx.yy` 承载的 WebRTC）均通过端到端 Noise IK hublink 连接。
   设备通过 hub 管理员核对密钥指纹后批准的一次性配对码或 Cloud 二维码配对。
-  已配对客户端共享终端、布局与对话，每个用户和设备类别的权限由 hub 数据库中按标签授予的权限决定（在另有授权之前，所有用户都有完全权限）。
+  经 Cloud 配对的手机会在 agent 等待决策（无论是否在窗格中，例如 agent 为协作自行启动的 chat）或窗格中的 agent 完成时收到端到端加密的锁屏通知，已静音的标签页与工作区除外；应用留在后台或手机锁屏时同样会收到，应用在前台时发生、离开时仍待处理的事项会在离开后补发（[53](docs/features/53-mobile-pwa.md#notifications)）。
+  没有任何桌面窗口显示的终端里的编码 agent CLI 同样会通知：手机需要时，Hub 会自己关注其所在机器。
+  手机上的对话与桌面应用中呈现一致（Markdown、工具调用、审批与提问卡片），先加载最近的消息，向上滚动时再加载更早的（[53](docs/features/53-mobile-pwa.md#sync)）。
+  终端里的编码 agent CLI 在手机上默认打开为预览：从会话记录读出的对话按 chat 的样式呈现，底部的输入栏把你的消息输入到 CLI；agent 在终端里等你回答时预览收起、露出终端与按键栏，它继续工作后预览自动回来（[53](docs/features/53-mobile-pwa.md#the-agents-preview)）。
+  手机上的终端就是桌面应用的终端（全部颜色、模式与按键），按桌面设定的尺寸以可读字号显示、视图跟随光标，可双指缩放，也可一键适配手机、离开时还原；键盘上方的按键栏有 Esc、Tab、可锁定的 Ctrl、Alt、Shift、可长按连发的方向键，以及控制键、导航、符号与 agent 应答几页按键（[53](docs/features/53-mobile-pwa.md#terminals)）。
+  手机首页把等待你处理的事项放在最前（审批可在该行直接批准或拒绝），其下是在窗格中打开的 chat、agent 与终端，其余收在菜单里；读取首页不会在机器上启动终端服务，终端服务未运行的机器显示为没有打开的会话；界面是桌面应用的设计语言按手指尺寸放大，支持浅色与深色，铺满全面屏并贴在键盘上方，返回手势逐层返回（[53](docs/features/53-mobile-pwa.md#screens)）。
+  已配对客户端共享终端、布局与对话，每个用户和设备类别的权限由 hub 数据库中按标签授予的权限决定（在另有授权之前，所有用户都有完全权限）；用户只会收到其权限可见的机器、对话、agent 与窗口的消息。
 - **插件与右侧栏**：以插件形式提供的功能会添加面板、窗格、命令和状态栏项目；每个插件都可以在“设置 › 插件”中关闭，右侧栏图标也支持在本地拖拽排序或隐藏；按住 Cmd（Windows 和 Linux 上为 Alt）上下来回滑动即可从列表中选择工具，松开按键即切换（macOS 上每走一格触控板会轻震一下）。
 - **文件资源管理器**：机器上文件的树，跟随当前终端，支持全项目文件名筛选（含正则表达式）；把条目拖到终端即粘贴其路径，拖到对话中即作为文件附加；编辑器内置 Markdown 预览/分栏/源码模式，保存时绝不会覆盖在机器上发生的修改；新标签页里的“便笺”可随手记录，保存时再选择位置（[28](docs/features/28-file-explorer.md)）。
 - **浏览器**：原生 `WebContentsView` 标签页通过按需或手动端口转发显示机器 `localhost` 上的服务，在右侧「端口转发」面板中管理（连接多个远端 hub 时按 Hub 分组）并支持按需探测 HTTP/HTTPS 端口、独立开发者工具、带网站图标的侧栏 Web Apps 启动器和相互隔离的多身份会话池；转发只在你自己打开时建立（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
@@ -159,6 +165,29 @@
     <td width="50%" valign="top">
       <a href="docs/images/desktop.zh-CN.png"><img src="docs/images/desktop.zh-CN.png" width="100%" alt="隔离的桌面应用，显示终端、文件资源管理器和 train.py"></a>
       <br><b>桌面应用：</b>同一套工作区和功能在 Electron 外壳中运行，hub 在应用内运行。
+    </td>
+  </tr>
+</table>
+
+手机上的 Mobile PWA，与同一个 Hub 配对：
+
+<table>
+  <tr>
+    <td width="25%" valign="top">
+      <a href="docs/images/mobile-home.zh-CN.png"><img src="docs/images/mobile-home.zh-CN.png" width="100%" alt="手机首页：对话的权限请求带批准和拒绝，Claude Code 在等待，下面是各工作区的对话、agent 和终端"></a>
+      <br><b>需要你处理的</b>排在最前，权限请求在它那一行就能回答，下面是各工作区里打开的内容。
+    </td>
+    <td width="25%" valign="top">
+      <a href="docs/images/mobile-preview.zh-CN.png"><img src="docs/images/mobile-preview.zh-CN.png" width="100%" alt="Claude Code 的预览：会话记录显示成对话，底部输入栏把消息输入到它的终端"></a>
+      <br><b>agent CLI 的预览：</b>会话记录读成对话，输入栏把消息输入到 CLI。
+    </td>
+    <td width="25%" valign="top">
+      <a href="docs/images/mobile-terminal.zh-CN.png"><img src="docs/images/mobile-terminal.zh-CN.png" width="100%" alt="Claude Code 在终端里请求权限，下方是快捷键栏"></a>
+      <br><b>终端和快捷键栏：</b>agent 在终端里等你回答时显示。
+    </td>
+    <td width="25%" valign="top">
+      <a href="docs/images/mobile-chat.zh-CN.png"><img src="docs/images/mobile-chat.zh-CN.png" width="100%" alt="训练评审对话，带 diff、公式和权限卡片"></a>
+      <br><b>对话</b>与桌面应用里一样，权限请求在卡片里回答。
     </td>
   </tr>
 </table>

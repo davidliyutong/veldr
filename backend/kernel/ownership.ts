@@ -104,6 +104,9 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   // Paired remote devices (hublink) and the hub's remote publishing.
   r('GET', '/api/devices', 'backend'),
   r('DELETE', '/api/devices/:did', 'backend'),
+  r('PUT', '/api/push/target', 'backend'),
+  r('DELETE', '/api/push/target', 'backend'),
+  r('PUT', '/api/push/presence', 'backend'),
   r('GET', '/api/remote', 'backend'),
   r('POST', '/api/remote/cloud/login', 'backend'),
   r('DELETE', '/api/remote/cloud/login', 'backend'),

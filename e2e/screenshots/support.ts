@@ -7,7 +7,7 @@ import { ALIAS } from '../harness/sshd';
 import type { TermClient } from '../harness/term';
 import { terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
-import { costReport, DEMO_NOW, metrics, processes, sourceFiles, usageSnapshot } from './demo';
+import { costReport, metrics, processes, sourceFiles, usageSnapshot } from './demo';
 import { HEIGHT, imagePath, type Locale, type SceneName, WIDTH } from './manifest';
 
 export async function seedWorkspace(home: { work: string }) {
@@ -36,6 +36,11 @@ export async function prepare(page: Page, instance: Instance) {
     await setUi('window.material', 'opaque');
   });
   await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  // The status bar's CPU and memory are demo.ts's in every scene, not the
+  // host's: from the first poll on, which the page makes as it loads.
+  await installMonitorData(page);
+  await page.reload();
+  await expect(page.locator('.statusbar')).toBeVisible();
   const dims = await page.evaluate(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -149,9 +154,10 @@ export async function installMonitorData(page: Page) {
   ]);
 }
 
+/** The usage panel's data, dated around demo.ts's day: for an app on the
+ * demo clock (appOptions.fixedTime). */
 export async function installUsageData(page: Page, instance: Instance) {
   await instance.api('PUT', '/api/settings', { key: 'usage.refresh', value: 'manual' });
-  await page.clock.setFixedTime(DEMO_NOW);
   await installJsonFetchMock(page, [
     { pattern: '^/api/p/usage$', body: usageSnapshot },
     { pattern: '^/api/p/usage/cost$', body: costReport },
@@ -166,17 +172,28 @@ async function settle(page: Page) {
 /** Captures an English & Simplified Chinese 2000×1141 PNG pair from the
  * Electron window in screenshot mode. Optional `again` prepares/restores scene
  * state per locale and may return extra captured native `WebContentsView`s
- * (for scenes where a `data-float` popover hides the native view). */
+ * (for scenes where a `data-float` popover hides the native view). With
+ * `subject`, the elements that make the scene (a selector, every match of
+ * it) must be visible right before each image is taken: a scene whose state
+ * went away meanwhile fails rather than publishing an image without it. */
 export async function capture(
   page: Page,
   desktop: Desktop,
   name: SceneName,
   again?: (locale: Locale) => Promise<CapturedChildView[] | void>,
   parkMouse = true,
+  subject?: string,
 ) {
+  const shown = async () => {
+    if (!subject) return;
+    const all = page.locator(subject);
+    await expect(all.first()).toBeVisible();
+    for (const el of await all.all()) await expect(el).toBeVisible({ timeout: 1 });
+  };
   const enViews = (await again?.('en')) ?? [];
   if (parkMouse) await page.mouse.move(1, 1);
   await settle(page);
+  await shown();
   await desktop.captureScreenshot(imagePath(name, 'en'), { animations: 'disabled', caret: 'hide', extraViews: enViews });
 
   await desktop.setUiSetting('appearance.language', 'zh-CN');
@@ -186,5 +203,6 @@ export async function capture(
   const zhViews = (await again?.('zh-CN')) ?? [];
   if (parkMouse) await page.mouse.move(1, 1);
   await settle(page);
+  await shown();
   await desktop.captureScreenshot(imagePath(name, 'zh-CN'), { animations: 'disabled', caret: 'hide', extraViews: zhViews });
 }

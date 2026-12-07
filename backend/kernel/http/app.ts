@@ -150,18 +150,19 @@ export class Http {
   /** A route that changes state: refused below need (operate), then
    * audited as event once the handler answered, with what it acted on
    * (c.var.audit), the path's parameters and how it ended (status; error,
-   * its code). */
+   * its code). A success that changed nothing (c.var.unchanged) is not. */
   mutating(event: string | ((c: Ctx) => string), base: AuditFields = {}, need: Level = 'operate'): MiddlewareHandler<Env> {
     return createMiddleware<Env>(async (c, next) => {
       if (!atLeast(c.var.level, need)) throw forbidden();
       await next();
+      const status = c.res.status;
+      if (c.var.unchanged && status < 400 && !c.error) return;
       const fields: AuditFields = { ...base };
       if (c.var.machine) fields.machine = c.var.machine.id;
       // The path's parameters; a machine's id is its machine field.
       for (const [k, v] of Object.entries(c.req.param() as Record<string, string>))
         if (v && !(k in fields) && !(k === 'id' && c.var.machine)) fields[k] = v;
       for (const [k, v] of Object.entries(c.var.audit)) if (!(k in fields)) fields[k] = v;
-      const status = c.res.status;
       fields.status = status;
       if (status >= 400) fields.error = c.error ? failOf(c.error).code : await codeOf(c.res);
       this.audit(c, typeof event === 'string' ? (c.var.event ?? event) : event(c), fields);

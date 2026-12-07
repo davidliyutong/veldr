@@ -162,16 +162,15 @@ export class MobileCloudClient {
 
   /**
    * Converts the HTTP(S) base URL to the corresponding WebSocket signaling URL.
-   * When `baseUrl === ''` (same-origin relative mode), resolves against `window.location.origin`.
+   * When `baseUrl === ''` (same-origin relative mode), resolves against the page's (or the
+   * Service Worker's) `location.origin`.
    */
   signalingWebSocketUrl(hubId: string, ticket: string): string {
     const rawOrigin =
       this.baseUrl ||
-      (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
-        ? window.location.origin
-        : typeof globalThis.location !== 'undefined' && globalThis.location?.origin && globalThis.location.origin !== 'null'
-          ? globalThis.location.origin
-          : '');
+      (typeof globalThis.location !== 'undefined' && globalThis.location?.origin && globalThis.location.origin !== 'null'
+        ? globalThis.location.origin
+        : '');
     if (!rawOrigin) {
       throw new Error('Cannot resolve relative signaling WebSocket URL without window.location.origin');
     }

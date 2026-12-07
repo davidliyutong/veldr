@@ -40,13 +40,9 @@ import {
 import type ReactMarkdown from 'react-markdown';
 import type { Components, Options } from 'react-markdown';
 import { AlertTriangle, Copy, FileText, Info, Lightbulb, MessageSquareWarning, OctagonAlert } from 'lucide-react';
-import { actions } from '../actions';
-import { CodeIcon } from '../components/icons';
 import { openMenu, type MenuEntry } from '../contextMenu';
-import { isPluginOn } from '../plugins/registry';
-import { findFilePaths, formatPathLocation, mediaExt, parseInlineFilePath } from '../terminal/links';
+import { findFilePaths, formatPathLocation, parseInlineFilePath } from '../terminal/links';
 import { renderMath } from '../terminal/mathRender';
-import { openWebLink } from '../terminal/openLink';
 import { t, type MessageKey } from '../i18n';
 import {
   imageSource,
@@ -59,8 +55,8 @@ import {
   type MarkdownBase,
   type MarkdownFileTarget,
 } from './links';
-import { MachineImage } from '../components/MachineImage';
 import { CodeBlock } from './CodeBlock';
+import { markdownHost } from './host';
 import { displayMath } from './math';
 import { ID_PREFIX } from './sanitize';
 import { isOpenFence } from './streaming';
@@ -347,14 +343,8 @@ function openPathContextMenu(
   if (e.currentTarget.closest('.conv-scroll')) return;
   const entries: MenuEntry[] = [
     { label: t('conversation.menu.openFile'), icon: <FileText />, run: () => invokeOpenPath(onOpenPath, target) },
+    ...(markdownHost.pathMenuEntries?.(base, target) ?? []),
   ];
-  if (base?.m && !mediaExt.test(target.path) && isPluginOn('vscode')) {
-    entries.push({
-      label: t('conversation.menu.openInCode'),
-      icon: <CodeIcon />,
-      run: () => void actions.openInCode(base.m, target.path, target.line, target.col),
-    });
-  }
   entries.push({
     label: t('conversation.menu.copyPath'),
     icon: <Copy />,
@@ -443,11 +433,12 @@ function headingIdFor(slugs: SlugTracker, node: unknown, children: ReactNode): s
 // user's word in the pane.
 function openWebHandler(base: MarkdownBase | undefined, url: string) {
   const m = base && !url.startsWith('mailto:') ? base.m : undefined;
-  return m === undefined
+  const open = markdownHost.openWebLink;
+  return m === undefined || !open
     ? undefined
     : (e: { preventDefault(): void }) => {
         e.preventDefault();
-        openWebLink(url, m, { ask: true });
+        open(url, m, { ask: true });
       };
 }
 
@@ -614,7 +605,8 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
       if (w.pct) style.width = w.pct;
       if (h.pct) style.height = h.pct;
     }
-    if (base && own !== undefined)
+    const MachineImage = markdownHost.MachineImage;
+    if (base && own !== undefined && MachineImage)
       return (
         <MachineImage
           m={base.m}

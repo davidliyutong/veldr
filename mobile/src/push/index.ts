@@ -22,3 +22,16 @@ export {
   type ServiceWorkerRegistrationLike,
   type SubscribeWebPushInput,
 } from './subscription.ts';
+
+export {
+  PushTargetError,
+  renewPushSubscription,
+  reportPushTarget,
+  type PushSubscriptionApi,
+  type PushSubscriptionKeys,
+  type PushTargetOps,
+} from './hubTarget.ts';
+
+export { followPresence, type FollowPresenceOptions, type PresenceOps, type PresencePage } from './presence.ts';
+
+export { notificationText } from './notificationText.ts';

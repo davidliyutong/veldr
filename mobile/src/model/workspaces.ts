@@ -7,7 +7,9 @@
 //   - /api/v1/term `snapshot` / `terminal.list` / `event` (live terminals + detected agents)
 //   - GET /api/p/chat/states + /api/m/{m}/p/chat/chats + /ws `plugin: chat` (chat agents)
 
+import { layoutPlacements, placementOf, type LayoutPlacements } from '../../../backend/shared/push/layout.ts';
 import registry from '../../../spec/generated/registry.json';
+import { t } from '../i18n/index.ts';
 import type { AttentionInboxItem } from '../state/mobileStore.ts';
 
 export type AgentStatus = 'blocked' | 'working' | 'done' | 'idle';
@@ -23,6 +25,9 @@ export interface HubMachineState {
     readonly os?: string;
     readonly arch?: string;
   };
+  /** The Hub's connection to the machine's terminal core, while it has one
+   * (or a desktop client follows the machine). */
+  readonly hc?: { readonly state?: string };
 }
 
 export interface HubTerminalRecord {
@@ -37,8 +42,19 @@ export interface HubTerminalRecord {
   readonly foreground?: { readonly name?: string; readonly cwd?: string } | null;
   readonly agent?: string;
   readonly agent_status?: string;
+  /** When the Hub saw the agent's status begin (ms); a Hub of an earlier
+   * release does not tell it. */
+  readonly agent_status_ms?: number;
   readonly created_ms?: number;
   readonly [key: string]: unknown;
+}
+
+/** When a terminal's agent last changed, as far as the phone knows: when
+ * the Hub saw its status begin, else (a Hub of an earlier release) when its
+ * terminal started; 0 when neither is known. */
+export function terminalAgentChangedAt(rec: HubTerminalRecord): number {
+  const at = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  return at(rec.agent_status_ms) || at(rec.created_ms);
 }
 
 export interface HubChatState {
@@ -68,10 +84,16 @@ export interface ParsedLayoutWorkspace {
   readonly id: string;
   readonly name: string;
   readonly cwd: string;
+  /** The workspace itself is muted. */
   readonly muted: boolean;
   readonly terminals: readonly string[];
   readonly terminalTabNames: Readonly<Record<string, string>>;
   readonly chats: readonly ParsedLayoutChatRef[];
+  /** The terminals and chats of its panes that are muted as the Hub counts
+   * them for notifications (backend/shared/push/layout.ts): every pane of
+   * the layout that holds one is in a muted tab or workspace. */
+  readonly mutedTerminals: readonly string[];
+  readonly mutedChats: readonly string[];
 }
 
 export interface WorkspaceAgentItem {
@@ -94,6 +116,12 @@ export interface WorkspaceAgentItem {
   readonly terminal?: string;
   readonly cols?: number;
   readonly rows?: number;
+  /** In one of the workspace's panes (its layout's leaves); else matched
+   * to the workspace by its folder. */
+  readonly inPane: boolean;
+  /** Every pane it is in is in a muted tab or workspace: no badge, alert or
+   * notification tells of it, as in the desktop app. */
+  readonly muted: boolean;
 }
 
 export interface WorkspaceTerminalItem {
@@ -107,6 +135,14 @@ export interface WorkspaceTerminalItem {
   readonly cwd: string;
   readonly cols?: number;
   readonly rows?: number;
+  /** Its folder, the home folder as `~`. */
+  readonly displayCwd: string;
+  /** In one of the workspace's panes; else matched to it by its folder. */
+  readonly inPane: boolean;
+  /** Every pane it is in is in a muted tab or workspace. */
+  readonly muted: boolean;
+  /** When it was started (ms), when known. */
+  readonly createdAt?: number;
 }
 
 export interface MobileWorkspace {
@@ -127,10 +163,19 @@ export interface MobileWorkspace {
   readonly doneCount: number;
 }
 
+/** A permission a chat waits on: its request id, what it asks, and its
+ * options (an answer names one). */
 export interface PendingApprovalHint {
   readonly approvalId: string;
   readonly title: string;
   readonly detail: string;
+  readonly options?: readonly PermissionOptionHint[];
+}
+
+export interface PermissionOptionHint {
+  readonly optionId: string;
+  readonly kind: string;
+  readonly name?: string;
 }
 
 const CHAT_ID_RE = /^c[0-9a-f]{16}$/;
@@ -147,7 +192,7 @@ const AGENT_TITLES: ReadonlyMap<string, string> = new Map(
 /** Human-readable name for a coding agent id (e.g. "claude" -> "Claude Code"). */
 export function displayAgentName(agent: string | undefined | null): string {
   const raw = (agent ?? '').trim();
-  if (!raw) return 'Agent';
+  if (!raw) return t('agent.generic');
   return AGENT_TITLES.get(raw.toLowerCase()) ?? raw.charAt(0).toUpperCase() + raw.slice(1);
 }
 
@@ -277,11 +322,28 @@ function parseWorkspaceTabs(rawTabs: unknown): {
   return { terminals, terminalTabNames, chats };
 }
 
+/** The terminals and chats of a workspace's panes that are muted as the Hub
+ * counts them (placementOf): in no pane of an unmuted tab of an unmuted
+ * workspace. */
+function mutedSessions(
+  placements: LayoutPlacements | null,
+  parsed: { terminals: readonly string[]; chats: readonly ParsedLayoutChatRef[] },
+) {
+  if (!placements) return { mutedTerminals: [], mutedChats: [] };
+  return {
+    mutedTerminals: parsed.terminals.filter((terminal) => placementOf(placements, { terminal }) === 'muted'),
+    mutedChats: parsed.chats.map((c) => c.chatId).filter((chatId) => placementOf(placements, { chatId }) === 'muted'),
+  };
+}
+
 /** Parses a machine's `layout` document (`doc.get { name: 'layout' }`) into workspaces. */
 export function parseHubLayout(raw: unknown): ParsedLayoutWorkspace[] {
   // Handle both `{ version, value }` envelope from doc.get and a raw layout object.
   const value = isObj(raw) && 'value' in raw && !('workspaces' in raw) && !('tabs' in raw) ? raw.value : raw;
   if (!isObj(value)) return [];
+  // Which sessions are muted, read as the Hub reads it for the phones'
+  // notifications: a tab's `muted` and its workspace's.
+  const placements = layoutPlacements(value);
 
   if (Array.isArray(value.workspaces)) {
     const out: ParsedLayoutWorkspace[] = [];
@@ -301,6 +363,7 @@ export function parseHubLayout(raw: unknown): ParsedLayoutWorkspace[] {
         terminals: parsed.terminals,
         terminalTabNames: parsed.terminalTabNames,
         chats: parsed.chats,
+        ...mutedSessions(placements, parsed),
       });
     }
     return out;
@@ -318,6 +381,7 @@ export function parseHubLayout(raw: unknown): ParsedLayoutWorkspace[] {
         terminals: parsed.terminals,
         terminalTabNames: parsed.terminalTabNames,
         chats: parsed.chats,
+        ...mutedSessions(placements, parsed),
       },
     ];
   }
@@ -459,7 +523,9 @@ function findMatchingWorkspaceIndex(workspaces: readonly ParsedLayoutWorkspace[]
 }
 
 /** Builds the full ordered list of workspaces across all machines, including
- * chat agents, terminal-hosted agents, and interactive terminals inside each workspace. */
+ * chat agents, terminal-hosted agents, and interactive terminals inside each
+ * workspace: those in its panes (inPane), then the chats and terminals of no
+ * pane matched to it by their folder (or to the machine's other sessions). */
 export function buildWorkspaces(input: {
   readonly machines: readonly HubMachineState[];
   readonly layouts: Readonly<Record<string, readonly ParsedLayoutWorkspace[]>>;
@@ -518,7 +584,9 @@ export function buildWorkspaces(input: {
       chatId: string,
       state: HubChatState | undefined,
       leaf?: ParsedLayoutChatRef,
+      muted = false,
     ): WorkspaceAgentItem => {
+      const inPane = leaf !== undefined;
       const agent = state?.kind || leaf?.agent || 'agent';
       const status = normalizeAgentStatus(state?.status, state?.state, state?.unread);
       const title = state?.title?.trim() || leaf?.title?.trim() || leaf?.tabName?.trim() || displayAgentName(agent);
@@ -542,10 +610,18 @@ export function buildWorkspaces(input: {
         seq: state?.seq,
         unread: state?.unread,
         updatedAt: parseTimestamp(state?.updated),
+        inPane,
+        muted,
       };
     };
 
-    const addTerminalRecord = (bucket: MutableWorkspace, rec: HubTerminalRecord, tabName?: string): void => {
+    const addTerminalRecord = (
+      bucket: MutableWorkspace,
+      rec: HubTerminalRecord,
+      inPane: boolean,
+      tabName?: string,
+      muted = false,
+    ): void => {
       const cwd = terminalDirectory(rec) || bucket.cwd;
       if (!bucket.firstDir && cwd) bucket.firstDir = cwd;
       const wsTitle = workspaceDisplayTitle(bucket, home, bucket.firstDir);
@@ -565,10 +641,12 @@ export function buildWorkspaces(input: {
           status: normalizeAgentStatus(rec.agent_status),
           title,
           cwd,
-          updatedAt: typeof rec.created_ms === 'number' ? rec.created_ms : 0,
+          updatedAt: terminalAgentChangedAt(rec),
           terminal: rec.address,
           ...(cols !== undefined ? { cols } : {}),
           ...(rows !== undefined ? { rows } : {}),
+          inPane,
+          muted,
         });
       } else {
         bucket.terminals.push({
@@ -580,8 +658,12 @@ export function buildWorkspaces(input: {
           terminal: rec.address,
           title,
           cwd,
+          displayCwd: shortenHome(cwd, home),
           ...(cols !== undefined ? { cols } : {}),
           ...(rows !== undefined ? { rows } : {}),
+          inPane,
+          muted,
+          ...(typeof rec.created_ms === 'number' ? { createdAt: rec.created_ms } : {}),
         });
       }
     };
@@ -594,13 +676,13 @@ export function buildWorkspaces(input: {
         const rec = termMap[addr];
         if (!rec || !isTerminalLive(rec)) continue;
         placedTerms.add(addr);
-        addTerminalRecord(bucket, rec, ws.terminalTabNames[addr]);
+        addTerminalRecord(bucket, rec, true, ws.terminalTabNames[addr], ws.mutedTerminals.includes(addr));
       }
       for (const leaf of ws.chats) {
         const state = chatMap[leaf.chatId];
         if (state?.state === 'deleted') continue;
         placedChats.add(leaf.chatId);
-        bucket.agents.push(makeChatAgent(bucket, leaf.chatId, state, leaf));
+        bucket.agents.push(makeChatAgent(bucket, leaf.chatId, state, leaf, ws.mutedChats.includes(leaf.chatId)));
       }
     }
 
@@ -643,7 +725,7 @@ export function buildWorkspaces(input: {
       const idx = findMatchingWorkspaceIndex(layoutWs, terminalDirectory(rec));
       const bucket = idx >= 0 ? buckets[idx]! : ensureFallback();
       placedTerms.add(rec.address);
-      addTerminalRecord(bucket, rec);
+      addTerminalRecord(bucket, rec, false);
     }
 
     const allBuckets = fallbackBucket ? [...buckets, fallbackBucket] : buckets;
@@ -685,6 +767,17 @@ export function buildWorkspaces(input: {
   return out;
 }
 
+/** Whether a machine's terminal or chat is muted in its layout (every pane
+ * holding it is in a muted tab or workspace): its transitions are not told. */
+export function sessionMuted(
+  layout: readonly ParsedLayoutWorkspace[] | undefined,
+  session: { readonly terminal?: string; readonly chatId?: string },
+): boolean {
+  if (!layout) return false;
+  const { terminal, chatId } = session;
+  return layout.some((ws) => (terminal ? ws.mutedTerminals.includes(terminal) : !!chatId && ws.mutedChats.includes(chatId)));
+}
+
 /** Projects all agents needing a decision (`blocked`/`approval`) or finished (`done`)
  * across both chat agents and terminal agents into the unified Attention Inbox. */
 export function buildAttentionInbox(input: {
@@ -699,6 +792,8 @@ export function buildAttentionInbox(input: {
   for (const ws of input.workspaces) {
     for (const agent of ws.agents) {
       if (agent.status !== 'blocked' && agent.status !== 'done') continue;
+      // A muted session asks for nothing, as the desktop app's inbox omits it.
+      if (agent.muted) continue;
       if (agent.source === 'chat' && agent.chatId) {
         const approvalKey = `${agent.machineId}:${agent.chatId}`;
         const pending = input.pendingApprovals?.[approvalKey];

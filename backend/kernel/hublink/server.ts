@@ -9,6 +9,11 @@
 //   - Enforces max 8 concurrent sessions, per-session concurrent request /
 //     channel / forward / reassembly limits, and immediate teardown on device
 //     revocation or user disablement.
+//   - A phone's new session ends its other sessions once it answered a PING
+//     (holding the session's keys: a replayed handshake message never does),
+//     before the session limit is checked, so a phone that locked or changed
+//     networks is not kept out by its own dead sessions; every open session's
+//     peer is probed (L1 PING) and its session ends when it stops answering.
 //   - Unknown devices enter `mode: 'pairing'` as the policy (HublinkPolicy)
 //     allows for the way they came: over a dial relay or a direct client.sock
 //     connection when pair requests or pairing codes are on, over WSS and any
@@ -23,12 +28,17 @@
 //   - Authenticated sessions dispatch HTTP requests and WebSocket channels
 //     through `Hub.fetch` with `Peer.user`, `Peer.deviceClass`, `Peer.deviceId`,
 //     and session-derived `Peer.verifyKey`, and serve `forward` streams on `bulk`.
+//   - Each session keeps whether its client shows its app (`Peer.presence`,
+//     in memory, gone with the session; a session starts shown), and
+//     onPresence tells when a device's sessions or that changed, once a
+//     phone's new session took the place of its old ones.
 import { rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { makeRun } from '#shared/host/hostdirs.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
+import { keepAlive, probePeer } from '#shared/proto/hublink/liveness.ts';
 import { acceptServerSession, type DeviceLookupResult, type HublinkSession } from '#shared/proto/hublink/session.ts';
 import { listenSocket, type SocketServer } from '#shared/proto/hublink/socket.ts';
 import type { Transport, TransportKind } from '#shared/proto/hublink/transport.ts';
@@ -48,12 +58,18 @@ import {
   DEFAULT_MAX_SESSION_RECV_BYTES,
   DEFAULT_MAX_STREAM_RECV_BYTES,
   DEFAULT_PAIRING_IDLE_MS,
+  DEFAULT_PROBE_INTERVAL_MS,
+  DEFAULT_PROBE_MISSES,
+  DEFAULT_PROBE_TIMEOUT_MS,
+  DEFAULT_REPLACE_CONFIRM_MS,
+  GOAWAY_GRACE_MS,
   HUBLINK_SERVER_CAPS,
   HandshakeBudget,
   HublinkCloseReason,
   budgetOf,
   entryOf,
   remoteHost,
+  replacesOwnSessions,
   type ActiveSession,
   type Entry,
   type HublinkServerOptions,
@@ -71,10 +87,15 @@ export {
   DEFAULT_MAX_SESSION_RECV_BYTES,
   DEFAULT_MAX_STREAM_RECV_BYTES,
   DEFAULT_PAIRING_IDLE_MS,
+  DEFAULT_PROBE_INTERVAL_MS,
+  DEFAULT_PROBE_MISSES,
+  DEFAULT_PROBE_TIMEOUT_MS,
+  DEFAULT_REPLACE_CONFIRM_MS,
   HUBLINK_SERVER_CAPS,
   HublinkCloseReason,
   PAIRING_REQUEST_CAPABILITY,
   VAULT_PROOF_CAPABILITY,
+  replacesOwnSessions,
   type HublinkServerOptions,
 } from './server/types.ts';
 export { openHublinkForward, submitHublinkPairRequest } from './server/client.ts';
@@ -91,6 +112,10 @@ export class HublinkServer {
   private readonly maxSessionRecvBytes: number;
   private readonly maxSessionReassemblyBytes: number;
   private readonly pairingIdleMs: number;
+  private readonly probeIntervalMs: number;
+  private readonly probeTimeoutMs: number;
+  private readonly probeMisses: number;
+  private readonly replaceConfirmMs: number;
   private readonly sessions = new Set<ActiveSession>();
   private readonly unsubs: Array<() => void> = [];
   private socketServer?: SocketServer;
@@ -100,6 +125,9 @@ export class HublinkServer {
   private readonly handshakingFrom = new Map<string, number>();
   private closed = false;
   private currentPolicy: HublinkPolicy;
+  private readonly presenceFns = new Set<(deviceId: string) => void>();
+  /** The devices whose presence changed since the listeners were last told. */
+  private readonly presenceChanged = new Set<string>();
 
   constructor(opts: HublinkServerOptions) {
     this.opts = opts;
@@ -114,6 +142,10 @@ export class HublinkServer {
     this.maxSessionRecvBytes = opts.maxSessionRecvBytes ?? DEFAULT_MAX_SESSION_RECV_BYTES;
     this.maxSessionReassemblyBytes = opts.maxSessionReassemblyBytes ?? DEFAULT_MAX_SESSION_REASSEMBLY_BYTES;
     this.pairingIdleMs = opts.pairingIdleMs ?? DEFAULT_PAIRING_IDLE_MS;
+    this.probeIntervalMs = opts.probeIntervalMs ?? DEFAULT_PROBE_INTERVAL_MS;
+    this.probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+    this.probeMisses = opts.probeMisses ?? DEFAULT_PROBE_MISSES;
+    this.replaceConfirmMs = opts.replaceConfirmMs ?? DEFAULT_REPLACE_CONFIRM_MS;
 
     // Revoking a device immediately closes all of its active hublink sessions.
     this.unsubs.push(opts.devices.onRevoke((dev) => this.disconnectDevice(dev.id, HublinkCloseReason.DeviceRevoked)));
@@ -153,6 +185,52 @@ export class HublinkServer {
     const ids = new Set<string>();
     for (const active of this.sessions) if (active.device) ids.add(active.device.id);
     return [...ids];
+  }
+
+  /** The ids of the paired devices with an open session whose client shows
+   * its app (one that never said otherwise does). */
+  foregroundDeviceIds(): string[] {
+    const ids = new Set<string>();
+    for (const active of this.sessions) if (active.device && active.foreground) ids.add(active.device.id);
+    return [...ids];
+  }
+
+  /** Calls fn with a device whose sessions, or whether they show its app,
+   * changed: a session of it opened or ended, or its client said its app was
+   * shown or hidden. It is called once the change settled (a microtask
+   * later), so a phone's new session that took the place of its old ones is
+   * one change, never the device gone in between; nothing is told while the
+   * server closes. Returns what stops it. */
+  onPresence(fn: (deviceId: string) => void): () => void {
+    this.presenceFns.add(fn);
+    return () => void this.presenceFns.delete(fn);
+  }
+
+  private presenceChange(deviceId: string): void {
+    if (this.closed || this.presenceFns.size === 0) return;
+    const first = this.presenceChanged.size === 0;
+    this.presenceChanged.add(deviceId);
+    if (!first) return;
+    queueMicrotask(() => {
+      const ids = [...this.presenceChanged];
+      this.presenceChanged.clear();
+      if (this.closed) return;
+      for (const id of ids)
+        for (const fn of [...this.presenceFns]) {
+          try {
+            fn(id);
+          } catch (e) {
+            this.opts.logger(`hublink presence: ${(e as Error).message}`);
+          }
+        }
+    });
+  }
+
+  /** Sets whether the client of active shows its app (Peer.presence). */
+  private setForeground(active: ActiveSession, foreground: boolean): void {
+    if (active.closed || !active.device || active.foreground === foreground) return;
+    active.foreground = foreground;
+    this.presenceChange(active.device.id);
   }
 
   /** Closes every session relayed by dial (SSH), paired or pairing-only. */
@@ -202,6 +280,16 @@ export class HublinkServer {
     let n = 0;
     for (const active of this.sessions) if (active.session.mode === 'pairing') n++;
     return n;
+  }
+
+  /** The open sessions of a paired device. */
+  private sessionsOf(deviceId: string): ActiveSession[] {
+    return [...this.sessions].filter((a) => a.device?.id === deviceId);
+  }
+
+  /** Whether a new session of device would end others of its own. */
+  private replaces(device: PairedDevice): boolean {
+    return replacesOwnSessions(device) && this.sessionsOf(device.id).length > 0;
   }
 
   private serverHello(): Hello {
@@ -277,8 +365,11 @@ export class HublinkServer {
       transport.close('server closed');
       return;
     }
+    // With every session slot taken the handshake still runs (within its
+    // budget): a phone's new session may take the place of its own, else
+    // lookupDevice drops the connection with max_sessions.
     const budget = budgetOf(entry);
-    if (this.sessions.size >= this.maxSessions || this.handshaking[budget] >= this.maxSessions) {
+    if (this.handshaking[budget] >= this.maxSessions) {
       transport.close(HublinkCloseReason.MaxSessions);
       return;
     }
@@ -304,15 +395,19 @@ export class HublinkServer {
     const lookupDevice = (clientStaticPubKey: Uint8Array): DeviceLookupResult => {
       const pubkeyHex = normalizeX25519Pubkey(clientStaticPubKey);
       if (!pubkeyHex) return { status: 'unknown', allowPairing: false };
+      const full = this.sessions.size >= this.maxSessions;
       const dev = this.opts.devices.findByPubkey(pubkeyHex);
       if (dev) {
+        if (full && !this.replaces(dev)) return { status: 'drop', reason: HublinkCloseReason.MaxSessions };
         this.opts.devices.touchLastSeen(dev.id);
         return { status: 'ok', deviceId: dev.id, principal: dev };
       }
       if (this.opts.devices.isRevoked(pubkeyHex)) {
         return { status: 'revoked' };
       }
-      return { status: 'unknown', allowPairing: this.pairingAllowed(entry) };
+      const allowPairing = this.pairingAllowed(entry);
+      if (allowPairing && full) return { status: 'drop', reason: HublinkCloseReason.MaxSessions };
+      return { status: 'unknown', allowPairing };
     };
 
     let session: HublinkSession;
@@ -340,6 +435,26 @@ export class HublinkServer {
     } catch {
       handshakeDone();
       return;
+    }
+
+    // A phone's new session takes the place of its others (dead ones, as a
+    // rule) once it answered a PING: frames of the session prove its peer
+    // holds the session's keys, which a replayed first handshake message
+    // does not. It keeps its handshake slot meanwhile.
+    const pending = session.mode === 'normal' ? (session.principal as PairedDevice | undefined) : undefined;
+    if (pending && this.replaces(pending)) {
+      const confirmed = await probePeer(session.mux, this.replaceConfirmMs);
+      if (!confirmed || this.closed) {
+        handshakeDone();
+        session.close(this.closed ? 'server closed' : HublinkCloseReason.PeerUnresponsive);
+        return;
+      }
+      for (const old of this.sessionsOf(pending.id)) {
+        // Its slot and work end now; its transport a moment after a GOAWAY,
+        // from which the old peer, if it is still there, learns why.
+        this.finishSession(old, HublinkCloseReason.SessionReplaced);
+        old.session.mux.goaway(0, HublinkCloseReason.SessionReplaced, GOAWAY_GRACE_MS);
+      }
     }
     handshakeDone();
 
@@ -380,10 +495,25 @@ export class HublinkServer {
       activeRequests: 0,
       activeChannels: 0,
       activeForwards: 0,
+      foreground: true,
       closed: false,
     };
     activeRef = active;
     this.sessions.add(active);
+    if (device) this.presenceChange(device.id);
+
+    if (this.probeIntervalMs > 0) {
+      active.stopProbe = keepAlive(session.mux, {
+        intervalMs: this.probeIntervalMs,
+        timeoutMs: this.probeTimeoutMs,
+        misses: this.probeMisses,
+        onDead: () => {
+          if (active.closed) return;
+          active.session.close(HublinkCloseReason.PeerUnresponsive);
+          this.finishSession(active, HublinkCloseReason.PeerUnresponsive);
+        },
+      });
+    }
 
     if (session.mode === 'pairing' && this.pairingIdleMs > 0) {
       active.pairingTimer = setTimeout(() => {
@@ -421,12 +551,15 @@ export class HublinkServer {
       clearTimeout(active.pairingTimer);
       active.pairingTimer = undefined;
     }
+    active.stopProbe?.();
+    active.stopProbe = undefined;
     this.sessions.delete(active);
     active.abort.abort();
     for (const fw of [...active.forwards]) fw.close(reason);
     active.forwards.clear();
 
     const { device, session, remote } = active;
+    if (device) this.presenceChange(device.id);
     this.opts.audit.log(
       device ? { user: device.user, ...(remote ? { remote } : {}) } : remote ? { remote } : null,
       'hublink.session_close',
@@ -459,6 +592,7 @@ export class HublinkServer {
             session,
             s,
           ),
+        setForeground: (a, foreground) => this.setForeground(a, foreground),
       },
       active,
       stream,

@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
-import { Access, type Level } from '../access/index.ts';
+import { Caller } from '../access/caller.ts';
+import { Access, type Grant, type Level } from '../access/index.ts';
 import type { Audit, AuditFields } from '../audit.ts';
 import { Http } from '../http/app.ts';
 import { Guard } from '../http/guard.ts';
@@ -33,7 +34,7 @@ const MODULE = defineModule({
 /** The hub's remote publishing: admin settings. */
 const ADMIN_KEYS = Object.values(RemoteKey);
 
-function setup(o: { level?: Level; remote?: boolean } = {}) {
+function setup(o: { level?: Level; remote?: boolean; grants?: readonly Grant[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'config-routes-'));
   temps.push(dir);
   const settingsFile = settingsPath(dir, 'dev');
@@ -41,11 +42,16 @@ function setup(o: { level?: Level; remote?: boolean } = {}) {
   const keybindings = new Keybindings(besideSettings(settingsFile, 'keybindings'));
   const audited: { event: string; fields?: AuditFields }[] = [];
   const audit: Audit = { log: (_who, event, fields) => void audited.push({ event, fields }) };
-  const machines: Record<string, Partial<Machine>> = { local: { id: 'local', local: true }, m1: { id: 'm1', local: false } };
+  const machines: Record<string, Partial<Machine>> = {
+    local: { id: 'local', local: true },
+    m1: { id: 'm1', local: false },
+    m2: { id: 'm2', local: false },
+  };
+  const access = new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]);
   const http = new Http({
     guard: new Guard(),
     audit,
-    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
+    access,
     logger: discard,
     machine: (id) => machines[id] as Machine | undefined,
   });
@@ -67,7 +73,7 @@ function setup(o: { level?: Level; remote?: boolean } = {}) {
     stopSettings();
     stopUi();
   };
-  const call = async (method: string, path: string, body?: unknown, desktop = false) => {
+  const call = async (method: string, path: string, body?: unknown, desktop = false, user?: string) => {
     const res = await http.app.request(
       path,
       {
@@ -75,11 +81,11 @@ function setup(o: { level?: Level; remote?: boolean } = {}) {
         headers: { Host: 'localhost:7780', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
       },
-      { desktop, remote: desktop ? undefined : '127.0.0.1' },
+      { desktop, remote: desktop ? undefined : '127.0.0.1', user },
     );
     return { status: res.status, body: (await res.json()) as Record<string, any> };
   };
-  return { dir, settings, keybindings, http, pages, uiPages, call, audited, pushed, uiPushed, stop };
+  return { dir, settings, keybindings, http, access, pages, uiPages, call, audited, pushed, uiPushed, stop };
 }
 
 describe('settings routes', () => {
@@ -228,6 +234,36 @@ describe('settings routes', () => {
     expect(await admin.call('PUT', '/api/backend/settings', { key: RemoteKey.Ssh, value: 'on' }, true)).toMatchObject({ status: 200 });
     admin.stop();
   });
+});
+
+// A machine's own values (and the problems of its block) reach the users
+// who may know of the machine, over HTTP and on /ws: a user granted one
+// machine reads the global values and that machine's, not another's.
+test("the machines' own settings by the caller's grants", async () => {
+  const { call, settings, pages, access, stop } = setup({
+    grants: [
+      { subject: 'owner', tag: '*', level: 'admin' },
+      { subject: 'alice', tag: 'machine:m1', level: 'operate' },
+    ],
+  });
+  settings.set('s.remote', 'm1', false);
+  settings.set('s.remote', 'm2', false);
+  const own = (body: Record<string, any>) => Object.keys(body.values['s.remote'].machines ?? {}).sort();
+  for (const path of ['/api/settings', '/api/backend/settings']) {
+    expect([path, own((await call('GET', path, undefined, false, 'alice')).body)]).toEqual([path, ['m1']]);
+    expect([path, own((await call('GET', path, undefined, false, 'owner')).body)]).toEqual([path, ['m1', 'm2']]);
+  }
+  const got: Array<Record<string, any>> = [];
+  pages.connect(
+    { send: (d) => void got.push(JSON.parse(d as string)), buffered: 0, close() {} },
+    { client: 'remote', level: 'view', who: { user: 'alice' }, caller: new Caller(access, { user: 'alice' }, 'remote', 'mobile') },
+  );
+  settings.set('s.remote', 'm2', true);
+  expect(own(got.filter((m) => m.t === 'settings').at(-1)!)).toEqual(['m1']);
+  // Granted m2 too, she reads both.
+  access.setGrant({ subject: 'alice', tag: 'machine:m2', level: 'view' });
+  expect(own((await call('GET', '/api/settings', undefined, false, 'alice')).body)).toEqual(['m1', 'm2']);
+  stop();
 });
 
 describe('keybindings routes', () => {

@@ -5,14 +5,19 @@
 // connection to the machine's terminal core (backend.ts). The terminal
 // core's status, its start, stop and restart from the UI, and what macOS's
 // Full Disk Access lets a machine's processes do are routes of their own.
+// The hub reads the cores' documents itself too (readDoc, onDocChange: the
+// layout, for the phones' notifications), and follows machines itself
+// (observe) so that their terminals' agents are detected while no client
+// follows them (the phones' notifications and home list).
 import { Op, type CoreChoice, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
+import type { Machines } from '#kernel/machines/manager.ts';
 import { SSH_ENV } from '#kernel/config/ui/index.ts';
 import { TERMINAL_CORE } from '#features/machines/settings.ts';
 import type { Client } from '#kernel/http/env.ts';
-import { Backend } from './backend.ts';
+import { readDocOnce, type Backend } from './backend.ts';
 import { Switchboard } from './switchboard.ts';
 import { hcStatus, online, type HCSource } from './lifecycle.ts';
 import { Code } from './messages.ts';
@@ -54,6 +59,19 @@ export interface TerminalsFeature extends FeatureDef {
   existing(machine: string): Backend | undefined;
   /** The shells of a machine's terminals, while its backend is connected. */
   shells(machine: string): Shells | undefined;
+  /** A document of a machine's terminal core (doc.get's answer): over its
+   * backend's connection while that is ready (watched: onDocChange tells of
+   * the document's changes from then on), else over a connection of its own
+   * that ends with the read and starts no core. */
+  readDoc(machine: string, name: string, signal: AbortSignal): Promise<{ doc: unknown; watched: boolean }>;
+  /** Calls fn when a document of a machine's terminal core changed (its
+   * name), or, without a name, when any may have: the backend's connection
+   * came, went or missed events. Returns what stops it. */
+  onDocChange(fn: (machine: string, name?: string) => void): () => void;
+  /** Follows a machine for the hub until the function returned is called:
+   * its terminals' agents are detected, and told on /ws, while no client
+   * follows it; no terminal core is started for it. */
+  observe(machine: string): () => void;
 }
 
 const ACTIONS = new Set(['start', 'stop', 'restart']);
@@ -68,12 +86,26 @@ function mustBeOnline(m: Machine): void {
 
 export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
   let board: Switchboard | undefined;
+  let machines: Machines | undefined;
+  let dialMs = DEFAULT_TIMING.dialMs;
+  const docListeners = new Set<(machine: string, name?: string) => void>();
+  const docChanged = (machine: string, name?: string) => {
+    for (const fn of [...docListeners]) {
+      try {
+        fn(machine, name);
+      } catch {
+        // a listener's failure is its own
+      }
+    }
+  };
   const def = defineFeature({
     id: 'terminals',
     toggle: false,
     audit: 'term',
     setup(ctx) {
       const timing: Timing = { ...DEFAULT_TIMING, ...o.timing };
+      machines = ctx.machines;
+      dialMs = timing.dialMs;
       // The machines feature's setting; a hub without it starts auto.
       const coreChoice = (m: Machine): CoreChoice => {
         try {
@@ -108,6 +140,7 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
             if (changes.some((c) => c.key === 'plugins.agents.enabled' && c.machine === '')) changed();
           }),
         onReady: o.onReady,
+        onDoc: docChanged,
         coreChoice,
         timing,
         maxBuffered: o.maxBuffered ?? 64 << 20,
@@ -225,6 +258,21 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
     shells: (machine: string) => {
       const b = board?.existing(machine);
       return b?.connection() ? shells(b) : undefined;
+    },
+    async readDoc(machine: string, name: string, signal: AbortSignal) {
+      const conn = board?.existing(machine)?.connection();
+      if (conn) return { doc: await conn.call('doc.get', { name }, { signal }), watched: true };
+      const m = machines?.get(machine);
+      if (!m) throw new Fail('unknown_machine', 404, `unknown machine ${machine}`);
+      mustBeOnline(m);
+      return { doc: await readDocOnce(m, name, signal, dialMs), watched: false };
+    },
+    onDocChange(fn: (machine: string, name?: string) => void) {
+      docListeners.add(fn);
+      return () => void docListeners.delete(fn);
+    },
+    observe(machine: string) {
+      return board?.observe(machine) ?? (() => {});
     },
   });
 }

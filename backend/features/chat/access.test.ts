@@ -4,6 +4,8 @@
 // open (docs/features/37-agent-chats.md, 08-web-access-and-security.md).
 import { afterEach, describe, expect, test } from 'bun:test';
 import * as chat from '#shared/proto/chatproto/index.ts';
+import type { DeviceClass } from '#kernel/access/index.ts';
+import { channelPair } from '#kernel/channel.ts';
 import { waitFor } from '#kernel/testing.ts';
 import { errCode, rig, testChat, type Msg, type Rig, type RigOptions, type TestPage } from './testing.ts';
 
@@ -166,5 +168,74 @@ describe('a change of the grants', () => {
     expect(r.host.requests.at(-1)).toEqual({ op: 'attach', chat: id });
     pg.send(prompt('p1', 'gpu', id));
     expect(await pg.expect('ack')).toEqual({ t: 'ack', id: 'p1' });
+  });
+});
+
+// The chats' states on the pages' event channel (/ws) and their snapshot
+// (GET /api/p/chat/states): each machine's to the users who may view its
+// chats, as its routes would let them, a phone's among them; a grant taken
+// away stops them on the page already open.
+describe('the chats’ states', () => {
+  /** A /ws page of user: the machines of the chats' states it heard. */
+  async function events(r: Rig, user: string, deviceClass: DeviceClass = 'desktop') {
+    const got: Array<Record<string, unknown>> = [];
+    const { a, b } = channelPair();
+    const res = await r.request('GET', '/ws', {
+      user,
+      deviceClass,
+      upgrade: (open) => {
+        b.adopt(open);
+        return new Response(null);
+      },
+    });
+    expect(res.status).toBe(200);
+    a.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string) as Record<string, unknown>) }));
+    return () => got.filter((m) => m.t === 'plugin' && m.plugin === 'chat').map((m) => m.m as string);
+  }
+  const snapshot = async (r: Rig, user: string, deviceClass: DeviceClass = 'desktop') => {
+    const res = await r.request('GET', '/api/p/chat/states', { user, deviceClass });
+    expect(res.status).toBe(200);
+    return Object.keys(((await res.json()) as { machines: Record<string, unknown> }).machines).sort();
+  };
+
+  test('by the machines whose chats a page may view, live', async () => {
+    const r = await start({
+      grants: [
+        { subject: 'owner', tag: '*', level: 'admin' },
+        { subject: 'alice', tag: 'machine:gpu', level: 'operate' },
+        { subject: 'alice', tag: 'machine:box', level: 'view' },
+        { subject: 'bob', tag: 'machine:box', level: 'operate' },
+      ],
+    });
+    await r.setEnabled('box', true);
+    newChat(r);
+    const alice = await events(r, 'alice');
+    const bob = await events(r, 'bob');
+    const phone = await events(r, 'owner', 'mobile');
+    r.start();
+    await waitFor('the states of both machines', () => new Set(r.broadcasts.map((b) => b.m)).size === 2);
+    await waitFor('the pages to hear them', () => new Set(phone()).size === 2);
+    expect([[...new Set(alice())].sort(), [...new Set(bob())], [...new Set(phone())].sort()]).toEqual([
+      ['box', 'gpu'],
+      ['box'],
+      ['box', 'gpu'],
+    ]);
+    // The snapshot a page starts from: the same machines, for a user granted
+    // machines only too (a discovery read, as the chats' WebSocket).
+    expect([await snapshot(r, 'alice'), await snapshot(r, 'bob'), await snapshot(r, 'owner', 'mobile')]).toEqual([
+      ['box', 'gpu'],
+      ['box'],
+      ['box', 'gpu'],
+    ]);
+    expect((await r.request('GET', '/api/p/chat/states', { user: 'nobody' })).status).toBe(403);
+
+    // Alice may no longer view box's chats: nothing more of them reaches her
+    // open page, nor her snapshot.
+    r.access.deleteGrant('alice', 'machine:box');
+    const [before, phoneBefore] = [alice().length, phone().length];
+    for (const m of ['box', 'gpu']) r.board.o.broadcast({ t: 'states', states: [], full: false, rev: 1_000_000 }, m);
+    await waitFor('the phone to hear both', () => phone().length >= phoneBefore + 2);
+    expect([alice().slice(before).includes('gpu'), alice().slice(before).includes('box')]).toEqual([true, false]);
+    expect(await snapshot(r, 'alice')).toEqual(['gpu']);
   });
 });

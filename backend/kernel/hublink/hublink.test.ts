@@ -583,7 +583,8 @@ describe('P6 restricted SSH unknown-device pairing-only mode', () => {
     const caps = (await capsRes.json()) as { user: string; machines: Record<string, { canOperate: boolean }> };
     expect(caps.user).toBe('alice');
     expect(caps.machines.m1?.canOperate).toBe(true);
-    expect(caps.machines.local?.canOperate).toBe(false);
+    // A machine it holds no level on is none it knows of.
+    expect(caps.machines.local).toBeUndefined();
   });
 
   test('enforces 16 pending pair request cap across unknown devices', async () => {

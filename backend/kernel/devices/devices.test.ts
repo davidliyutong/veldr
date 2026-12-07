@@ -14,8 +14,10 @@ import { Guard } from '../http/guard.ts';
 import { Machines } from '../machines/manager.ts';
 import { Registry } from '../machines/registry.ts';
 import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
+import { openShared } from '#shared/store/index.ts';
 import {
   MAX_PAIRED_DEVICES,
+  MIGRATIONS,
   PairedDevices,
   ensureOwnerRecovery,
   ephemeralHubIdentity,
@@ -237,6 +239,288 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
       expect(delBody.revoked).toBe(dev.id);
       expect(devices.list()).toHaveLength(0);
       expect(records.some((r) => r.event === 'device.revoke' && r.device === dev.id && r.subject === 'op1' && r.via === 'http')).toBe(true);
+    } finally {
+      stop();
+    }
+  });
+});
+
+const randPushB64 = () => Buffer.from(generateX25519KeyPair().publicKey).toString('base64url');
+
+describe('push targets of Cloud-paired phones', () => {
+  test('a database of the first release migrates its devices, and push targets persist and go with a revoked device', () => {
+    const dir = tempDir();
+    const db = join(dir, 'hub.db');
+    const old = openShared(db);
+    old.migrate('devices', MIGRATIONS.slice(0, 1));
+    old.run(
+      "INSERT INTO paired_devices (id, pubkey, name, user, device_class, created_at, last_seen) VALUES ('d1', ?, 'iPhone', 'owner', 'mobile', 1, 1)",
+      randPubHex(),
+    );
+    old.close();
+
+    const devices = PairedDevices.open(db);
+    expect(devices.get('d1')?.name).toBe('iPhone');
+    expect(devices.pushOf('d1')).toBeUndefined();
+    expect(devices.pushTargets()).toEqual([]);
+
+    const key = randPushB64();
+    // A key in hex is kept as base64url; a route needs one.
+    expect(devices.setPushKey('d1', Buffer.from(key, 'base64url').toString('hex'))).toEqual({
+      pushPubkey: key,
+      routingId: null,
+      enabled: false,
+    });
+    expect(devices.pushTargets()).toEqual([]);
+    expect(() => devices.setPushRoute('d1', 'rt bad/id')).toThrow(/routing id/);
+    devices.setPushRoute('d1', 'rt_abc-123');
+    expect(devices.pushTargets().map((t) => [t.device.id, t.routingId, t.pushPubkey])).toEqual([['d1', 'rt_abc-123', key]]);
+
+    const reopened = PairedDevices.open(db);
+    expect(reopened.pushOf('d1')).toEqual({ pushPubkey: key, routingId: 'rt_abc-123', enabled: true });
+
+    // The Cloud reports the subscription gone: disabled, unless the phone reported another since.
+    reopened.disablePush('d1', 'rt_other');
+    expect(reopened.pushOf('d1')?.enabled).toBe(true);
+    reopened.disablePush('d1', 'rt_abc-123');
+    expect(reopened.pushTargets()).toEqual([]);
+    reopened.setPushRoute('d1', 'rt_new');
+    expect(reopened.pushTargets()).toHaveLength(1);
+
+    // A new key from a new Cloud pairing drops the old key's routing id.
+    reopened.setPushKey('d1', randPushB64());
+    expect(reopened.pushOf('d1')?.routingId).toBeNull();
+    reopened.setPushRoute('d1', 'rt_again');
+
+    reopened.revoke('d1');
+    expect(reopened.pushOf('d1')).toBeUndefined();
+    expect(reopened.pushTargets()).toEqual([]);
+    expect(PairedDevices.open(db).pushOf('d1')).toBeUndefined();
+  });
+
+  test('only mobile devices with a valid 32-byte key get one', () => {
+    const devices = new PairedDevices();
+    const desk = devices.register({ pubkey: randPubHex(), name: 'Laptop', deviceClass: 'desktop' });
+    const phone = devices.register({ pubkey: randPubHex(), name: 'Phone', deviceClass: 'mobile' });
+    expect(() => devices.setPushKey(desk.id, randPushB64())).toThrow(/mobile/);
+    expect(() => devices.setPushKey(phone.id, 'AAAA')).toThrow(/32-byte/);
+    expect(() => devices.setPushRoute(phone.id, 'rt_1')).toThrow(/no push key/);
+  });
+
+  test("PUT and DELETE /api/push/target write only the calling phone's own record", async () => {
+    const access = new Access([
+      { subject: 'op1', tag: '*', level: 'operate' },
+      { subject: 'viewer1', tag: '*', level: 'view' },
+      // A user with a grant on one machine only sets its phone's target too.
+      { subject: 'tagged', tag: 'machine:m1', level: 'view' },
+    ]);
+    const identity = ephemeralHubIdentity();
+    const devices = new PairedDevices();
+    const phoneA = devices.register({ pubkey: randPubHex(), name: 'A', user: 'op1', deviceClass: 'mobile' });
+    const phoneB = devices.register({ pubkey: randPubHex(), name: 'B', user: 'viewer1', deviceClass: 'mobile' });
+    const phoneT = devices.register({ pubkey: randPubHex(), name: 'T', user: 'tagged', deviceClass: 'mobile' });
+    const direct = devices.register({ pubkey: randPubHex(), name: 'Direct', user: 'op1', deviceClass: 'mobile' });
+    const laptop = devices.register({ pubkey: randPubHex(), name: 'Laptop', user: 'op1', deviceClass: 'desktop' });
+    const keyA = randPushB64();
+    const keyB = randPushB64();
+    const keyT = randPushB64();
+    devices.setPushKey(phoneA.id, keyA);
+    devices.setPushKey(phoneB.id, keyB);
+    devices.setPushKey(phoneT.id, keyT);
+
+    const records: Array<Record<string, unknown>> = [];
+    const features = describedFeatures();
+    const settings = new Settings('', { modules: hubModules(features) });
+    const hub = createHub({
+      guard: new Guard({ allowedOrigins: [], logger: discard }),
+      audit: auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>)),
+      access,
+      logger: discard,
+      machines: new Machines({
+        specs: [],
+        registry: Registry.memory(),
+        logger: discard,
+        dial: () => Promise.reject(new Error('no machines')),
+      }),
+      settings,
+      features,
+    });
+    const stop = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
+    try {
+      const call = (
+        method: string,
+        body: unknown,
+        peer: { deviceId?: string; user?: string; deviceClass?: 'desktop' | 'mobile'; desktop?: boolean },
+      ) =>
+        hub.fetch(
+          new Request('http://localhost:7780/api/push/target', {
+            method,
+            headers: { Host: 'localhost:7780', 'Content-Type': 'application/json' },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          }),
+          { desktop: peer.desktop ?? false, remote: '127.0.0.1', user: peer.user, deviceClass: peer.deviceClass, deviceId: peer.deviceId },
+        );
+      const asA = { deviceId: phoneA.id, user: 'op1', deviceClass: 'mobile' as const };
+
+      const ok = await call('PUT', { routingId: 'rt_A', pushPubkey: keyA }, asA);
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({ enabled: true });
+      expect(devices.pushOf(phoneA.id)?.routingId).toBe('rt_A');
+      expect(records.some((r) => r.event === 'device.push' && r.device === phoneA.id && r.state === 'set' && r.status === 200)).toBe(true);
+      expect(JSON.stringify(records)).not.toContain('rt_A');
+
+      // The phone reports its target again on every connection: the same
+      // one is answered and not audited again; a target the Cloud disabled
+      // and the phone reports again is enabled again, and audited.
+      const auditedA = () => records.filter((r) => r.event === 'device.push' && r.device === phoneA.id).length;
+      const once = auditedA();
+      const again = await call('PUT', { routingId: 'rt_A', pushPubkey: keyA }, asA);
+      expect(again.status).toBe(200);
+      expect(await again.json()).toEqual({ enabled: true });
+      expect(auditedA()).toBe(once);
+      devices.disablePush(phoneA.id, 'rt_A');
+      expect(await (await call('PUT', { routingId: 'rt_A', pushPubkey: keyA }, asA)).json()).toEqual({ enabled: true });
+      expect(auditedA()).toBe(once + 1);
+
+      // The device is the session's: a body naming another is refused, and B's record is untouched.
+      expect((await call('PUT', { routingId: 'rt_X', pushPubkey: keyB, deviceId: phoneB.id }, asA)).status).toBe(400);
+      // A's session cannot take B's key either, and the refusal is audited.
+      const refused = auditedA();
+      const mismatch = await call('PUT', { routingId: 'rt_X', pushPubkey: keyB }, asA);
+      expect(mismatch.status).toBe(409);
+      expect(((await mismatch.json()) as { error: string }).error).toBe('push_key_mismatch');
+      expect(records.filter((r) => r.event === 'device.push' && r.device === phoneA.id).slice(refused)).toEqual([
+        expect.objectContaining({ status: 409, error: 'push_key_mismatch' }),
+      ]);
+      expect(devices.pushOf(phoneB.id)?.routingId).toBeNull();
+      expect(devices.pushOf(phoneA.id)?.routingId).toBe('rt_A');
+
+      // A view user's phone and a tag-scoped user's phone set their own.
+      expect(
+        (await call('PUT', { routingId: 'rt_B', pushPubkey: keyB }, { deviceId: phoneB.id, user: 'viewer1', deviceClass: 'mobile' }))
+          .status,
+      ).toBe(200);
+      expect(
+        (await call('PUT', { routingId: 'rt_T', pushPubkey: keyT }, { deviceId: phoneT.id, user: 'tagged', deviceClass: 'mobile' })).status,
+      ).toBe(200);
+
+      // Format: a routing id of the Cloud's alphabet, a key that is one.
+      expect((await call('PUT', { routingId: 'rt A/../x', pushPubkey: keyA }, asA)).status).toBe(400);
+      expect((await call('PUT', { routingId: 'rt_A' }, asA)).status).toBe(400);
+
+      // A phone paired without the Cloud has no key; desktop devices, the desktop app's windows and unknown sessions are refused.
+      const noKey = await call(
+        'PUT',
+        { routingId: 'rt_D', pushPubkey: randPushB64() },
+        { deviceId: direct.id, user: 'op1', deviceClass: 'mobile' },
+      );
+      expect(noKey.status).toBe(409);
+      expect(((await noKey.json()) as { error: string }).error).toBe('push_unavailable');
+      const desk = await call('PUT', { routingId: 'rt_L', pushPubkey: keyA }, { deviceId: laptop.id, user: 'op1', deviceClass: 'desktop' });
+      expect(desk.status).toBe(403);
+      expect((await call('PUT', { routingId: 'rt_W', pushPubkey: keyA }, { desktop: true })).status).toBe(403);
+      expect(
+        (await call('PUT', { routingId: 'rt_U', pushPubkey: keyA }, { deviceId: 'unknown', user: 'op1', deviceClass: 'mobile' })).status,
+      ).toBe(403);
+      expect((await call('PUT', { routingId: 'rt_N', pushPubkey: keyA }, { user: 'op1', deviceClass: 'mobile' })).status).toBe(403);
+
+      // Clearing leaves the key, drops the route; clearing again changes nothing and is not audited.
+      expect((await call('DELETE', undefined, asA)).status).toBe(200);
+      expect(devices.pushOf(phoneA.id)).toEqual({ pushPubkey: keyA, routingId: null, enabled: false });
+      const cleared = auditedA();
+      expect(records.at(-1)).toMatchObject({ event: 'device.push', device: phoneA.id, state: 'cleared', status: 200 });
+      expect((await call('DELETE', undefined, asA)).status).toBe(200);
+      expect(auditedA()).toBe(cleared);
+      expect(devices.pushOf(phoneB.id)?.routingId).toBe('rt_B');
+      expect((await call('DELETE', undefined, { deviceId: laptop.id, user: 'op1', deviceClass: 'desktop' })).status).toBe(403);
+    } finally {
+      stop();
+    }
+  });
+
+  test("PUT /api/push/presence sets the calling phone's own session's presence, and is not audited", async () => {
+    const access = new Access([
+      { subject: 'op1', tag: '*', level: 'operate' },
+      { subject: 'tagged', tag: 'machine:m1', level: 'view' },
+    ]);
+    const devices = new PairedDevices();
+    const phone = devices.register({ pubkey: randPubHex(), name: 'A', user: 'op1', deviceClass: 'mobile' });
+    const phoneT = devices.register({ pubkey: randPubHex(), name: 'T', user: 'tagged', deviceClass: 'mobile' });
+    const laptop = devices.register({ pubkey: randPubHex(), name: 'Laptop', user: 'op1', deviceClass: 'desktop' });
+    const records: Array<Record<string, unknown>> = [];
+    const features = describedFeatures();
+    const settings = new Settings('', { modules: hubModules(features) });
+    const hub = createHub({
+      guard: new Guard({ allowedOrigins: [], logger: discard }),
+      audit: auditLog((line) => records.push(JSON.parse(line) as Record<string, unknown>)),
+      access,
+      logger: discard,
+      machines: new Machines({
+        specs: [],
+        registry: Registry.memory(),
+        logger: discard,
+        dial: () => Promise.reject(new Error('no machines')),
+      }),
+      settings,
+      features,
+    });
+    const stop = hostRoutes(hub, {
+      settings,
+      keybindings: new Keybindings(''),
+      identity: ephemeralHubIdentity(),
+      devices,
+      sshLogin: false,
+    });
+    try {
+      // What each session was told, as the hublink server keeps it (Peer.presence).
+      const told: Array<[string, boolean]> = [];
+      const call = (
+        body: unknown,
+        peer: { deviceId?: string; user?: string; deviceClass?: 'desktop' | 'mobile'; desktop?: boolean; session?: boolean },
+      ) =>
+        hub.fetch(
+          new Request('http://localhost:7780/api/push/presence', {
+            method: 'PUT',
+            headers: { Host: 'localhost:7780', 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+          {
+            desktop: peer.desktop ?? false,
+            remote: '127.0.0.1',
+            user: peer.user,
+            deviceClass: peer.deviceClass,
+            deviceId: peer.deviceId,
+            ...(peer.session === false ? {} : { presence: (fg: boolean) => void told.push([peer.deviceId ?? '', fg]) }),
+          },
+        );
+      const asPhone = { deviceId: phone.id, user: 'op1', deviceClass: 'mobile' as const };
+
+      const hidden = await call({ foreground: false }, asPhone);
+      expect(hidden.status).toBe(200);
+      expect(await hidden.json()).toEqual({ foreground: false });
+      expect((await call({ foreground: true }, asPhone)).status).toBe(200);
+      // A tag-scoped user's phone too.
+      expect((await call({ foreground: false }, { deviceId: phoneT.id, user: 'tagged', deviceClass: 'mobile' })).status).toBe(200);
+      expect(told).toEqual([
+        [phone.id, false],
+        [phone.id, true],
+        [phoneT.id, false],
+      ]);
+
+      // The body is the state alone: naming a device, or anything else, is refused.
+      expect((await call({ foreground: false, deviceId: phoneT.id }, asPhone)).status).toBe(400);
+      expect((await call({ foreground: 'no' }, asPhone)).status).toBe(400);
+      // Desktop devices, the desktop app's windows, unknown devices and requests of no session are refused.
+      const desk = await call({ foreground: false }, { deviceId: laptop.id, user: 'op1', deviceClass: 'desktop' });
+      expect(desk.status).toBe(403);
+      expect(((await desk.json()) as { error: string }).error).toBe('device_class_denied');
+      expect((await call({ foreground: false }, { desktop: true })).status).toBe(403);
+      expect((await call({ foreground: false }, { deviceId: 'unknown', user: 'op1', deviceClass: 'mobile' })).status).toBe(403);
+      expect((await call({ foreground: false }, { ...asPhone, session: false })).status).toBe(403);
+      expect(told).toHaveLength(3);
+
+      // Reported at every change of the page, it is never audited.
+      expect(records.filter((r) => String(r.path ?? '').includes('presence') || String(r.event).startsWith('device.'))).toEqual([]);
     } finally {
       stop();
     }

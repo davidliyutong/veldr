@@ -1311,6 +1311,21 @@
       "kind": "http"
     },
     {
+      "method": "PUT",
+      "path": "/api/push/presence",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/push/target",
+      "kind": "http"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/push/target",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/remote",
       "kind": "http"
@@ -1477,6 +1492,7 @@
         "n",
         "observe",
         "params",
+        "passive",
         "rid",
         "rows",
         "s",
@@ -1511,6 +1527,7 @@
         "forbidden",
         "install_failed",
         "machine_offline",
+        "no_core",
         "not_bundled",
         "not_found",
         "refused",
@@ -1865,6 +1882,8 @@
     "provider_missing",
     "provider_off",
     "provider_unavailable",
+    "push_key_mismatch",
+    "push_unavailable",
     "query_failed",
     "question_cancelled",
     "question_too_large",

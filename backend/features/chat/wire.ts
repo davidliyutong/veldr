@@ -21,11 +21,12 @@
 // subscription the page may no longer view ends (forbidden), and one attached
 // in the other mode ends as lost, so that the page attaches again.
 //
-// The chats' states reach every page through the hub's event channel
-// (/ws) as {t: "plugin", plugin: "chat", m, data: StatesData}; a page that
-// (re)connects reads them all first from GET /api/p/chat/states
-// (StatesSnapshot) and then applies the messages whose rev is above the
-// snapshot's.
+// The chats' states reach the pages through the hub's event channel (/ws)
+// as {t: "plugin", plugin: "chat", m, data: StatesData}, each machine's to
+// the pages whose user may view that machine's chats; a page that
+// (re)connects reads them first from GET /api/p/chat/states
+// (StatesSnapshot, the same machines') and then applies the messages whose
+// rev is above the snapshot's.
 import { z } from 'zod';
 import * as chat from '#shared/proto/chatproto/index.ts';
 

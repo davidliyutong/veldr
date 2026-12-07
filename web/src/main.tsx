@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client';
+import './desktopHosts';
 import { App } from './App';
 import { requestNotifyPermission } from './notify';
 import './tokens.css';

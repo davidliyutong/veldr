@@ -8,8 +8,8 @@
     "typecheck": "tsc --noEmit -p .",
     "cycles": "node scripts/cycles.mjs",
     "test": "vitest run",
-    "format": "prettier --write \"src/**/*.{ts,tsx,css}\" vite.config.ts",
-    "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" vite.config.ts"
+    "format": "prettier --write \"src/**/*.{ts,tsx,css}\" vite.config.ts vitePlugins.ts",
+    "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" vite.config.ts vitePlugins.ts"
   },
   "dependencies": {
     "@excalidraw/excalidraw": "^0.18.1",

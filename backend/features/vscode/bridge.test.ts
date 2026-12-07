@@ -4,6 +4,8 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { duplexPair, type Duplex } from 'node:stream';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
+import { Caller } from '#kernel/access/caller.ts';
+import { Access } from '#kernel/access/index.ts';
 import type { Channel } from '#kernel/channel.ts';
 import type { Client } from '#kernel/http/env.ts';
 import type { AgentStream } from '#kernel/machines/transport/session.ts';
@@ -228,19 +230,27 @@ describe('through a hub', () => {
   });
   afterAll(() => vc.stop());
 
-  /** A page of a kind of client on the hub's /ws. */
-  const page = (client: Client, viewer = false) => {
+  /** A page of a kind of client on the hub's /ws, of caller when given. */
+  const page = (client: Client, viewer = false, caller?: Caller) => {
     const sent: Array<Record<string, unknown>> = [];
     const ch: Channel = { send: (d) => void sent.push(JSON.parse(String(d))), buffered: 0, close() {} };
-    const h = vc.hub.pages.connect(ch, { client, level: viewer ? 'view' : 'admin', who: {} });
+    const h = vc.hub.pages.connect(ch, { client, level: viewer ? 'view' : 'admin', who: {}, ...(caller ? { caller } : {}) });
     return { sent, send: (m: object) => h.message(JSON.stringify(m)), bridge: () => sent.filter((m) => String(m.t).startsWith('bridge.')) };
   };
 
-  // Messages of VS Code's windows reach pages only while plugins.vscode.enabled is on;
-  // only non-viewer pages can update the theme.
-  test("messages follow the VS Code switch; the pages' theme", async () => {
+  // Messages of VS Code's windows reach pages only while plugins.vscode.enabled is on,
+  // and only those whose user may use VS Code on the window's machine (not a
+  // phone's); only non-viewer pages of a desktop can update the theme.
+  test("messages follow the VS Code switch and the pages' grants; the pages' theme", async () => {
     const desktop = page('desktop');
     const watcher = page('desktop', true);
+    const grants = new Access([
+      { subject: 'owner', tag: '*', level: 'admin' },
+      { subject: 'alice', tag: 'machine:elsewhere', level: 'admin' },
+    ]);
+    const elsewhere = page('remote', false, new Caller(grants, { user: 'alice' }, 'remote', 'desktop'));
+    const phone = page('remote', false, new Caller(grants, { user: 'owner' }, 'remote', 'mobile'));
+    const owner = page('remote', false, new Caller(grants, { user: 'owner' }, 'remote', 'desktop'));
     const conn = await vc.agents[0].open({ op: Op.Bridge });
     const reader = new Reader(conn.stream);
     // Off: the agent's stream is refused.
@@ -252,7 +262,8 @@ describe('through a hub', () => {
     const say = (m: object) => w.stream.write(JSON.stringify(m) + '\n');
     say({ type: 'hello', id: 'w', folders: ['/x'] });
     say({ type: 'sendToAgent', text: '@x' });
-    await waitFor('desktop', () => desktop.bridge().length === 1);
+    await waitFor('desktop', () => desktop.bridge().length === 1 && owner.bridge().length === 1);
+    expect([elsewhere.bridge(), phone.bridge()]).toEqual([[], []]);
     vc.settings.set('plugins.vscode.enabled', '', false);
     say({ type: 'sendToAgent', text: '@y' });
     await sleep(50);
@@ -260,6 +271,7 @@ describe('through a hub', () => {
     vc.settings.set('plugins.vscode.enabled', '', true);
     // The pages' theme reaches the window; a viewer's does not.
     watcher.send({ t: 'theme', kind: 'light' });
+    phone.send({ t: 'theme', kind: 'light' });
     desktop.send({ t: 'theme', kind: 'dark' });
     expect(JSON.parse(await r.line(1 << 20))).toEqual({ type: 'theme', kind: 'dark' });
     w.stream.end();

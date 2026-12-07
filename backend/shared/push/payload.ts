@@ -1,9 +1,8 @@
-// Push notification plaintext payload schema, opaque Cloud Worker relay contract,
-// and iOS/iPadOS 18.4+ Declarative Web Push generic fallback builder.
+// Push notification plaintext payload schema and the opaque Cloud relay
+// contract (docs/features/53-mobile-pwa.md#notifications).
 //
 // Zero Node-only or Bun-only imports: shared between Hub and Mobile Service Worker.
 
-import { DOMAIN, NAME } from '../lib/brand.ts';
 import {
   DEFAULT_HPKE_AEAD_ID,
   HpkeError,
@@ -70,32 +69,7 @@ export interface WebPushWireEnvelope {
   readonly ciphertext: string;
 }
 
-/**
- * iOS/iPadOS 18.4+ Declarative Web Push generic fallback structure (`web_push: 8030`).
- *
- * When the Service Worker is suspended or cannot run, iOS renders ONLY the generic
- * non-sensitive `notification` block (no agent name, repo, terminal, or message body).
- * Because `mutable: true`, a running Service Worker intercepts the event, decrypts
- * `data.ciphertext` via HPKE, and displays the rich preview locally.
- */
-export interface DeclarativeWebPushFallback {
-  readonly web_push: 8030;
-  readonly notification: {
-    readonly title: string;
-    readonly body: string;
-    readonly navigate: string;
-    readonly tag: string;
-    readonly mutable: true;
-    readonly app_badge?: number;
-  };
-  readonly data: WebPushWireEnvelope;
-}
-
 export const ALLOWED_CLOUD_RELAY_KEYS: ReadonlySet<string> = new Set(['routingId', 'eventId', 'ciphertext']);
-
-/** Default non-sensitive generic fallback copy for iOS 18.4+ Declarative Web Push. */
-export const GENERIC_DECLARATIVE_TITLE = NAME;
-export const GENERIC_DECLARATIVE_BODY = 'New agent activity requires your attention.';
 
 function fnv1a32Hex(input: string): string {
   let hash = 0x811c9dc5;
@@ -271,40 +245,4 @@ export function assertOpaqueCloudRelayPayload(payload: unknown): asserts payload
   if (typeof obj.ciphertext !== 'string' || !obj.ciphertext.trim()) {
     throw new HpkeError('invalid_ciphertext', 'Cloud relay payload missing ciphertext');
   }
-}
-
-/**
- * Builds iOS/iPadOS 18.4+ Declarative Web Push generic fallback metadata.
- * Deliberately excludes all user/agent plaintext so even if the Service Worker
- * does not run, iOS displays a privacy-preserving generic reminder.
- */
-export function buildDeclarativeWebPushFallback(input: {
-  readonly eventId: string;
-  readonly ciphertext: string;
-  readonly navigateUrl?: string;
-  readonly genericTitle?: string;
-  readonly genericBody?: string;
-  readonly appBadge?: number;
-}): DeclarativeWebPushFallback {
-  const eventId = sanitizeEventId(input.eventId);
-  const navigate = input.navigateUrl || `https://${DOMAIN}/`;
-  const tag = `generic-${fnv1a32Hex(eventId)}`;
-  return {
-    web_push: 8030,
-    notification: {
-      title: input.genericTitle || GENERIC_DECLARATIVE_TITLE,
-      body: input.genericBody || GENERIC_DECLARATIVE_BODY,
-      navigate,
-      tag,
-      mutable: true,
-      ...(typeof input.appBadge === 'number' && Number.isInteger(input.appBadge) && input.appBadge >= 0
-        ? { app_badge: input.appBadge }
-        : {}),
-    },
-    data: {
-      v: 1,
-      eventId,
-      ciphertext: input.ciphertext,
-    },
-  };
 }

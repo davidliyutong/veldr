@@ -707,11 +707,19 @@ export class Multiplexer {
     });
   }
 
-  /** Sends GOAWAY on control and closes the multiplexer and underlying transport. */
-  goaway(code = 0, reason = 'goaway'): void {
+  /** Sends GOAWAY on control and closes the multiplexer and underlying
+   * transport: at once, or graceMs later so that the frame leaves before a
+   * transport that drops what it still holds on close (a WebRTC
+   * DataChannel) ends; the peer closes when the frame arrives. */
+  goaway(code = 0, reason = 'goaway', graceMs = 0): void {
     if (this._closed) return;
     this._sendControlFrame(encodeFrame(FrameType.GOAWAY, 0, 0, this.lastAcceptedPeerStreamId, encodeGoawayPayload(code, reason)));
-    this.close(reason);
+    if (graceMs <= 0) {
+      this.close(reason);
+      return;
+    }
+    const timer = setTimeout(() => this.close(reason), graceMs);
+    (timer as { unref?: () => void }).unref?.();
   }
 
   /** Closes the multiplexer and underlying transport immediately. */

@@ -1,14 +1,8 @@
 import { create } from 'zustand';
+import { setClientScope } from '../../../web/src/lib/clientScope.ts';
+import { basePage, HOME_STACK, type NavStack } from '../app/nav.ts';
 import type { CloudUser } from '../auth/cloudClient.ts';
 import { getLocale, setLocale, type Locale } from '../i18n/index.ts';
-import {
-  EMPTY_CHAT_TIMELINE,
-  appendOptimisticUserPrompt,
-  applyChatEvent,
-  setApprovalItemStatus,
-  setQuestionItemStatus,
-  type ChatTimelineState,
-} from '../model/chatTimeline.ts';
 import {
   applyTerminalProtocolMessage,
   type HubChatState,
@@ -19,7 +13,6 @@ import {
 } from '../model/workspaces.ts';
 import type { HubPairingRecord, UncertainActionRecord } from '../storage/idb.ts';
 
-export type MobileTab = 'workspaces' | 'inbox' | 'chat' | 'terminal' | 'hubs';
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'revoked';
 
 export interface AttentionInboxItem {
@@ -42,33 +35,6 @@ export interface AttentionInboxItem {
   readonly timestamp: number;
 }
 
-export interface MobileChatMessage {
-  readonly id: string;
-  readonly chatId: string;
-  readonly role: 'user' | 'agent' | 'approval';
-  readonly text: string;
-  readonly approvalId?: string;
-  readonly approvalStatus?: 'pending' | 'approved' | 'denied' | 'uncertain';
-  readonly timestamp: number;
-}
-
-export interface MobileTerminalPane {
-  readonly id: string;
-  readonly machineId: string;
-  readonly title: string;
-  readonly subscribed: boolean;
-  readonly lines: readonly string[];
-}
-
-export interface TerminalViewMeta {
-  readonly machineId: string;
-  readonly terminal: string;
-  readonly cols: number;
-  readonly rows: number;
-  readonly subscribed: boolean;
-  readonly version: number;
-}
-
 export interface LiveNotificationBanner {
   readonly id: string;
   readonly kind: 'blocked' | 'done';
@@ -85,9 +51,9 @@ export const sessionKey = (machineId: string, id: string): string => `${machineI
 
 export interface MobileAppState {
   locale: Locale;
-  theme: 'dark' | 'light';
-  tab: MobileTab;
-  lastActiveSession: 'chat' | 'terminal' | null;
+  /** Where the user is: the places entered, the home list at the bottom
+   * (app/nav.ts; app/navigation.ts keeps it in step with the history). */
+  nav: NavStack;
   account: CloudUser | null;
   pairings: readonly HubPairingRecord[];
   activeHubId: string | null;
@@ -100,22 +66,20 @@ export interface MobileAppState {
   // Live Hub data (strictly cleared on Hub / Account switch)
   machines: readonly HubMachineState[];
   layouts: Readonly<Record<string, readonly ParsedLayoutWorkspace[]>>;
+  /** The ready machines on which no terminal core runs, as the layout's
+   * read last found them (the Hub starts none for the phone's reads): no
+   * session is open there. */
+  coreless: Readonly<Record<string, true>>;
   terminalRecords: Readonly<Record<string, Readonly<Record<string, HubTerminalRecord>>>>;
   chatStates: Readonly<Record<string, Readonly<Record<string, HubChatState>>>>;
   pendingApprovals: Readonly<Record<string, PendingApprovalHint>>;
   locallySeenIds: readonly string[];
 
-  // Navigation & interaction selection
-  selectedWorkspaceKey: string | null;
+  // The chat and the terminal shown last (the page of the stack's).
   selectedChatId: string | null;
   selectedChatMachineId: string | null;
-  chatTimelines: Readonly<Record<string, ChatTimelineState>>;
-  chatMessages: readonly MobileChatMessage[];
-  chatDrafts: Readonly<Record<string, string>>;
   selectedTerminalId: string | null;
   selectedTerminalMachineId: string | null;
-  terminalViews: Readonly<Record<string, TerminalViewMeta>>;
-  terminals: readonly MobileTerminalPane[];
 
   // Legacy/override inbox list (merged with derived live inbox)
   inbox: readonly AttentionInboxItem[];
@@ -123,9 +87,9 @@ export interface MobileAppState {
   uncertainActions: readonly UncertainActionRecord[];
   statusMessage: string | null;
 
-  setLocaleChoice: (locale: Locale) => void;
-  toggleTheme: () => void;
-  setTab: (tab: MobileTab) => void;
+  /** The language: 'auto' follows the browser's. */
+  setLocaleChoice: (choice: string) => void;
+  setNav: (stack: NavStack) => void;
   setAccount: (account: CloudUser | null) => void;
   setPairings: (pairings: readonly HubPairingRecord[]) => void;
   setActiveHub: (hubId: string | null) => void;
@@ -140,48 +104,32 @@ export interface MobileAppState {
   setMachines: (machines: readonly HubMachineState[]) => void;
   upsertMachine: (machine: HubMachineState) => void;
   setMachineLayout: (machineId: string, workspaces: readonly ParsedLayoutWorkspace[]) => void;
+  /** Records whether a terminal core runs on the machine (its layout read,
+   * or `no_core`). */
+  setMachineCore: (machineId: string, runs: boolean) => void;
   setMachineTerminals: (machineId: string, records: readonly HubTerminalRecord[]) => void;
   applyMachineTerminalMsg: (machineId: string, msg: Record<string, unknown>) => void;
   applyTerminalAgentUpdate: (
     machineId: string,
     terminal: string,
-    patch: { readonly agent?: string | null; readonly agent_status?: string | null; readonly title?: string },
+    patch: {
+      readonly agent?: string | null;
+      readonly agent_status?: string | null;
+      readonly agent_status_ms?: number | null;
+      readonly title?: string;
+    },
   ) => void;
   setAllChatStates: (byMachine: Readonly<Record<string, Readonly<Record<string, HubChatState>>>>) => void;
   applyMachineChatStates: (machineId: string, states: readonly HubChatState[], full: boolean) => void;
   setPendingApproval: (machineId: string, chatId: string, hint: PendingApprovalHint | null) => void;
 
-  selectWorkspace: (key: string | null) => void;
   setInbox: (items: readonly AttentionInboxItem[]) => void;
   markInboxSeenLocal: (id: string) => void;
   setLiveBanner: (banner: LiveNotificationBanner | null) => void;
 
   selectChat: (chatId: string | null, machineId?: string | null) => void;
-  resetChatTimeline: (machineId: string, chatId: string, meta?: { readonly title?: string; readonly agentKind?: string }) => void;
-  applyChatTimelineEvent: (machineId: string, chatId: string, ev: Record<string, unknown>) => void;
-  addOptimisticChatPrompt: (machineId: string, chatId: string, text: string, clientId: string) => void;
-  appendChatMessage: (msg: MobileChatMessage) => void;
-  updateApprovalStatus: (
-    approvalId: string,
-    status: 'pending' | 'approved' | 'denied' | 'uncertain',
-    target?: { readonly machineId: string; readonly chatId: string },
-  ) => void;
-  updateQuestionStatus: (
-    machineId: string,
-    chatId: string,
-    questionId: string,
-    status: 'pending' | 'answered' | 'cancelled' | 'uncertain',
-    answers?: Readonly<Record<string, readonly string[]>>,
-  ) => void;
-  setChatDraft: (chatId: string, text: string) => void;
 
   selectTerminal: (terminalId: string | null, machineId?: string | null) => void;
-  setTerminalViewMeta: (
-    machineId: string,
-    terminal: string,
-    patch: Partial<Pick<TerminalViewMeta, 'cols' | 'rows' | 'subscribed'>> & { readonly bumpVersion?: boolean },
-  ) => void;
-  appendTerminalOutput: (terminalId: string, chunk: string) => void;
   setUncertainActions: (items: readonly UncertainActionRecord[]) => void;
   setStatusMessage: (msg: string | null) => void;
   resetNamespaceData: () => void;
@@ -192,31 +140,27 @@ function emptyHubData() {
     syncing: false,
     machines: [] as readonly HubMachineState[],
     layouts: {} as Readonly<Record<string, readonly ParsedLayoutWorkspace[]>>,
+    coreless: {} as Readonly<Record<string, true>>,
     terminalRecords: {} as Readonly<Record<string, Readonly<Record<string, HubTerminalRecord>>>>,
     chatStates: {} as Readonly<Record<string, Readonly<Record<string, HubChatState>>>>,
     pendingApprovals: {} as Readonly<Record<string, PendingApprovalHint>>,
     locallySeenIds: [] as readonly string[],
-    selectedWorkspaceKey: null as string | null,
     inbox: [] as readonly AttentionInboxItem[],
     liveBanner: null as LiveNotificationBanner | null,
     selectedChatId: null as string | null,
     selectedChatMachineId: null as string | null,
-    chatTimelines: {} as Readonly<Record<string, ChatTimelineState>>,
-    chatMessages: [] as readonly MobileChatMessage[],
-    chatDrafts: {} as Readonly<Record<string, string>>,
     selectedTerminalId: null as string | null,
     selectedTerminalMachineId: null as string | null,
-    terminalViews: {} as Readonly<Record<string, TerminalViewMeta>>,
-    terminals: [] as readonly MobileTerminalPane[],
-    lastActiveSession: null as 'chat' | 'terminal' | null,
     uncertainActions: [] as readonly UncertainActionRecord[],
   };
 }
 
+/** A terminal agent's session in its record (docs/features/35-agent-native-view.md). */
+const SESSION_FIELDS = ['agent_session', 'agent_session_source', 'agent_session_status'] as const;
+
 export const useMobileStore = create<MobileAppState>((set) => ({
   locale: getLocale(),
-  theme: 'dark',
-  tab: 'workspaces',
+  nav: HOME_STACK,
   account: null,
   pairings: [],
   activeHubId: null,
@@ -227,26 +171,16 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   statusMessage: null,
   ...emptyHubData(),
 
-  setLocaleChoice(locale) {
-    setLocale(locale);
-    set({ locale });
+  setLocaleChoice(choice) {
+    set({ locale: setLocale(choice) });
   },
-  toggleTheme() {
-    set((s) => {
-      const next = s.theme === 'dark' ? 'light' : 'dark';
-      if (typeof document !== 'undefined') {
-        document.documentElement.dataset.theme = next;
-      }
-      return { theme: next };
+  setNav(stack) {
+    const page = basePage(stack);
+    set({
+      nav: stack,
+      ...(page.page === 'chat' ? { selectedChatId: page.chatId, selectedChatMachineId: page.machineId } : {}),
+      ...(page.page === 'terminal' ? { selectedTerminalId: page.terminal, selectedTerminalMachineId: page.machineId } : {}),
     });
-  },
-  setTab(tab) {
-    set((s) => ({
-      tab,
-      ...(tab === 'chat' || tab === 'terminal' ? { lastActiveSession: tab } : {}),
-      // Clear non-urgent toast when user opens inbox.
-      ...(tab === 'inbox' && s.liveBanner?.kind === 'done' ? { liveBanner: null } : {}),
-    }));
   },
   setAccount(account) {
     set({
@@ -301,6 +235,15 @@ export const useMobileStore = create<MobileAppState>((set) => ({
   setMachineLayout(machineId, workspaces) {
     set((s) => ({ layouts: { ...s.layouts, [machineId]: workspaces } }));
   },
+  setMachineCore(machineId, runs) {
+    set((s) => {
+      if (!runs === (s.coreless[machineId] === true)) return s;
+      const coreless = { ...s.coreless };
+      if (runs) delete coreless[machineId];
+      else coreless[machineId] = true;
+      return { coreless };
+    });
+  },
   setMachineTerminals(machineId, records) {
     set((s) => {
       const byAddr: Record<string, HubTerminalRecord> = {};
@@ -323,12 +266,24 @@ export const useMobileStore = create<MobileAppState>((set) => ({
       const prevMachine = s.terminalRecords[machineId] ?? {};
       const prev = prevMachine[terminal] ?? { address: terminal, state: 'live' };
       const updated: Record<string, unknown> = { ...prev };
+      // /ws tells the agent and its status, not its session: the terminal
+      // channel's agent event (its machine followed) tells that. A session
+      // of another agent, or of none, is gone.
+      if (patch.agent === null || patch.agent === '' || (typeof patch.agent === 'string' && patch.agent !== prev.agent)) {
+        for (const k of SESSION_FIELDS) delete updated[k];
+      }
       if (patch.agent === null || patch.agent === '') {
         delete updated.agent;
         delete updated.agent_status;
+        delete updated.agent_status_ms;
       } else if (typeof patch.agent === 'string') {
         updated.agent = patch.agent;
         if (typeof patch.agent_status === 'string') updated.agent_status = patch.agent_status;
+        // When the status began, as the Hub tells it with every message; a
+        // Hub of an earlier release tells none, and the terminal's start
+        // stands in (terminalAgentChangedAt).
+        if (typeof patch.agent_status_ms === 'number') updated.agent_status_ms = patch.agent_status_ms;
+        else delete updated.agent_status_ms;
       }
       if (patch.title) updated.title = patch.title;
       return {
@@ -376,9 +331,6 @@ export const useMobileStore = create<MobileAppState>((set) => ({
     });
   },
 
-  selectWorkspace(key) {
-    set({ selectedWorkspaceKey: key });
-  },
   setInbox(items) {
     set({ inbox: items });
   },
@@ -396,118 +348,12 @@ export const useMobileStore = create<MobileAppState>((set) => ({
     set((s) => ({
       selectedChatId: chatId,
       selectedChatMachineId: machineId !== undefined ? machineId : chatId ? s.selectedChatMachineId : null,
-      ...(chatId ? { lastActiveSession: 'chat' as const } : {}),
     }));
   },
-  resetChatTimeline(machineId, chatId, meta) {
-    set((s) => {
-      const key = sessionKey(machineId, chatId);
-      return {
-        chatTimelines: {
-          ...s.chatTimelines,
-          [key]: {
-            ...EMPTY_CHAT_TIMELINE,
-            title: meta?.title ?? s.chatTimelines[key]?.title ?? '',
-            agentKind: meta?.agentKind ?? s.chatTimelines[key]?.agentKind ?? '',
-          },
-        },
-      };
-    });
-  },
-  applyChatTimelineEvent(machineId, chatId, ev) {
-    set((s) => {
-      const key = sessionKey(machineId, chatId);
-      const cur = s.chatTimelines[key] ?? EMPTY_CHAT_TIMELINE;
-      const next = applyChatEvent(cur, ev);
-      if (next === cur) return s;
-      return {
-        chatTimelines: { ...s.chatTimelines, [key]: next },
-      };
-    });
-  },
-  addOptimisticChatPrompt(machineId, chatId, text, clientId) {
-    set((s) => {
-      const key = sessionKey(machineId, chatId);
-      const cur = s.chatTimelines[key] ?? EMPTY_CHAT_TIMELINE;
-      return {
-        chatTimelines: {
-          ...s.chatTimelines,
-          [key]: appendOptimisticUserPrompt(cur, { text, clientId }),
-        },
-      };
-    });
-  },
-  appendChatMessage(msg) {
-    set((s) => ({ chatMessages: [...s.chatMessages, msg] }));
-  },
-  updateApprovalStatus(approvalId, status, target) {
-    set((s) => {
-      const nextMessages = s.chatMessages.map((m) => (m.approvalId === approvalId ? { ...m, approvalStatus: status } : m));
-      let nextTimelines = s.chatTimelines;
-      const targetKey = target ? sessionKey(target.machineId, target.chatId) : null;
-      if (targetKey && s.chatTimelines[targetKey]) {
-        nextTimelines = {
-          ...s.chatTimelines,
-          [targetKey]: setApprovalItemStatus(s.chatTimelines[targetKey]!, approvalId, status),
-        };
-      } else {
-        for (const [k, tl] of Object.entries(s.chatTimelines)) {
-          const updated = setApprovalItemStatus(tl, approvalId, status);
-          if (updated !== tl) {
-            if (nextTimelines === s.chatTimelines) nextTimelines = { ...s.chatTimelines };
-            nextTimelines = { ...nextTimelines, [k]: updated };
-          }
-        }
-      }
-      return { chatMessages: nextMessages, chatTimelines: nextTimelines };
-    });
-  },
-  updateQuestionStatus(machineId, chatId, questionId, status, answers) {
-    set((s) => {
-      const key = sessionKey(machineId, chatId);
-      const cur = s.chatTimelines[key];
-      if (!cur) return s;
-      const updated = setQuestionItemStatus(cur, questionId, status, answers);
-      if (updated === cur) return s;
-      return { chatTimelines: { ...s.chatTimelines, [key]: updated } };
-    });
-  },
-  setChatDraft(chatId, text) {
-    set((s) => ({ chatDrafts: { ...s.chatDrafts, [chatId]: text } }));
-  },
-
   selectTerminal(terminalId, machineId) {
     set((s) => ({
       selectedTerminalId: terminalId,
       selectedTerminalMachineId: machineId !== undefined ? machineId : terminalId ? s.selectedTerminalMachineId : null,
-      ...(terminalId ? { lastActiveSession: 'terminal' as const } : {}),
-    }));
-  },
-  setTerminalViewMeta(machineId, terminal, patch) {
-    set((s) => {
-      const key = sessionKey(machineId, terminal);
-      const prev = s.terminalViews[key] ?? {
-        machineId,
-        terminal,
-        cols: 80,
-        rows: 24,
-        subscribed: false,
-        version: 0,
-      };
-      const next: TerminalViewMeta = {
-        machineId,
-        terminal,
-        cols: patch.cols ?? prev.cols,
-        rows: patch.rows ?? prev.rows,
-        subscribed: patch.subscribed ?? prev.subscribed,
-        version: patch.bumpVersion ? prev.version + 1 : prev.version,
-      };
-      return { terminalViews: { ...s.terminalViews, [key]: next } };
-    });
-  },
-  appendTerminalOutput(terminalId, chunk) {
-    set((s) => ({
-      terminals: s.terminals.map((term) => (term.id === terminalId ? { ...term, lines: [...term.lines.slice(-400), chunk] } : term)),
     }));
   },
   setUncertainActions(items) {
@@ -520,3 +366,23 @@ export const useMobileStore = create<MobileAppState>((set) => ({
     set(emptyHubData());
   },
 }));
+
+/** The scope of a hub's machines, terminals and chats (its account's and its
+ * own id): what the web UI's modules keep on this phone by their ids (the
+ * preview's forms, the composers' drafts and inputs, reading positions,
+ * web/src/lib/clientScope.ts), since another hub may have the same ids. */
+export function hubScope(accountId: string, hubId: string): string {
+  return `${accountId}/${hubId}`;
+}
+
+/** The scope of the hub shown, '' for none. */
+function activeScope(s: MobileAppState): string {
+  if (!s.activeHubId) return '';
+  const accountId = s.pairings.find((p) => p.hubId === s.activeHubId)?.accountId ?? s.account?.id;
+  return accountId ? hubScope(accountId, s.activeHubId) : '';
+}
+
+// Set before the pages of the hub switched to draw (a store's listeners run
+// as it changes, before React draws again).
+setClientScope(activeScope(useMobileStore.getState()));
+useMobileStore.subscribe((s) => setClientScope(activeScope(s)));

@@ -7,7 +7,7 @@
 // Hub of a release before pairing codes is a bare hublink session.
 import { discard } from '../../../backend/shared/lib/log.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '../../../backend/shared/proto/hublink/hello.ts';
-import { createMemoryTransportPair } from '../../../backend/shared/proto/hublink/memory.ts';
+import { createMemoryTransportPair, type MemoryLinkController } from '../../../backend/shared/proto/hublink/memory.ts';
 import { PAIRING_CODE_CAPABILITY, normalizePairingCode } from '../../../backend/shared/proto/hublink/pairing.ts';
 import { acceptServerSession } from '../../../backend/shared/proto/hublink/session.ts';
 import { encodePairingOffer, type PairingOffer } from '../../../backend/shared/proto/pairing/offer.ts';
@@ -21,7 +21,7 @@ import { Settings } from '../../../backend/kernel/config/settings/index.ts';
 import { PairedDevices, ephemeralHubIdentity, type PairedDevice } from '../../../backend/kernel/devices/index.ts';
 import { createHub } from '../../../backend/kernel/hub.ts';
 import { Guard } from '../../../backend/kernel/http/guard.ts';
-import { HUBLINK_SERVER_CAPS, HublinkServer } from '../../../backend/kernel/hublink/server.ts';
+import { HUBLINK_SERVER_CAPS, HublinkServer, type HublinkServerOptions } from '../../../backend/kernel/hublink/server.ts';
 import { Machines } from '../../../backend/kernel/machines/manager.ts';
 import { Registry } from '../../../backend/kernel/machines/registry.ts';
 import { describedFeatures, hostRoutes } from '../../../backend/hosts/common/compose.ts';
@@ -61,7 +61,7 @@ export interface CodePairing {
   expire(): void;
 }
 
-export function hubRig(cleanups: Cleanups) {
+export function hubRig(cleanups: Cleanups, opts: { readonly server?: Partial<HublinkServerOptions> } = {}) {
   const audit: Array<Record<string, unknown>> = [];
   // The Hub's clock: expire() moves it past a deadline.
   let skew = 0;
@@ -85,20 +85,34 @@ export function hubRig(cleanups: Cleanups) {
     settings,
     features,
   });
-  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false, web: null });
-  const server = new HublinkServer({ hub, identity, devices, access, audit: hub.http.options.audit, settings, logger: discard });
+  const stopRoutes = hostRoutes(hub, { settings, keybindings: new Keybindings(''), identity, devices, sshLogin: false });
+  const server = new HublinkServer({
+    hub,
+    identity,
+    devices,
+    access,
+    audit: hub.http.options.audit,
+    settings,
+    logger: discard,
+    ...opts.server,
+  });
   cleanups.push(async () => {
     await server.close();
     stopRoutes();
   });
 
-  /** The Hub's side of the connections still open. */
+  /** The Hub's side of the connections still open, and their links. */
   const open = new Set<BackendTransport>();
+  const links = new Map<BackendTransport, MemoryLinkController>();
   const pipe = () => {
-    const { client, server: serverSide } = createMemoryTransportPair({ singlePipe: true });
+    const { client, server: serverSide, link } = createMemoryTransportPair({ singlePipe: true });
     const hubSide = asWss(serverSide);
     open.add(hubSide);
-    hubSide.onClose(() => open.delete(hubSide));
+    links.set(hubSide, link);
+    hubSide.onClose(() => {
+      open.delete(hubSide);
+      links.delete(hubSide);
+    });
     const transport = asWss(client) as unknown as Transport;
     cleanups.push(() => transport.close('test done'));
     return { hubSide, transport };
@@ -202,6 +216,7 @@ export function hubRig(cleanups: Cleanups) {
   };
 
   return {
+    hub,
     identity,
     access,
     devices,
@@ -218,6 +233,11 @@ export function hubRig(cleanups: Cleanups) {
     /** Ends every open connection, as a lost network would. */
     drop() {
       for (const t of [...open]) t.close('network lost');
+    },
+    /** Silences every open connection both ways without closing it, as a
+     * phone that locked or left the network leaves its connections. */
+    silence() {
+      for (const link of links.values()) link.intercept(() => null);
     },
   };
 }

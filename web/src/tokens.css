@@ -100,6 +100,11 @@
   --ds-font-size-terminal: 1rem;
   --ds-font-size-xl: 1.2308rem;
   --ds-font-size-xs: 0.7692rem;
+  --ds-touch-root: 16px;
+  --ds-touch-control: 2.25rem;
+  --ds-touch-header: 2.75rem;
+  --ds-touch-key: 2.5rem;
+  --ds-touch-row: 2.75rem;
 }
 :root[data-theme='light'] {
   --ds-accent: #3a63c8;

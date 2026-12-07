@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.sw.json && vite build && vite build --config vite.sw.config.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.sw.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.sw.json && tsc --noEmit -p tsconfig.test.json",
     "test": "vitest run",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\" vite.config.ts vite.sw.config.ts vitest.config.ts",
     "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" vite.config.ts vite.sw.config.ts vitest.config.ts"

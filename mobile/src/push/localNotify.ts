@@ -34,6 +34,23 @@ export async function requestLocalNotificationPermission(): Promise<LocalNotific
   }
 }
 
+/** The tag of a session's notification: the one the Hub's lock-screen
+ * notifications of that chat or terminal carry (`<hub>|chat:<m>:<chat>`,
+ * `<hub>|term:<m>:<terminal>`, backend/shared/push/dedup.ts). A page that
+ * still runs while hidden (Android) and tells of a transition the Hub tells
+ * too shows one notification, the later in place of the earlier. */
+export function sessionNotificationTag(input: {
+  readonly hubId: string;
+  readonly source: 'chat' | 'terminal';
+  readonly machineId: string;
+  readonly chatId?: string;
+  readonly terminal?: string;
+}): string {
+  const target =
+    input.source === 'chat' ? `chat:${input.machineId}:${input.chatId ?? ''}` : `term:${input.machineId}:${input.terminal ?? ''}`;
+  return `${input.hubId}|${target}`.slice(0, 160);
+}
+
 export function buildTargetUrl(input: {
   readonly hubId: string;
   readonly machineId: string;

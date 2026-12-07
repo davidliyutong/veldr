@@ -8,7 +8,7 @@ import { confirmCheckDialog } from '../../../dialog';
 import { t } from '../../../i18n';
 import { setSetting, useSettings } from '../../../settings';
 import { useStore } from '../../../state/store';
-import { ago } from '../../../ui';
+import { since } from '../../../ui';
 import { providerName, type UsageAccount } from '../model';
 import { agyReadNow } from '../state';
 
@@ -52,7 +52,7 @@ export function Unavailable({
       <div>
         <div>
           {t('usage.notOpen', { provider: providerName(account.provider), machines: machines.map(labelOf).join(', ') })}
-          {account.asOf ? ` ${t('usage.notOpen.asOf', { when: ago(account.asOf * 1000) })}` : ''}
+          {account.asOf ? ` ${t('usage.notOpen.asOf', { when: since(account.asOf * 1000) })}` : ''}
         </div>
         {account.provider === 'antigravity' && !viewOnly && (
           <div className="usage-unavailable-actions">

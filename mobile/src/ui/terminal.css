@@ -1,0 +1,273 @@
+/* A terminal's page body (TerminalScreen.tsx): the emulator's surface edge
+   to edge, its background the terminal palette's, which is the page's, then
+   the key bar on the bar's grey with a divider above, clear of the home
+   indicator (or right above the keyboard). The emulator's own elements
+   (the hidden textarea, the composition shown at the cursor, its canvases)
+   are those of the web UI's terminals (web/src/styles/workspace.css). */
+.m-terminal-page {
+  overscroll-behavior: none;
+}
+.m-term {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+/* The terminal's view and what lies over it (the selection's actions, the
+   program's end, the agent's preview), which stay put while the terminal
+   moves under them. */
+.m-term-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+/* The agent's preview, open, while its chunk loads: the page over the
+   terminal, with the kit's loading state. */
+.m-preview-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg);
+}
+/* The terminal moves in it: fingers scroll it (terminal/gestures.ts). */
+.m-term-view {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.m-term-host {
+  position: relative;
+  overflow: hidden;
+  /* The terminal's own background once drawn (vt/pane.ts paintHostBackground). */
+  background: var(--term-bg, var(--bg));
+}
+/* The keyboard's target, at the cursor so an input method's candidates
+   show there; at the text's size, so iOS does not zoom into it. */
+.m-term-host > .term-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1em;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  white-space: pre;
+  font-size: var(--fs-base);
+  color: transparent;
+  caret-color: transparent;
+  background: transparent;
+  outline: none;
+  pointer-events: none;
+}
+.m-term-host > .term-compose {
+  position: absolute;
+  display: none;
+  white-space: pre;
+  pointer-events: none;
+  text-decoration: underline;
+  z-index: 3;
+}
+.m-term-host > .term-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+/* WebGL2: one canvas behind the page (web/src/vt/sharedCanvas.ts), which
+   the shell, the page and the terminal let through. */
+.term-shared-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+}
+:root[data-term-layer='shared'] .m-shell,
+:root[data-term-layer='shared'] .m-terminal-page,
+:root[data-term-layer='shared'] .m-term-view,
+:root[data-term-layer='shared'] .m-term-host[data-renderer='webgl'] {
+  background: transparent;
+}
+
+/* Over the terminal: the selection's actions, the program's end, a failure. */
+.m-term-selection {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--touch-row);
+  padding: 4px 8px 4px 12px;
+  border-radius: var(--radius);
+  background: var(--bg-1);
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+.m-term-selection > span {
+  flex: 1;
+  min-width: 0;
+}
+.m-term-selection > button {
+  min-height: var(--touch-ctl);
+  line-height: calc(var(--touch-ctl) - 2px);
+}
+.m-term-ended {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 4;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  background: var(--bg-1);
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+.m-term-failed {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--page-x);
+  background: var(--bg);
+}
+.m-term-failed > .ui-error {
+  flex: 1;
+}
+
+/* The key bar (KeyBar.tsx): a fixed row, then pages swiped through. */
+.m-keybar {
+  /* A key of the first row, ten across the screen: the second row's keys
+     are at least as wide, so a page of ten fits and a longer one scrolls. */
+  --key-w: calc((100vw - var(--safe-left) - var(--safe-right) - 48px) / 10);
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px calc(4px + var(--safe-right)) calc(2px + var(--safe-bottom)) calc(4px + var(--safe-left));
+  border-top: var(--ds-metric-divider) solid var(--line);
+  background: var(--bg-1);
+}
+.m-keybar-row {
+  display: flex;
+  gap: 4px;
+}
+.m-keybar-row > .m-key {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.m-keybar-pages {
+  display: flex;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
+}
+.m-keybar-pages::-webkit-scrollbar {
+  display: none;
+}
+.m-keybar-page {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  min-width: 100%;
+  padding-right: 4px;
+  scroll-snap-align: start;
+}
+.m-keybar-page > .m-key {
+  flex: 1 0 auto;
+  min-width: var(--key-w);
+}
+.m-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--touch-key);
+  min-height: 0;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--bg-3);
+  color: var(--fg);
+  font-size: var(--fs-sm);
+  line-height: 1;
+  white-space: nowrap;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.m-key.mono {
+  font-family: var(--mono);
+  font-size: var(--fs-md);
+}
+.m-key:active:not(:disabled) {
+  background: var(--bg-2);
+}
+.m-key > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+/* A modifier held for the next key, and one locked. */
+.m-key[data-state='once'] {
+  color: var(--accent);
+}
+.m-key[data-state='locked'] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.m-keybar-dots {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  height: 6px;
+}
+.m-keybar-dots > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--line-2);
+}
+.m-keybar-dots > span.on {
+  background: var(--fg-dim);
+}
+
+/* The agent waits in the terminal: one line over it, on the bars' grey. */
+.m-term-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--touch-ctl);
+  padding: 6px calc(var(--page-x) + var(--safe-right)) 6px calc(var(--page-x) + var(--safe-left));
+  border-bottom: var(--ds-metric-divider) solid var(--line);
+  background: var(--bg-1);
+  color: var(--fg);
+  font-size: var(--fs-md);
+  line-height: 1.35;
+}
+.m-term-banner-text {
+  flex: 1;
+  min-width: 0;
+}

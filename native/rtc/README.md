@@ -29,6 +29,7 @@ Every frame on `stdin` (host → helper) and `stdout` (helper → host) uses a 1
 - **Events (`0x02`)**: `ready`, `ack`, `sdp`, `iceCandidate`, `state`, `open` (reports negotiated SCTP `maxMessage`), `laneOpen`, `iceRestart` (`started` | `completed` | `failed`), `closed`, `error`.
 - **Backpressure (`0x04`/`0x05`)**: Driven by DataChannel `BufferedAmount` / `SetBufferedAmountLowThreshold` (`OnBufferedAmountLow`).
 - **ICE restart**: Executed in-process via `CreateOffer({ ICERestart: true })` without closing DataChannels or resetting L0 sessions.
+- **A failed connection**: a PeerConnection that stays `failed` (ICE lost the other side: a phone that locked or left the network) for its grace (`Config.FailedGrace`, 15 s by default) ends its session (`closed` with `peer_connection_failed`), unless an ICE restart connects it again meanwhile, so a vanished peer does not hold one of the hub's WebRTC sessions.
 - **Shutdown**: Exits cleanly and closes all PeerConnections on `stdin` EOF, `SIGTERM`/`SIGINT`, or `shutdown` command. Diagnostics go strictly to `stderr`.
 
 Built and tested by [`native/build.sh`](../README.md).

@@ -3,7 +3,7 @@ import { DEFAULT_VAPID_SUBJECT } from './brand';
 import { setHubOnlinePresence } from './core/directory';
 import { deliverPushJob } from './core/push';
 import { DEFAULT_CLOUDFLARE_STUN_URL, redeemSignalingTicket } from './core/signaling';
-import { D1SqlAdapter } from './db/adapter';
+import { D1SqlAdapter } from './db/d1';
 import { pruneExpiredRecords } from './db/retention';
 import {
   DO_HEADER_DEVICE_CLASS,

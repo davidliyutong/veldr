@@ -1,7 +1,7 @@
 // Resize, DPR tracking, cell metrics, appearance, and renderer/canvas lifecycle
 // hooks for TermPane (shared WebGL2 slot or fallback Canvas 2D).
 
-import { sameAppearanceVisual, type Appearance } from '../../appearance';
+import { sameAppearanceVisual, type Appearance } from '../appearance';
 import { measureCell, sameMetrics, type Metrics } from '../atlas';
 import type { Vt } from '../module';
 import { createRenderer, lookOf, replaceCanvas, type Look, type Renderer } from '../renderer';
@@ -170,7 +170,10 @@ export class PaneViewportController {
     this.h.schedule();
   }
 
-  /** The grid that fits the pane; a new one resizes the terminal and the program's. */
+  /** The grid that fits the pane; a new one resizes the terminal and the
+   * program's. A pane that does not size its terminal (PaneOptions.sizing)
+   * has the terminal's own grid, as its core reports it, and resizes only
+   * its emulator. */
   measureSize(force = false) {
     const m = this.metrics;
     if (this.h.isDisposed() || this.h.isHidden() || !m || !this.renderer) return;
@@ -201,14 +204,18 @@ export class PaneViewportController {
       if (this.canvas.style.width !== '100%') this.canvas.style.width = '100%';
       if (this.canvas.style.height !== '100%') this.canvas.style.height = '100%';
     }
-    const cols = Math.max(2, Math.floor(w / m.cw));
-    const rows = Math.max(1, Math.floor(h / m.ch));
+    const sizes = this.h.o.sizing?.() !== false;
+    const fixed = sizes ? undefined : this.h.o.remoteSize?.();
+    // Not sizing it, and its size not known yet: nothing to attach with.
+    if (!sizes && !(fixed && fixed.cols > 0 && fixed.rows > 0)) return;
+    const cols = fixed ? fixed.cols : Math.max(2, Math.floor(w / m.cw));
+    const rows = fixed ? fixed.rows : Math.max(1, Math.floor(h / m.ch));
     const changed = cols !== this.grid.cols || rows !== this.grid.rows;
     this.grid = { cols, rows };
-    if (!this.h.o.viewOnly()) term?.resize(cols, rows, m.cw, m.ch);
+    if (!this.h.o.viewOnly() || fixed) term?.resize(cols, rows, m.cw, m.ch);
     if (changed || wasCollapsed) this.renderer.invalidate();
     const stream = this.h.getStream();
-    if (stream !== undefined && !this.h.o.viewOnly()) {
+    if (stream !== undefined && !this.h.o.viewOnly() && sizes) {
       if (changed || wasCollapsed || cols !== this.sentGrid.cols || rows !== this.sentGrid.rows) {
         this.sendResize(stream, cols, rows);
         this.scheduleResizeVerify();
@@ -232,7 +239,8 @@ export class PaneViewportController {
     window.clearTimeout(this.resizeVerifyTimer);
     this.resizeVerifyTimer = window.setTimeout(() => {
       this.resizeVerifyTimer = undefined;
-      if (this.h.isDisposed() || this.h.isHidden() || this.h.o.viewOnly() || this.h.getStream() === undefined) return;
+      if (this.h.isDisposed() || this.h.isHidden() || this.h.o.viewOnly() || this.h.o.sizing?.() === false) return;
+      if (this.h.getStream() === undefined) return;
       this.measureSize();
       const stream = this.h.getStream();
       if (stream === undefined || this.grid.cols <= 0 || this.grid.rows <= 0) return;

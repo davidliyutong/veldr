@@ -1,0 +1,74 @@
+// The Hub switcher (the home list's Hub name): the Hubs paired on this
+// phone, the active one picked; another connects to it and shows its home
+// list. Pairing another and managing them are the menu's.
+import { Plus, Server, Settings2 } from 'lucide-react';
+import { StatusDot } from '../../../web/src/ui/Badge.tsx';
+import { ListRow } from '../../../web/src/ui/ListRow.tsx';
+import { useApp } from '../app/context.ts';
+import { navigate, navigateBack } from '../app/navigation.ts';
+import { t } from '../i18n/index.ts';
+import { CONNECTION_STATUS } from '../model/status.ts';
+import { useMobileStore } from '../state/mobileStore.ts';
+import { LOCAL_ACCOUNT_ID } from '../storage/index.ts';
+import { AppBar, BackButton } from './AppBar.tsx';
+import { Group, Page, Rows } from './Page.tsx';
+
+export function HubSwitcher() {
+  const { hub } = useApp();
+  const pairings = useMobileStore((s) => s.pairings);
+  const activeHubId = useMobileStore((s) => s.activeHubId);
+  const status = useMobileStore((s) => s.connectionStatus);
+  const setActiveHub = useMobileStore((s) => s.setActiveHub);
+  return (
+    <Page layer label={t('switcher.title')} bar={<AppBar leading={<BackButton onBack={navigateBack} />} title={t('switcher.title')} />}>
+      <Group title={t('hubs.title')}>
+        <Rows label={t('hubs.title')}>
+          {pairings.map((p) => {
+            const active = p.hubId === activeHubId;
+            const s = active ? status : 'disconnected';
+            return (
+              <ListRow
+                key={p.nsKey}
+                icon={
+                  <span className="m-lead">
+                    <StatusDot status={CONNECTION_STATUS[s]} title={t(`status.${s}`)} />
+                    <Server />
+                  </span>
+                }
+                title={p.hubName}
+                meta={[active ? t(`status.${s}`) : null, p.accountId === LOCAL_ACCOUNT_ID ? t('hubs.direct') : t('hubs.viaCloud')]
+                  .filter(Boolean)
+                  .join(' · ')}
+                selected={active}
+                onOpen={() => {
+                  // Another Hub: the switch itself goes back to its home list
+                  // (app/navigation.ts); it connects when it can (a Hub of the
+                  // Cloud needs the account signed in).
+                  if (!active) {
+                    hub.disconnectActiveHub(false);
+                    hub.opsRef.current?.replaceUncertainActions([]);
+                    setActiveHub(p.hubId);
+                    void hub.connectToHub(p);
+                    return;
+                  }
+                  if (status === 'disconnected') void hub.connectToHub(p);
+                  navigateBack();
+                }}
+                data-row={`hub:${p.hubId}`}
+              />
+            );
+          })}
+        </Rows>
+      </Group>
+      <Rows>
+        <ListRow icon={<Plus />} title={t('hubs.pairNew')} onOpen={() => navigate({ page: 'menu', menu: 'pair' })} data-row="pair" />
+        <ListRow
+          icon={<Settings2 />}
+          title={t('switcher.manage')}
+          onOpen={() => navigate({ page: 'menu', menu: 'hubs' })}
+          data-row="manage"
+        />
+      </Rows>
+    </Page>
+  );
+}

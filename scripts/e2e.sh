@@ -2,8 +2,9 @@
 # End-to-end tests (make e2e): builds the web UI, the hub of this platform
 # (backend/, bun backend/scripts/build.ts: one executable that is the hub
 # and the machine side of its platform) with the pinned herdr-core of this
-# platform embedded (bun backend/scripts/fetch-hc.ts) and the fake coding
-# agents (e2e/fakes, compiled by Bun) into dist/e2e, then runs the
+# platform embedded (bun backend/scripts/fetch-hc.ts), the Mobile PWA's
+# static build and the fake coding agents (e2e/fakes, compiled by Bun) into
+# dist/e2e, then runs the
 # Playwright suite in e2e/ against isolated instances. Arguments go to
 # Playwright (a file, -g <title>, --headed, --repeat-each 3).
 #
@@ -101,6 +102,11 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     echo "==> web"
     (cd web && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
   fi
+  # The Mobile PWA as it is deployed (its static build), which the
+  # screenshot generator serves to a phone-sized window.
+  echo "==> mobile PWA"
+  (cd mobile && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
+  rm -rf "$OUT/mobile" && mkdir -p "$OUT" && cp -R mobile/dist "$OUT/mobile"
   platforms="$os/$arch"
   [[ -n "$darch" && "linux/$darch" != "$platforms" ]] && platforms="$platforms linux/$darch"
   echo "==> herdr-core for $platforms"

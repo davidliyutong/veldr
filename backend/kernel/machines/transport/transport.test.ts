@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { Op, readLine, writeLine, type Header } from '#shared/proto/agentproto/index.ts';
@@ -8,6 +7,7 @@ import { SLUG, validInstance } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Session as Yamux } from '#shared/proto/yamux.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { checkPrivateDir, controlName } from './controldir.ts';
 import { Session, setReplyTimeout } from './session.ts';
 import {
@@ -155,8 +155,8 @@ describe('ssh', () => {
   // The control master is told to take no new sessions (not to exit, which
   // would end every session through it), with this hub's control path.
   test.skipIf(process.platform === 'win32')('stop master arguments', async () => {
-    const bin = mkdtempSync(join(tmpdir(), 'ssh-bin-'));
-    const out = join(mkdtempSync(join(tmpdir(), 'ssh-out-')), 'args');
+    const bin = tempDir('ssh-bin-');
+    const out = join(tempDir('ssh-out-'), 'args');
     writeFileSync(join(bin, 'ssh'), `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a"; done > ${out}\n`);
     chmodSync(join(bin, 'ssh'), 0o755);
     const path = process.env.PATH;
@@ -190,7 +190,7 @@ describe('ssh', () => {
   test.skipIf(process.platform === 'win32')(
     'run stops the control master on timeout and installTS rethrows SSHTimeoutError on download timeout',
     async () => {
-      const bin = mkdtempSync(join(tmpdir(), 'ssh-timeout-'));
+      const bin = tempDir('ssh-timeout-');
       const log = join(bin, 'calls.log');
       // Fake ssh:
       // - "-O stop" logs STOP
@@ -323,12 +323,12 @@ describe.skipIf(process.platform === 'win32')('control directory', () => {
   });
 
   test('a private directory only', () => {
-    const d = join(mkdtempSync(join(tmpdir(), 'ctl-')), 's');
+    const d = join(tempDir('ctl-'), 's');
     mkdirSync(d, { mode: 0o700 });
     expect(() => checkPrivateDir(d)).not.toThrow();
     chmodSync(d, 0o777);
     expect(() => checkPrivateDir(d)).toThrow('accessible by other users');
-    const link = join(mkdtempSync(join(tmpdir(), 'ctl-')), 'link');
+    const link = join(tempDir('ctl-'), 'link');
     symlinkSync(d, link);
     expect(() => checkPrivateDir(link)).toThrow('not a directory');
   });

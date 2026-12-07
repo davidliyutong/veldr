@@ -1,30 +1,35 @@
 // Rendered Markdown, safe for text that is not trusted (links.ts, sanitize.ts
-// and MarkdownBody.tsx say how). The renderer's packages (react-markdown and
-// its remark/rehype plugins) load when the first text is shown, so the main
-// bundle does not carry them; the text shows as it is meanwhile. They are
-// imported here, apart from the app's code that uses them, so that their
-// chunks hold no module of the app and ship without source maps
-// (vite.config.ts).
+// and MarkdownBody.tsx say how). The renderer's packages load when the first
+// text is shown (packages.ts), so the main bundle does not carry them; the
+// text shows as it is meanwhile. A text first shown once they are loaded is
+// rendered from its first paint.
 
-import { lazy, memo, Suspense } from 'react';
+import { lazy, memo, Suspense, useState } from 'react';
 import type { MarkdownBase } from './links';
 import { markdownBody, sameMarkdownBodyProps, type MarkdownVariant } from './MarkdownBody';
+import { loadMarkdownPackages, markdownPackages, type MarkdownPackages } from './packages';
 import { safeHtmlPlugins } from './sanitize';
 import './markdown.css';
 
 export type { MarkdownVariant };
 
-const MarkdownBody = lazy(async () => {
-  const [{ default: Renderer }, { default: gfm }, { default: math }, { default: rehypeRaw }, { default: rehypeSanitize }] =
-    await Promise.all([
-      import('react-markdown'),
-      import('remark-gfm'),
-      import('remark-math'),
-      import('rehype-raw'),
-      import('rehype-sanitize'),
-    ]);
-  return { default: markdownBody(Renderer, [gfm, math], safeHtmlPlugins(rehypeRaw, rehypeSanitize)) };
-});
+type Body = ReturnType<typeof markdownBody>;
+let body: Body | undefined;
+
+/** The renderer, on the loaded packages. */
+function bodyOf(p: MarkdownPackages): Body {
+  body ??= markdownBody(p.Renderer, [p.gfm, p.math], safeHtmlPlugins(p.rehypeRaw, p.rehypeSanitize));
+  return body;
+}
+
+const LazyBody = lazy(() => loadMarkdownPackages().then((p) => ({ default: bodyOf(p) })));
+
+/** The renderer now: itself once its packages are loaded, else the lazy one
+ * (which shows the text as it is until they are). */
+function currentBody(): Body | typeof LazyBody {
+  const p = markdownPackages();
+  return p ? bodyOf(p) : LazyBody;
+}
 
 export interface MarkdownProps {
   text: string;
@@ -83,6 +88,8 @@ export const Markdown = memo(
     live,
     className,
   }: MarkdownProps) {
+    // Fixed for the element's life: changing it would mount the text again.
+    const [MarkdownBody] = useState(currentBody);
     const variantClass = variant === 'compact' ? 'markdown-compact' : 'markdown-document';
     const rootClass = className ? `markdown ${variantClass} ${className}` : `markdown ${variantClass}`;
     return (

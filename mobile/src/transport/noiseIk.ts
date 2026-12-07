@@ -67,15 +67,52 @@ export type MobileHandshakeErrorCode =
   | 'device_revoked'
   | 'bad_hello'
   | 'handshake_failed'
-  | 'handshake_timeout';
+  | 'handshake_timeout'
+  /** The connection closed before the Hub answered the handshake (`reason`
+   * says why when the transport carried the Hub's reason). */
+  | 'handshake_closed';
+
+/** Why a connection closed before the Hub answered its handshake, when the
+ * transport carried the Hub's reason (a WSS close frame does; a WebRTC
+ * DataChannel does not):
+ *   - `max_sessions`: the Hub has as many sessions (or handshakes) as it keeps;
+ *   - `max_handshakes`: too many handshakes at once from this address;
+ *   - `endpoint_restarted`: the WSS endpoint started again (`wss_changed`,
+ *     `wss_cert_changed`) or the Hub stops (`server_shutdown`);
+ *   - `endpoint_stopped`: the WSS endpoint was turned off (`wss_disabled`);
+ *   - `handshake_timeout`: the Hub's own handshake timeout;
+ *   - `unknown`: anything else — a network loss, or a Hub that could not read
+ *     the first message, which it never answers: so does a Hub whose key is
+ *     not the one this phone pinned, which the phone cannot tell apart. */
+export type HandshakeCloseReason =
+  'max_sessions' | 'max_handshakes' | 'endpoint_restarted' | 'endpoint_stopped' | 'handshake_timeout' | 'unknown';
+
+const HUB_CLOSE_REASONS: Readonly<Record<string, HandshakeCloseReason>> = {
+  max_sessions: 'max_sessions',
+  max_handshakes: 'max_handshakes',
+  wss_changed: 'endpoint_restarted',
+  wss_cert_changed: 'endpoint_restarted',
+  server_shutdown: 'endpoint_restarted',
+  'server closed': 'endpoint_restarted',
+  wss_disabled: 'endpoint_stopped',
+  'handshake timeout': 'handshake_timeout',
+};
+
+/** The close reason the Hub gave, as HandshakeCloseReason. */
+export function handshakeCloseReason(raw: string): HandshakeCloseReason {
+  return HUB_CLOSE_REASONS[raw.trim()] ?? 'unknown';
+}
 
 export class MobileNoiseError extends Error {
   readonly code: MobileHandshakeErrorCode;
+  /** For `handshake_closed`: why, as far as the transport told. */
+  readonly closeReason?: HandshakeCloseReason;
 
-  constructor(code: MobileHandshakeErrorCode, message: string) {
+  constructor(code: MobileHandshakeErrorCode, message: string, closeReason?: HandshakeCloseReason) {
     super(message);
     this.name = 'MobileNoiseError';
     this.code = code;
+    if (closeReason !== undefined) this.closeReason = closeReason;
   }
 }
 
@@ -358,8 +395,16 @@ function receiveFirstControlMessage(
       }, timeoutMs);
     }
 
+    // The Hub closes without a word what it cannot authenticate, also a first
+    // message under another key: a close here is no proof of a key mismatch.
     transport.onClose((reason) => {
-      done(new MobileNoiseError('hub_pubkey_mismatch', `Transport closed during Noise IK handshake (${reason})`));
+      done(
+        new MobileNoiseError(
+          'handshake_closed',
+          `Connection closed during the Noise IK handshake (${reason})`,
+          handshakeCloseReason(reason),
+        ),
+      );
     });
 
     transport.lanes.control.onMessage((msg) => {

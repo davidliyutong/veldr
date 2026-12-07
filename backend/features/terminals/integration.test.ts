@@ -25,9 +25,14 @@ import { historyProtocol } from '#features/history/protocol.ts';
 import { loadCache } from '#features/usage/machine/cache.ts';
 import { usageProtocol } from '#features/usage/protocol.ts';
 import { terminalsFeature, type TerminalsFeature } from './hub.ts';
-import { ensure } from './lifecycle.ts';
+import { ensure, hcStatus } from './lifecycle.ts';
 import { FrameKind } from './messages.ts';
 import { errKind, TestClient } from './testing.ts';
+import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
+import { generateHpkeKeyPair } from '#shared/push/index.ts';
+import { Access } from '#kernel/access/index.ts';
+import { PairedDevices } from '#kernel/devices/index.ts';
+import { phoneNotifications } from '#hosts/common/compose.ts';
 
 const HC = process.env.HC_TEST_BIN || Bun.which('hc') || '';
 // Which core the machine runs: herdr-core (uploaded by the hub), or the
@@ -197,6 +202,37 @@ describe.skipIf(CORE === 'herdr-core' ? !HC : !existsSync(join(NATIVE, 'SHA256SU
     35_000,
   );
 
+  // A phone reading the layouts follows the machine passively: with no
+  // terminal core running, none is started for it (the node says none runs
+  // after the hub was asked), and it is told so, with no terminals; a core a
+  // client that uses the terminals brings up later reaches it.
+  test('a passive subscription starts no terminal core', async () => {
+    const m = machines.get(M)!;
+    const coreRuns = async () => (await hcStatus(m, AbortSignal.timeout(30_000), 30_000)).running;
+    // What an earlier test started is stopped.
+    await m.request({ op: Op.HC, action: 'stop' }, { timeoutMs: 30_000 });
+    expect(await coreRuns()).toBe(false);
+    const reader = await client();
+    reader.send({ t: 'sub', m: M, passive: true });
+    let b = await reader.until('backend', 30_000);
+    while (b.state !== 'error') b = await reader.until('backend', 30_000);
+    expect(b.code).toBe('no_core');
+    expect((await reader.until('snapshot', 10_000)).terminals).toEqual([]);
+    expect(errKind(await reader.call(1, 'doc.get', { name: 'layout' }, M))).toBe('unavailable');
+    await Bun.sleep(2_000);
+    expect(await coreRuns()).toBe(false);
+    expect(m.state().hc).toBeUndefined();
+    // A client that uses the machine's terminals brings one up, and the
+    // reader hears of it with the terminals.
+    const user = await client();
+    await user.ready(M);
+    while ((await reader.until('backend', 30_000)).state !== 'ready');
+    expect(Array.isArray((await reader.until('snapshot', 10_000)).terminals)).toBe(true);
+    expect(await coreRuns()).toBe(true);
+    reader.close();
+    user.close();
+  }, 60_000);
+
   test('a shell, typed into and read, watched, killed', async () => {
     const c = await client();
     await c.ready(M);
@@ -345,7 +381,8 @@ describe.skipIf(CORE === 'herdr-core' ? !HC : !existsSync(join(NATIVE, 'SHA256SU
   }, 120_000);
 
   // A program the agent takes for Claude Code, followed through the agent's
-  // detection to /api/v1/term: working, blocked, done.
+  // detection to /api/v1/term: working, blocked, done, each with when the
+  // hub saw it begin.
   test('agent detection', async () => {
     const dir = mkdtempSync(join(home, 'd-'));
     mkdirSync(dir, { recursive: true });
@@ -366,26 +403,38 @@ while :; do sleep 1; done
     const c = await client();
     await c.ready(M);
     const addr = await run(c, 1, { argv: ['/bin/sh', script], cwd: dir });
-    const status = async (want: string) => {
+    /** When the hub saw the agent's status become want. */
+    const status = async (want: string): Promise<number> => {
       for (const deadline = Date.now() + 30_000; Date.now() < deadline;) {
         const m = await c.until('event', 30_000);
         if (m.type !== 'agent' || m.terminal !== addr) continue;
         const d = m.data as Record<string, unknown>;
         expect([d.agent, d.agent_session]).toEqual(['claude', null]);
-        if (d.agent_status === want) return;
+        expect(typeof d.agent_status_ms).toBe('number');
+        if (d.agent_status === want) return d.agent_status_ms as number;
       }
       throw new Error(`no ${want}`);
     };
     const ws: object[] = [];
     const unsub = machines.subscribe({ agent: (ev) => void ws.push(ev.data as object) });
-    await status('working');
+    const working = await status('working');
+    const blockedFrom = Date.now();
     writeFileSync(join(dir, 'block'), '');
-    await status('blocked');
+    const blocked = await status('blocked');
+    const doneFrom = Date.now();
     writeFileSync(join(dir, 'idle'), '');
-    await status('done');
+    const done = await status('done');
+    expect([working <= blockedFrom, blocked >= blockedFrom, blocked <= doneFrom, done >= doneFrom, done <= Date.now()]).toEqual([
+      true,
+      true,
+      true,
+      true,
+      true,
+    ]);
     await waitFor('/ws agent messages', () =>
       ['blocked', 'done'].every((s) => ws.some((x) => JSON.stringify(x).includes(`"agent_status":"${s}"`))),
     );
+    expect((ws as Array<Record<string, unknown>>).find((x) => x.agent_status === 'blocked')?.agent_status_ms).toBe(blocked);
     unsub();
     c.send({ t: 'call', rid: 2, m: M, method: 'terminal.kill', params: { terminal: addr } });
     for (;;) {
@@ -393,6 +442,148 @@ while :; do sleep 1; done
       if (m.type === 'agent' && m.terminal === addr && (m.data as Record<string, unknown>).agent === null) break;
     }
   }, 120_000);
+
+  // A terminal no client subscribes to: while nothing follows its machine,
+  // its agent is not observed (nor told gone); once a phone's push target is
+  // enabled the hub follows the machine itself, its agent's block reaches
+  // /ws and the phone's notification leaves for the relay, and no client is
+  // told that the agent left when the hub lets the machine go.
+  test('an agent no client follows, observed for a phone', async () => {
+    const dir = mkdtempSync(join(home, 'o-'));
+    const script = join(dir, 'claude');
+    writeFileSync(
+      script,
+      `#!/bin/sh
+d=$(dirname "$0")
+printf '\\033[2J\\033[H\\342\\234\\273 Thinking\\342\\200\\246 (3s \\302\\267 esc to interrupt)\\n'
+while [ ! -e "$d/block" ]; do sleep 0.1; done
+printf '\\033[2J\\033[H Do you want to proceed?\\n \\342\\235\\257 1. Yes\\n   2. No\\n'
+while :; do sleep 1; done
+`,
+    );
+    chmodSync(script, 0o700);
+    const ws: Array<Record<string, unknown>> = [];
+    const unsub = machines.subscribe({ agent: (ev) => void ws.push(ev.data as Record<string, unknown>) });
+    const devices = new PairedDevices();
+    const phone = devices.register({
+      pubkey: Buffer.from(generateX25519KeyPair().publicKey).toString('hex'),
+      name: 'iPhone',
+      deviceClass: 'mobile',
+    });
+    devices.setPushKey(phone.id, (await generateHpkeKeyPair()).publicKeyB64Url);
+    const relayed: string[] = [];
+    const stop = phoneNotifications({
+      hubId: 'hub_it',
+      hubName: () => 'it',
+      devices,
+      access: new Access(),
+      relay: () => ({ url: 'https://cloud.example.test/v1/push/relay', token: 't' }),
+      inUse: () => [],
+      online: () => [],
+      machines,
+      terminals: feature,
+      logger: discard,
+      fetchImpl: async (_url, init) => {
+        relayed.push((JSON.parse(String(init?.body)) as { eventId: string }).eventId);
+        return new Response('{}', { status: 202 });
+      },
+    });
+    try {
+      // The earlier tests' clients go; a client starts the agent, and goes:
+      // nobody follows the machine.
+      for (const other of clients) if (!other.ended) other.close();
+      const c = await client();
+      await c.ready(M);
+      // Kept, as the layout's terminals are: it outlives its clients.
+      const addr = await run(c, 1, { argv: ['/bin/sh', script], cwd: dir, keep: true });
+      c.close();
+      await waitFor('the agent working on /ws', () => ws.some((x) => x.terminal === addr && x.agent_status === 'working'), 30_000);
+      // Nothing needs it observed: its connection ends (idleMs after the
+      // client left), and what the agent does is nobody's to know, nor is it
+      // told as gone.
+      await waitFor('the connection closes', () => feature.existing(M)!.connection() === null, 30_000);
+      writeFileSync(join(dir, 'block'), '');
+      await Bun.sleep(5_000);
+      expect(ws.filter((x) => x.terminal === addr).map((x) => x.agent_status)).toEqual(['unknown', 'working']);
+      expect(relayed).toEqual([]);
+      // The phone's target is enabled: the hub follows the machine itself,
+      // finds the agent waiting, and the phone is told.
+      devices.setPushRoute(phone.id, 'rt_it');
+      expect(feature.existing(M)!.isHeld()).toBe(true);
+      await waitFor('the block on /ws', () => ws.some((x) => x.terminal === addr && x.agent_status === 'blocked'), 30_000);
+      await waitFor('the notification to the relay', () => relayed.length === 1, 15_000);
+      // Past the time a connection without subscribers lasts, it stays.
+      await Bun.sleep(11_000);
+      expect(feature.existing(M)!.connection()).not.toBeNull();
+      expect(ws.some((x) => x.terminal === addr && x.agent === null)).toBe(false);
+
+      // The phone turns notifications off: the hub lets the machine go, and
+      // tells nobody that the agent left.
+      devices.setPushRoute(phone.id, null);
+      await waitFor('the connection closes', () => feature.existing(M)!.connection() === null, 30_000);
+      expect(ws.some((x) => x.terminal === addr && x.agent === null)).toBe(false);
+      const conn = await client();
+      await conn.ready(M);
+      conn.send({ t: 'call', rid: 2, m: M, method: 'terminal.kill', params: { terminal: addr } });
+      await conn.until('res', 10_000);
+    } finally {
+      stop();
+      unsub();
+    }
+  }, 120_000);
+
+  // A document written with doc.set (the layout, as the desktop writes it):
+  // the core tells its subscribers {name, version} in a `doc` event, which
+  // the clients following the machine get and which the hub's own readers
+  // of the layout (the phones' notifications, onDocChange) take as its
+  // change; a write of a stale version is refused and tells nothing.
+  test('documents: doc.set tells the subscribers the name and version', async () => {
+    const name = `it-doc-${CORE}`;
+    const writer = await client();
+    await writer.ready(M);
+    const watcher = await client();
+    await watcher.ready(M);
+    const changes: Array<string | undefined> = [];
+    const unwatch = feature.onDocChange((m, n) => m === M && changes.push(n));
+    // The reply and the event, in either order; the writer's own events
+    // between them are skipped.
+    const set = async (rid: number, params: object) => {
+      writer.send({ t: 'call', rid, m: M, method: 'doc.set', params: { name, ...params } });
+      for (;;) {
+        const m = await writer.next(10_000);
+        if (m.t === 'res' && m.rid === rid) return m;
+      }
+    };
+    const docEvent = async () => {
+      for (const deadline = Date.now() + 10_000; ;) {
+        const m = await watcher.until('event', Math.max(deadline - Date.now(), 1));
+        if (m.type === 'doc' && (m.data as { name?: string } | undefined)?.name === name) return m;
+      }
+    };
+    try {
+      const first = await set(1, { value: { v: 1 }, version: 0 });
+      expect(first.error).toBeUndefined();
+      // herdr-core answers {version}, the node's own core {name, version}.
+      expect(first.result).toMatchObject({ version: 1 });
+      expect(await docEvent()).toMatchObject({ t: 'event', m: M, type: 'doc', data: { name, version: 1 } });
+      await waitFor('the hub told of the change', () => changes.includes(name), 10_000);
+
+      expect(errKind(await set(2, { value: { v: 'stale' }, version: 0 }))).toBe('conflict');
+      changes.length = 0;
+      const second = await set(3, { value: { v: 2 }, version: 1 });
+      expect(second.result).toMatchObject({ version: 2 });
+      // The refused write told nothing: the next event is the second write's.
+      expect(await docEvent()).toMatchObject({ type: 'doc', data: { name, version: 2 } });
+      await waitFor('the hub told of the second change', () => changes.includes(name), 10_000);
+      // Read back over the backend's connection (herdr-core's answer has no name).
+      expect(await feature.readDoc(M, name, AbortSignal.timeout(10_000))).toEqual({
+        doc: expect.objectContaining({ version: 2, value: { v: 2 } }),
+        watched: true,
+      });
+    } finally {
+      unwatch();
+    }
+  }, 60_000);
 
   test('ephemeral vault env: never written to terminals.json on disk and never reused on kept-terminal recovery', async () => {
     const SECRET_NAME = 'TEST_VAULT_SECRET';

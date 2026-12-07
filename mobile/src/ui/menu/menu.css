@@ -1,0 +1,66 @@
+/* The menu's pages (MenuLayer.tsx and the pages under it). */
+
+/* A color theme's accent beside its name. */
+.m-swatch {
+  display: inline-block;
+  flex: none;
+  width: var(--ic);
+  height: var(--ic);
+  border-radius: 50%;
+}
+/* What cannot be undone: its name in the error's color. */
+.m-row-danger .ui-row-title,
+.m-row-danger .ui-row-icon {
+  color: var(--error);
+}
+.m-link {
+  color: inherit;
+  text-decoration: none;
+}
+.m-form-hint {
+  margin: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+.m-form-error {
+  margin: 0;
+  color: var(--error);
+  font-size: var(--fs-md);
+}
+.m-form .m-buttons > button > .lucide {
+  margin-right: 6px;
+}
+/* A Hub's lock-screen notifications among the others. */
+.m-push-hub + .m-push-hub {
+  margin-top: 4px;
+}
+.m-push-hub-name {
+  padding: 8px var(--page-x) 0;
+  font-weight: 500;
+}
+.m-pair-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* Pairing by code: this phone's key fingerprint, compared with the Hub's screen. */
+.pair-waiting {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px var(--page-x) 0;
+}
+.pair-fingerprint {
+  color: var(--fg);
+  font-size: var(--fs-display);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  word-spacing: 0.3em;
+  overflow-wrap: anywhere;
+}
+.pair-countdown {
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+}

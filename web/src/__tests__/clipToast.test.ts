@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/conn', () => ({ conn: { sendNow: () => {} } }));
 
+// The desktop app's setting and toasts (vt/host.ts).
+import '../desktopHosts';
 import { useStore } from '../state/store';
 import { usePrefs } from '../prefs';
 import { fakeSettingsApi } from './fakeSettings';

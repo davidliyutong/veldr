@@ -442,9 +442,9 @@ Hubs accept these endpoints over authenticated hublink sessions on `client.sock`
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
-| `GET /ws` | – | Backend event channel (WebSocket): machines, agents, program windows, downloads, VS Code bridge, plugin events, and legacy settings/keybindings pushes. |
+| `GET /ws` | – | Backend event channel (WebSocket): machines, agents, program windows, downloads, VS Code bridge, plugin events, and legacy settings/keybindings pushes; each message only to a page whose caller may read what it is of ([08](features/08-web-access-and-security.md#users-and-authorization)). |
 | `GET /api/ui/ws` | – | UI-side event channel (WebSocket): `ping`/`pong`, `ui.settings`, `keybindings`, and `webApps` pushes only. |
-| `GET /api/v1/term` | – | Terminal protocol (WebSocket) ([22](features/22-terminal-protocol.md)); opened with a grant on any machine, each message checked against the level on the machine it names, re-evaluated when the grants change. |
+| `GET /api/v1/term` | – | Terminal protocol (WebSocket) ([22](features/22-terminal-protocol.md)); opened with a grant on any machine, each message checked against the level on the machine it names, re-evaluated when the grants change; a passive `sub` starts no terminal core. |
 | `GET /api/ui/config` | – | UI-side identity: `name`, `slug`, `version`, and `client` (`desktop`). |
 | `GET /api/backend/config` | – | Backend runtime info: `version`, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
 | `GET /api/config` | – | Combined config: name, slug, version, `level` (the user's global level: `view`, `operate`, `admin` or `null` for tag-only users), `ssh_login` (false on Windows), `client` (`desktop`), `device_class` (`desktop` or `mobile`), `user`, and effective `capabilities`. |
@@ -472,7 +472,7 @@ Backend-owned authorization endpoints ([08](features/08-web-access-and-security.
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
-| `GET /api/access/capabilities` | – | Effective global level, `deviceClass`, allowed `operations`, and per-resource capabilities (`machines`, `workspaces`, `plugins`, plus optional `?tags=` and `?machine=`) for the authenticated caller. |
+| `GET /api/access/capabilities` | – | Effective global level, `deviceClass`, allowed `operations`, and per-resource capabilities (`machines`, of the machines it holds a level on or names with `?machine=`; `workspaces`, `plugins`, plus optional `?tags=`) for the authenticated caller. |
 | `GET /api/access` | – | Full authorization management snapshot (`users`, `grants`, `resourceTags`, `pendingPairRequests`, `limits`); `admin` only. |
 | `GET /api/access/users` | – | Lists users in `access_users`; `admin` only. |
 | `POST /api/access/users` | writes | Creates a user (`{"id", "name"?, "defaultLevel"?, "disabled"?}`); `admin` only. |
@@ -498,15 +498,18 @@ Backend-owned authorization endpoints ([08](features/08-web-access-and-security.
 | `POST /api/remote/cloud/logout` | writes | Signs out of Cloud (best-effort remote logout and unpublish), removes `hub-cloud.json`, closes Cloud WebRTC sessions and stops signaling; audited as `remote.cloud_logout`; `admin` only. |
 | `POST /api/remote/cloud/pair` | writes | Starts a Cloud QR pairing session (`{"user"?, "deviceClass"?}`, defaults `owner` / `mobile`), including optional trusted WSS `directEndpoints`, and answers `201 {sessionId, qrPayload, qrText, expiresAt}`; audited as `remote.cloud_pair_start`; `admin` only. |
 | `GET /api/remote/cloud/pair/{sid}` | – | Polls a Cloud QR pairing session (`{sessionId, status, deviceName?, fingerprint?, devicePubkey?, deviceClass?, expiresAt}`) so an administrator can compare the claimed device's key fingerprint before confirming; `admin` only. |
-| `POST /api/remote/cloud/pair/{sid}/confirm` | writes | Confirms a claimed Cloud QR pairing session (`{"user"?, "expectedDevicePubkey"?}`): registers the claimed device in local `paired_devices` (creating `owner` if missing, audited as `device.pair` with `via: "cloud_qr"`), confirms on Cloud (rolling back local registration if Cloud fails) and answers `{device, session}`; audited as `remote.cloud_pair_confirm`; `admin` only. |
+| `POST /api/remote/cloud/pair/{sid}/confirm` | writes | Confirms a claimed Cloud QR pairing session (`{"user"?, "expectedDevicePubkey"?}`): registers the claimed device in local `paired_devices` (creating `owner` if missing, audited as `device.pair` with `via: "cloud_qr"`), confirms on Cloud (rolling back local registration if Cloud fails), then keeps a `mobile` device's claimed push key (a 32-byte X25519 key; [53](features/53-mobile-pwa.md#notifications)) and answers `{device, session}`; audited as `remote.cloud_pair_confirm`; `admin` only. |
 | `GET /api/devices` | – | Lists paired hublink devices together with `hubId`, X25519 static `pubkey`, `rev`, `readOnly`, `maxDevices` and `online` (the ids of the devices with an open session) ([46](features/46-remote-mode.md)); `admin` only. |
 | `DELETE /api/devices/{did}` | writes | Revokes and deletes a paired device and immediately disconnects all of its active hublink sessions, audited as `device.revoke`; `admin` only. |
+| `PUT /api/push/target` | writes | The calling phone's own lock-screen notification target ([53](features/53-mobile-pwa.md#notifications)): `{"routingId", "pushPubkey"}`, the Cloud routing id of its Web Push subscription and the push key it holds, which must be the one its Cloud pairing carried (`409 push_key_mismatch`; a phone paired without the Cloud has none, `409 push_unavailable`); answers `{enabled}`. The device is the session's, never the request's; only a paired `mobile` device's session (`403 device_class_denied` for desktop devices), at `view` or above, a tag-scoped user's too; audited as `device.push` (`state: "set"`) when it changes the target or is refused, not when the phone reports the same target again (it does on every connection). |
+| `DELETE /api/push/target` | writes | Clears the calling phone's routing id (it switched notifications off), keeping its push key; answers `{enabled: false}`; as `PUT`, audited as `device.push` (`state: "cleared"`) when there was a routing id to clear. |
+| `PUT /api/push/presence` | – | Whether the calling phone shows its app ([53](features/53-mobile-pwa.md#notifications)): `{"foreground"}`, `false` when its page is hidden (another app in front, the phone locked), `true` when it is shown again; answers `{foreground}`. It sets the state of the hublink session the request came over, in memory until the session ends (a session starts shown); while a phone has a session that shows its app, the hub holds its lock-screen notifications back and tells them once it has none. Only a paired `mobile` device's session (`403 device_class_denied` for desktop devices, `403 forbidden` without a session), at `view` or above, a tag-scoped user's too; the body names no device (`400 bad_request`). Not audited: the phone reports it at every change of its page. |
 
 ### Machines
 
 | Endpoint | Writes | Purpose |
 | --- | --- | --- |
-| `GET /api/machines` | – | Every machine's state, agent info and terminal core state; never-connected machines carry `code` `invalid_target` or `local_unsupported`, machines whose build could not be deployed `failure` (`platform_unsupported`, `cpu_unsupported`, `libs_missing`, `build_unavailable`) with `error`; a connecting machine `deploy`, what its dial is doing (`step`: `probe`, `download`, `upload` with `sent` and `total` bytes, `install`, `start`); an auto-retrying error `retrying: true`; a user-interrupted machine `stopped: true`. |
+| `GET /api/machines` | – | The state, agent info and terminal core state of every machine the caller holds a level on (as `/ws` lists them); never-connected machines carry `code` `invalid_target` or `local_unsupported`, machines whose build could not be deployed `failure` (`platform_unsupported`, `cpu_unsupported`, `libs_missing`, `build_unavailable`) with `error`; a connecting machine `deploy`, what its dial is doing (`step`: `probe`, `download`, `upload` with `sent` and `total` bytes, `install`, `start`); an auto-retrying error `retrying: true`; a user-interrupted machine `stopped: true`. |
 | `POST /api/machines` | writes | Adds and stores an SSH machine (`{"target", "label"}`). |
 | `PUT /api/machines/order` | writes | Stores the machines' order (`{"order": [ids]}`, each once). |
 | `GET /api/ssh/hosts` | writes | Host aliases of the hub host's ssh configuration not yet machines (`[{"alias", "hostname"?, "user"?}]`) ([02](features/02-multi-machine-transport.md)). |
@@ -537,7 +540,7 @@ Backend-owned authorization endpoints ([08](features/08-web-access-and-security.
 | `POST /api/m/{id}/code/stop` | – | Releases code-server (allowed to viewers). |
 | `/m/{id}/code/` | writes | code-server behind the hub's proxy (`/m/{id}/code` redirects here). |
 | `POST /api/m/{id}/bridge` | writes | A command for a VS Code window (open, diff, Git Graph); the reply names the window that took it ([05](features/05-vscode-panes.md)); `no_window`, `timeout`, `command_failed`, `code_server_unavailable`. |
-| `GET /api/gui` | – | Program windows of every machine. |
+| `GET /api/gui` | – | Program windows of every machine whose windows the caller may view. |
 | `POST /api/m/{id}/gui/enable` | writes | Gives open terminals the display (`{"terminals": [...]}`, empty for all). |
 | `POST /api/m/{id}/gui/override` | writes | Overrides the machine's program windows for now (`{"paused", "noGPU", "blockedGPUs": [UUID...]}`, absent members stay; in the hub's memory until restored or the hub restarts); answers the machine's state. |
 | `POST /api/m/{id}/gui/restart` | writes | Switch now: restarts the display with the kind and GPU asked for though programs use it (their windows go); answers the machine's state. |
@@ -615,8 +618,8 @@ The chat plugin ([37](features/37-agent-chats.md)). GETs never start a machine's
 | `GET /api/m/{id}/p/chat/trusted` | – | Trusted folders (`{trusted: [{cwd, at}]}`). |
 | `POST /api/m/{id}/p/chat/trusted` | writes | The same, starting the host. |
 | `POST /api/m/{id}/p/chat/host/stop` | writes | Stops the chat host; `409 busy` while a chat works. |
-| `GET /api/p/chat/hosts` | – | Every machine's chat host and its active sessions, starting none. |
-| `GET /api/p/chat/states` | – | Every machine's chat states as last read, with revisions continued on `/ws`. |
+| `GET /api/p/chat/hosts` | – | The chat host and its active sessions of every machine whose chats the caller may view, starting none. |
+| `GET /api/p/chat/states` | – | The chat states of every machine whose chats the caller may view, as last read, with revisions continued on `/ws`; a discovery read. |
 | `GET /api/p/chat/ws` | – | The chat WebSocket, one per page ([architecture](architecture.md#chats-backendsharedprotochatproto-backendfeatureschat)): subscriptions (≤ 64, 32 per machine; cold attaches accept `tail` and `around` for local-first windowing) and commands; opened with a grant on any machine, each attach refused `forbidden` below `view` and each command below `operate` on the machine it names, re-evaluated when the grants change. |
 
 ### Variable vault

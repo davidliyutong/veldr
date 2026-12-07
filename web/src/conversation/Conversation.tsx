@@ -11,13 +11,13 @@
 // one commit when shown again.
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
-import { PaneFindBar } from '../components/FindBar';
 import { t } from '../i18n';
 import type { MarkdownBase } from '../markdown/links';
 import { selectScope } from '../selectionScope';
 import { AgentQueue } from './AgentQueue';
 import { activeBackgroundTasks, BackgroundTasksBar } from './BackgroundTasksBar';
 import { Composer, type ComposerHandle } from './Composer';
+import { conversationHost } from './host';
 import { ItemView } from './items';
 import { agentKind, chatAdapter } from './kinds';
 import { Minimap } from './Minimap';
@@ -25,7 +25,6 @@ import { blockingWaitingItems, hasClientMessage, itemById, NO_CAPABILITIES, wait
 import { answeredOf, AnsweringContext, TimelineActionsContext, type Answering, type ItemContext, type TimelineActions } from './parts';
 import { clearSavedScrolls, type SavedScrollState } from './scrollState';
 import type { BackgroundTask, ChatSource, ConversationExtras } from './source';
-import { transcriptContextMenu } from './transcriptMenu';
 import { backAtEnd, holdsEnd, SHOWN_ITEMS, stickToEnd } from './view/scrollHelpers';
 import { JumpToLatestButton, SpokenLiveRegion, TimelineFooter, TimelineHeader } from './view/TurnBanners';
 import { useConversationFind } from './view/useConversationFind';
@@ -351,10 +350,11 @@ export function Conversation({
     jumpToItem: vs.jumpToItem,
   });
 
+  const { FindBar: PaneFindBar, transcriptMenu } = conversationHost;
   return (
     <div ref={convRootRef} className="conv">
       <div className="conv-main">
-        {find.finding && (
+        {find.finding && PaneFindBar && (
           <PaneFindBar
             query={find.findQuery}
             onQueryChange={find.setFindQuery}
@@ -378,12 +378,14 @@ export function Conversation({
           role="log"
           aria-live="off"
           aria-label={t('conversation.list', { agent })}
-          onContextMenu={(e) =>
-            transcriptContextMenu(e, {
-              getItem: (id) => itemById(convRef.current, id),
-              openFile: ctx.openFile as ((path: string, line?: number, col?: number) => void) | undefined,
-              machine: stableBase?.m,
-            })
+          onContextMenu={
+            transcriptMenu &&
+            ((e) =>
+              transcriptMenu(e, {
+                getItem: (id) => itemById(convRef.current, id),
+                openFile: ctx.openFile as ((path: string, line?: number, col?: number) => void) | undefined,
+                machine: stableBase?.m,
+              }))
           }
           tabIndex={0}
           onScroll={vs.onScroll}

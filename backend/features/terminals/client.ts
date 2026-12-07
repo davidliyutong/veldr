@@ -122,6 +122,9 @@ interface Subscription {
    * a subscriber. One it may not view is kept and told forbidden, and is
    * served once a grant lets it. */
   allowed: boolean;
+  /** The client follows the machine only while a terminal core runs (sub
+   * with passive): the backend starts none for it. */
+  passive: boolean;
 }
 
 export class TermClient implements Subscriber {
@@ -299,8 +302,19 @@ export class TermClient implements Subscriber {
       case 'ping':
         return this.sendJSON({ t: 'pong', rid: m.rid });
       case 'sub': {
-        if (!this.d.machines.get(m.m) || this.subs.has(m.m)) return;
-        const sub: Subscription = { b: this.d.backend(m.m), pending: new AbortController(), allowed: false };
+        if (!this.d.machines.get(m.m)) return;
+        const had = this.subs.get(m.m);
+        if (had) {
+          // A passive subscription subscribed again without passive: the
+          // client uses the machine's terminals now, and has its core
+          // brought up (never the other way round).
+          if (had.passive && !m.passive) {
+            had.passive = false;
+            if (had.allowed) had.b.subscribe(this);
+          }
+          return;
+        }
+        const sub: Subscription = { b: this.d.backend(m.m), pending: new AbortController(), allowed: false, passive: m.passive };
         this.subs.set(m.m, sub);
         if (this.level(m.m)) return this.allow(sub);
         this.audit('denied.term', { machine: m.m, reason: Code.Forbidden });
@@ -384,7 +398,7 @@ export class TermClient implements Subscriber {
    * state and terminals, then every event. */
   private allow(sub: Subscription): void {
     sub.allowed = true;
-    sub.b.subscribe(this);
+    sub.b.subscribe(this, sub.passive);
   }
 
   /** Tells the client it may not view machine's terminals, as a backend

@@ -13,6 +13,8 @@ export interface StreamDispatchContext {
   readonly maxConcurrentChannels: number;
   readonly maxConcurrentForwards: number;
   handlePairingStream(active: ActiveSession, stream: MuxStream): void;
+  /** Sets whether the client of active shows its app (Peer.presence). */
+  setForeground(active: ActiveSession, foreground: boolean): void;
 }
 
 export function dispatchSessionStream(ctx: StreamDispatchContext, active: ActiveSession, stream: MuxStream): void {
@@ -81,6 +83,7 @@ export function dispatchSessionStream(ctx: StreamDispatchContext, active: Active
     deviceClass: device.deviceClass,
     deviceId: device.id,
     verifyKey: active.session.verifyKey,
+    presence: (foreground) => ctx.setForeground(active, foreground),
     ...(active.remote ? { remote: active.remote } : {}),
   };
 

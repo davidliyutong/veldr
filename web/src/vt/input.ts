@@ -75,6 +75,18 @@ export function usChar(code: string, shift = false): string | undefined {
   return shift ? usShifted[code] : usSymbols[code];
 }
 
+/** The physical key that types a character on a US layout, and whether
+ * Shift is held for it (usChar's inverse): a key of a page's own, or a
+ * character a phone's keyboard typed, as the key event a keyboard sends. */
+export function usKey(ch: string): { code: string; shift: boolean } | undefined {
+  if (/^[a-z]$/.test(ch)) return { code: `Key${ch.toUpperCase()}`, shift: false };
+  if (/^[A-Z]$/.test(ch)) return { code: `Key${ch}`, shift: true };
+  if (/^\d$/.test(ch)) return { code: `Digit${ch}`, shift: false };
+  for (const [code, c] of Object.entries(usSymbols)) if (c === ch && code !== 'IntlBackslash') return { code, shift: false };
+  for (const [code, c] of Object.entries(usShifted)) if (c === ch && code !== 'Space') return { code, shift: true };
+  return undefined;
+}
+
 /** The modifiers of an event as the encoders' bits. */
 export function modsOf(ev: { shiftKey: boolean; ctrlKey: boolean; altKey: boolean; metaKey?: boolean }): number {
   return (ev.shiftKey ? MODS_SHIFT : 0) | (ev.ctrlKey ? MODS_CTRL : 0) | (ev.altKey ? MODS_ALT : 0) | (ev.metaKey ? MODS_SUPER : 0);

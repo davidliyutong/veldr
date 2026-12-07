@@ -9,6 +9,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+// The desktop app's transcript menu, find, links and machines' images.
+import '../desktopHosts';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 

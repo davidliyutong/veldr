@@ -24,7 +24,7 @@ A desktop-first, multi-machine, agent-native IDE with a terminal core of its own
 - **Formulas.** Rest the pointer on a LaTeX formula an agent printed to see it typeset and copy its source.
 - **Find.** ⌘F (Ctrl+Shift+F elsewhere) finds text in a pane's output, scrollback included.
 - **Files to and from machines.** Paste or drop files into a pane to upload them and paste their paths; download any path, folders as zip archives. The status bar shows the transfers' progress.
-- **Remote mode and several users at once.** Run a headless hub (`veldr serve`) on any always-on Linux or macOS host, or publish the desktop app's built-in one, and connect paired desktop apps (over SSH or WSS) and the Mobile PWA (over direct WSS or an optional self-hostable Cloud Worker `cloud.xxx.yy` + same-site static PWA `mobile.xxx.yy` over WebRTC) with end-to-end Noise IK hublink — no TCP listener and no hardcoded Cloud URL by default. Devices pair with a one-time pairing code or a Cloud QR session the hub's administrator approves after comparing fingerprints. Paired clients share terminals, layouts and chats, and what each user and device class may do comes from tag-based grants in the hub's database (every user has full access until grants say otherwise).
+- **Remote mode and several users at once.** Run a headless hub (`veldr serve`) on any always-on Linux or macOS host, or publish the desktop app's built-in one, and connect paired desktop apps (over SSH or WSS) and the Mobile PWA (over direct WSS or an optional self-hostable Cloud Worker `cloud.xxx.yy` + same-site static PWA `mobile.xxx.yy` over WebRTC) with end-to-end Noise IK hublink — no TCP listener and no hardcoded Cloud URL by default. Devices pair with a one-time pairing code or a Cloud QR session the hub's administrator approves after comparing fingerprints. Phones paired through the Cloud get end-to-end encrypted lock-screen notifications when an agent waits for a decision (in a pane or not, such as a chat an agent started for a collaboration) or one in a pane finishes, muted tabs and workspaces aside, also when the app is left open behind another app or the phone is locked, and of a coding agent CLI in a terminal no desktop window shows (the hub watches its machine itself while a phone needs it); what happened while the app was on screen and still waits is told once it is not ([53](docs/features/53-mobile-pwa.md#notifications)). On a phone a chat looks as it does in the desktop app (Markdown, tool calls, permission and question cards), loading its latest messages and earlier ones as you scroll ([53](docs/features/53-mobile-pwa.md#sync)). A coding agent CLI in a terminal opens on a phone as its preview: the conversation read from its transcript, drawn as a chat, with a bar that types your message into the CLI; when the agent waits for an answer in the terminal the preview folds onto it and its keys, and comes back once the agent goes on ([53](docs/features/53-mobile-pwa.md#the-agents-preview)). A terminal on a phone is the desktop app's terminal (every color, mode and key), at the size the desktop gave it in readable text, the view following the cursor, zoomed with two fingers, or fitted to the phone with one tap and given back after; a key bar over the keyboard has Esc, Tab, held Ctrl, Alt and Shift, repeating arrows and pages of control keys, navigation, symbols and an agent's answers ([53](docs/features/53-mobile-pwa.md#terminals)). The phone's home list puts what waits for you first (a permission answered from its row) above the chats, agents and terminals open in your panes, with the rest one menu away; reading it starts no terminal service on a machine, which shows as having no open sessions until one runs; it is the desktop app's design at a finger's size, in light or dark, edge to edge and above the keyboard, the back gesture leaving one page at a time ([53](docs/features/53-mobile-pwa.md#screens)). Paired clients share terminals, layouts and chats, and what each user and device class may do comes from tag-based grants in the hub's database (every user has full access until grants say otherwise); a user hears of the machines, chats, agents and windows its grants let it see, and of nothing else.
 - **Plugins and the right sidebar.** Features that come as plugins add panels, panes, commands and status bar items; each can be turned off in Settings › Plugins, and right-rail panel icons can be reordered by dragging or hidden locally; hold Cmd (Alt on Windows and Linux) and swipe up or down, back and forth, to pick one from a list and release the key to show it (with a tick of the trackpad on macOS).
 - **File explorer.** A tree of the machine's files that follows the focused terminal, with a whole-project filename filter (regular expressions included); drag rows onto a terminal to paste their paths or onto a chat to attach them; an editor with Markdown Preview/Split/Source modes whose saves never overwrite a change made on the machine; and a Scratchpad tab for quick notes, kept until you save them where you choose ([28](docs/features/28-file-explorer.md)).
 - **Browser.** Native `WebContentsView` tabs show a machine's `localhost` service through an auto or manual port forward, managed from the **Port Forwards** panel (grouped by Hub across remote hubs) with lazy HTTP/HTTPS protocol probing, detached DevTools, Web Apps pinned in the sidebar with their sites' icons, and isolated identity profiles; forwards are made only when you open them ([32](docs/features/32-browser-and-ports.md), [45](docs/features/45-web-apps.md)).
@@ -122,6 +122,29 @@ Click a screenshot to see it at full size.
     <td width="50%" valign="top">
       <a href="docs/images/desktop.png"><img src="docs/images/desktop.png" width="100%" alt="The isolated desktop app showing a terminal, the file explorer and train.py"></a>
       <br><b>Desktop app.</b> The same workspaces and features run in the Electron shell with an in-process hub.
+    </td>
+  </tr>
+</table>
+
+The Mobile PWA on a phone, paired with the same hub:
+
+<table>
+  <tr>
+    <td width="25%" valign="top">
+      <a href="docs/images/mobile-home.png"><img src="docs/images/mobile-home.png" width="100%" alt="The phone's home list: a chat's permission with Approve and Deny and Claude Code waiting, above the workspaces' chats, agents and terminals"></a>
+      <br><b>What needs you</b> first, a permission answered from its row, then what is open in each workspace.
+    </td>
+    <td width="25%" valign="top">
+      <a href="docs/images/mobile-preview.png"><img src="docs/images/mobile-preview.png" width="100%" alt="Claude Code's preview: its transcript as a chat, with the bar that types into its terminal"></a>
+      <br><b>An agent CLI's preview:</b> its transcript read as a chat, with a bar that types into the CLI.
+    </td>
+    <td width="25%" valign="top">
+      <a href="docs/images/mobile-terminal.png"><img src="docs/images/mobile-terminal.png" width="100%" alt="Claude Code asking for a permission in its terminal, with the key bar"></a>
+      <br><b>The terminal and its keys</b> when the agent waits for an answer there.
+    </td>
+    <td width="25%" valign="top">
+      <a href="docs/images/mobile-chat.png"><img src="docs/images/mobile-chat.png" width="100%" alt="The training review chat with a diff, a formula and a permission card"></a>
+      <br><b>A chat</b> as the desktop app draws it, its permission answered in a card.
     </td>
   </tr>
 </table>

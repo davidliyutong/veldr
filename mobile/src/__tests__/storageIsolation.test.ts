@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  BrowserIndexedDbDriver,
+  IDB_VERSION,
   MemoryIndexedDbDriver,
   MobileNamespaceStore,
   encodeNamespaceKey,
@@ -138,9 +140,8 @@ describe('IndexedDB Non-Extractable Keys & (accountId, hubId) State Isolation', 
       hubId: 'hub_shared',
       activeTab: 'chat',
       selectedChatId: 'chat_alice',
+      selectedChatMachineId: 'm_alice',
       selectedTerminalId: null,
-      chatDrafts: { chat_alice: 'Alice private draft' },
-      seenEventIds: ['evt_a1'],
       updatedAt: 1000,
     });
     await store.saveUiState({
@@ -149,8 +150,7 @@ describe('IndexedDB Non-Extractable Keys & (accountId, hubId) State Isolation', 
       activeTab: 'terminal',
       selectedChatId: null,
       selectedTerminalId: '%bob',
-      chatDrafts: { chat_bob: 'Bob private draft' },
-      seenEventIds: ['evt_b1'],
+      selectedTerminalMachineId: 'm_bob',
       updatedAt: 2000,
     });
 
@@ -170,8 +170,8 @@ describe('IndexedDB Non-Extractable Keys & (accountId, hubId) State Isolation', 
     expect((await store.getSession('acc_B', 'hub_shared'))?.leaseId).toBe('lease_B');
     expect((await store.getSession('acc_B', 'hub_shared'))?.uncertainActions).toEqual([]);
 
-    expect((await store.getUiState('acc_A', 'hub_shared'))?.chatDrafts).toEqual({ chat_alice: 'Alice private draft' });
-    expect((await store.getUiState('acc_B', 'hub_shared'))?.chatDrafts).toEqual({ chat_bob: 'Bob private draft' });
+    expect((await store.getUiState('acc_A', 'hub_shared'))?.selectedChatId).toBe('chat_alice');
+    expect((await store.getUiState('acc_B', 'hub_shared'))?.selectedChatId).toBeNull();
     expect(await store.getUiState('acc_A', 'hub_work')).toBeUndefined();
 
     expect((await store.getPushKey('acc_A', 'hub_shared'))?.publicKeyB64Url).toBe(pkA.publicKeyB64Url);
@@ -266,5 +266,58 @@ describe('IndexedDB Non-Extractable Keys & (accountId, hubId) State Isolation', 
     const store = new MobileNamespaceStore(brokenDriver);
     const bundle = await generateMobileDeviceKeyBundle('acc_broken');
     await expect(store.saveDeviceKeys(bundle)).rejects.toThrow(/persistence verification failed/i);
+  });
+});
+
+describe("the browser's database", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  // A database of the stores of version 1, opened by a version that adds
+  // `prefs` (the language the Service Worker words notifications in).
+  function fakeIndexedDb(existing: readonly string[]) {
+    const created: string[] = [];
+    const opened: Array<{ version: number; db: { onversionchange: (() => void) | null; close: () => void; closed: boolean } }> = [];
+    const indexedDB = {
+      open(_name: string, version: number) {
+        const db = {
+          closed: false,
+          onversionchange: null as (() => void) | null,
+          objectStoreNames: { contains: (n: string) => existing.includes(n) || created.includes(n) },
+          createObjectStore: (n: string) => void created.push(n),
+          close() {
+            db.closed = true;
+          },
+          transaction: () => {
+            const req: { result: unknown; onsuccess?: () => void } = { result: undefined };
+            queueMicrotask(() => req.onsuccess?.());
+            return { objectStore: () => ({ get: () => req }) };
+          },
+        };
+        opened.push({ version, db });
+        const req: { result: typeof db; onupgradeneeded?: () => void; onsuccess?: () => void } = { result: db };
+        queueMicrotask(() => {
+          req.onupgradeneeded?.();
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+    return { indexedDB, created, opened };
+  }
+
+  it('upgrades by adding only the stores it lacks, and steps aside for a newer version', async () => {
+    const fake = fakeIndexedDb(['device_keys', 'push_keys', 'pairings', 'sessions', 'ui_state']);
+    vi.stubGlobal('indexedDB', fake.indexedDB);
+    const driver = new BrowserIndexedDbDriver('t');
+    expect(await driver.get('prefs', 'language')).toBeUndefined();
+    expect(IDB_VERSION).toBe(2);
+    expect(fake.opened.map((o) => o.version)).toEqual([2]);
+    expect(fake.created).toEqual(['prefs']);
+    // Another page or Service Worker opens a newer version: this connection
+    // closes, and the next use opens the database again.
+    fake.opened[0]!.db.onversionchange!();
+    expect(fake.opened[0]!.db.closed).toBe(true);
+    await driver.get('prefs', 'language');
+    expect(fake.opened).toHaveLength(2);
   });
 });

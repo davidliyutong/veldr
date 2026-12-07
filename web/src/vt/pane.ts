@@ -11,7 +11,8 @@
 // coordinated through controllers under vt/pane/; components/TerminalView.tsx
 // shows what goes over the canvas.
 
-import type { Appearance } from '../appearance';
+import type { Appearance } from './appearance';
+import { forgetProgramClipboard } from './clipboard';
 import { textInput } from './input';
 import { loadVt, type Vt } from './module';
 import { PaneFindController } from './pane/findController';
@@ -34,7 +35,7 @@ import {
 } from './pane/types';
 import { PaneViewportController } from './pane/viewportController';
 import { cssColor, type Cells, type Overlay, type Renderer } from './renderer';
-import { newFrame, type Frame, type Terminal } from './terminal';
+import { newFrame, type Frame, type KeyInput, type Terminal } from './terminal';
 
 export { MATH_APPROACH_MS, MATH_LEAVE_MS, MATH_SHOW_MS, rowCols, type PaneOptions, type PaneUsage, type ShownMath, type TermLink };
 
@@ -251,6 +252,19 @@ export class TermPane {
   /** Attaches to the terminal once its grid is known and the connection is up. */
   attach() {
     this.streamCtrl.attach();
+  }
+
+  /** Measures the grid again: the terminal's own size changed, or whether
+   * the pane sizes it (PaneOptions.sizing). */
+  remeasure() {
+    this.viewport.measureSize(true);
+  }
+
+  /** Attaches again with a new emulator, for a first paint that asks for
+   * PaneOptions.history() lines now; the view stays on the rows it showed
+   * (scrollMemory.ts). Returns whether it attaches again. */
+  reattach(): boolean {
+    return this.streamCtrl.reattach();
   }
 
   /** The pid of the terminal's program, as its record says (onProgram). */
@@ -482,6 +496,45 @@ export class TermPane {
   /** Types text as an input method commits it. */
   type(text: string) {
     if (text) this.send(textInput(text));
+  }
+
+  /** Sends a key as the program's modes ask for it, as a key pressed in the
+   * terminal does (a key of a page's own, a modifier held on screen).
+   * Returns whether it sent anything. */
+  key(k: KeyInput): boolean {
+    const term = this.term;
+    if (!term) return false;
+    const bytes = term.encodeKey(k);
+    if (!bytes.length) return false;
+    this.hideMath();
+    forgetProgramClipboard();
+    if (term.hasSelection) {
+      term.clearSelection();
+      this.schedule();
+    }
+    this.send(bytes);
+    return true;
+  }
+
+  /** Turns the wheel by whole lines (negative: up) at a client position, as
+   * the mouse's wheel does there (a finger dragged on a touch screen). */
+  wheel(lines: number, clientX: number, clientY: number) {
+    this.pointer.wheel(lines, clientX, clientY);
+  }
+
+  /** Selects text from a client position (a touch held, moved, lifted). */
+  select(phase: 'press' | 'drag' | 'release', clientX: number, clientY: number) {
+    this.pointer.select(phase, clientX, clientY);
+  }
+
+  /** Ends the selection. */
+  clearSelection() {
+    this.pointer.clearSelection();
+  }
+
+  /** Where the view is in the scrollback: rows above and below, rows shown. */
+  scrollbar(): { total: number; offset: number; len: number } | undefined {
+    return this.term?.scrollbar();
   }
 
   /** Copies the selection (the menu's Copy). */

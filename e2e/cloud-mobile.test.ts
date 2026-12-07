@@ -2,19 +2,26 @@
 //   Mobile PWA -> Local Cloud Server (Hono + SQLite + Mock OIDC + Signaling WS)
 //   -> Real Hub (composeHub + HubPublisher + HubCloudConnector + HublinkServer)
 //   -> Real WebRTC DataChannels (Go/Pion <-> Go/Pion) + Noise IK + L1 Mux + Mobile Ops
+//   -> Lock-screen notifications: the phone's push target on the Hub, an agent
+//      that blocks (held while the app is shown, told once the phone says its
+//      page is hidden), the Hub's HPKE ciphertext through the Cloud's relay to a
+//      fake Web Push service on loopback, opened as the phone's Service Worker does
 //
 // Zero external network access, temporary HOME, free ephemeral loopback ports.
-// Run directly with:
+// Needs the rtc helper of this host (native/build.sh release rtc). Run directly with:
 //   bun test e2e/cloud-mobile.test.ts
 
 import { afterAll, describe, expect, test } from 'bun:test';
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { gzipSync } from 'node:zlib';
 
 import { startLocalCloudServer, type LocalCloudServerHandle } from '../cloud/local/server.ts';
 import { startMockOidcServer, type MockOidcServerHandle } from '../cloud/local/mock-oidc.ts';
+import { decryptWebPushAes128Gcm } from '../cloud/src/core/push.ts';
 import { totpCode } from '../cloud/src/core/totp.ts';
 
 import { composeHub, describedFeatures, type Composed } from '../backend/hosts/common/compose.ts';
@@ -23,9 +30,18 @@ import { RemoteKey } from '../backend/kernel/config/remote.ts';
 import type { Peer } from '../backend/kernel/http/env.ts';
 import { Guard } from '../backend/kernel/http/guard.ts';
 import type { RemoteStatus } from '../backend/kernel/hublink/remote-types.ts';
-import { payloads as payloadsOf } from '../backend/kernel/payloads.ts';
+import { LOCAL_ID } from '../backend/kernel/machines/spec.ts';
+import type { Machine } from '../backend/kernel/machines/machine.ts';
+import { localPlatform } from '../backend/kernel/machines/transport/local.ts';
+import { bareName, machineKey } from '../backend/kernel/machines/transport/builds.ts';
+import { payloads as payloadsOf, type Payloads } from '../backend/kernel/payloads.ts';
+import type { TerminalsFeature } from '../backend/features/terminals/hub.ts';
+import { Op } from '../backend/shared/proto/agentproto/index.ts';
+import { Conn } from '../backend/shared/proto/hc/index.ts';
+import { pairDuplex } from '../backend/shared/proto/yamux.ts';
 import { SLUG } from '../backend/shared/lib/brand.ts';
 import { discard } from '../backend/shared/lib/log.ts';
+import { base64UrlEncode } from '../backend/shared/push/hpke.ts';
 import { keyFingerprint } from '../backend/shared/proto/hublink/pairing.ts';
 import { RtcHelperManager, type RtcTransport } from '../backend/shared/proto/hublink-transports/rtc.ts';
 import { MIN_MAX_MESSAGE } from '../backend/shared/proto/hublink-transports/transport.ts';
@@ -34,6 +50,9 @@ import { CloudApiError, MobileCloudClient, type FetchLike, type IssuedClientSign
 import { claimQrPairing, finalizeConfirmedPairing, parseQrPairingPayload, waitForPairingConfirmation } from '../mobile/src/auth/pairing.ts';
 import { MobileOpsClient } from '../mobile/src/ops/client.ts';
 import { HubOpsLink } from '../mobile/src/ops/hubLink.ts';
+import { reportPushTarget } from '../mobile/src/push/hubTarget.ts';
+import { subscribeWebPush, type BrowserPushSubscriptionLike } from '../mobile/src/push/subscription.ts';
+import { resolvePushNotificationDisplay } from '../mobile/src/push/swHandler.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../mobile/src/storage/idb.ts';
 import { hubHost, hublinkRequest } from '../mobile/src/transport/bridge.ts';
 import { openMobileHublinkSession } from '../mobile/src/transport/hublink.ts';
@@ -139,6 +158,56 @@ async function hubAdminApi<T = Record<string, unknown>>(
   const text = await res.text();
   const data = (text.trim() ? JSON.parse(text) : {}) as T;
   return { status: res.status, data };
+}
+
+interface FakePushDelivery {
+  readonly path: string;
+  readonly headers: Record<string, string>;
+  readonly body: Uint8Array;
+}
+
+/** A Web Push service on loopback (the browser vendor's, as the Cloud posts to
+ * it): keeps what it is sent and answers 201 Created. */
+function startFakePushService(): { readonly url: string; readonly deliveries: FakePushDelivery[]; close(): void } {
+  const deliveries: FakePushDelivery[] = [];
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      if (req.method !== 'POST') return new Response(null, { status: 405 });
+      const headers: Record<string, string> = {};
+      req.headers.forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+      deliveries.push({ path: new URL(req.url).pathname, headers, body: new Uint8Array(await req.arrayBuffer()) });
+      return new Response(null, { status: 201 });
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}`, deliveries, close: () => void server.stop(true) };
+}
+
+/** The browser's side of a Web Push subscription (PushManager.subscribe) on
+ * the fake push service: its P-256 key pair and auth secret, which the push
+ * service's deliveries are encrypted to (RFC 8291). */
+async function fakeBrowserPushSubscription(endpoint: string): Promise<{
+  readonly subscription: BrowserPushSubscriptionLike;
+  readonly privateKey: CryptoKey;
+  readonly p256dh: string;
+  readonly auth: string;
+}> {
+  const kp = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])) as CryptoKeyPair;
+  const p256dhRaw = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+  const authRaw = new Uint8Array(randomBytes(16));
+  return {
+    subscription: {
+      endpoint,
+      getKey: (name) => (name === 'p256dh' ? p256dhRaw.slice().buffer : authRaw.slice().buffer),
+      unsubscribe: async () => true,
+    },
+    privateKey: kp.privateKey,
+    p256dh: base64UrlEncode(p256dhRaw),
+    auth: base64UrlEncode(authRaw),
+  };
 }
 
 interface LoopbackRtcClientHandle {
@@ -341,6 +410,73 @@ async function connectLoopbackMobileRtc(opts: {
   };
 }
 
+/** The machine executable of this host, built from the sources with the
+ * native helpers of dist/native (the node's own terminal core and its
+ * pty-holder), as the hub's local machine runs it: the build source the
+ * Hub's payloads give for this host's platform. */
+function localMachineBuild(dir: string): { exe: string; machine: Payloads['machine'] } {
+  const { os, arch } = localPlatform();
+  const key = machineKey({ os, arch });
+  const exe = join(dir, bareName(key));
+  execFileSync(
+    process.execPath,
+    [
+      join(REPO_ROOT, 'backend', 'scripts', 'build.ts'),
+      '--out',
+      exe,
+      '--version',
+      'e2e-cloud-mobile',
+      '--native',
+      join(REPO_ROOT, 'dist', 'native'),
+    ],
+    { stdio: 'ignore' },
+  );
+  const bin = readFileSync(exe);
+  const digest = createHash('sha256').update(bin).digest('hex');
+  return {
+    exe,
+    machine: async (t) => {
+      if (machineKey(t) !== key) throw new Error(`no machine build for ${machineKey(t)} in this test`);
+      return { key, digests: async () => ({ exe: digest, source: 'test' }), load: async () => ({ kind: 'gz', bytes: gzipSync(bin) }) };
+    },
+  };
+}
+
+/** Calls a method of machine m's terminal core over a connection of its own
+ * (no client of the Hub's terminal protocol). */
+async function coreCall<T>(m: Machine, method: string, params: object): Promise<T> {
+  const signal = AbortSignal.timeout(15_000);
+  const { conn } = await m.open({ op: Op.HCAPI }, { signal, timeoutMs: 15_000 });
+  const rest = conn.reader.release();
+  const rw = rest === conn.stream ? conn.stream : pairDuplex(rest, conn.stream);
+  const { conn: hc } = await Conn.dial(rw, signal);
+  try {
+    return await hc.call<T>(method, params, { signal });
+  } finally {
+    hc.close();
+  }
+}
+
+/** A stand-in for Claude Code, taken for it by its name: the terminal's
+ * title, its working screen until ./block exists, then a permission prompt. */
+function fakeClaude(dir: string, title: string): string {
+  mkdirSync(dir, { recursive: true });
+  const script = join(dir, 'claude');
+  writeFileSync(
+    script,
+    `#!/bin/sh
+d=$(dirname "$0")
+printf '\\033]0;${title}\\007'
+printf '\\033[2J\\033[H\\342\\234\\273 Thinking\\342\\200\\246 (3s \\302\\267 esc to interrupt)\\n'
+while [ ! -e "$d/block" ]; do sleep 0.1; done
+printf '\\033[2J\\033[H Do you want to proceed?\\n \\342\\235\\257 1. Yes\\n   2. No\\n'
+while :; do sleep 1; done
+`,
+  );
+  chmodSync(script, 0o700);
+  return script;
+}
+
 describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub over WebRTC + Noise IK', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -363,6 +499,7 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     const tempHome = mkdtempSync(join(tmpdir(), 'e2e-cloud-mobile-home-'));
     process.env.HOME = tempHome;
     cleanups.push(() => {
+      rmSync(tempHome, { recursive: true, force: true });
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
       rmSync(tempHome, { recursive: true, force: true });
@@ -396,6 +533,8 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
       config: {
         // Keep RFC 8628 device-code polling snappy (1s interval) for integration testing.
         deviceCodePollIntervalMs: 100,
+        // The fake Web Push service of section 3 listens on loopback http.
+        allowInsecurePushEndpoints: true,
       },
     });
     cleanups.push(() => cloud.close());
@@ -605,14 +744,33 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     // =========================================================================
     const hubAuditRecords: Array<Record<string, unknown>> = [];
     const hubInstance = `e2e-cm-${randomBytes(4).toString('hex')}`;
+    // The local machine's node, built from the sources into the temporary
+    // HOME: section 3's terminal agents run in its own terminal core.
+    const nodeBuild = localMachineBuild(mkdtempSync(join(tempHome, 'build-')));
+    cleanups.push(() => {
+      // The instance's node and terminal core, in the temporary HOME (never the user's).
+      try {
+        execFileSync(nodeBuild.exe, ['node', 'stop', '--instance', hubInstance, '--terminal-core'], {
+          env: { ...process.env, HOME: tempHome },
+          stdio: 'ignore',
+          timeout: 30_000,
+        });
+      } catch {
+        // nothing ran
+      }
+    });
+    const features = describedFeatures();
+    const terminalsOfHub = features.find((f): f is TerminalsFeature => f.id === 'terminals' && 'observe' in f)!;
     const composed = composeHub({
       nodeInstance: hubInstance,
-      features: describedFeatures(),
-      payloads: payloadsOf({ files: { get: async () => null } }),
+      features,
+      payloads: { ...payloadsOf({ files: { get: async () => null } }), machine: nodeBuild.machine },
       controlDir: '',
       localMachineOnly: true,
-      // Select zero local/SSH machine nodes so the Hub stays strictly self-contained and offline.
-      only: ['__none__'],
+      // The local machine only, disabled below before the Hub runs: dialed
+      // only for section 3 (a node of the temporary HOME and its own terminal
+      // core), so the Hub stays strictly self-contained and offline.
+      only: [LOCAL_ID],
       guard: new Guard({ allowedOrigins: [HUB_ORIGIN], logger: discard }),
       audit: auditLog((line) => hubAuditRecords.push(JSON.parse(line) as Record<string, unknown>)),
       serveStaticUI: false,
@@ -621,6 +779,9 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
       rtcBin: DEFAULT_RTC_BIN,
       logger: discard,
     });
+
+    composed.hub.machines.setEnabled(LOCAL_ID, false);
+    expect(composed.hub.machines.states()).toMatchObject([{ id: LOCAL_ID, status: 'disabled' }]);
 
     const hubAbort = new AbortController();
     await composed.publisher.start();
@@ -812,13 +973,219 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
 
     const storedPairing = await mobileStore.getPairing(adminAccountId, composed.identity.hubId);
     expect(storedPairing?.hubPubkey).toBe(parsedQr.hubPubkey);
+    // The Hub kept the push key the claim carried, for its notifications' HPKE.
+    expect(storedPairing?.pushPubkey).toBe(claimed.pushKey.publicKeyB64Url);
 
     // =========================================================================
-    // 3. Real WebRTC DataChannel (Go/Pion <-> Go/Pion) + Cloud Signaling
+    // 3. Lock-screen notifications (docs/features/53-mobile-pwa.md#notifications):
+    //    Web Push subscription on the Cloud -> push target on the Hub over the
+    //    phone's session -> an agent blocks while the app is closed -> the Hub's
+    //    HPKE ciphertext through the Cloud's relay -> RFC 8291 delivery to the
+    //    (fake, loopback) push service -> opened as the phone's Service Worker does
+    // =========================================================================
+    const pushService = startFakePushService();
+    cleanups.push(() => pushService.close());
+    const browserPush = await fakeBrowserPushSubscription(`${pushService.url}/push/e2e-${randomBytes(6).toString('hex')}`);
+
+    // 3a) Notifications switched on: the browser's subscription (the Cloud's VAPID key) registered with the Cloud.
+    let applicationServerKey: Uint8Array | undefined;
+    const registered = await subscribeWebPush({
+      cloud: mobileCloud,
+      store: mobileStore,
+      accountId: adminAccountId,
+      hubId: pairingRecord.hubId,
+      deviceId: pairingRecord.deviceId,
+      vapidPublicKey: mobileInfo.vapid_public_key!,
+      requestPermission: async () => 'granted',
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => null,
+          subscribe: async (options) => {
+            applicationServerKey = options.applicationServerKey;
+            return browserPush.subscription;
+          },
+        },
+      }),
+    });
+    expect(base64UrlEncode(applicationServerKey!)).toBe(mobileInfo.vapid_public_key!);
+    expect(registered.routingId).toMatch(/^rt/);
+    const pushPairing = (await mobileStore.getPairing(adminAccountId, pairingRecord.hubId))!;
+    expect(pushPairing.pushRoutingId).toBe(registered.routingId);
+
+    // 3b) The phone tells the Hub its target (`PUT /api/push/target`) over a real WebRTC + Noise IK session.
+    const pushRtc = await connectLoopbackMobileRtc({
+      cloud: mobileCloud,
+      hubId: pairingRecord.hubId,
+      deviceId: pairingRecord.deviceId,
+      rtcBin: DEFAULT_RTC_BIN,
+    });
+    const pushSession = await openMobileHublinkSession(pushRtc.transport, {
+      staticKeyPair: { privateKey: claimed.deviceKeys.noisePrivateKey, publicKey: claimed.deviceKeys.noisePublicKeyRaw },
+      pinnedHubPubkey: pairingRecord.hubPubkey,
+      handshakeTimeoutMs: 15_000,
+    });
+    // What the phone's app hears on its event channel (/ws): its home list's agents.
+    const phoneEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const pushOps = new MobileOpsClient({ onEvent: (ev) => void phoneEvents.push(ev as (typeof phoneEvents)[number]) });
+    pushOps.attachLink(
+      new HubOpsLink(pushSession, { hubId: pairingRecord.hubId, slug: SLUG, readyTimeoutMs: 5_000, answerTimeoutMs: 5_000 }),
+    );
+    expect(await reportPushTarget(pushOps, pushPairing)).toBe(true);
+    expect(await pushOps.subscribeInbox().promise).toMatchObject({ ok: true });
+    // The Hub's own record of the device (its id is the Hub's, not the Cloud's).
+    const hubDevice = composed.devices.findByPubkey(claimed.deviceKeys.noisePublicKeyRaw)!;
+    expect(hubDevice).toMatchObject({ deviceClass: 'mobile', user: 'owner' });
+    expect(composed.devices.pushTargets()).toEqual([
+      expect.objectContaining({
+        device: expect.objectContaining({ id: hubDevice.id, deviceClass: 'mobile' }),
+        routingId: registered.routingId,
+        pushPubkey: claimed.pushKey.publicKeyB64Url,
+      }),
+    ]);
+
+    // The local machine connects (a node of the temporary HOME), its terminal
+    // core is started as Start Terminal Service does, and two coding agents
+    // run in terminals of it, started over a connection of their own: no
+    // client of the Hub's terminal protocol follows the machine, ever.
+    const hubAgents: Array<Record<string, unknown>> = [];
+    const stopHubAgents = composed.hub.machines.subscribe({ agent: (ev) => void hubAgents.push(ev.data as Record<string, unknown>) });
+    cleanups.push(() => void stopHubAgents());
+    composed.hub.machines.setEnabled(LOCAL_ID, true);
+    await waitUntil(() => composed.hub.machines.get(LOCAL_ID)!.state().status === 'ready', 60_000, 'the local machine ready');
+    expect((await hubAdminApi(composed, 'POST', `/api/m/${LOCAL_ID}/hc/start`)).status).toBe(200);
+    const local = composed.hub.machines.get(LOCAL_ID)!;
+    const agentsDir = mkdtempSync(join(tempHome, 'agents-'));
+    const runAgent = async (name: string, title: string) => {
+      const dir = join(agentsDir, name);
+      const script = fakeClaude(dir, title);
+      const rec = await coreCall<{ address: string }>(local, 'terminal.run', {
+        argv: ['/bin/sh', script],
+        cwd: dir,
+        keep: true,
+        size: { cols: 100, rows: 30 },
+      });
+      return { dir, address: rec.address };
+    };
+    const heldAgent = await runAgent('held', 'review the plan');
+    const pushAgent = await runAgent('push', 'refactor auth');
+    const status = (address: string, want: string) => hubAgents.some((x) => x.terminal === address && x.agent_status === want);
+    // The phone's session (and its push target) has the Hub observe the machine itself.
+    await waitUntil(() => status(heldAgent.address, 'working') && status(pushAgent.address, 'working'), 30_000, 'both agents working');
+    expect(terminalsOfHub.existing(LOCAL_ID)?.isHeld()).toBe(true);
+
+    // 3c) A terminal agent blocks while the app is shown: its home list hears
+    //     it (Needs you, the in-app banner), and the Hub holds the lock-screen
+    //     notification. The app stays open but its page is hidden (another
+    //     app in front, the phone locked: iOS fires no pagehide), so its
+    //     session stays; the phone says so (`PUT /api/push/presence`), and the
+    //     Hub tells it at once through the Cloud's relay.
+    writeFileSync(join(heldAgent.dir, 'block'), '');
+    await waitUntil(
+      () =>
+        phoneEvents.some(
+          (e) =>
+            e.event === 'agent.update' &&
+            e.data.terminal === heldAgent.address &&
+            e.data.agent === 'claude' &&
+            e.data.agent_status === 'blocked',
+        ),
+      30_000,
+      'the phone hears the agent block',
+    );
+    await Bun.sleep(1_000);
+    await cloud.flushPushQueue();
+    expect(pushService.deliveries).toHaveLength(0);
+    const hidden = await pushOps.invoke('push.presence', { foreground: false }).promise;
+    expect(hidden).toMatchObject({ ok: true, result: { foreground: false } });
+    expect(composed.hublink.onlineDeviceIds()).toContain(hubDevice.id);
+    expect(composed.hublink.foregroundDeviceIds()).not.toContain(hubDevice.id);
+    await waitUntil(() => pushService.deliveries.length > 0, 15_000, 'the held notification once the page is hidden');
+    await cloud.flushPushQueue();
+    expect(pushService.deliveries).toHaveLength(1);
+    const heldEnvelope = new TextDecoder().decode(
+      await decryptWebPushAes128Gcm(pushService.deliveries[0]!.body, browserPush.privateKey, browserPush.p256dh, browserPush.auth),
+    );
+    const heldShown = await resolvePushNotificationDisplay(heldEnvelope, mobileStore, { languages: ['en'] });
+    expect(heldShown).toMatchObject({ decrypted: true, fallback: false });
+    expect(heldShown.payload).toMatchObject({ kind: 'blocked', terminal: heldAgent.address, machineId: LOCAL_ID });
+
+    // 3d) The app goes away: it closes its session, and the Hub tells it of its agents from now on.
+    pushOps.detachLink('app hidden');
+    await pushSession.close('app hidden');
+    await pushRtc.close('app_hidden');
+    await waitUntil(
+      () => composed.hublink.activeSessionCount === 0 && !composed.hublink.onlineDeviceIds().includes(hubDevice.id),
+      5_000,
+      'the phone has no open hublink session',
+    );
+
+    // 3e) Nothing follows the machine but the Hub, for the phone's push
+    //     target: past the time a connection without subscribers lasts, the
+    //     other coding agent waits for the user, as the terminals feature
+    //     detects it in the machine's terminal core (terminals/agents.ts).
+    await Bun.sleep(11_000);
+    expect(terminalsOfHub.existing(LOCAL_ID)?.connection()).not.toBeNull();
+    expect(hubAgents.some((x) => x.agent === null)).toBe(false);
+    writeFileSync(join(pushAgent.dir, 'block'), '');
+    const pushTerminal = pushAgent.address;
+
+    // The Cloud's relay took it for the routing id and delivered it to the push service.
+    await waitUntil(() => pushService.deliveries.length > 1, 15_000, 'a Web Push delivery from the Cloud');
+    await cloud.flushPushQueue();
+    expect(pushService.deliveries).toHaveLength(2);
+    const delivery = pushService.deliveries[1]!;
+    expect(delivery.path).toBe(new URL(browserPush.subscription.endpoint).pathname);
+    expect(delivery.headers['content-encoding']).toBe('aes128gcm');
+    expect(delivery.headers.authorization).toMatch(new RegExp(`^vapid t=[\\w-]+\\.[\\w-]+\\.[\\w-]+, k=${mobileInfo.vapid_public_key}$`));
+
+    // What the browser hands the Service Worker: the Cloud's envelope, with the Hub's ciphertext only.
+    const envelopeText = new TextDecoder().decode(
+      await decryptWebPushAes128Gcm(delivery.body, browserPush.privateKey, browserPush.p256dh, browserPush.auth),
+    );
+    const envelope = JSON.parse(envelopeText) as { v: number; eventId: string; ciphertext: string };
+    expect(Object.keys(envelope).sort()).toEqual(['ciphertext', 'eventId', 'v']);
+    expect(envelope.v).toBe(1);
+    // The terminal's title (and the agent) travel only inside the ciphertext;
+    // the event id, keyed with the hub's key, names no hub, machine or terminal.
+    expect(envelopeText).not.toContain('refactor auth');
+    expect(envelopeText).not.toContain('claude');
+    expect(envelope.eventId).toMatch(/^e[A-Za-z0-9_-]{32}$/);
+    for (const name of [composed.identity.hubId, LOCAL_ID, pushTerminal, 'blocked']) expect(envelope.eventId).not.toContain(name);
+    const relayed = await cloud.db.first<{ status: string }>('SELECT status FROM push_deliveries WHERE routing_id = ? AND event_id = ?', [
+      registered.routingId,
+      envelope.eventId,
+    ]);
+    expect(relayed).toEqual({ status: 'delivered' });
+
+    // The phone's Service Worker opens it with the push key it paired with, and the notification opens that terminal.
+    const shown = await resolvePushNotificationDisplay(envelopeText, mobileStore, { languages: ['en'] });
+    expect(shown).toMatchObject({ decrypted: true, fallback: false });
+    expect(shown.payload).toMatchObject({
+      v: 1,
+      eventId: envelope.eventId,
+      hubId: composed.identity.hubId,
+      machineId: LOCAL_ID,
+      kind: 'blocked',
+      agent: 'claude',
+      terminal: pushTerminal,
+    });
+    expect(shown.payload?.chatId).toBeUndefined();
+    const target = new URL(shown.data.url, 'https://pwa.invalid');
+    expect(Object.fromEntries(target.searchParams)).toEqual({ hub: composed.identity.hubId, m: LOCAL_ID, terminal: pushTerminal });
+    // Neither agent was ever told gone while the Hub observed them.
+    expect(hubAgents.some((x) => x.agent === null)).toBe(false);
+
+    // The machine's terminal core and its programs end; the machine is disabled again.
+    expect((await hubAdminApi(composed, 'POST', `/api/m/${LOCAL_ID}/hc/stop`)).status).toBe(200);
+    composed.hub.machines.setEnabled(LOCAL_ID, false);
+    await waitUntil(() => composed.hub.machines.get(LOCAL_ID)!.state().status === 'disabled', 15_000, 'the local machine disabled');
+
+    // =========================================================================
+    // 4. Real WebRTC DataChannel (Go/Pion <-> Go/Pion) + Cloud Signaling
     //    + Noise IK + ICE Restart + Hublink Mobile Ops + Revocation
     // =========================================================================
 
-    // 3a) MITM guard: connecting over real WebRTC with a mismatched pinned Hub static pubkey MUST fail Noise IK!
+    // 4a) MITM guard: connecting over real WebRTC with a mismatched pinned Hub static pubkey MUST fail Noise IK!
     const mitmRtc = await connectLoopbackMobileRtc({
       cloud: mobileCloud,
       hubId: pairingRecord.hubId,
@@ -841,14 +1208,16 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
       } catch (err) {
         mitmErr = err;
       }
+      // The hub cannot read the first message and closes without a word,
+      // which the phone cannot tell from a dropped connection.
       expect(mitmErr).toBeInstanceOf(MobileNoiseError);
-      expect((mitmErr as MobileNoiseError).code).toBe('hub_pubkey_mismatch');
+      expect((mitmErr as MobileNoiseError).code).toBe('handshake_closed');
     } finally {
       await mitmRtc.close('mitm_check_done');
     }
     await waitUntil(() => composed.hublink.activeSessionCount === 0, 5_000, 'Hub activeSessionCount === 0 after MITM check');
 
-    // 3b) Real WebRTC + Noise IK session with the pinned Hub static X25519 pubkey.
+    // 4b) Real WebRTC + Noise IK session with the pinned Hub static X25519 pubkey.
     const rtcClient = await connectLoopbackMobileRtc({
       cloud: mobileCloud,
       hubId: pairingRecord.hubId,
@@ -991,6 +1360,8 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     // Cloud device revocation also propagates to Hub's local PairedDevices and cleans hub-cloud.json.
     expect(composed.devices.findByPubkey(claimed.deviceKeys.noisePublicKeyRaw)).toBeUndefined();
     expect(composed.devices.isRevoked(claimed.deviceKeys.noisePublicKeyRaw)).toBe(true);
+    // Its push target went with it: the Hub tells it of nothing more.
+    expect(composed.devices.pushTargets()).toEqual([]);
     expect(hubAuditRecords.some((rec) => rec.event === 'device.revoke' && rec.via === 'cloud_revocation')).toBe(true);
     expect(readFileSync(cloudCredsFile, 'utf8')).not.toContain(pairingRecord.deviceId);
 
@@ -1032,5 +1403,5 @@ describe('Scenario 2 offline L4 integration: Mobile PWA -> Cloud -> Real Hub ove
     expect(renewErr).toBeInstanceOf(CloudApiError);
     expect((renewErr as CloudApiError).status).toBe(403);
     expect(['lease_revoked', 'device_revoked']).toContain((renewErr as CloudApiError).code);
-  }, 60_000);
+  }, 180_000);
 });

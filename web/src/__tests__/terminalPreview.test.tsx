@@ -18,6 +18,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import '../desktopHosts';
 import { actions } from '../actions';
 import { APP_SLUG, storage } from '../brand';
 import { FRACTION_VAR, TerminalPreviewCurtain } from '../components/terminalPreview/TerminalPreviewCurtain';
@@ -48,7 +49,8 @@ import { createTranscriptSource } from '../components/terminalPreview/transcript
 import { clearDrafts } from '../conversation/Composer';
 import { useConversationAiHooks } from '../conversation/aiHooks';
 import type { MachineState } from '../lib/machine';
-import { clearInputHistory } from '../conversation/inputHistory';
+import { clearInputHistory, inputHistory, recordInput } from '../conversation/inputHistory';
+import { forgetClientScope, setClientScope } from '../lib/clientScope';
 import { terminalComposerId } from '../components/terminalPreview/terminalComposer';
 import { t } from '../i18n';
 import { useSettings } from '../settings';
@@ -181,6 +183,31 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
       mode: CurtainMode.Split,
       splitRatio: 0.62,
     });
+  });
+
+  it('keys a terminal by its machine and address, in the client’s scope where it sets one, and forgets a scope', () => {
+    // The desktop app sets no scope: the keys are as they were.
+    expect(previewKey('m', 't1')).toBe('m\0t1');
+    expect(terminalComposerId('m', 't1')).toBe('terminal:m\nt1');
+    try {
+      setClientScope('acc/hub_a');
+      useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Split);
+      recordInput(terminalComposerId('m', 't1'), 'typed on hub a');
+      const a = previewKey('m', 't1');
+      setClientScope('acc/hub_b');
+      expect(previewKey('m', 't1')).not.toBe(a);
+      expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]).toBeUndefined();
+      expect(inputHistory(terminalComposerId('m', 't1'))).toEqual([]);
+      useTerminalPreviewState.getState().setMode('m', 't1', CurtainMode.Fullscreen);
+      forgetClientScope('acc/hub_a');
+      expect(Object.keys(JSON.parse(storage.get(TERMINAL_PREVIEW_STORAGE_KEY)!))).toEqual([previewKey('m', 't1')]);
+      setClientScope('acc/hub_a');
+      expect(useTerminalPreviewState.getState().panes[previewKey('m', 't1')]).toBeUndefined();
+      expect(inputHistory(terminalComposerId('m', 't1'))).toEqual([]);
+    } finally {
+      setClientScope('');
+      clearInputHistory();
+    }
   });
 
   it('snaps magnetically at top/bottom edges and immediately when prefers-reduced-motion is set', () => {

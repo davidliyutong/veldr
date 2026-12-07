@@ -1,6 +1,7 @@
 // Composer draft persistence (per-source and cross-window BroadcastChannel sync),
 // textarea auto-sizing, and path/id helpers.
 import { APP_SLUG } from '../../brand';
+import { inClientScope, onForgetClientScope } from '../../lib/clientScope';
 import { MAX_ATTACHMENTS, MAX_FILE_ATTACHMENTS, type Attachment } from '../attach';
 import type { ChatSource, FileSuggestion } from '../source';
 
@@ -267,6 +268,19 @@ export function keepDraft(s: ChatSource, draft: ComposerDraft, sync = true) {
     scheduleDraftBroadcast(s.id);
   }
 }
+
+// The drafts of a scope's chats and terminals (their sources' ids are in
+// the client's scope) go with it.
+onForgetClientScope((scope) => {
+  for (const id of [...namedDrafts.keys()]) {
+    if (!inClientScope(id, scope)) continue;
+    namedDrafts.delete(id);
+    namedClearGen.delete(id);
+    const timer = draftBroadcastTimers.get(id);
+    if (timer !== undefined) clearTimeout(timer);
+    draftBroadcastTimers.delete(id);
+  }
+});
 
 /** Clears cached named drafts (for tests). */
 export function clearDrafts() {

@@ -1,9 +1,12 @@
 // ChatSource adapter that tails an unambiguous CLI agent session transcript
-// through GET /api/m/:id/p/agents/tail and feeds Conversation.tsx directly.
+// through GET /api/m/:id/p/agents/tail (the client's, host.ts tail, else
+// its own origin's) and feeds Conversation.tsx directly.
 // Read-only: all mutating ChatSource methods reject with 'view_only'.
 import type { SourceEvent } from '../../conversation/model';
 import type { ChatSource, WindowState } from '../../conversation/source';
+import { scopedKey } from '../../lib/clientScope';
 import { isPageVisible, onVisibilityChange } from '../../lib/scheduler';
+import { terminalPreviewHost } from './host';
 
 interface TailWireEvent {
   seq?: number;
@@ -32,7 +35,8 @@ interface TranscriptTailWire {
   events: TailWireEvent[];
 }
 
-interface TailResponseWire {
+/** The tail route's answer: a page of each transcript asked for. */
+export interface TailResponse {
   tails: TranscriptTailWire[];
 }
 
@@ -48,7 +52,7 @@ export interface TranscriptSourceOptions {
   /** Long-poll wait duration in ms (default 10_000). */
   waitMs?: number;
   /** Optional fetch override for unit tests. */
-  fetchTail?: (url: string, signal: AbortSignal) => Promise<TailResponseWire>;
+  fetchTail?: (url: string, signal: AbortSignal) => Promise<TailResponse>;
 }
 
 const DEFAULT_WAIT_MS = 10_000;
@@ -89,10 +93,11 @@ function viewOnlyReject(): Promise<never> {
   return Promise.reject(err);
 }
 
-async function defaultFetchTail(url: string, signal: AbortSignal): Promise<TailResponseWire> {
+/** A page from the client's own origin (a client without host.ts tail). */
+async function fetchTailHere(url: string, signal: AbortSignal): Promise<TailResponse> {
   const res = await fetch(url, { cache: 'no-store', signal });
   if (!res.ok) throw new Error(`tail_http_${res.status}`);
-  return (await res.json()) as TailResponseWire;
+  return (await res.json()) as TailResponse;
 }
 
 function toSourceEvent(ev: TailWireEvent, fallbackSeq: number, live: boolean): SourceEvent {
@@ -114,7 +119,6 @@ function toSourceEvent(ev: TailWireEvent, fallbackSeq: number, live: boolean): S
 /** Creates a read-only ChatSource that loads the latest page of a confirmed
  * CLI session transcript and streams new events via long-polling. */
 export function createTranscriptSource(m: string, kind: string, session: string, opts: TranscriptSourceOptions = {}): TranscriptSource {
-  const fetchTail = opts.fetchTail ?? defaultFetchTail;
   const waitMs = opts.waitMs ?? DEFAULT_WAIT_MS;
   const listeners = new Set<(ev: SourceEvent) => void>();
   const winListeners = new Set<(w: WindowState) => void>();
@@ -154,10 +158,15 @@ export function createTranscriptSource(m: string, kind: string, session: string,
     for (const fn of errListeners) fn(code);
   };
 
-  const tailUrl = (from: number, back: boolean, wait = 0) => {
+  /** Reads the page from `from` (back: the one before it), waiting up to
+   * wait ms for one that is not there yet. */
+  const fetchTail = (from: number, back: boolean, wait: number, signal: AbortSignal): Promise<TailResponse> => {
     const ref = `${encodeURIComponent(kind)}~${encodeURIComponent(session)}~${from}${back ? '~b' : ''}`;
-    const suffix = wait > 0 && !back ? `&wait=${wait}` : '';
-    return `/api/m/${encodeURIComponent(m)}/p/agents/tail?s=${ref}${suffix}`;
+    const w = wait > 0 && !back ? wait : 0;
+    const url = `/api/m/${encodeURIComponent(m)}/p/agents/tail?s=${ref}${w ? `&wait=${w}` : ''}`;
+    if (opts.fetchTail) return opts.fetchTail(url, signal);
+    const host = terminalPreviewHost.tail;
+    return host ? host(m, ref, w, signal) : fetchTailHere(url, signal);
   };
 
   const resetHistory = () => {
@@ -272,7 +281,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
         try {
           if (!initialized) {
             setWin({ loading: true, hasEarlier: false, hasLater: false });
-            const res = await fetchTail(tailUrl(0, true, 0), ac.signal);
+            const res = await fetchTail(0, true, 0, ac.signal);
             if (ac.signal.aborted || gen !== loopGen || disposed) break;
             const tail = res.tails?.[0];
             if (!tail) {
@@ -293,7 +302,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
             continue;
           }
 
-          const res = await fetchTail(tailUrl(nextCursor, false, waitMs), ac.signal);
+          const res = await fetchTail(nextCursor, false, waitMs, ac.signal);
           if (ac.signal.aborted || gen !== loopGen || disposed) break;
           const tail = res.tails?.[0];
           if (!tail) {
@@ -324,7 +333,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
   };
 
   return {
-    id: `preview:${m}:${kind}:${session}`,
+    id: scopedKey(`preview:${m}:${kind}:${session}`),
     kind,
     session,
     viewOnly: true,
@@ -353,7 +362,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
       const ac = new AbortController();
       earlierController = ac;
       try {
-        const res = await fetchTail(tailUrl(firstCursor, true, 0), ac.signal);
+        const res = await fetchTail(firstCursor, true, 0, ac.signal);
         if (disposed || ac.signal.aborted) return false;
         const tail = res.tails?.[0];
         if (tail) ingest(tail, 'earlier');

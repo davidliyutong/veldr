@@ -143,25 +143,30 @@ function seedGit(instance: Parameters<typeof gitConfig>[0]) {
   writeFileSync(join(instance.work, 'evaluate.py'), '"""Run a fixed evaluation batch."""\nprint("val/loss=2.147")\n');
 }
 
-(wants('git') ? test : test.skip)('Git graph and diff screenshot', async ({ app, instance, remoteClient, term }) => {
-  await workspaceTerminal(app, instance, term);
-  seedGit(instance);
-  const panel = await showPanel(app, 'git');
-  await expect(panel.getByRole('tree', { name: 'Changes' })).toContainText('train.py');
-  await panel.getByRole('button', { name: 'Open Git Graph' }).click();
-  await expect(app.locator('.git-graph')).toContainText('Merge learning-rate observability');
-  await app.locator('.git-graph-row').filter({ hasText: 'Add learning-rate metrics' }).click();
-  await expect(app.locator('.git-detail')).toContainText('Ada Research');
-  await app.locator('.git-detail .git-file').filter({ hasText: 'train.py' }).click();
-  await expect(app.locator('.git-diff')).toBeVisible();
-  await capture(app, remoteClient.desktop, 'git', async () => {
-    await app.clock.setFixedTime(DEMO_NOW);
-    await showPanel(app, 'git');
-    if (await app.locator('.git-history.open').isVisible()) await app.locator('.git-history-head').click();
-    if (!(await app.locator('.git-detail').isVisible()))
-      await app.locator('.git-graph-row').filter({ hasText: 'Add learning-rate metrics' }).click();
+// Its commits are dated before demo.ts's day, which its windows' clock tells
+// from the start (e2e/screenshots/README.md: Clocks).
+test.describe('on the demo clock', () => {
+  test.use({ appOptions: { fixedTime: DEMO_NOW } });
+
+  (wants('git') ? test : test.skip)('Git graph and diff screenshot', async ({ app, instance, remoteClient, term }) => {
+    await workspaceTerminal(app, instance, term);
+    seedGit(instance);
+    const panel = await showPanel(app, 'git');
+    await expect(panel.getByRole('tree', { name: 'Changes' })).toContainText('train.py');
+    await panel.getByRole('button', { name: 'Open Git Graph' }).click();
+    await expect(app.locator('.git-graph')).toContainText('Merge learning-rate observability');
+    await app.locator('.git-graph-row').filter({ hasText: 'Add learning-rate metrics' }).click();
     await expect(app.locator('.git-detail')).toContainText('Ada Research');
-    await expect(app.locator('.git-graph')).toContainText('v0.4.0');
-    await expect(app.locator('.git-diff')).toContainText('train.py');
+    await app.locator('.git-detail .git-file').filter({ hasText: 'train.py' }).click();
+    await expect(app.locator('.git-diff')).toBeVisible();
+    await capture(app, remoteClient.desktop, 'git', async () => {
+      await showPanel(app, 'git');
+      if (await app.locator('.git-history.open').isVisible()) await app.locator('.git-history-head').click();
+      if (!(await app.locator('.git-detail').isVisible()))
+        await app.locator('.git-graph-row').filter({ hasText: 'Add learning-rate metrics' }).click();
+      await expect(app.locator('.git-detail')).toContainText('Ada Research');
+      await expect(app.locator('.git-graph')).toContainText('v0.4.0');
+      await expect(app.locator('.git-diff')).toContainText('train.py');
+    });
   });
 });

@@ -23,7 +23,12 @@
 // - Switch Agent Preview Layout (cycle.ts, Cmd+Shift+V in the desktop app on
 //   macOS) steps through the forms from the keyboard.
 // - Auto-slides up to `cli` (and focuses terminal) whenever the agent enters
-//   `blocked` state so confirmation prompts are immediately exposed.
+//   `blocked` state so confirmation prompts are immediately exposed; on a
+//   client whose curtain goes back (host.ts blockedFold 'return': the phone)
+//   it is folded only while the agent waits, from the moment it is shown.
+// - What it reads and asks of the client it runs in (the terminal's record,
+//   view-only, the preview on, the routes, its default form and the forms
+//   offered) is host.ts's: no store of a client is imported here.
 // - Strict ambiguity rule: NEVER guesses or fetches a transcript when the
 //   terminal's session is ambiguous; offers the machine's candidates to
 //   choose from instead (SessionPicker.tsx), in the curtain, never as a
@@ -42,12 +47,10 @@ import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
-import { actions } from '../../actions';
 import { Composer } from '../../conversation/Composer';
 import { Conversation, type ConversationHandle } from '../../conversation/Conversation';
 import { agentKind } from '../../conversation/kinds';
 import { t, type MessageKey } from '../../i18n';
-import { isCommandKey } from '../../keymap';
 import {
   agentOf,
   agentStatus,
@@ -56,17 +59,14 @@ import {
   isCorrectableSession,
   isDeclinedSession,
 } from '../../lib/machine';
-import { activeChatTarget, switchActiveCliToChat } from '../../plugins/agents/switchToChat';
-import { minimapEnabled } from '../../plugins/chat/api';
-import { useSettings } from '../../settings';
 import { paneHandle } from '../../state/panes';
-import { DragClass } from '../../drag';
-import { useStore } from '../../state/store';
-import { terms, useTerms } from '../../state/terms';
+import { DragClass } from '../../dragClass';
 import { AgentIcon } from '../AgentIcon';
 import { Badge } from '../../ui/Badge';
 import { Segmented } from '../../ui/Segmented';
-import { cyclePreview, hasCurtain, PREVIEW_CYCLE_COMMAND, takeSendFocus } from './cycle';
+import { cyclePreview, hasCurtain, takeSendFocus } from './cycle';
+import { offeredMode, useCurtainForm } from './form';
+import { terminalPreviewHost } from './host';
 import { animateSpring, resolveSnapTarget, SNAP_CLOSE_THRESHOLD } from './spring';
 import { SessionPicker } from './SessionPicker';
 import { CurtainMode, DEFAULT_SPLIT_RATIO, previewKey, useTerminalPreviewState } from './state';
@@ -102,6 +102,28 @@ const RELEASE_IDLE_MS = 80;
 /** No prompts of the transcript (yet). */
 const NO_PROMPTS: readonly string[] = [];
 
+const off = () => false;
+const noHome = (): string | undefined => undefined;
+const noSwitch = {
+  useEnabled: off,
+  target: (): unknown => undefined,
+  run: () => Promise.resolve(),
+};
+
+/** Where a release snaps among the forms offered: a split not offered goes
+ * to the side the pointer moved toward (else the nearer edge). */
+function snapAmong(
+  snap: ReturnType<typeof resolveSnapTarget>,
+  fraction: number,
+  velocity: number,
+  modes: readonly CurtainMode[],
+): ReturnType<typeof resolveSnapTarget> {
+  if (modes.includes(snap.mode)) return snap;
+  const full = velocity > 0 || (velocity === 0 && fraction >= 0.5);
+  const mode = offeredMode(full ? CurtainMode.Fullscreen : CurtainMode.Cli, modes);
+  return { mode, targetFraction: mode === CurtainMode.Fullscreen ? 1 : 0 };
+}
+
 function fractionForMode(mode: CurtainMode, splitRatio: number): number {
   if (mode === CurtainMode.Cli) return 0;
   if (mode === CurtainMode.Fullscreen) return 1;
@@ -110,8 +132,9 @@ function fractionForMode(mode: CurtainMode, splitRatio: number): number {
 
 export const TerminalPreviewCurtain = memo(function TerminalPreviewCurtain(props: TerminalPreviewCurtainProps) {
   const { m, terminal } = props;
-  const agentsOn = useSettings((s) => s.values['plugins.agents.enabled']?.value !== false);
-  const record = useTerms((s) => s.machines[m]?.terminals[terminal]);
+  const host = terminalPreviewHost;
+  const record = host.useRecord(m, terminal);
+  const agentsOn = host.useEnabled(record);
   const agent = agentOf(record);
 
   if (!agentsOn || !hasCurtain(record) || !agent) {
@@ -126,6 +149,7 @@ interface InnerProps extends TerminalPreviewCurtainProps {
 }
 
 function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions, enterDelayMs }: InnerProps) {
+  const host = terminalPreviewHost;
   const layerRef = useRef<HTMLDivElement>(null);
   const cancelSpringRef = useRef<(() => void) | null>(null);
   const dragRef = useRef<{
@@ -145,15 +169,25 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
   const key = previewKey(m, terminal);
   const paneState = useTerminalPreviewState((s) => s.panes[key]);
   const setMode = useTerminalPreviewState((s) => s.setMode);
+  const fold = useTerminalPreviewState((s) => s.fold);
   const setSplitRatio = useTerminalPreviewState((s) => s.setSplitRatio);
 
-  const mode: CurtainMode = paneState?.mode ?? CurtainMode.Cli;
+  const record = host.useRecord(m, terminal);
+  const { mode, modes, folded } = useCurtainForm(m, terminal, record);
   const splitRatio = paneState?.splitRatio ?? DEFAULT_SPLIT_RATIO;
+  // What a press on the pill opens: the split, else (not offered) the full form.
+  const clickMode = offeredMode(CurtainMode.Split, modes);
+  const blockedFold = host.blockedFold ?? 'stay';
+  const focusTerminal = host.focusTerminal !== false;
+  /** Gives the terminal the keyboard, where the client does so. */
+  const focusPane = useCallback(() => {
+    if (focusTerminal) paneHandle(m, terminal)?.focus();
+  }, [focusTerminal, m, terminal]);
 
-  const record = useTerms((s) => s.machines[m]?.terminals[terminal]);
-  const viewOnly = useStore((s) => s.viewOnly);
-  const chatOn = useSettings((s) => s.values['plugins.chat.enabled']?.value !== false);
-  const minimap = useSettings((s) => minimapEnabled(s.values));
+  const viewOnly = host.useViewOnly();
+  const switcher = host.switchToChat ?? noSwitch;
+  const chatOn = switcher.useEnabled();
+  const minimap = (host.useMinimap ?? off)();
 
   const status = agentStatus(record);
   const ambiguous = isAmbiguousSession(record);
@@ -165,7 +199,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
   const [picking, setPicking] = useState(false);
   const recordSession = confirmed?.session;
   useEffect(() => setPicking(false), [recordSession, ambiguous]);
-  const switchTarget = activeChatTarget(record);
+  const switchTarget = host.switchToChat ? switcher.target(record) : undefined;
 
   // The fraction (0..1) of the pane the curtain covers, and how fast it
   // moves, while dragged or settling: written to the layer's --tp-f each
@@ -249,27 +283,38 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
 
   // Split mode keeps keyboard focus in the underlying terminal.
   useEffect(() => {
-    if (mode === CurtainMode.Split && shown) {
-      paneHandle(m, terminal)?.focus();
-    }
-  }, [mode, shown, m, terminal]);
+    if (mode === CurtainMode.Split && shown) focusPane();
+  }, [mode, shown, focusPane]);
 
   // Auto-slide-up when the detected agent transitions into `blocked` state so
   // the user immediately sees the CLI's confirmation prompt (without stealing
   // focus from an active tab when this terminal lives in a background tab).
-  const prevStatusRef = useRef(status);
+  // A curtain that goes back (blockedFold 'return') is folded while the
+  // agent waits, also when it is first drawn with the agent waiting, and
+  // shows its form again once the agent no longer waits; a form the user
+  // picks meanwhile unfolds it.
+  const prevStatusRef = useRef(blockedFold === 'return' ? undefined : status);
   useEffect(() => {
     const prev = prevStatusRef.current;
     prevStatusRef.current = status;
+    if (blockedFold === 'return') {
+      if (status === 'blocked' && prev !== 'blocked' && mode !== CurtainMode.Cli) {
+        fold(m, terminal, true);
+        if (shown) focusPane();
+      } else if (status !== 'blocked' && folded) {
+        fold(m, terminal, false);
+      }
+      return;
+    }
     if (status === 'blocked' && prev !== 'blocked' && mode !== CurtainMode.Cli) {
       setBlockedAutoHidden(true);
       setMode(m, terminal, CurtainMode.Cli);
       animateTo(0);
-      if (shown) paneHandle(m, terminal)?.focus();
+      if (shown) focusPane();
     } else if (status !== 'blocked' && blockedAutoHidden) {
       setBlockedAutoHidden(false);
     }
-  }, [status, mode, shown, m, terminal, setMode, animateTo, blockedAutoHidden]);
+  }, [status, mode, folded, blockedFold, shown, m, terminal, setMode, fold, animateTo, blockedAutoHidden, focusPane]);
 
   // Create transcript source ONLY when the curtain is open AND session is
   // unambiguously confirmed (NEVER on ambiguous/guess or collapsed `cli`).
@@ -281,34 +326,34 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
   const sourceOptsRef = useRef(sourceOptions);
   sourceOptsRef.current = sourceOptions;
 
-  const source = useMemo<TranscriptSource | null>(() => {
-    if (!shouldStream || !confirmedKind || !confirmedSession) return null;
-    return createTranscriptSource(m, confirmedKind, confirmedSession, sourceOptsRef.current);
-  }, [shouldStream, m, confirmedKind, confirmedSession]);
-
+  // Made and disposed by one effect, before the curtain is painted: a
+  // source disposed by an effect's cleanup is never used again (React's
+  // strict mode runs an effect twice on mounting).
+  const [source, setSource] = useState<TranscriptSource | null>(null);
   const [sourceErr, setSourceErr] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    if (!source) {
+  useLayoutEffect(() => {
+    if (!shouldStream || !confirmedKind || !confirmedSession) {
+      setSource(null);
       setSourceErr(undefined);
       return;
     }
-    const off = source.subscribeError(setSourceErr);
+    const made = createTranscriptSource(m, confirmedKind, confirmedSession, sourceOptsRef.current);
+    setSource(made);
+    const off = made.subscribeError(setSourceErr);
     return () => {
       off();
-      source.dispose();
+      made.dispose();
     };
-  }, [source]);
+  }, [shouldStream, m, confirmedKind, confirmedSession]);
 
   const selectMode = useCallback(
     (nextMode: CurtainMode) => {
       setBlockedAutoHidden(false);
       setMode(m, terminal, nextMode);
       animateTo(fractionForMode(nextMode, splitRatio));
-      if (nextMode === CurtainMode.Split || nextMode === CurtainMode.Cli) {
-        paneHandle(m, terminal)?.focus();
-      }
+      if (nextMode === CurtainMode.Split || nextMode === CurtainMode.Cli) focusPane();
     },
-    [m, terminal, setMode, animateTo, splitRatio],
+    [m, terminal, setMode, animateTo, splitRatio, focusPane],
   );
 
   const moveDrag = useCallback(
@@ -360,17 +405,15 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
       // it had fades within RELEASE_IDLE_MS, so the curtain does not leap.
       const idle = performance.now() - drag.lastTime;
       const velocity = drag.velFracPerSec * Math.max(0, 1 - idle / RELEASE_IDLE_MS);
-      const snap = resolveSnapTarget(fracRef.current, velocity);
+      const snap = snapAmong(resolveSnapTarget(fracRef.current, velocity), fracRef.current, velocity, modes);
       if (snap.splitRatio !== undefined) {
         setSplitRatio(m, terminal, snap.splitRatio);
       }
       setMode(m, terminal, snap.mode);
       animateTo(snap.targetFraction, velocity);
-      if (snap.mode === CurtainMode.Split || snap.mode === CurtainMode.Cli) {
-        paneHandle(m, terminal)?.focus();
-      }
+      if (snap.mode === CurtainMode.Split || snap.mode === CurtainMode.Cli) focusPane();
     },
-    [m, terminal, setMode, setSplitRatio, animateTo, selectMode],
+    [m, terminal, setMode, setSplitRatio, animateTo, selectMode, modes, focusPane],
   );
   const moveDragRef = useRef(moveDrag);
   moveDragRef.current = moveDrag;
@@ -439,32 +482,36 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
   // taken in the bar too, before the composer's, to leave the full form.
   const onSendBarKey = useCallback(
     (e: ReactKeyboardEvent) => {
-      if (!isCommandKey(e.nativeEvent, PREVIEW_CYCLE_COMMAND)) return;
+      if (!host.isCycleKey?.(e.nativeEvent)) return;
       e.preventDefault();
       e.stopPropagation();
       cyclePreview(m, terminal);
     },
-    [m, terminal],
+    [m, terminal, host],
   );
 
   const handleSwitchToChat = useCallback(() => {
-    if (!switchTarget || switchingChat || viewOnly) return;
+    if (switchTarget === undefined || switchingChat || viewOnly) return;
     setSwitchingChat(true);
-    void switchActiveCliToChat(m, terminal, switchTarget).finally(() => setSwitchingChat(false));
-  }, [switchTarget, switchingChat, viewOnly, m, terminal]);
+    void switcher.run(m, terminal, switchTarget).finally(() => setSwitchingChat(false));
+  }, [switcher, switchTarget, switchingChat, viewOnly, m, terminal]);
 
   const agentTitle = agentKind(agent)?.title ?? agent;
-  const cwd = terms.directory(m, terminal);
-  const home = useStore((s) => s.machines[m]?.info?.home);
+  const cwd = host.directory?.(m, terminal);
+  const home = (host.useHome ?? noHome)(m);
   const base = useMemo(() => (cwd ? { m, dir: cwd, ...(home ? { home } : {}) } : undefined), [m, cwd, home]);
   // A file the transcript names opens as the chat pane's do, from this
-  // terminal's pane.
-  const onOpenFile = useCallback(
-    (path: string, line?: number, col?: number) => {
-      const resolved = path.startsWith('~/') && home ? home + path.slice(1) : path;
-      void actions.openPath(m, resolved, { line, col, from: terminal });
-    },
-    [m, terminal, home],
+  // terminal's pane (where the client opens files).
+  const openFile = host.openFile;
+  const onOpenFile = useMemo(
+    () =>
+      openFile
+        ? (path: string, line?: number, col?: number) => {
+            const resolved = path.startsWith('~/') && home ? home + path.slice(1) : path;
+            openFile(m, terminal, resolved, line, col);
+          }
+        : undefined,
+    [openFile, m, terminal, home],
   );
 
   // Full by Switch Agent Preview Layout: the keyboard goes to the Send to
@@ -478,7 +525,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
   // The pill shows while the curtain is folded, or a drag would fold it: it
   // rides the curtain's edge, under the pointer that drags it, and slips
   // under the edge into the curtain's handle as the curtain opens.
-  const pillShown = dragging ? dragFolds : mode === CurtainMode.Cli;
+  const pillShown = dragging ? dragFolds : mode === CurtainMode.Cli && host.pullPill !== false;
 
   return (
     <div
@@ -498,10 +545,10 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
         aria-label={t('agents.preview.open', { agent: agentTitle })}
         title={pillShown ? t('agents.preview.pullHint', { agent: agentTitle }) : undefined}
         tabIndex={-1}
-        onPointerDown={(e) => pillShown && startDrag(e, CurtainMode.Split)}
+        onPointerDown={(e) => pillShown && startDrag(e, clickMode)}
       >
         <AgentIcon kind={agent} />
-        <span>{agentTitle}</span>
+        <span data-pull-title="">{agentTitle}</span>
         <ChevronDown aria-hidden />
       </button>
 
@@ -541,7 +588,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
             // In split mode, clicking passive curtain chrome never steals focus from the CLI.
             if (mode === CurtainMode.Split && !(e.target as HTMLElement).closest('button, a, input, textarea, [tabindex]')) {
               e.preventDefault();
-              paneHandle(m, terminal)?.focus();
+              focusPane();
             }
           }}
         >
@@ -566,7 +613,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
               )}
             </div>
             <div className="tp-bar-actions">
-              {chatOn && !viewOnly && switchTarget && (
+              {chatOn && !viewOnly && switchTarget !== undefined && (
                 <button
                   type="button"
                   className="tp-action-btn"
@@ -579,13 +626,15 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                   <span>{t('agents.switchToChat.label')}</span>
                 </button>
               )}
-              <Segmented<CurtainMode>
-                size="sm"
-                aria-label={t('agents.preview.modes')}
-                options={Object.values(CurtainMode).map((form) => ({ value: form, label: t(MODE_LABELS[form]) }))}
-                value={mode}
-                onChange={selectMode}
-              />
+              {host.headerModes !== false && (
+                <Segmented<CurtainMode>
+                  size="sm"
+                  aria-label={t('agents.preview.modes')}
+                  options={modes.map((form) => ({ value: form, label: t(MODE_LABELS[form]) }))}
+                  value={mode}
+                  onChange={selectMode}
+                />
+              )}
             </div>
           </header>
 
@@ -638,7 +687,7 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                 ref={conversationRef}
                 source={source}
                 kind={confirmed.kind}
-                shown={shown && mode !== CurtainMode.Cli}
+                shown={shown && curtainDrawn}
                 base={base}
                 viewOnly
                 hideComposer
@@ -675,7 +724,9 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
             aria-label={t('agents.preview.dragHandle')}
             data-dragging={dragging ? 'true' : 'false'}
             onPointerDown={(e) => startDrag(e)}
-            onDoubleClick={() => selectMode(mode === CurtainMode.Fullscreen ? CurtainMode.Split : CurtainMode.Fullscreen)}
+            onDoubleClick={() =>
+              selectMode(mode === CurtainMode.Fullscreen ? offeredMode(CurtainMode.Split, modes) : CurtainMode.Fullscreen)
+            }
           >
             <span className="tp-handle-grip" />
           </div>

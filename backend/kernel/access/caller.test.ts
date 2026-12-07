@@ -31,6 +31,56 @@ describe('Caller', () => {
     expect(new Caller(access, {}, 'desktop', 'desktop').machineLevel('z', 'terminal')).toBe('admin');
   });
 
+  // What a page may hear of a plugin (its /ws messages, kernel/hub.ts): of a
+  // machine, what a read of the plugin's routes there would get; of the hub's
+  // own, what a read of its routes of the hub would get; on a phone, only the
+  // categories its device class reaches.
+  test('a plugin of the hub, and what a page may hear of a plugin', () => {
+    const access = new Access([
+      { subject: 'alice', tag: 'machine:a', level: 'operate' },
+      { subject: 'bob', tag: 'plugin:usage', level: 'view' },
+      { subject: 'carol', tag: '*', level: 'admin' },
+    ]);
+    const alice = new Caller(access, { user: 'alice' }, 'remote', 'desktop');
+    expect([
+      alice.mayHear('chat', 'a'),
+      alice.mayHear('git', 'a'),
+      alice.mayHear('chat', 'b'),
+      alice.mayHear('usage', ''),
+      alice.mayHear('whiteboard', ''),
+    ]).toEqual([true, true, false, false, false]);
+    expect(alice.pluginLevel('usage')).toBeUndefined();
+    const bob = new Caller(access, { user: 'bob' }, 'remote', 'desktop');
+    expect([bob.pluginLevel('usage'), bob.mayHear('usage', ''), bob.mayHear('usage', 'a'), bob.mayHear('chat', 'a')]).toEqual([
+      'view',
+      true,
+      true,
+      false,
+    ]);
+    // An administrator's phone: chats and the agents' attention, of every
+    // machine; nothing of the categories a phone does not reach, nor of a
+    // plugin of none.
+    const phone = new Caller(access, { user: 'carol' }, 'remote', 'mobile');
+    const heard = [
+      'chat',
+      'agents',
+      'git',
+      'files',
+      'vault',
+      'usage',
+      'whiteboard',
+      'collab',
+      'gui',
+      'vscode',
+      'browser',
+      'ai',
+      'nameless',
+    ];
+    expect(heard.filter((p) => phone.mayHear(p, 'a'))).toEqual(['chat', 'agents']);
+    expect(heard.filter((p) => phone.mayHear(p, ''))).toEqual(['chat', 'agents']);
+    expect(heard.filter((p) => new Caller(access, { user: 'carol' }, 'remote', 'desktop').mayHear(p, 'a'))).toEqual(heard);
+  });
+
   test('current after each change, which it is told of', () => {
     const access = new Access([{ subject: 'alice', tag: 'machine:a', level: 'operate' }]);
     const c = new Caller(access, alice, 'remote', 'desktop');

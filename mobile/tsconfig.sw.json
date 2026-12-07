@@ -11,7 +11,8 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "skipLibCheck": true,
-    "isolatedModules": true
+    "isolatedModules": true,
+    "types": ["vite/client"]
   },
-  "include": ["src/sw.ts", "src/push/swHandler.ts", "src/storage/idb.ts", "src/brand.ts"]
+  "include": ["src/sw.ts", "src/push/swHandler.ts", "src/push/hubTarget.ts", "src/storage/idb.ts", "src/brand.ts"]
 }

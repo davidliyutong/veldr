@@ -37,6 +37,12 @@ export function relativePath(root: string | undefined, p: string): string {
   return p.startsWith(pre) ? p.slice(pre.length) : p;
 }
 
+/** p relative to the folder root, as a file picker labels what it
+ * attaches; p itself outside root. */
+export function relativePosix(root: string, p: string): string {
+  return relativePath(normalizeDir(root), p);
+}
+
 /** The folders from the root, or from the home ("~") for a path below it,
  * to p: [path, name]. */
 export function crumbs(p: string, home?: string): Array<[string, string]> {

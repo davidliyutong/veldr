@@ -3,6 +3,7 @@ import {
   BoundedQueue,
   BoundedQueueFullError,
   MOBILE_OP_SET_VERSION,
+  MOBILE_V1_ALLOWED_OPS,
   MobileActionUncertainError,
   MobileOpForbiddenError,
   MobileOpsClient,
@@ -12,7 +13,7 @@ import {
 import { createFakeLink } from './fakeLink.ts';
 
 describe('Versioned Mobile v1 Operation Set Allowlist', () => {
-  it('allows strictly v1 inbox, chat read/write/approval, and terminal subscribe/input ops', () => {
+  it('allows strictly v1 inbox, chat read/write/approval, terminal subscribe/input, own push target and agent session ops', () => {
     expect(MOBILE_OP_SET_VERSION).toBe(1);
     const allowed = [
       'machines.list',
@@ -28,18 +29,35 @@ describe('Versioned Mobile v1 Operation Set Allowlist', () => {
       'chat.deny',
       'chat.answer',
       'chat.cancel',
+      'chat.configure',
+      'chat.withdraw',
+      'chat.steer',
+      'chat.compact',
+      'chat.stopTask',
+      'terminal.watch',
+      'terminal.unwatch',
       'terminal.layout',
       'terminal.list',
       'terminal.subscribe',
       'terminal.unsubscribe',
       'terminal.input',
+      'terminal.answer',
+      'terminal.ack',
       'terminal.resize',
       'terminal.focus',
+      'push.setTarget',
+      'push.clearTarget',
+      'push.presence',
+      'agents.tail',
+      'agents.resolve',
+      'agents.candidates',
+      'agents.choose',
     ];
     for (const op of allowed) {
       expect(isAllowedMobileOp(op)).toBe(true);
       expect(assertAllowedMobileOp(op)).toBe(op);
     }
+    expect([...MOBILE_V1_ALLOWED_OPS].sort()).toEqual([...allowed].sort());
   });
 
   it('explicitly blocks files, vault, VS Code, GUI, generic HTTP forwarding, and unknown ops', () => {
@@ -151,6 +169,107 @@ describe('Bounded Control & Terminal Queues', () => {
     await Promise.resolve();
     expect(f.sent.map((s) => s.params.data ?? null)).toEqual([null, 'a', 'b', null, 'c']);
     expect(client.getUncertainActions()).toEqual([]);
+  });
+});
+
+describe('a coding agent transcript’s pages (agents.tail)', () => {
+  const S = '11111111-1111-4111-8111-111111111111';
+
+  it('go in a queue of their own: a long poll holds no command’s place, and two at most are carried', async () => {
+    const client = new MobileOpsClient({ controlMaxInFlight: 1 });
+    const f = createFakeLink();
+    client.attachLink(f.link);
+    const long = client.tailTranscript('m1', `claude~${S}~4`, 10_000, new AbortController().signal);
+    const back = client.tailTranscript('m1', `claude~${S}~4~b`, 0);
+    const third = client.tailTranscript('m1', `claude~${S}~0~b`, 0);
+    // The control queue's one place is still free for a command.
+    client.listInbox();
+    expect(f.sent.map((s) => [s.op, s.params.s ?? null, s.params.wait ?? null])).toEqual([
+      ['agents.tail', `claude~${S}~4`, 10_000],
+      ['agents.tail', `claude~${S}~4~b`, null],
+      ['inbox.list', null, null],
+    ]);
+    expect(client.inFlightOf('poll')).toBe(2);
+    expect(client.pollQueueStats.size).toBe(1);
+    // The page read answers: the queued one goes.
+    f.sent[1]!.resolve({ tails: [] });
+    await expect(back.promise).resolves.toMatchObject({ ok: true });
+    expect(f.sent.map((s) => s.params.s ?? null).slice(-1)).toEqual([`claude~${S}~0~b`]);
+    void long;
+    void third;
+  });
+
+  it('end when aborted: out of the queue, or off the link, whose read is told to end, and its place freed', async () => {
+    const client = new MobileOpsClient({ pollMaxInFlight: 1 });
+    const f = createFakeLink();
+    client.attachLink(f.link);
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = client.tailTranscript('m1', `claude~${S}~4`, 10_000, first.signal);
+    const b = client.tailTranscript('m1', `claude~${S}~4`, 10_000, second.signal);
+    expect(f.sent).toHaveLength(1);
+    expect(f.sent[0]!.signal).toBe(first.signal);
+    // The waiting one leaves its queue without reaching the link.
+    second.abort();
+    await expect(b.promise).rejects.toMatchObject({ code: 'aborted' });
+    expect(client.pollQueueStats.size).toBe(0);
+    // The one carried: the link's read sees the abort, its place is free.
+    first.abort();
+    await expect(a.promise).rejects.toMatchObject({ code: 'aborted' });
+    expect(f.sent[0]!.signal!.aborted).toBe(true);
+    expect(client.inFlightOf('poll')).toBe(0);
+    const c = client.tailTranscript('m1', `claude~${S}~4`, 10_000);
+    expect(f.sent).toHaveLength(2);
+    // An answer that comes after the abort changes nothing.
+    f.sent[0]!.resolve({ tails: [] });
+    f.sent[1]!.resolve({ tails: [] });
+    await expect(c.promise).resolves.toMatchObject({ ok: true });
+    // Aborted before it was asked: never sent.
+    const gone = new AbortController();
+    gone.abort();
+    await expect(client.tailTranscript('m1', `claude~${S}~4`, 10_000, gone.signal).promise).rejects.toMatchObject({ code: 'aborted' });
+    expect(f.sent).toHaveLength(2);
+  });
+
+  it('fail on a disconnect without being kept in doubt, and are asked again after it', async () => {
+    const client = new MobileOpsClient();
+    const f = createFakeLink();
+    client.attachLink(f.link);
+    const a = client.tailTranscript('m1', `claude~${S}~4`, 10_000);
+    f.disconnect('wifi_drop');
+    await expect(a.promise).rejects.toBeInstanceOf(Error);
+    expect(client.getUncertainActions()).toEqual([]);
+    // Asked while disconnected: it waits for the next session.
+    const b = client.tailTranscript('m1', `claude~${S}~4`, 10_000);
+    const next = createFakeLink();
+    client.attachLink(next.link);
+    expect(next.sent.map((s) => s.params.s)).toEqual([`claude~${S}~4`]);
+    next.sent[0]!.resolve({ tails: [] });
+    await expect(b.promise).resolves.toMatchObject({ ok: true });
+  });
+});
+
+describe('a session’s choice (agents.choose)', () => {
+  it('is kept in doubt when its outcome is unknown, never sent again by itself, and sent again only when asked', async () => {
+    const client = new MobileOpsClient();
+    const f = createFakeLink();
+    client.attachLink(f.link);
+    const choice = client.chooseSession('m1', 't1', '22222222-2222-4222-8222-222222222222');
+    expect(f.sent[0]).toMatchObject({
+      op: 'agents.choose',
+      params: { machineId: 'm1', terminal: 't1', session: '22222222-2222-4222-8222-222222222222' },
+    });
+    f.disconnect('wifi_drop');
+    await expect(choice.promise).rejects.toBeInstanceOf(MobileActionUncertainError);
+    expect(client.getUncertainActions().map((u) => [u.kind, u.targetId, u.payload.session])).toEqual([
+      ['session', 't1', '22222222-2222-4222-8222-222222222222'],
+    ]);
+    const next = createFakeLink();
+    client.attachLink(next.link);
+    expect(next.sent).toEqual([]);
+    const id = client.getUncertainActions()[0]!.id;
+    client.explicitlyResendUncertainAction(id);
+    expect(next.sent.map((s) => [s.op, s.params.session])).toEqual([['agents.choose', '22222222-2222-4222-8222-222222222222']]);
   });
 });
 

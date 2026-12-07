@@ -1,15 +1,12 @@
 // Mouse reporting, selection drag & autoscroll, wheel scrolling, context menu,
 // and file/explorer drag-and-drop controller for TermPane.
 
-import { openMenu } from '../../contextMenu';
-import { carriesFiles } from '../../drop';
-import { surfaceMenu } from '../../menus';
+import { carriesFiles } from '../../lib/drag';
 import { carriesPaths } from '../../pathsDrag';
-import { pointAnchor } from '../../selectionActions';
 import { selectedLink } from '../../terminal/links';
-import { openLink } from '../../terminal/openLink';
 import type { Metrics } from '../atlas';
 import { forgetProgramClipboard, programClipboard, programClipboardCopied, userInput, userRelease } from '../clipboard';
+import { openVtLink, vtHost } from '../host';
 import { isMac, modsOf, mouseButton, wheelLines } from '../input';
 import type { Frame, Terminal } from '../terminal';
 import type { PaneHoverMathController } from './hoverMath';
@@ -94,7 +91,7 @@ export class PanePointerController {
     // Cmd/Ctrl+click opens links.
     const hover = this.h.hoverMath.currentHover;
     if (hover && (ev.metaKey || ev.ctrlKey) && ev.button === 0) {
-      openLink(hover.link, this.h.o.linkContext());
+      openVtLink(hover.link, this.h.o.linkContext());
       return;
     }
     // The right button (and Ctrl+click on macOS) opens the menu (onContextMenu).
@@ -196,18 +193,27 @@ export class PanePointerController {
     this.h.hoverMath.hideMath();
     const step = wheelLines(ev, m.ch / this.h.getDpr(), term.rows, this.wheelAccum);
     this.wheelAccum = step.accum;
-    const lines = step.lines;
-    if (!lines) return;
+    this.wheel(step.lines, ev.clientX, ev.clientY, modsOf(ev), ev.shiftKey);
+  };
+
+  /** Turns the wheel by whole lines (negative: up) at a client position:
+   * the program gets the wheel when it tracks the mouse, the arrow keys on
+   * the alternate screen when it asked for those (less, man), else the view
+   * scrolls through the scrollback. Shift keeps the wheel for the view. */
+  wheel(lines: number, clientX: number, clientY: number, mods = 0, shift = false) {
+    const term = this.h.getTerm();
+    if (!term || !lines) return;
+    this.h.hoverMath.hideMath();
     const n = Math.min(Math.abs(lines), 50);
-    if (this.mouseToProgram(ev)) {
-      const c = this.cellAt(ev.clientX, ev.clientY);
+    if (!!term.mouseTracking && !shift && !this.h.o.viewOnly()) {
+      const c = this.cellAt(clientX, clientY);
       const button = lines < 0 ? 4 : 5;
-      for (let i = 0; i < n; i++) this.h.send(term.encodeMouse({ action: 'press', button, mods: modsOf(ev), x: c.px, y: c.py }), false);
+      for (let i = 0; i < n; i++) this.h.send(term.encodeMouse({ action: 'press', button, mods, x: c.px, y: c.py }), false);
       return;
     }
     // On the alternate screen without the mouse (less, man), the wheel is
     // the arrow keys (alternate scroll mode), as in Ghostty.
-    if (term.altScreen && term.mode(1007) && !ev.shiftKey) {
+    if (term.altScreen && term.mode(1007) && !shift) {
       const code = lines < 0 ? 'ArrowUp' : 'ArrowDown';
       const key = term.encodeKey({ action: 'press', code, mods: 0 });
       for (let i = 0; i < n; i++) this.h.send(key, false);
@@ -215,12 +221,36 @@ export class PanePointerController {
     }
     term.scroll(lines);
     this.h.schedule();
-  };
+  }
+
+  /** Selects text from a client position as a press, a drag and a release
+   * of the mouse would (a touch held on the terminal, then moved). */
+  select(phase: 'press' | 'drag' | 'release', clientX: number, clientY: number) {
+    const term = this.h.getTerm();
+    if (!term) return;
+    const c = this.cellAt(clientX, clientY);
+    const cell = this.clampCell(c);
+    if (phase === 'press') {
+      forgetProgramClipboard();
+      term.selectPress(cell.col, cell.row, c.px, c.py, performance.now());
+    } else if (phase === 'drag') term.selectDrag(cell.col, cell.row, c.px, c.py);
+    else term.selectRelease(cell.col, cell.row);
+    this.h.schedule();
+  }
+
+  /** Ends the selection. */
+  clearSelection() {
+    const term = this.h.getTerm();
+    if (!term?.hasSelection) return;
+    term.clearSelection();
+    this.h.schedule();
+  }
 
   private onContextMenu = (ev: MouseEvent) => {
     if ((ev.target as Element | null)?.closest?.('button, input, .find-bar, [data-term-overlay]')) return;
     const term = this.h.getTerm();
-    if (!term) return;
+    // A client without a menu of its own leaves the browser's.
+    if (!term || !vtHost.contextMenu) return;
     // Ctrl+click on macOS is a right click too, except the one opening a link.
     if (ev.ctrlKey && ev.button === 0 && this.h.hoverMath.currentHover) {
       ev.preventDefault();
@@ -234,25 +264,21 @@ export class PanePointerController {
     const sel = this.h.getFrame().lines[c.row]?.sel;
     const inSel = !!sel && c.col >= sel[0] && c.col <= sel[1];
     const link = inSel ? (fromSel ?? atPointer) : (atPointer ?? fromSel);
-    openMenu(
-      ev,
-      surfaceMenu({
-        ctx: this.h.o.linkContext(),
-        link,
-        copy: selected
-          ? () => this.h.copySelection()
-          : program
-            ? () => {
-                void navigator.clipboard?.writeText(program).catch(() => {});
-                programClipboardCopied(program);
-              }
-            : undefined,
-        paste: this.h.o.viewOnly() || !navigator.clipboard?.readText ? undefined : () => this.h.pasteClipboard(),
-        find: () => this.h.openFind(),
-        // A result about the selection shows by the pointer.
-        selection: selected ? { text: selected, anchor: pointAnchor(ev.clientX, ev.clientY) } : undefined,
-      }),
-    );
+    vtHost.contextMenu(ev, {
+      ctx: this.h.o.linkContext(),
+      link,
+      copy: selected
+        ? () => this.h.copySelection()
+        : program
+          ? () => {
+              void navigator.clipboard?.writeText(program).catch(() => {});
+              programClipboardCopied(program);
+            }
+          : undefined,
+      paste: this.h.o.viewOnly() || !navigator.clipboard?.readText ? undefined : () => this.h.pasteClipboard(),
+      find: () => this.h.openFind(),
+      selection: selected || undefined,
+    });
   };
 
   /** What a drop of this drag would paste: the explorer's paths (checked

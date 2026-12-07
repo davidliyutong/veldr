@@ -33,7 +33,11 @@ const LANE_AD: Readonly<Record<LaneClass, Uint8Array>> = {
 export type DeviceLookupResult =
   | { readonly status: 'ok'; readonly deviceId: string; readonly principal?: unknown }
   | { readonly status: 'unknown'; readonly allowPairing?: boolean }
-  | { readonly status: 'revoked'; readonly deviceId?: string };
+  | { readonly status: 'revoked'; readonly deviceId?: string }
+  /** The server takes no session now (it has as many as it keeps): the
+   * transport closes with reason and no reply, as a connection the server
+   * refuses before its handshake does, so the hello's replies stay as they are. */
+  | { readonly status: 'drop'; readonly reason: string };
 
 export type LookupDevice = (clientStaticPubKey: Uint8Array, clientHello: Hello) => DeviceLookupResult | Promise<DeviceLookupResult>;
 
@@ -613,6 +617,14 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
   }
 
   const lookup = await opts.lookupDevice(remoteStaticPubKey, clientHello);
+  if (lookup.status === 'drop') {
+    transport.close(lookup.reason);
+    throw new HublinkHandshakeError('handshake_failed', `connection dropped: ${lookup.reason}`, {
+      proto: clientHello.proto,
+      api: clientHello.api,
+      build: clientHello.build,
+    });
+  }
   if (lookup.status === 'revoked') {
     throw rejectWith({ ok: false, error: 'device_revoked', build: opts.hello.build }, 'device is revoked', {
       proto: clientHello.proto,

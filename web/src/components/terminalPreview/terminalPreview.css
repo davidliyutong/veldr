@@ -51,9 +51,13 @@
     transform 0.2s var(--tp-ease);
 }
 
-.tp-pull-pill:hover,
 .tp-layer[data-dragging='true'] .tp-pull-pill {
   border-color: var(--accent);
+}
+@media (hover: hover) {
+  .tp-pull-pill:hover {
+    border-color: var(--accent);
+  }
 }
 
 .tp-pull-pill[data-shown='false'] {
@@ -142,8 +146,10 @@
   cursor: pointer;
 }
 
-.tp-action-btn:hover:not(:disabled) {
-  border-color: var(--accent);
+@media (hover: hover) {
+  .tp-action-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
 }
 
 .tp-action-btn:disabled {
@@ -256,8 +262,10 @@
   font: inherit;
 }
 
-.tp-picker-row:hover:not(:disabled) {
-  border-color: var(--accent);
+@media (hover: hover) {
+  .tp-picker-row:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
 }
 
 .tp-picker-row:disabled {
@@ -315,9 +323,11 @@
   cursor: pointer;
 }
 
-.tp-session-chip:hover {
-  border-color: var(--accent);
-  color: var(--fg);
+@media (hover: hover) {
+  .tp-session-chip:hover {
+    border-color: var(--accent);
+    color: var(--fg);
+  }
 }
 
 /* The pane header's preview button while the session is to be chosen. */
@@ -358,10 +368,15 @@
     width 0.2s var(--tp-ease);
 }
 
-.tp-handle:hover .tp-handle-grip,
 .tp-handle[data-dragging='true'] .tp-handle-grip {
   background: var(--accent);
   width: 56px;
+}
+@media (hover: hover) {
+  .tp-handle:hover .tp-handle-grip {
+    background: var(--accent);
+    width: 56px;
+  }
 }
 
 .tp-blocked-toast {

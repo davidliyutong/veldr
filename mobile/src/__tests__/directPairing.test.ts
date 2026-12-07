@@ -210,10 +210,12 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
     await expect(unreachable).rejects.toMatchObject({ code: DirectPairingErrorCode.Unreachable });
     expect(calls).toBe(1);
 
+    // A Hub closes without a word a handshake under another key, as it would
+    // one it is too busy for: the phone says the Hub closed it.
     const forged = setup();
     forged.rig.issueCode();
     const otherKey = base64UrlEncode(generateX25519KeyPair().publicKey);
-    await expect(forged.pair({ offer: forged.rig.offer({ key: otherKey }) })).rejects.toMatchObject({ code: 'hub_pubkey_mismatch' });
+    await expect(forged.pair({ offer: forged.rig.offer({ key: otherKey }) })).rejects.toMatchObject({ code: 'handshake_closed' });
   });
 
   it('never replaces the key it pinned for a Hub: an offer naming that Hub with another key fails, before connecting and before saving', async () => {

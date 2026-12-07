@@ -5,11 +5,11 @@
 // of the same recordings (testdata/golden). Nothing here reads a home
 // directory but the temporary ones it makes.
 import { afterAll, beforeAll } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as chat from '#shared/proto/chatproto/index.ts';
+import { tempDir as runTempDir } from '#shared/testdata/tempdir.ts';
 import { AgentProcesses } from '../agentproc.ts';
 import { planOption, OPTION_ALLOW_ONCE, OPTION_ALLOW_SESSION, OPTION_REJECT_ONCE } from '../adapter.ts';
 import type { PermissionAnswer, PermissionRequest, QuestionAnswer, QuestionRequest, Session, Sink, StartParams } from '../adapter.ts';
@@ -56,8 +56,8 @@ export interface Script {
 }
 
 /** A temporary directory without links in its path, short (unix socket
- * paths are short on macOS). */
-export const tempDir = (prefix: string): string => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+ * paths are short on macOS), removed when the test run ends. */
+export const tempDir = (prefix: string): string => realpathSync(runTempDir(prefix));
 
 /** Gives the test process a temporary home while a test file runs: the SDK
  * runs in it, and nothing of it may read the user's own ~/.claude. */

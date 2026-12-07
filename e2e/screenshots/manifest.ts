@@ -2,9 +2,24 @@ import { mkdirSync, mkdtempSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { paths, repoRoot } from '../harness/paths';
 
+/** The desktop app's window, in CSS pixels at 1x: the size of its images. */
 export const WIDTH = 2000;
-export const dockerImage = `${paths.slug}-e2e-screenshots`;
 export const HEIGHT = 1141;
+export const dockerImage = `${paths.slug}-e2e-screenshots`;
+
+/** A phone held upright (an iPhone's 390×844 CSS pixels) at 2 device
+ * pixels each: the Mobile PWA's images are 780×1688. */
+export const PHONE = { width: 390, height: 844, scale: 2 } as const;
+
+interface Scene {
+  readonly title: string;
+  /** The feature documents (docs/features/NN-*.md) the scene shows. */
+  readonly features: readonly string[];
+  /** Its images' size in pixels: the desktop window's unless given. */
+  readonly size?: { readonly width: number; readonly height: number };
+  /** Its images, each `<scene>-<shot>[.zh-CN].png`; one `<scene>[.zh-CN].png` without. */
+  readonly shots?: readonly string[];
+}
 
 export const scenes = {
   overview: {
@@ -27,10 +42,26 @@ export const scenes = {
   formula: { title: 'LaTeX formulas in terminal panes', features: ['19'] },
   'terminal-history': { title: 'Workspace restore and terminal history', features: ['33', '36'] },
   desktop: { title: 'Desktop app with its in-process hub and remote mode', features: ['16', '46'] },
-} as const;
+  mobile: {
+    title: 'Mobile PWA: what needs the user, an agent CLI’s preview, a terminal with its keys, a chat',
+    features: ['53'],
+    size: { width: PHONE.width * PHONE.scale, height: PHONE.height * PHONE.scale },
+    shots: ['home', 'preview', 'terminal', 'chat'],
+  },
+} as const satisfies Record<string, Scene>;
 
 export type SceneName = keyof typeof scenes;
 export type Locale = 'en' | 'zh-CN';
+
+/** A scene's images' size. */
+export function sizeOf(name: SceneName): { width: number; height: number } {
+  return (scenes[name] as Scene).size ?? { width: WIDTH, height: HEIGHT };
+}
+
+/** A scene's images by their shot (undefined: the scene's one image). */
+export function shotsOf(name: SceneName): readonly (string | undefined)[] {
+  return (scenes[name] as Scene).shots ?? [undefined];
+}
 
 export const outputDir = resolve(repoRoot, process.env.SCREENSHOT_DIR || 'docs/images');
 /** The staging directory created by this runner, for its publisher to clean up. */
@@ -55,17 +86,19 @@ export function wants(name: SceneName): boolean {
   return selected.size === 0 || selected.has(name);
 }
 
-export function imagePath(name: SceneName, locale: Locale): string {
+/** Where an image of a scene is staged: shot names one of its shots. */
+export function imagePath(name: SceneName, locale: Locale, shot?: string): string {
   const stage = process.env.E2E_SCREENSHOT_STAGE;
   if (!stage) throw new Error('screenshot staging directory has not been set up');
-  return join(stage, `${name}${locale === 'en' ? '' : '.zh-CN'}.png`);
+  if (shot !== undefined && !shotsOf(name).includes(shot)) throw new Error(`scene ${name} has no shot ${shot}`);
+  return join(stage, `${shot === undefined ? name : `${name}-${shot}`}${locale === 'en' ? '' : '.zh-CN'}.png`);
 }
 
 export function checkCoverage() {
   const documented = readdirSync(join(repoRoot, 'docs', 'features'))
     .map((name) => /^(\d+)-.*\.md$/.exec(name)?.[1])
     .filter((id): id is string => !!id);
-  const covered = Object.values(scenes).flatMap((scene) => scene.features as readonly string[]);
+  const covered = Object.values(scenes as Record<string, Scene>).flatMap((scene) => scene.features);
   const missing = documented.filter((id) => !covered.includes(id));
   const unknown = covered.filter((id) => !documented.includes(id));
   const duplicate = covered.filter((id, i) => covered.indexOf(id) !== i);

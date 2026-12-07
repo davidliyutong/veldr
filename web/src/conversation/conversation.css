@@ -94,9 +94,11 @@
   line-height: inherit;
   cursor: pointer;
 }
-.conv-link:hover:not(:disabled) {
-  background: none;
-  text-decoration: underline;
+@media (hover: hover) {
+  .conv-link:hover:not(:disabled) {
+    background: none;
+    text-decoration: underline;
+  }
 }
 .conv-note {
   color: var(--fg-mute);
@@ -127,10 +129,20 @@
   opacity: 0;
   transition: opacity 0.12s;
 }
-.conv-user:hover .conv-user-actions,
 .conv-user:focus-within .conv-user-actions,
 .conv-user-actions:has([data-copied='true']) {
   opacity: 1;
+}
+@media (hover: hover) {
+  .conv-user:hover .conv-user-actions {
+    opacity: 1;
+  }
+}
+/* A touch screen has no pointer to reveal them: always shown. */
+@media (hover: none) {
+  .conv-user-actions {
+    opacity: 1;
+  }
 }
 .conv-user-action {
   display: inline-flex;
@@ -146,10 +158,12 @@
   color: var(--fg-mute);
   cursor: pointer;
 }
-.conv-user-action:hover:not(:disabled) {
-  border-color: var(--line-2);
-  background: var(--bg-2);
-  color: var(--fg);
+@media (hover: hover) {
+  .conv-user-action:hover:not(:disabled) {
+    border-color: var(--line-2);
+    background: var(--bg-2);
+    color: var(--fg);
+  }
 }
 .conv-user-action[data-copied='true'] {
   color: var(--done);
@@ -157,8 +171,10 @@
 .conv-user-action.is-unsupported {
   opacity: 0.45;
 }
-.conv-user-action.is-unsupported:hover {
-  opacity: 0.8;
+@media (hover: hover) {
+  .conv-user-action.is-unsupported:hover {
+    opacity: 0.8;
+  }
 }
 .conv-user-action > .lucide {
   width: var(--ic-sm);
@@ -312,10 +328,19 @@
   opacity: 0;
   transition: opacity 0.12s ease;
 }
-.conv-agent:hover .conv-agent-actions,
 .conv-agent:focus-within .conv-agent-actions,
 .conv-agent-actions:has([data-copied='true']) {
   opacity: 1;
+}
+@media (hover: hover) {
+  .conv-agent:hover .conv-agent-actions {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .conv-agent-actions {
+    opacity: 1;
+  }
 }
 
 /* Clickable auto-detected file links inside conversation Markdown and tool output. */
@@ -330,11 +355,13 @@
     border-color 0.12s ease,
     background-color 0.12s ease;
 }
-.conv .md-file-link-code:hover > code {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, var(--bg-2));
-  text-decoration: underline;
-  text-underline-offset: 2px;
+@media (hover: hover) {
+  .conv .md-file-link-code:hover > code {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-2));
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
 }
 .conv-pre .conv-file-link {
   color: inherit;
@@ -343,24 +370,37 @@
   text-underline-offset: 2px;
   cursor: pointer;
 }
-.conv-pre .conv-file-link:hover {
-  color: var(--accent);
-  text-decoration-color: var(--accent);
+@media (hover: hover) {
+  .conv-pre .conv-file-link:hover {
+    color: var(--accent);
+    text-decoration-color: var(--accent);
+  }
 }
 
-/* Tool row & plan inline copy buttons: quiet until hovered or focused. */
+/* Tool row & plan inline copy buttons: quiet until hovered or focused (shown
+   on a touch screen). */
 .conv-tool-copy,
 .conv-plan-copy {
   opacity: 0;
   transition: opacity 0.12s ease;
 }
-.conv-tool:hover .conv-tool-copy,
 .conv-tool:focus-within .conv-tool-copy,
 .conv-tool-copy[data-copied='true'],
-.conv-plan:hover .conv-plan-copy,
 .conv-plan:focus-within .conv-plan-copy,
 .conv-plan-copy[data-copied='true'] {
   opacity: 1;
+}
+@media (hover: hover) {
+  .conv-tool:hover .conv-tool-copy,
+  .conv-plan:hover .conv-plan-copy {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .conv-tool-copy,
+  .conv-plan-copy {
+    opacity: 1;
+  }
 }
 
 /* ---- quiet rows: thoughts and tool calls ---- */
@@ -393,9 +433,11 @@
   text-align: left;
   cursor: pointer;
 }
-.conv-toggle:hover:not(.static) {
-  background: var(--bg-2);
-  color: var(--fg);
+@media (hover: hover) {
+  .conv-toggle:hover:not(.static) {
+    background: var(--bg-2);
+    color: var(--fg);
+  }
 }
 .conv-toggle.static {
   cursor: default;
@@ -476,11 +518,15 @@
   line-height: 1.4;
   text-overflow: ellipsis;
 }
-button.conv-path:hover {
-  background: var(--bg-2);
+@media (hover: hover) {
+  button.conv-path:hover {
+    background: var(--bg-2);
+  }
 }
-button.conv-path:hover .conv-path-name {
-  text-decoration: underline;
+@media (hover: hover) {
+  button.conv-path:hover .conv-path-name {
+    text-decoration: underline;
+  }
 }
 .conv-path-name {
   font-family: var(--mono);
@@ -535,10 +581,12 @@ button.conv-path:hover .conv-path-name {
   white-space: nowrap;
   cursor: pointer;
 }
-.conv-task-stop:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--error) 45%, transparent);
-  background: color-mix(in srgb, var(--error) 12%, transparent);
-  color: var(--error);
+@media (hover: hover) {
+  .conv-task-stop:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--error) 45%, transparent);
+    background: color-mix(in srgb, var(--error) 12%, transparent);
+    color: var(--error);
+  }
 }
 .conv-task-stop:disabled {
   cursor: wait;
@@ -928,8 +976,10 @@ button.conv-path:hover .conv-path-name {
   font-size: var(--fs-md);
   line-height: 1;
 }
-.conv-jump:hover {
-  background: var(--bg-3);
+@media (hover: hover) {
+  .conv-jump:hover {
+    background: var(--bg-3);
+  }
 }
 
 /* ---- the composer ---- */
@@ -1342,8 +1392,10 @@ button.conv-stop > .lucide {
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
-.conv-q-option:hover {
-  background: var(--bg-2);
+@media (hover: hover) {
+  .conv-q-option:hover {
+    background: var(--bg-2);
+  }
 }
 .conv-q-option.selected {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
@@ -1559,10 +1611,15 @@ button.conv-stop > .lucide {
   line-height: 1;
   cursor: pointer;
 }
-.conv-meta-bar .conv-select:hover:not(:disabled),
 .conv-meta-bar .conv-select[aria-expanded='true'] {
   background: var(--bg-2);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .conv-meta-bar .conv-select:hover:not(:disabled) {
+    background: var(--bg-2);
+    color: var(--fg);
+  }
 }
 .conv-meta-bar .conv-select[aria-expanded='true'] {
   border-color: var(--line-2);
@@ -1683,9 +1740,11 @@ button.conv-stop > .lucide {
   text-align: left;
   cursor: pointer;
 }
-.conv-tasks-head:hover {
-  background: var(--bg-2);
-  color: var(--fg);
+@media (hover: hover) {
+  .conv-tasks-head:hover {
+    background: var(--bg-2);
+    color: var(--fg);
+  }
 }
 .conv-tasks-head[aria-expanded='true'] {
   border-bottom-left-radius: 0;
@@ -1755,8 +1814,10 @@ button.conv-stop > .lucide {
   box-sizing: border-box;
   font-size: var(--fs-sm);
 }
-.conv-task-row:hover {
-  background: var(--bg-2);
+@media (hover: hover) {
+  .conv-task-row:hover {
+    background: var(--bg-2);
+  }
 }
 .conv-task-icon {
   flex: none;
@@ -1786,8 +1847,10 @@ button.conv-stop > .lucide {
   background: transparent;
   cursor: pointer;
 }
-.conv-task-jump:hover .conv-task-title {
-  text-decoration: underline;
+@media (hover: hover) {
+  .conv-task-jump:hover .conv-task-title {
+    text-decoration: underline;
+  }
 }
 .conv-task-agent {
   flex: none;

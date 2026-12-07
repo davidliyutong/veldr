@@ -8,6 +8,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+// The desktop app's transcript menu, find, links and machines' images.
+import '../desktopHosts';
 import { APP_SLUG } from '../brand';
 
 const renderMath = vi.fn(async (tex: string, display: boolean) => `<span class="katex-mock">${display ? 'D' : 'I'}:${tex}</span>`);
@@ -33,6 +35,7 @@ import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
 import { Markdown, type MarkdownProps } from '../markdown/Markdown';
+import { loadMarkdownPackages } from '../markdown/packages';
 import { parseFrontmatter } from '../markdown/MarkdownBody';
 import { displayMath } from '../markdown/math';
 import { StreamMarkdown } from '../markdown/StreamMarkdown';
@@ -235,6 +238,13 @@ describe('Markdown', () => {
   it('shows the text plainly while the renderer loads', () => {
     act(() => root.render(createElement(Markdown, { text: '# Title' })));
     expect(q('.markdown-plain')?.textContent).toBe('# Title');
+  });
+
+  it('renders from its first paint once its packages are loaded (a client loads them beforehand)', async () => {
+    await loadMarkdownPackages();
+    act(() => root.render(createElement(Markdown, { text: 'The **backoff timer**', variant: 'compact' })));
+    expect(q('.markdown-plain')).toBeNull();
+    expect(q('strong')?.textContent).toBe('backoff timer');
   });
 
   it('renders headings, lists, tables and task lists', async () => {

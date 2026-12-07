@@ -46,19 +46,15 @@ export {
 export {
   ALLOWED_CLOUD_RELAY_KEYS,
   EVENT_ID_PATTERN,
-  GENERIC_DECLARATIVE_BODY,
-  GENERIC_DECLARATIVE_TITLE,
   MAX_EVENT_ID_LEN,
   assertOpaqueCloudRelayPayload,
   buildCloudPushRelayPayload,
-  buildDeclarativeWebPushFallback,
   openPushNotification,
   sanitizeEventId,
   sealPushNotification,
   validatePushNotificationPayload,
   type AgentPushKind,
   type CloudPushRelayPayload,
-  type DeclarativeWebPushFallback,
   type PushNotificationPayload,
   type WebPushWireEnvelope,
 } from './payload.ts';
@@ -66,6 +62,7 @@ export {
 export {
   AgentPushDeduplicator,
   EVENT_DEDUP_TTL_MS,
+  eventIdKeyOf,
   MAX_DEDUP_ENTRIES,
   REALERT_MS,
   type AgentPushDeduplicatorOptions,
@@ -76,6 +73,18 @@ export {
 } from './dedup.ts';
 
 export {
+  LAYOUT_DOCUMENT,
+  LayoutCache,
+  layoutPlacements,
+  placementOf,
+  type LayoutCacheOptions,
+  type LayoutPlacements,
+  type LayoutRead,
+  type Placement,
+} from './layout.ts';
+
+export {
+  DEFAULT_RELAY_TIMEOUT_MS,
   HubPushDispatcher,
   buildPushNotificationPayload,
   prepareDevicePush,
@@ -86,4 +95,6 @@ export {
   type HubPushDispatcherOptions,
   type MobilePushTarget,
   type PreparedDevicePush,
+  type PushDecision,
+  type PushRelay,
 } from './dispatcher.ts';

@@ -54,6 +54,7 @@ import {
   PAIR_REQUEST_TTL_MS,
   RESOURCE_KINDS,
   type Access,
+  type CallerCapabilities,
   type DeviceClass,
   type PairCodeView,
   type ResourceKind,
@@ -170,6 +171,14 @@ function requireAdmin(c: Ctx): void {
   if (!atLeast(c.var.hubLevel, 'admin')) throw forbidden();
 }
 
+/** The capabilities as their caller may read them: of the machines it holds
+ * a level on (the machines it may know of, as GET /api/machines lists them),
+ * and of named, which it asked about by its id. */
+export function knownCapabilities(caps: CallerCapabilities, named?: string): CallerCapabilities {
+  const machines = Object.fromEntries(Object.entries(caps.machines).filter(([id, cap]) => cap.level !== null || id === named));
+  return { ...caps, machines };
+}
+
 /** Registers /api/access/* routes on http and wires live change notifications
  * to pages. Returns a cleanup function that unsubscribes from access changes. */
 export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
@@ -189,12 +198,15 @@ export function accessRoutes(http: Http, deps: AccessRoutesDeps): () => void {
     const knownMachines = machines ? machines.states().map((m) => m.id) : [];
     const machineIds = machineParam ? [machineParam] : knownMachines;
     return c.json(
-      access.capabilitiesFor(c.var.who, c.var.client, {
-        deviceClass: c.var.deviceClass,
-        machineIds,
-        pluginIds: pluginIds?.() ?? [],
-        requestedTags,
-      }),
+      knownCapabilities(
+        access.capabilitiesFor(c.var.who, c.var.client, {
+          deviceClass: c.var.deviceClass,
+          machineIds,
+          pluginIds: pluginIds?.() ?? [],
+          requestedTags,
+        }),
+        machineParam,
+      ),
     );
   });
 

@@ -2,6 +2,7 @@
 // sessionStorage). Survives tab switches, LRU pane eviction and page reloads
 // within the current session, and clears automatically when the session ends.
 import { APP_SLUG } from '../brand';
+import { inClientScope, onForgetClientScope } from '../lib/clientScope';
 
 /** Saved reading state of a chat across pane hiding, unmount/remount or reload. */
 export interface SavedScrollState {
@@ -120,6 +121,15 @@ export function deleteSavedScroll(id: string | undefined): void {
   if (!savedScrolls.delete(id)) return;
   schedulePersist(true);
 }
+
+// The reading positions of a scope's chats and transcripts (keyed by their
+// sources' ids, in the client's scope) go with it.
+onForgetClientScope((scope) => {
+  readSessionStorage();
+  let changed = false;
+  for (const id of [...savedScrolls.keys()]) if (inClientScope(id, scope)) changed = savedScrolls.delete(id) || changed;
+  if (changed) schedulePersist(true);
+});
 
 /** Clears all saved reading states (tests). */
 export function clearSavedScrolls(): void {

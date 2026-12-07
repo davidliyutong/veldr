@@ -1,18 +1,29 @@
 // Checks that every CSS custom property referenced via var(--name) under
-// web/src/**/*.css is defined in tokens.css, base.css, any scanned stylesheet,
-// or the explicit allowlist of runtime JS-injected / third-party properties;
-// and that font sizes and corner radii come from the design tokens
-// (docs/features/24-design-tokens.md): outside the token files a
-// `font-size` or `border-*radius` names its lengths through var(), apart
+// web/src/**/*.css and mobile/src/**/*.css is defined in tokens.css, base.css,
+// any scanned stylesheet, or the explicit allowlist of runtime JS-injected /
+// third-party properties; and that font sizes and corner radii come from the
+// design tokens (docs/features/24-design-tokens.md): outside the token files
+// a `font-size` or `border-*radius` names its lengths through var(), apart
 // from keywords, the shapes of a circle and a pill, and LITERAL_ALLOWLIST.
+// The Mobile PWA's stylesheets (STRICT_ROOTS) draw with the design language
+// alone: no color of their own (a hexadecimal, a color function or a named
+// color, in any declaration), no shadow and no backdrop filter.
 //
 //   bun backend/scripts/css-tokens.ts --check
 //   bun backend/scripts/css-tokens.ts --check --root <repo-root>
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
 export const CSS_ROOT = 'web/src';
+
+/** Where the stylesheets the check reads are: the web UI's and the Mobile
+ * PWA's, which draws with the web UI's tokens. */
+export const CSS_ROOTS: readonly string[] = [CSS_ROOT, 'mobile/src'];
+
+/** Stylesheets that define no color, shadow or backdrop filter of their own:
+ * the Mobile PWA's, the narrow form of the same product (docs/features/53-mobile-pwa.md). */
+export const STRICT_ROOTS: readonly string[] = ['mobile/src'];
 
 /** Custom properties written at runtime by JS/TS via inline styles or
  * element.style.setProperty, rather than declared statically in CSS. */
@@ -29,6 +40,9 @@ export const RUNTIME_VARS: ReadonlySet<string> = new Set([
   '--titlebar-inset-px',
   '--titlebar-min-h-px',
   '--titlebar-top-px',
+  // The Mobile PWA's shell on the visual viewport (mobile/src/app/viewport.ts).
+  '--vv-height',
+  '--vv-top',
   '--window-opacity',
 ]);
 
@@ -116,6 +130,70 @@ export function extractLiterals(css: string, relFile: string): CssLiteralViolati
   return out;
 }
 
+export interface CssStrictViolation {
+  file: string;
+  line: number;
+  property: string;
+  value: string;
+  /** What the declaration has of its own: a color, a shadow, a backdrop filter. */
+  what: 'color' | 'shadow' | 'backdrop-filter';
+}
+
+/** The CSS named colors (CSS Color 4), which a strict stylesheet does not use. */
+const NAMED_COLORS: ReadonlySet<string> = new Set(
+  (
+    'aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood ' +
+    'cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray ' +
+    'darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen ' +
+    'darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue ' +
+    'firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew ' +
+    'hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan ' +
+    'lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray ' +
+    'lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue ' +
+    'mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred ' +
+    'midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid ' +
+    'palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple ' +
+    'rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue ' +
+    'slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white ' +
+    'whitesmoke yellow yellowgreen'
+  ).split(' '),
+);
+
+const COLOR_FUNCTION = /(^|[^\w-])(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/i;
+const HEX_COLOR = /#[0-9a-f]{3,8}\b/i;
+const SHADOW_PROPERTY = /^(box-shadow|text-shadow|-webkit-box-shadow)$/;
+const BACKDROP_PROPERTY = /^(-webkit-)?backdrop-filter$/;
+
+/** Whether a declaration's value has a color of its own: a hexadecimal, a
+ * color function or a named color, its var() names aside. */
+export function hasColorLiteral(value: string): boolean {
+  if (HEX_COLOR.test(value) || COLOR_FUNCTION.test(value)) return true;
+  for (const m of value.matchAll(/-*[a-z][a-z0-9-]*/gi)) {
+    if (m[0].startsWith('--')) continue;
+    if (NAMED_COLORS.has(m[0].toLowerCase())) return true;
+  }
+  return false;
+}
+
+/** The declarations of a strict stylesheet that have a color, a shadow or a
+ * backdrop filter of their own. */
+export function extractStrict(css: string, relFile: string): CssStrictViolation[] {
+  const out: CssStrictViolation[] = [];
+  const cleaned = stripCommentsAndStrings(css);
+  for (const m of cleaned.matchAll(/(?:^|[{;])\s*(-*[a-z][a-z0-9-]*)\s*:\s*([^;{}]*)/gi)) {
+    const property = m[1]!.toLowerCase();
+    const value = m[2]!.trim();
+    let what: CssStrictViolation['what'] | null = null;
+    if (BACKDROP_PROPERTY.test(property) && value !== 'none') what = 'backdrop-filter';
+    else if (SHADOW_PROPERTY.test(property) && value !== 'none') what = 'shadow';
+    else if (hasColorLiteral(value)) what = 'color';
+    if (!what) continue;
+    const at = m.index! + m[0].indexOf(m[1]!);
+    out.push({ file: relFile, line: cleaned.slice(0, at).split('\n').length, property, value, what });
+  }
+  return out;
+}
+
 export interface CssTokenRef {
   name: string;
   line: number;
@@ -134,6 +212,7 @@ export interface CssTokenReport {
   definitions: Set<string>;
   violations: CssTokenViolation[];
   literals: CssLiteralViolation[];
+  strict: CssStrictViolation[];
 }
 
 /** Replaces CSS block comments and quoted string contents with spaces while
@@ -211,6 +290,7 @@ export function extractRefs(css: string): CssTokenRef[] {
 
 function walkCss(dir: string): string[] {
   const out: string[] = [];
+  if (!existsSync(dir)) return out;
   for (const name of readdirSync(dir)) {
     if (name === 'node_modules' || name === 'dist') continue;
     const full = join(dir, name);
@@ -230,10 +310,11 @@ export function isAllowedVar(name: string, relFile: string, defined: ReadonlySet
   return false;
 }
 
-/** Scans all CSS files under `<root>/web/src` and reports undefined custom properties. */
-export function scanCssTokens(root: string, cssRoot = CSS_ROOT): CssTokenReport {
-  const startDir = join(root, cssRoot);
-  const files = walkCss(startDir);
+/** Scans all CSS files under each of cssRoots (below root) and reports
+ * undefined custom properties, literal sizes and, under STRICT_ROOTS, a
+ * stylesheet's own colors, shadows and backdrop filters. */
+export function scanCssTokens(root: string, cssRoots: readonly string[] = CSS_ROOTS): CssTokenReport {
+  const files = cssRoots.flatMap((r) => walkCss(join(root, r)));
   const contents = files.map((file) => ({
     rel: relative(root, file).replace(/\\/g, '/'),
     text: readFileSync(file, 'utf8'),
@@ -246,6 +327,7 @@ export function scanCssTokens(root: string, cssRoot = CSS_ROOT): CssTokenReport 
 
   const violations: CssTokenViolation[] = [];
   const literals: CssLiteralViolation[] = [];
+  const strict: CssStrictViolation[] = [];
   for (const { rel, text } of contents) {
     for (const ref of extractRefs(text)) {
       if (!isAllowedVar(ref.name, rel, definitions)) {
@@ -253,9 +335,10 @@ export function scanCssTokens(root: string, cssRoot = CSS_ROOT): CssTokenReport 
       }
     }
     literals.push(...extractLiterals(text, rel));
+    if (STRICT_ROOTS.some((r) => rel.startsWith(`${r}/`))) strict.push(...extractStrict(text, rel));
   }
 
-  return { files: files.length, definitions, violations, literals };
+  return { files: files.length, definitions, violations, literals, strict };
 }
 
 /** Checks CSS custom property references and token properties under root;
@@ -272,6 +355,14 @@ export function run(root: string): CssTokenReport {
       (v) => `  ${v.file}:${v.line}: literal ${v.property}: ${v.value} (use a token: var(--fs-*), var(--radius*))`,
     );
     problems.push(`found ${report.literals.length} literal font size(s) or radius(es):\n${lines.join('\n')}`);
+  }
+  if (report.strict.length > 0) {
+    const lines = report.strict.map(
+      (v) => `  ${v.file}:${v.line}: ${v.what} of its own: ${v.property}: ${v.value} (use the design tokens)`,
+    );
+    problems.push(
+      `found ${report.strict.length} color(s), shadow(s) or backdrop filter(s) of a strict stylesheet's own:\n${lines.join('\n')}`,
+    );
   }
   if (problems.length) throw new Error(problems.join('\n'));
   return report;

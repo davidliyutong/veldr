@@ -12,6 +12,7 @@
 // feature applies it per machine, so its routes are always there.
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
+import type { Page } from '#kernel/pages.ts';
 import type { DisplayAgent } from './agent.ts';
 import type { Shells } from './enable.ts';
 import { Manager } from './manager.ts';
@@ -55,12 +56,15 @@ export function guiFeature(o: GUIOptions = {}): GUIFeature {
     settings,
     setup(ctx) {
       const now = o.now ?? Date.now;
+      // A machine's windows reach the pages whose caller may view them
+      // there, as the machine's program window routes would let it.
+      const may = (p: Page, machine: string) => !p.caller || p.caller.machineLevel(machine, 'gui', 'gui') !== undefined;
       const m = new Manager({
         machines: ctx.machines,
         settings: ctx.settings,
         audit: ctx.audit,
         logger: ctx.logger,
-        publish: (state) => ctx.pages.broadcast({ t: 'gui', state }),
+        publish: (state) => ctx.pages.broadcast({ t: 'gui', state }, (p) => may(p, state.m)),
         agent: o.agent,
         encoder: o.encoder,
         timing: o.timing,
@@ -69,9 +73,14 @@ export function guiFeature(o: GUIOptions = {}): GUIFeature {
       });
       mgr = m;
       routes(ctx, m, { shells: o.shells, now });
-      // Each page starts from every machine's state.
+      // Each page starts from the state of every machine it may see, and
+      // gets them again after a change of the grants.
       ctx.pages.onOpen((p) => {
-        for (const state of m.states()) p.send({ t: 'gui', state });
+        const all = () => {
+          for (const state of m.states()) if (may(p, state.m)) p.send({ t: 'gui', state });
+        };
+        all();
+        return p.caller?.onChange(all);
       });
       ctx.onForget((id) => m.forget(id));
       ctx.service('displays', (signal) => m.run(signal));

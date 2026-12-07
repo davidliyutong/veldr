@@ -6,6 +6,8 @@ import type { MobileAllowedOp } from '../ops/allowlist.ts';
 export interface SentOp {
   readonly op: MobileAllowedOp;
   readonly params: Readonly<Record<string, unknown>>;
+  /** The read's AbortSignal, when it was given one. */
+  readonly signal?: AbortSignal;
   resolve(result?: unknown): void;
   refuse(code: string): void;
   /** The Hub could not say how it ended (its answer was lost). */
@@ -34,13 +36,14 @@ export function createFakeLink(): FakeLink {
     pending.clear();
   };
   const link: MobileOpLink = {
-    execute(op, params) {
+    execute(op, params, signal) {
       if (closed) return Promise.reject(new LinkLostError('closed'));
       return new Promise((resolve, reject) => {
         pending.add(reject);
         sent.push({
           op,
           params,
+          ...(signal ? { signal } : {}),
           resolve(result) {
             pending.delete(reject);
             resolve(result);

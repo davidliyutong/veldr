@@ -1,4 +1,5 @@
-// Scanning the Hub's pairing QR code with the camera.
+// Scanning the Hub's pairing QR code with the camera: a chunk of its own
+// (jsqr), loaded when the pairing page first scans.
 //
 // Uses the native Shape Detection API (`BarcodeDetector`) when available and
 // falls back to pure-JS `jsqr` decoding over an offscreen canvas so camera QR
@@ -6,6 +7,8 @@
 import { useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import { t } from '../i18n/index.ts';
+import { qrScanSupported } from './qrSupport.ts';
+import './qrScanner.css';
 
 interface DetectedBarcode {
   readonly rawValue: string;
@@ -28,10 +31,7 @@ const MAX_SCAN_DIMENSION = 960;
 const barcodeDetector = (): BarcodeDetectorConstructor | undefined =>
   (globalThis as { BarcodeDetector?: BarcodeDetectorConstructor }).BarcodeDetector;
 
-/** Whether this browser can open the camera to scan a QR code. */
-export function qrScanSupported(): boolean {
-  return typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function';
-}
+export { qrScanSupported };
 
 async function createNativeQrDetector(): Promise<BarcodeDetectorLike | null> {
   const Detector = barcodeDetector();
@@ -166,11 +166,13 @@ export function QrScanner({ onResult }: QrScannerProps) {
   return (
     <div className="qr-scanner">
       {error ? (
-        <div className="error-text">{error}</div>
+        <p className="qr-scanner-note error" role="alert">
+          {error}
+        </p>
       ) : (
         <>
           <video ref={videoRef} className="qr-video" muted playsInline autoPlay />
-          <div className="card-subtitle">{t('pair.scanHint')}</div>
+          <p className="qr-scanner-note">{t('pair.scanHint')}</p>
         </>
       )}
     </div>

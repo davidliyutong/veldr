@@ -170,6 +170,10 @@ export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): voi
     return c.json(res);
   });
 
-  // For clients that do not hold a /ws connection.
-  ctx.route('/api/gui').get('/', (c) => c.json(mgr.states()));
+  // For clients that do not hold a /ws connection: the machines whose
+  // windows the caller may view, as /ws tells them.
+  ctx.route('/api/gui').get('/', (c) => {
+    const caller = ctx.caller(c);
+    return c.json(mgr.states().filter((st) => caller.machineLevel(st.m, 'gui', 'gui') !== undefined));
+  });
 }

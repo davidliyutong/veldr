@@ -58,6 +58,33 @@ describe('the phone on a real Hub (same hublink session layer as the desktop)', 
     expect(opened).toMatchObject({ device: device.id, device_class: 'mobile', transport: 'wss' });
   });
 
+  it('carries the coding agents’ session operations to the agents plugin’s routes', async () => {
+    const rig = hubRig();
+    const keys = await generateMobileDeviceKeyBundle('acc_1');
+    rig.devices.register({ pubkey: keys.noisePublicKeyRaw, name: 'Phone', user: 'owner', deviceClass: 'mobile' });
+    const session = await rig.connect(keys);
+    const ops = new MobileOpsClient();
+    ops.attachLink(new HubOpsLink(session, { hubId: rig.identity.hubId, readyTimeoutMs: 10_000 }));
+    const S = '11111111-1111-4111-8111-111111111111';
+    // The routes are the phone's (no device_class_denied): the machine,
+    // offline here, answers through the agents feature.
+    for (const call of [
+      ops.tailTranscript('m1', `claude~${S}~0~b`, 0),
+      ops.tailTranscript('m1', `claude~${S}~3`, 2_000),
+      ops.resolveSession('m1', 'claude', S, '/home/dev'),
+      ops.sessionCandidates('m1', 't1'),
+    ]) {
+      const reply = await call.promise;
+      expect(reply).toMatchObject({ ok: false, error: 'offline' });
+    }
+    // A choice is operate level, audited: refused for the offline machine, not the device class.
+    await expect(ops.chooseSession('m1', 't1', S).promise).resolves.toMatchObject({ ok: false, error: 'offline' });
+    // A ref the route would not take is refused on the phone (usage).
+    await expect(ops.tailTranscript('m1', 'claude~../../x~0', 0).promise).resolves.toMatchObject({ ok: false, error: 'usage' });
+    expect(ops.getUncertainActions()).toEqual([]);
+    expect(session.closed).toBe(false);
+  });
+
   it('is refused every route outside the mobile operation set by the Hub itself', async () => {
     const rig = hubRig();
     const keys = await generateMobileDeviceKeyBundle('acc_1');

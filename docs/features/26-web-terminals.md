@@ -31,6 +31,12 @@ Non-goals: images in terminals (kitty graphics are not built for WebAssembly); r
 - **Program clipboard writes** (OSC 52, `vt/clipboard.ts`, `terminal.programClipboard`): **Automatic** copies when the write closely follows the user's input, else a toast offers **Copy**; **Ask**; **Off**. Reads are never answered.
 - **Find** (`vt/find.ts`): `find.open` searches screen and scrollback incrementally across animation frames (`ghostty_search_feed` / `ghostty_search_tick`).
 
+**Its clients.** The emulator, its pane and its renderers import nothing of the desktop app's: what a pane asks of the page are its options (`PaneOptions`: its stream, `TermLink`; the terminal's program and size; drops, links, find, the scrollback), what it asks of the client the answers of `vt/host.ts` (the terminal's context menu, opening a link, programs' clipboard writes and their toasts), which the desktop app sets at its start (`desktopHosts.ts`), and what it draws with is an `Appearance` (`vt/appearance.ts`) the client makes (the desktop app's from its settings, `appearance.ts`). A client without those answers has the browser's menu, web links opened as the browser opens them, and programs' clipboard writes ignored. The Mobile PWA ([53](53-mobile-pwa.md#terminals)) draws its terminals with them on a `TermLink` of the phone's operations, and uses what the pane offers a page that is not a desktop's:
+
+- **A pane that does not size its terminal** (`sizing()` false): it shows the grid `remoteSize()` reports, attaches without a size (0 × 0, which neither core takes as one, [22](22-terminal-protocol.md)), sends no resize and no display facts, and `remeasure()` takes a change of either; true again, it sizes the terminal as the desktop's panes do.
+- **History on demand**: `history()` is the history a first paint asks for, and `reattach()` attaches again with a new emulator for more, the view kept on the rows it showed (`vt/scrollMemory.ts`).
+- **Keys, the wheel and selections of the page's own**: `key()` sends a key event through the encoder as a keydown would, `wheel()` turns the wheel at a point as the mouse's does (the program's mouse, the alternate screen's arrows, else the scrollback), and `select()` selects from a point as a press, a drag and a release do.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -58,4 +64,5 @@ The UI's CSP allows compiling WebAssembly (`'wasm-unsafe-eval'`), not `eval` or 
 
 - `web/src/__tests__/vt.test.ts` loads the module in Node: answers, selection, find, every key-table row in each mode, `drawRow`.
 - `termPane.test.ts` (kept panes, hostile preludes, reattaching, drops), `keptPanes.test.ts`, `scrollMemory.test.ts`, `terminalLinks.test.ts`, `perf.test.tsx`.
+- The Mobile PWA's use of the pane (not sizing, history on demand, keys of its own): `mobile/src/__tests__/terminalScreen.test.tsx`, `keybar.test.ts` ([53](53-mobile-pwa.md#testing)).
 - By hand in headless Chromium against a dev hub: CJK, vim, both renderers, a 200 000-line flood.

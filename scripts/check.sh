@@ -171,10 +171,11 @@ echo "==> cross references between the renderer, the shell, the hub and the Mobi
 # the pages (lib/portSocket) and its own messages (i18n/shell); keys and
 # portSocket import nothing, i18n/shell only its dictionaries. The renderer
 # takes nothing of the hub, the shell or the Mobile PWA (spec/'s JSON is
-# shared data); the hub and the Mobile PWA take nothing of the renderer or
-# the shell. Runtime code only: tests, their helpers and testdata, and the
-# build's scripts (backend/scripts, which write web/src's generated files)
-# may reach further.
+# shared data); the hub takes nothing of the renderer or the shell; the
+# Mobile PWA may take the renderer's modules but nothing of the shell.
+# Runtime code only: tests, their helpers and testdata, and the build's
+# scripts (backend/scripts, which write web/src's generated files) may reach
+# further.
 xref_bad=0
 # The repository path of spec relative to file f's directory.
 xref_resolve() {
@@ -212,9 +213,14 @@ while IFS= read -r entry; do
         echo "$f:$line: the renderer imports '$spec' (nothing of backend/, desktop/ or mobile/; spec/'s JSON only)"
         xref_bad=1
       fi ;;
-    backend/* | mobile/*)
+    backend/*)
       if [[ "$target" =~ ^(web|desktop)/ ]]; then
-        echo "$f:$line: '$spec' is the renderer's or the shell's (the hub and the Mobile PWA import neither)"
+        echo "$f:$line: '$spec' is the renderer's or the shell's (the hub imports neither)"
+        xref_bad=1
+      fi ;;
+    mobile/*)
+      if [[ "$target" == desktop/* ]]; then
+        echo "$f:$line: '$spec' is the shell's (the Mobile PWA imports nothing of desktop/)"
         xref_bad=1
       fi ;;
   esac

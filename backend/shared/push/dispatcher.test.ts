@@ -5,6 +5,7 @@ import {
   HubPushDispatcher,
   REALERT_MS,
   assertOpaqueCloudRelayPayload,
+  eventIdKeyOf,
   generateHpkeKeyPair,
   openPushNotification,
   prepareDevicePush,
@@ -13,7 +14,7 @@ import {
 } from './index.ts';
 
 describe('AgentPushDeduplicator', () => {
-  test('reuses chat watch semantics: suppresses initial done, notifies blocked, deduplicates status@seq, notifies gap doneAgain', () => {
+  test('reuses chat watch semantics: suppresses initial done, notifies blocked, deduplicates status@seq, notifies a later turn', () => {
     let now = 1_700_000_000_000;
     const dedup = new AgentPushDeduplicator({ now: () => now });
 
@@ -80,7 +81,7 @@ describe('AgentPushDeduplicator', () => {
     });
     expect(d5.shouldNotify).toBe(false);
 
-    // After watch gap, done at newer seq=14 -> notifies (doneAgain)
+    // The watch tells only transitions: done at a later seq is a later turn -> notifies
     now += 5_000;
     const d6 = dedup.evaluate({
       hubId: 'hub_1',
@@ -90,7 +91,6 @@ describe('AgentPushDeduplicator', () => {
       chatId: 'c2',
       status: 'done',
       seq: 14,
-      gap: true,
     });
     expect(d6.shouldNotify).toBe(true);
   });
@@ -226,7 +226,7 @@ describe('AgentPushDeduplicator', () => {
 });
 
 describe('HubPushDispatcher', () => {
-  test('posts strictly {routingId, eventId, ciphertext} with zero plaintext leakage and builds iOS 18.4+ declarative fallback', async () => {
+  test('posts strictly {routingId, eventId, ciphertext} with zero plaintext leakage to the configured relay', async () => {
     const phoneA = await generateHpkeKeyPair();
     const phoneB = await generateHpkeKeyPair();
     const targets: MobilePushTarget[] = [
@@ -236,9 +236,7 @@ describe('HubPushDispatcher', () => {
 
     const sentRequests: Array<{ url: string; rawBody: string; parsed: Record<string, unknown>; auth: string | null }> = [];
     const dispatcher = new HubPushDispatcher({
-      cloudRelayUrl: 'https://api.example.test/v1/push/relay',
-      authToken: 'hub-session-token',
-      navigateUrl: 'https://mobile.example.test/',
+      relay: () => ({ url: 'https://api.example.test/v1/push/relay', token: 'hub-session-token' }),
       fetchImpl: async (input, init) => {
         const rawBody = String(init?.body ?? '');
         const parsed = JSON.parse(rawBody) as Record<string, unknown>;
@@ -280,7 +278,6 @@ describe('HubPushDispatcher', () => {
         timestamp: 1_700_000_001_000,
       },
       targets,
-      { appBadge: 3 },
     );
 
     expect(res.dispatched).toBe(true);
@@ -315,7 +312,7 @@ describe('HubPushDispatcher', () => {
       eventId: deliveryA.eventId,
       ciphertext: deliveryA.relayPayload.ciphertext,
     });
-    expect(decryptedA.title).toContain(sensitiveTitle);
+    expect(decryptedA.title).toBe(sensitiveTitle);
     expect(decryptedA.body).toBe(sensitiveDetail);
     expect(decryptedA.chatId).toBe('chat_99');
 
@@ -327,19 +324,6 @@ describe('HubPushDispatcher', () => {
         ciphertext: deliveryB.relayPayload.ciphertext,
       }),
     ).rejects.toThrow();
-
-    // iOS 18.4+ Declarative Web Push generic fallback MUST have web_push: 8030, mutable: true,
-    // app_badge: 3, and ZERO plaintext leakage!
-    const declJson = JSON.stringify(deliveryA.declarativeFallback);
-    expect(deliveryA.declarativeFallback.web_push).toBe(8030);
-    expect(deliveryA.declarativeFallback.notification.mutable).toBe(true);
-    expect(deliveryA.declarativeFallback.notification.app_badge).toBe(3);
-    expect(deliveryA.declarativeFallback.data.eventId).toBe(deliveryA.eventId);
-    expect(deliveryA.declarativeFallback.data.ciphertext).toBe(deliveryA.relayPayload.ciphertext);
-    expect(declJson).not.toContain(sensitiveTitle);
-    expect(declJson).not.toContain(sensitiveDetail);
-    expect(declJson).not.toContain('Workstation Secret Name');
-    expect(declJson).not.toContain('Claude Code');
 
     // Re-dispatching the exact same event is deduplicated locally (0 new HTTP requests).
     const dupRes = await dispatcher.dispatchAgentEvent(
@@ -364,7 +348,7 @@ describe('HubPushDispatcher', () => {
     const kpRevoked = await generateHpkeKeyPair();
     const kpExpired = await generateHpkeKeyPair();
     const dispatcher = new HubPushDispatcher({
-      cloudRelayUrl: 'https://api.example.test/v1/push/relay',
+      relay: () => ({ url: 'https://api.example.test/v1/push/relay', token: 't' }),
       fetchImpl: async (_input, init) => {
         const body = JSON.parse(String(init?.body)) as { routingId: string };
         if (body.routingId === 'rt_revoked') {
@@ -399,6 +383,72 @@ describe('HubPushDispatcher', () => {
     expect(exp.shouldDisableTarget).toBe(true);
   });
 
+  test('sends nothing while no Cloud relay is configured or signed in', async () => {
+    const phone = await generateHpkeKeyPair();
+    let calls = 0;
+    let relay: { url: string; token: string } | null = null;
+    const dispatcher = new HubPushDispatcher({
+      relay: () => relay,
+      fetchImpl: async () => {
+        calls++;
+        return new Response('{}', { status: 202 });
+      },
+    });
+    const target = { deviceId: 'dev_1', routingId: 'rt_1', pushPubkey: phone.publicKeyB64Url };
+    const res = await dispatcher.dispatchAgentEvent(
+      { hubId: 'hub_1', machineId: 'm1', source: 'chat', agent: 'claude', chatId: 'c1', status: 'blocked', seq: 3 },
+      [target],
+    );
+    expect(res.suppressedReason).toBe('no_relay');
+    expect(calls).toBe(0);
+
+    relay = { url: 'https://cloud.example.test/v1/push/relay', token: 't' };
+    const later = await dispatcher.dispatchAgentEvent(
+      { hubId: 'hub_1', machineId: 'm1', source: 'chat', agent: 'claude', chatId: 'c1', status: 'done', seq: 4 },
+      [target],
+    );
+    expect(later.dispatched).toBe(true);
+    expect(calls).toBe(1);
+  });
+
+  test("names each terminal turn's transition apart, so the Cloud's 24 h eventId deduplication keeps later turns", () => {
+    let now = 1_700_000_000_000;
+    const dedup = new AgentPushDeduplicator({ now: () => now });
+    const ev = (status: string) => ({ hubId: 'h', machineId: 'm1', source: 'terminal' as const, agent: 'codex', terminal: '%1', status });
+    const first = dedup.evaluate(ev('done'));
+    now += 60_000;
+    dedup.evaluate(ev('working'));
+    now += 60_000;
+    const second = dedup.evaluate(ev('done'));
+    expect(first.shouldNotify && second.shouldNotify).toBe(true);
+    if (first.shouldNotify && second.shouldNotify) expect(first.eventId).not.toBe(second.eventId);
+  });
+
+  test("keys the event ids with the hub's key: the Cloud sees no hub, machine, chat or terminal, the same id after a restart", () => {
+    const now = 1_700_000_000_000;
+    const key = eventIdKeyOf(new Uint8Array(32).fill(7));
+    const ev = {
+      hubId: 'hub_secret',
+      machineId: 'workstation',
+      source: 'chat' as const,
+      agent: 'claude',
+      chatId: 'c_private',
+      status: 'blocked',
+      seq: 9,
+    };
+    const decide = (k?: Uint8Array) => new AgentPushDeduplicator({ now: () => now, ...(k ? { eventIdKey: k } : {}) }).evaluate(ev);
+    const keyed = decide(key);
+    expect(keyed.shouldNotify).toBe(true);
+    if (!keyed.shouldNotify) return;
+    expect(keyed.eventId).toMatch(/^e[A-Za-z0-9_-]{32}$/);
+    for (const name of ['hub_secret', 'workstation', 'c_private', 'blocked']) expect(keyed.eventId).not.toContain(name);
+    // The same event, the hub started again with its identity: the same id, which the Cloud drops as relayed.
+    expect(decide(eventIdKeyOf(new Uint8Array(32).fill(7)))).toMatchObject({ eventId: keyed.eventId });
+    // Another hub's key, or none (its name): another id.
+    expect(decide(eventIdKeyOf(new Uint8Array(32).fill(8)))).not.toMatchObject({ eventId: keyed.eventId });
+    expect(decide()).toMatchObject({ eventId: 'chat.hub_secret.workstation.c_private.blocked.9' });
+  });
+
   test('normalizes unsanitized eventId before sealing in prepareDevicePush so outer eventId matches HPKE AAD', async () => {
     const phone = await generateHpkeKeyPair();
     const unsanitizedEventId = 'chat/hub 1/machine#alpha/weird event id with spaces!';
@@ -424,7 +474,6 @@ describe('HubPushDispatcher', () => {
 
     expect(prepared.eventId).not.toBe(unsanitizedEventId);
     expect(prepared.relayPayload.eventId).toBe(prepared.eventId);
-    expect(prepared.declarativeFallback.data.eventId).toBe(prepared.eventId);
 
     // Decrypting with outer relayPayload.eventId MUST succeed (AAD & inner eventId aligned).
     const opened = await openPushNotification({

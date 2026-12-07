@@ -27,15 +27,20 @@ async function openSettings(page: Page) {
   return dialog;
 }
 
-(wants('usage') ? test : test.skip)('AI usage screenshot', async ({ app, instance, remoteClient }) => {
-  await installUsageData(app, instance);
-  await openInPane(app, 'usage');
-  await expect(app.locator('.usage-panel')).toContainText('Claude');
-  await expect(app.locator('.usage-panel')).toContainText('$');
-  await capture(app, remoteClient.desktop, 'usage', async () => {
-    await app.clock.setFixedTime(DEMO_NOW);
-    await expect(app.locator('.usage-panel')).toBeVisible();
-    await expect(app.locator('.usage-panel')).toContainText('Claude Max');
+// Its subscription windows and spend are dated around demo.ts's day, which
+// its windows' clock tells from the start (e2e/screenshots/README.md: Clocks).
+test.describe('on the demo clock', () => {
+  test.use({ appOptions: { fixedTime: DEMO_NOW } });
+
+  (wants('usage') ? test : test.skip)('AI usage screenshot', async ({ app, instance, remoteClient }) => {
+    await installUsageData(app, instance);
+    await openInPane(app, 'usage');
+    await expect(app.locator('.usage-panel')).toContainText('Claude');
+    await expect(app.locator('.usage-panel')).toContainText('$');
+    await capture(app, remoteClient.desktop, 'usage', async () => {
+      await expect(app.locator('.usage-panel')).toBeVisible();
+      await expect(app.locator('.usage-panel')).toContainText('Claude Max');
+    });
   });
 });
 
@@ -61,16 +66,29 @@ async function openSettings(page: Page) {
   await expect(panel.locator('.vault-list')).toContainText('HF_TOKEN');
   await panel.locator('.panel-head').getByRole('button', { name: 'Open in Pane' }).click();
   await expect(app.locator('.pane .vault')).toBeVisible();
-  await capture(app, remoteClient.desktop, 'vault', async () => {
-    const shown = app.locator('.pane .vault');
-    const gate = shown.locator('.vault-gate');
-    if (await gate.isVisible()) {
-      await gate.locator('input[type=password]').fill(PASSPHRASE);
-      await gate.locator('button.primary').click();
-    }
-    await expect(shown.locator('.vault-list')).toContainText('DATABASE_URL');
-    await expect(shown.locator('.vault-list')).not.toContainText('demo-only-not-a-token');
-  });
+  await capture(
+    app,
+    remoteClient.desktop,
+    'vault',
+    async () => {
+      const shown = app.locator('.pane .vault');
+      const gate = shown.locator('.vault-gate');
+      const session = shown.locator('.vault-session');
+      // After the language's reload the pane draws its vault's state some
+      // moments later: locked (the gate) or unlocked, never neither.
+      await expect(gate.or(session).first()).toBeVisible();
+      if (await gate.isVisible()) {
+        await gate.locator('input[type=password]').fill(PASSPHRASE);
+        await gate.locator('button.primary').click();
+      }
+      await expect(session).toBeVisible();
+      await expect(gate).toHaveCount(0);
+      await expect(shown.locator('.vault-list')).toContainText('DATABASE_URL');
+      await expect(shown.locator('.vault-list')).not.toContainText('demo-only-not-a-token');
+    },
+    true,
+    '.pane .vault .vault-session',
+  );
 });
 
 (wants('monitor') ? test : test.skip)('system monitor screenshot', async ({ app, instance, remoteClient }) => {
@@ -125,22 +143,36 @@ async function openSettings(page: Page) {
   writeFileSync(file, 'Learning rate schedule: $\\eta_t = \\frac{\\eta_0}{1 + \\gamma t}$\n');
   await newTerminal(app);
   const addr = await terminalOfPane(term, 1);
-  await app.keyboard.type(`cat '${file}'`);
+  // From its folder, the screen cleared: the instance's random path is not in the image.
+  await app.keyboard.type(`cd '${instance.work}' && clear`);
+  await app.keyboard.press('Enter');
+  await app.keyboard.type('cat formula.txt');
   await app.keyboard.press('Enter');
   await term.waitScreen(addr, /Learning rate schedule/);
+  // The formula's popover, shown and rendered by KaTeX (its markup in place,
+  // laid out where it belongs), and still so a moment later: the pointer
+  // rests on the formula from then on.
+  const popover = app.locator('.math-popover');
+  const rendered = async () => {
+    await expect(popover).toBeVisible();
+    await expect(popover.locator('.math-render .katex').first()).toBeVisible();
+    const box = await popover.boundingBox();
+    expect(box && box.width > 20 && box.height > 10).toBe(true);
+  };
   const hover = async () => {
     await term.waitScreen(addr, /Learning rate schedule/);
     const host = app.locator('.pane:has(> .pane-header.focused) .term-host');
     const box = await host.boundingBox();
     if (!box) throw new Error('terminal has no bounds');
     await expect(host).toHaveAttribute('data-renderer', /./);
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 12 && !(await popover.isVisible()); i++) {
       await app.mouse.move(box.x + 300 + (i % 2), box.y + 26);
       await app.waitForTimeout(500);
-      if (await app.locator('.math-popover').isVisible()) return;
     }
-    await expect(app.locator('.math-popover')).toBeVisible();
+    await rendered();
+    await app.waitForTimeout(500);
+    await rendered();
   };
   await hover();
-  await capture(app, remoteClient.desktop, 'formula', hover, false);
+  await capture(app, remoteClient.desktop, 'formula', hover, false, '.math-popover .math-render .katex');
 });

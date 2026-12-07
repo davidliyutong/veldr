@@ -256,6 +256,8 @@ vi.mock('../plugins/monaco', () => ({
   }),
 }));
 
+// The desktop app's links and machines' images in rendered Markdown.
+import '../desktopHosts';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';

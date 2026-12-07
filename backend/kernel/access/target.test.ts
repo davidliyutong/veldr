@@ -47,6 +47,9 @@ describe('request categories', () => {
         'GET /api/backend/settings',
         'GET /api/keybindings',
         'GET /api/access/capabilities',
+        'PUT /api/push/target',
+        'DELETE /api/push/target',
+        'PUT /api/push/presence',
         'GET /api/machines',
         'GET /api/v1/term',
         'GET /api/m/:id/p/agents/candidates',
@@ -77,6 +80,39 @@ describe('request categories', () => {
         'POST /api/m/:id/p/chat/switch',
         'GET /api/m/:id/p/chat/export',
         'GET /api/m/:id/p/chat/events',
+      ].sort(),
+    );
+  });
+
+  // What a user granted some resources only reads without a grant on the
+  // route's own tags: the shell, its own phone's target and presence, and
+  // what serves several machines, which tells each caller only of the
+  // machines it may view (the machine list, the channels, the chats'
+  // states; docs/features/08-web-access-and-security.md).
+  test('the discovery reads', () => {
+    const bootstrap = targets()
+      .filter((t) => t.target.isBootstrapRead)
+      .map((t) => t.route)
+      .sort();
+    expect(bootstrap).toEqual(
+      [
+        'GET /ws',
+        'GET /api/ui/ws',
+        'GET /api/config',
+        'GET /api/ui/config',
+        'GET /api/backend/config',
+        'GET /api/settings',
+        'GET /api/ui/settings',
+        'GET /api/backend/settings',
+        'GET /api/keybindings',
+        'GET /api/access/capabilities',
+        'PUT /api/push/target',
+        'DELETE /api/push/target',
+        'PUT /api/push/presence',
+        'GET /api/machines',
+        'GET /api/v1/term',
+        'GET /api/p/chat/states',
+        'GET /api/p/chat/ws',
       ].sort(),
     );
   });

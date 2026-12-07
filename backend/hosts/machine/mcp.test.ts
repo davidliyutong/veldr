@@ -37,7 +37,9 @@ describe('the mcp command', () => {
   for (const sig of ['SIGTERM', 'SIGHUP', 'SIGKILL'] as const)
     test(`${sig} ends the server and the commands it runs`, async () => {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), 'mcpsig-')));
-      const srv = spawn(process.execPath, [helper], { stdio: ['pipe', 'pipe', 'inherit'] });
+      // The helper's hub makes its socket's directory in dir, which goes
+      // with the test also when SIGKILL ends the helper before it removes it.
+      const srv = spawn(process.execPath, [helper], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, TMPDIR: dir } });
       try {
         const exited = new Promise<{ code: number | null; signal: string | null }>((res) =>
           srv.on('exit', (code, signal) => res({ code, signal })),

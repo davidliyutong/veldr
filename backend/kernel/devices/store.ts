@@ -3,10 +3,17 @@
 // namespace "devices".
 //
 // Table schema:
-//   paired_devices (id, pubkey, name, user, device_class, created_at, last_seen)
+//   paired_devices (id, pubkey, name, user, device_class, created_at, last_seen,
+//                   push_pubkey, routing_id, push_enabled)
 //
-// Retention: revoking a device deletes its row immediately; at most 32 paired
-// devices per backend Hub.
+// The push columns are a phone's lock-screen notification target
+// (docs/features/53-mobile-pwa.md#notifications): the X25519 key its
+// notifications are encrypted to, from its Cloud pairing, and the Cloud's
+// opaque routing id of its Web Push subscription, which the phone itself
+// reports over its session.
+//
+// Retention: revoking a device deletes its row (its push target with it)
+// immediately; at most 32 paired devices per backend Hub.
 import { randomBytes } from 'node:crypto';
 import { NewerError, openShared, type DB } from '#shared/store/index.ts';
 import { isDeviceClass, sanitizeDeviceName, validUserId, type DeviceClass } from '../access/index.ts';
@@ -26,7 +33,30 @@ export const MIGRATIONS: readonly string[] = [
 		last_seen INTEGER NOT NULL
 	);
 	CREATE INDEX paired_devices_user ON paired_devices (user);`,
+  `ALTER TABLE paired_devices ADD COLUMN push_pubkey TEXT;
+	ALTER TABLE paired_devices ADD COLUMN routing_id TEXT;
+	ALTER TABLE paired_devices ADD COLUMN push_enabled INTEGER NOT NULL DEFAULT 0;`,
 ];
+
+/** The migration that added the push columns. */
+const PUSH_VERSION = 2;
+
+/** A paired phone's lock-screen notification target. */
+export interface DevicePush {
+  /** Canonical base64url 32-byte X25519 key its notifications are encrypted to. */
+  readonly pushPubkey: string;
+  /** The Cloud's opaque routing id of its Web Push subscription; null until the phone reports one. */
+  readonly routingId: string | null;
+  /** False once the Cloud reported the subscription gone, until the phone reports one again. */
+  readonly enabled: boolean;
+}
+
+interface PushRow {
+  id: string;
+  push_pubkey: string;
+  routing_id: string | null;
+  push_enabled: number;
+}
 
 export interface PairedDevice {
   readonly id: string;
@@ -97,23 +127,29 @@ export function validateRegisterInput(input: RegisterDeviceInput): {
 export class PairedDevicesStore {
   readonly path: string;
   readonly readOnly: boolean;
+  /** The devices tables' version: a read-only database may hold them older than the code. */
+  private readonly version: number;
 
-  private constructor(path: string, readOnly: boolean) {
+  private constructor(path: string, readOnly: boolean, version: number) {
     this.path = path;
     this.readOnly = readOnly;
+    this.version = version;
   }
 
   static open(path: string): PairedDevicesStore {
     const db = openShared(path);
     try {
       let readOnly = db.readOnly;
+      let version: number;
       try {
-        db.migrate('devices', MIGRATIONS);
+        version = db.migrate('devices', MIGRATIONS);
       } catch (e) {
-        if (e instanceof NewerError && e.version >= 1) readOnly = true;
-        else throw e;
+        if (e instanceof NewerError && e.version >= 1) {
+          readOnly = true;
+          version = e.version;
+        } else throw e;
       }
-      return new PairedDevicesStore(path, readOnly);
+      return new PairedDevicesStore(path, readOnly, version);
     } finally {
       db.close();
     }
@@ -202,6 +238,39 @@ export class PairedDevicesStore {
       db.durable(() => {
         const res = db.run('DELETE FROM paired_devices WHERE id = ?', id);
         return Number(res.changes) > 0;
+      }),
+    );
+  }
+
+  /** The push targets of the devices that have a push key. */
+  listPush(): Map<string, DevicePush> {
+    const out = new Map<string, DevicePush>();
+    if (this.version < PUSH_VERSION) return out;
+    this.withDB((db) => {
+      if (!hasTable(db, 'paired_devices')) return;
+      for (const r of db.all<PushRow>('SELECT id, push_pubkey, routing_id, push_enabled FROM paired_devices WHERE push_pubkey IS NOT NULL'))
+        out.set(String(r.id), {
+          pushPubkey: String(r.push_pubkey),
+          routingId: r.routing_id === null ? null : String(r.routing_id),
+          enabled: Number(r.push_enabled) === 1,
+        });
+    });
+    return out;
+  }
+
+  /** Writes device id's push target (null: none). */
+  setPush(id: string, push: DevicePush | null): void {
+    // A writable database is migrated to the code's version, push columns included.
+    this.requireWritable();
+    this.withDB((db) =>
+      db.durable(() => {
+        db.run(
+          'UPDATE paired_devices SET push_pubkey = ?, routing_id = ?, push_enabled = ? WHERE id = ?',
+          push?.pushPubkey ?? null,
+          push?.routingId ?? null,
+          push?.enabled ? 1 : 0,
+          id,
+        );
       }),
     );
   }

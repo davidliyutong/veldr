@@ -1,19 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import {
-  buildDeclarativeWebPushFallback,
-  generateHpkeKeyPair,
-  sealPushNotification,
-  type PushNotificationPayload,
-} from '../../../backend/shared/push/index.ts';
+import { generateHpkeKeyPair, sealPushNotification, type PushNotificationPayload } from '../../../backend/shared/push/index.ts';
 import { MobileCloudClient } from '../auth/cloudClient.ts';
 import { APP_NAME } from '../brand.ts';
 import {
   DEFAULT_GENERIC_NOTIFICATION_BODY,
   evaluatePushSupport,
   handleServiceWorkerPush,
+  notificationText,
   subscribeWebPush,
   unsubscribeWebPush,
 } from '../push/index.ts';
+import { applyLanguage } from '../app/language.ts';
+import { zhCN } from '../i18n/zh-CN.ts';
+import { notificationLanguages } from '../push/swHandler.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore, generateScopedPushKey } from '../storage/index.ts';
 
 describe('Mobile Service Worker HPKE Push Handler', () => {
@@ -34,8 +33,8 @@ describe('Mobile Service Worker HPKE Push Handler', () => {
       agent: 'claude',
       displayAgent: 'Claude Code',
       chatId: 'c7',
-      title: 'Claude Code: Run database migration',
-      body: 'Approve running `bun run db:migrate`?',
+      title: 'Run database migration',
+      body: 'Studio Hub · build-box',
       tag: 'hub_1|chat:m1:c7',
       timestamp: 1_700_000_000_000,
     };
@@ -53,30 +52,44 @@ describe('Mobile Service Worker HPKE Push Handler', () => {
     });
 
     const shown: Array<{ title: string; body: string; tag: string; data: Record<string, unknown> }> = [];
-    const resolved = await handleServiceWorkerPush(cloudEnvelope, store, (title, opts) => {
-      shown.push({ title, body: opts.body, tag: opts.tag, data: opts.data });
-    });
+    const resolved = await handleServiceWorkerPush(
+      cloudEnvelope,
+      store,
+      (title, opts) => {
+        shown.push({ title, body: opts.body, tag: opts.tag, data: opts.data });
+      },
+      { languages: ['en-US'] },
+    );
 
     expect(resolved.decrypted).toBe(true);
     expect(resolved.fallback).toBe(false);
     expect(shown.length).toBe(1);
-    expect(shown[0]!.title).toBe(payload.title);
-    expect(shown[0]!.body).toBe(payload.body);
+    // Worded on the phone from the Hub's codes and names, as the app's banner.
+    expect(shown[0]!.title).toBe('Claude Code needs a decision');
+    expect(shown[0]!.body).toBe('build-box · Run database migration');
     expect(shown[0]!.tag).toBe(payload.tag);
     expect(shown[0]!.data.url).toBe('/?hub=hub_1&m=m1&chat=c7');
+  });
 
-    // iOS 18.4+ Declarative Web Push envelope (`web_push: 8030`) is also decrypted cleanly!
-    const declarative = buildDeclarativeWebPushFallback({
-      eventId: payload.eventId,
-      ciphertext,
+  it("words a notification in the first of the phone's languages it has, and without a subject shows the machine alone", () => {
+    const p: PushNotificationPayload = {
+      v: 1,
+      eventId: 'term.h.m1.%1.done.at1',
+      hubId: 'h',
+      machineId: 'm1',
+      kind: 'done',
+      agent: 'codex',
+      title: 'codex',
+      body: 'm1',
+      tag: 'h|term:m1:%1',
+      timestamp: 1,
+    };
+    expect(notificationText(p, ['fr-FR', 'zh-CN', 'en'])).toEqual({ title: 'codex 已完成工作', body: 'm1' });
+    expect(notificationText(p, ['en-GB', 'zh-CN'])).toEqual({ title: 'codex finished work', body: 'm1' });
+    expect(notificationText({ ...p, kind: 'blocked', machineLabel: 'GPU Box', title: 'zsh' }, [])).toEqual({
+      title: 'codex needs a decision',
+      body: 'GPU Box · zsh',
     });
-    const declShown: Array<{ title: string; body: string }> = [];
-    const declResolved = await handleServiceWorkerPush(JSON.stringify(declarative), store, (title, opts) => {
-      declShown.push({ title, body: opts.body });
-    });
-    expect(declResolved.decrypted).toBe(true);
-    expect(declShown[0]!.title).toBe(payload.title);
-    expect(declShown[0]!.body).toBe(payload.body);
   });
 
   it('falls back cleanly to a safe generic notification on wrong key, tamper, or corrupt payload without crashing or leaking ciphertext', async () => {
@@ -296,3 +309,69 @@ describe('Mobile Service Worker HPKE Push Handler', () => {
     expect((await store.getPairing('acc_1', 'hub_1'))?.pushRoutingId).toBeNull();
   });
 });
+
+describe('the language of lock-screen notifications', () => {
+  const payload: PushNotificationPayload = {
+    v: 1,
+    eventId: 'term.h.m1.%1.blocked.at2',
+    hubId: 'h',
+    hubName: 'Studio Hub',
+    machineId: 'm1',
+    machineLabel: 'build-box',
+    kind: 'blocked',
+    agent: 'codex',
+    title: 'zsh',
+    body: 'build-box',
+    tag: 'h|term:m1:%1',
+    timestamp: 1,
+  };
+
+  async function push(store: MobileNamespaceStore, sealed = true): Promise<{ title: string; body: string }> {
+    const key = await generateScopedPushKey('push_h', 'acc', 'h');
+    await store.savePushKey(key);
+    const ciphertext = sealed ? await sealPushNotification({ recipientPublicKey: key.publicKeyB64Url, payload }) : 'not-a-ciphertext';
+    const shown: Array<{ title: string; body: string }> = [];
+    await handleServiceWorkerPush(JSON.stringify({ v: 1, eventId: payload.eventId, ciphertext }), store, (title, o) => {
+      shown.push({ title, body: o.body });
+    });
+    return shown[0]!;
+  }
+
+  it('is the one chosen in the app, which the app keeps where the Service Worker reads it', async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    // The app keeps its choice in IndexedDB when it shows itself in it.
+    await applyLanguage('zh-CN', store);
+    await until(async () => (await store.getLanguage()) === 'zh-CN');
+    // The browser's languages are English (jsdom): the choice wins.
+    expect(await notificationLanguages(store)).toEqual(['zh-CN', ...navigator.languages]);
+    expect(await push(store)).toEqual({ title: 'codex 需要你的决策', body: 'build-box · zsh' });
+    // The generic reminder too.
+    expect((await push(store, false)).body).toBe(zhCN['push.genericBody']);
+  });
+
+  it("follows the browser's languages for auto, or with nothing kept", async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    expect(await notificationLanguages(store)).toEqual([...navigator.languages]);
+    await store.saveLanguage('auto');
+    expect(await notificationLanguages(store)).toEqual([...navigator.languages]);
+    expect(await push(store)).toEqual({ title: 'codex needs a decision', body: 'build-box · zsh' });
+    expect((await push(store, false)).body).toBe(DEFAULT_GENERIC_NOTIFICATION_BODY);
+    // Languages asked for explicitly win over the kept choice.
+    await store.saveLanguage('zh-CN');
+    expect(await notificationLanguages(store, { languages: ['en'] })).toEqual(['en']);
+  });
+
+  it('is kept across a reopened store', async () => {
+    const driver = new MemoryIndexedDbDriver();
+    await new MobileNamespaceStore(driver).saveLanguage('en');
+    expect(await new MobileNamespaceStore(driver).getLanguage()).toBe('en');
+  });
+});
+
+async function until(check: () => Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (await check()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error('timed out');
+}

@@ -1,6 +1,6 @@
-// What the Hubs view says about a failed pairing: each code the Hub, the
+// What the pairing page says about a failed pairing: each code the Hub, the
 // pairing offer, the handshake or the phone's direct pairing fails with has
-// its own text; anything else shows its message.
+// its own text; any other code is named in a generic text.
 import { PairingErrorCode } from '../../../backend/shared/proto/hublink/pairing.ts';
 import { PairingOfferErrorCode } from '../../../backend/shared/proto/pairing/offer.ts';
 import { DirectPairingErrorCode } from '../auth/index.ts';
@@ -34,6 +34,8 @@ const ERROR_TEXT: Readonly<Record<string, MessageKey>> = {
   device_revoked: 'pair.error.device_revoked',
   device_unknown: 'pair.error.device_unknown',
   [DirectPairingErrorCode.HubKeyMismatch]: 'pair.error.hub_pubkey_mismatch',
+  handshake_closed: 'pair.error.handshake_closed',
+  handshake_timeout: 'pair.error.handshake_timeout',
   proto_mismatch: 'pair.error.version_mismatch',
   api_mismatch: 'pair.error.version_mismatch',
   pairing_expired: 'pair.invalidQr',
@@ -48,7 +50,7 @@ export function pairingErrorText(err: unknown): string {
   const code = codeOf(err);
   const key = code !== null ? ERROR_TEXT[code] : undefined;
   if (key) return t(key);
-  return t('pair.error.generic', { message: err instanceof Error ? err.message : String(err) });
+  return code !== null ? t('pair.error.generic', { message: code }) : t('pair.error.unknown');
 }
 
 /** Whether err ends a pairing the person cancelled (either flow). */

@@ -1,12 +1,19 @@
 /// <reference lib="webworker" />
 
-// Mobile PWA Service Worker:
+// Mobile PWA Service Worker (docs/features/53-mobile-pwa.md#notifications):
 //   - Receives Web Push events carrying opaque HPKE ciphertexts.
 //   - Decrypts locally using non-extractable Web Crypto `CryptoKey`s in IndexedDB.
 //   - Falls back cleanly to a generic reminder on any decryption error.
+//   - Renews the Cloud registration of a subscription the browser replaced
+//     (`pushsubscriptionchange`); the app reports the new routing id to each
+//     Hub when it next connects.
 //   - Routes notification taps back to the relevant Hub / Chat / Terminal view
 //     without dropping an active WebRTC session when a window is already open.
 
+import { base64UrlDecode } from '../../backend/shared/push/hpke.ts';
+import { MobileCloudClient } from './auth/cloudClient.ts';
+import { loadMobileRuntimeConfig } from './config.ts';
+import { renewPushSubscription } from './push/hubTarget.ts';
 import { handleServiceWorkerPush } from './push/swHandler.ts';
 import { MobileNamespaceStore } from './storage/idb.ts';
 
@@ -28,6 +35,29 @@ self.addEventListener('push', (event) => {
     handleServiceWorkerPush(rawText, swStore, async (title, options) => {
       await self.registration.showNotification(title, options);
     }),
+  );
+});
+
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      const { cloudUrl } = await loadMobileRuntimeConfig();
+      const cloud = cloudUrl === null ? null : new MobileCloudClient({ baseUrl: cloudUrl });
+      await renewPushSubscription({
+        store: swStore,
+        cloud,
+        subscription: async () => {
+          if (event.newSubscription) return event.newSubscription;
+          // Subscribe again with the Cloud's VAPID key, as the app subscribed.
+          const vapid = event.oldSubscription?.options.applicationServerKey ?? (await cloud?.getInfo())?.vapid_public_key;
+          if (!vapid) return null;
+          return self.registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: typeof vapid === 'string' ? base64UrlDecode(vapid) : vapid,
+          });
+        },
+      });
+    })(),
   );
 });
 

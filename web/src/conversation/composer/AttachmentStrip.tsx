@@ -1,14 +1,17 @@
 // Attached file chips, image thumbnail strip (with object-URL cleanup), and workspace FilePicker popover.
-import { memo, useEffect, useMemo, type RefObject } from 'react';
+import { lazy, memo, Suspense, useEffect, useMemo, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
-import { FilePicker } from '../../components/FilePicker';
 import { FileIcon } from '../../fileIcons';
 import { t } from '../../i18n';
 import { attachmentBlob, formatBytes, type Attachment } from '../attach';
 import type { FileSuggestion } from '../source';
 import { baseNameOf } from './drafts';
 import type { ConfigMenuPlace } from './ModeControls';
+
+/** The machine's file browser, loaded when the popover first opens: a client
+ * that never browses a machine's files (the Mobile PWA) does not load it. */
+const FilePicker = lazy(() => import('../../components/FilePicker').then((m) => ({ default: m.FilePicker })));
 
 /** Renders a single attached image thumbnail via URL.createObjectURL and
  * revokes the object URL automatically on removal or unmount. */
@@ -126,7 +129,9 @@ export function FilePickerPopover({
       }
       onMouseDown={(e) => e.stopPropagation()}
     >
-      <FilePicker m={base.m} rootDir={base.dir} selected={attachedFiles.map((f) => f.path)} onSelect={onSelect} onClose={onClose} />
+      <Suspense fallback={null}>
+        <FilePicker m={base.m} rootDir={base.dir} selected={attachedFiles.map((f) => f.path)} onSelect={onSelect} onClose={onClose} />
+      </Suspense>
     </div>,
     document.body,
   );

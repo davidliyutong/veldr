@@ -242,7 +242,10 @@ export function createHub(o: HubOptions): Hub {
       writable: http.writable,
       caller: (c) => new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass),
       forget: (machine) => forget(machine),
-      broadcast: (data, machine = '') => pages.broadcast({ t: 'plugin', plugin: f.id, m: machine, data }),
+      // Each page whose caller may read what the message is of: the
+      // plugin's routes of that machine, or the hub's own (Caller.mayHear).
+      broadcast: (data, machine = '') =>
+        pages.broadcast({ t: 'plugin', plugin: f.id, m: machine, data }, (p) => !p.caller || p.caller.mayHear(f.id, machine)),
       call: (m, proto, action, params, opts) => call(m, proto, action, params, opts),
       open: (m, proto, action, params, opts) => open(m, proto, action, params, opts),
       agentStream: (op, serve) => {

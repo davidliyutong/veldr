@@ -25,16 +25,27 @@ button.danger:not(.primary):not(:disabled),
 .btn.danger:not(.primary) {
   color: var(--error);
 }
-button.danger:not(.primary):hover:not(:disabled),
-.btn.danger:not(.primary):hover {
-  background: color-mix(in srgb, var(--error) 12%, var(--bg-3));
+/* Hover styles apply only where a pointer hovers: a touch screen leaves the
+   last tapped element in :hover. A destructive icon button is quiet until the
+   pointer is on it, and always on a touch screen. */
+@media (hover: hover) {
+  button.danger:not(.primary):hover:not(:disabled),
+  .btn.danger:not(.primary):hover {
+    background: color-mix(in srgb, var(--error) 12%, var(--bg-3));
+  }
+  button.icon.danger:not(.primary):not(:hover) {
+    color: var(--fg-dim);
+  }
+  button.icon.danger:not(.primary):hover:not(:disabled) {
+    color: var(--error);
+    background: color-mix(in srgb, var(--error) 12%, transparent);
+  }
 }
-button.icon.danger:not(.primary):not(:hover) {
-  color: var(--fg-dim);
-}
-button.icon.danger:not(.primary):hover:not(:disabled) {
-  color: var(--error);
-  background: color-mix(in srgb, var(--error) 12%, transparent);
+@media (hover: none) {
+  button.icon.danger:not(.primary):not(:disabled),
+  button.icon.danger:not(.primary):disabled {
+    color: var(--fg-dim);
+  }
 }
 
 /* ---- choices ---- */
@@ -224,11 +235,13 @@ button.icon.danger:not(.primary):hover:not(:disabled) {
   font: inherit;
   text-align: start;
 }
-.ui-row-main:hover:not(:disabled) {
-  background: transparent;
-}
-.ui-row.openable:hover {
-  background: var(--bg-3);
+@media (hover: hover) {
+  .ui-row-main:hover:not(:disabled) {
+    background: transparent;
+  }
+  .ui-row.openable:hover {
+    background: var(--bg-3);
+  }
 }
 .ui-row.selected {
   background: var(--accent-soft);
@@ -240,9 +253,13 @@ button.icon.danger:not(.primary):hover:not(:disabled) {
 .ui-row.hover-actions .ui-row-actions {
   opacity: 0;
 }
-.ui-row.hover-actions:hover .ui-row-actions,
 .ui-row.hover-actions:focus-within .ui-row-actions {
   opacity: 1;
+}
+@media (hover: hover) {
+  .ui-row.hover-actions:hover .ui-row-actions {
+    opacity: 1;
+  }
 }
 @media (hover: none) {
   .ui-row.hover-actions .ui-row-actions {
@@ -257,8 +274,10 @@ button.icon.danger:not(.primary):hover:not(:disabled) {
   border-color: transparent;
   background: transparent;
 }
-.ui-list.flush > .ui-row.openable:hover {
-  background: var(--bg-3);
+@media (hover: hover) {
+  .ui-list.flush > .ui-row.openable:hover {
+    background: var(--bg-3);
+  }
 }
 .ui-list.flush > .ui-row.selected {
   background: var(--accent-soft);
@@ -330,16 +349,20 @@ button.link {
   text-decoration-color: var(--line-2);
   text-underline-offset: 2px;
 }
-button.link:hover {
-  text-decoration-color: currentColor;
+@media (hover: hover) {
+  button.link:hover {
+    text-decoration-color: currentColor;
+  }
 }
 button.disclosure {
   margin-top: 8px;
   text-decoration: none;
   color: var(--fg-dim);
 }
-button.disclosure:hover {
-  color: var(--fg);
+@media (hover: hover) {
+  button.disclosure:hover {
+    color: var(--fg);
+  }
 }
 .segmented {
   display: inline-flex;
@@ -370,9 +393,11 @@ button.disclosure:hover {
   padding: 0 8px;
   font-size: var(--fs-sm);
 }
-.segmented button:hover:not(.on):not(:disabled) {
-  background: var(--bg-3);
-  color: var(--fg);
+@media (hover: hover) {
+  .segmented button:hover:not(.on):not(:disabled) {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
 }
 .stepper {
   display: inline-flex;
@@ -469,10 +494,12 @@ button.danger-text:not(:disabled) {
   background: var(--on-accent);
   transform: translateX(calc(2.15rem - 1.2rem));
 }
-.switch:hover {
-  background: color-mix(in srgb, var(--fg) 30%, var(--line-2));
-}
-.switch[aria-checked='true']:hover {
-  background: var(--accent);
-  filter: brightness(1.08);
+@media (hover: hover) {
+  .switch:hover {
+    background: color-mix(in srgb, var(--fg) 30%, var(--line-2));
+  }
+  .switch[aria-checked='true']:hover {
+    background: var(--accent);
+    filter: brightness(1.08);
+  }
 }

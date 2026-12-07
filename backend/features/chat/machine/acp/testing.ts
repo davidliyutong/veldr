@@ -3,11 +3,11 @@
 // and a host (a Sink) that records what it gets, so that the adapter's
 // records can be compared with the golden files (testdata/golden) made of
 // the same recordings.
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type * as chat from '#shared/proto/chatproto/index.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { tempDir as runTempDir } from '#shared/testdata/tempdir.ts';
 import { AgentProcesses } from '../agentproc.ts';
 import type { PermissionAnswer, PermissionRequest, QuestionAnswer, Sink, StartParams } from '../adapter.ts';
 
@@ -28,8 +28,9 @@ export interface Step {
   stderr?: string;
 }
 
-/** A temporary directory, its path without links (the recordings' /work). */
-export const tempDir = (prefix = 'acp-'): string => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+/** A temporary directory, its path without links (the recordings' /work),
+ * removed when the test run ends. */
+export const tempDir = (prefix = 'acp-'): string => realpathSync(runTempDir(prefix));
 
 /** A recording of spec/vectors/chat/acp as steps, its working directory
  * /work made dir. */

@@ -133,6 +133,87 @@ class MockPeerConnection implements BrowserPeerConnectionLike {
   }
 }
 
+/** A WebRTC transport over mock browser objects, connected, whose lease
+ * renewal Cloud answers with renew (by default: renewed). */
+async function openMockRtc(
+  renew?: () => Response,
+  extra: { readonly iceRestartAfterMs?: number; readonly iceRestartTimeoutMs?: number } = {},
+) {
+  const calls: string[] = [];
+  const lease = (renewedCount: number) => ({
+    id: 'lease_1',
+    accountId: 'acc_1',
+    hubId: 'hub_1',
+    deviceId: 'dev_1',
+    expiresAt: Date.now() + MAX_LEASE_TTL_MS,
+    renewedCount,
+    revokedAt: null,
+  });
+  const cloud = new MobileCloudClient({
+    baseUrl: 'https://api.example.test',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith('/v1/signal/tickets')) {
+        return new Response(
+          JSON.stringify({
+            ticketId: 'tkt_1',
+            ticket: 'one-time-ticket',
+            hubId: 'hub_1',
+            role: 'client',
+            deviceId: 'dev_1',
+            expiresAt: Date.now() + 60_000,
+            lease: { lease: lease(0), leaseToken: 'lease-secret-tok', ttlMs: MAX_LEASE_TTL_MS },
+            turn: { urls: [], username: '', credential: '', ttlSeconds: 0, expiresAt: Date.now() },
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.endsWith('/v1/leases/lease_1/renew')) {
+        return renew ? renew() : new Response(JSON.stringify({ lease: lease(1), ttlMs: MAX_LEASE_TTL_MS }), { status: 200 });
+      }
+      if (url.endsWith('/v1/leases/lease_1/revoke')) return new Response(null, { status: 204 });
+      return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+    },
+  });
+  let pc!: MockPeerConnection;
+  let signalWs!: MockWebSocket;
+  const out = {
+    calls,
+    revokedReason: null as string | null,
+    closeReason: null as string | null,
+  };
+  const connecting = connectBrowserWebRtcTransport({
+    cloud,
+    hubId: 'hub_1',
+    deviceId: 'dev_1',
+    sessionId: 'sess_rtc_1',
+    ...extra,
+    createPeerConnection: (cfg) => {
+      pc = new MockPeerConnection(cfg);
+      return pc;
+    },
+    createWebSocket: () => {
+      signalWs = new MockWebSocket();
+      return signalWs;
+    },
+    onRevoked: (reason) => {
+      out.revokedReason = reason;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 5));
+  signalWs.open();
+  await new Promise((r) => setTimeout(r, 5));
+  signalWs.deliver(JSON.stringify({ type: 'answer', sessionId: 'sess_rtc_1', sdp: 'v=0\r\ns=hub-answer\r\n' }));
+  for (const dc of pc.channels.values()) dc.open();
+  pc.connectionState = 'connected';
+  const rtc = await connecting;
+  rtc.onClose((reason) => {
+    out.closeReason = reason;
+  });
+  return Object.assign(out, { rtc, pc, signalWs });
+}
+
 describe('Browser Noise IK Client & Hub Static Public Key Pinning', () => {
   it('completes Noise IK handshake with real backend hublink responder using non-extractable CryptoKey when Hub pubkey matches pin', async () => {
     const hubStatic = generateX25519KeyPair();
@@ -191,7 +272,7 @@ describe('Browser Noise IK Client & Hub Static Public Key Pinning', () => {
     serverSession.close();
   });
 
-  it('rejects MITM / mismatched Hub static public key immediately and closes transport', async () => {
+  it('a Hub that cannot read the first message closes without a word: handshake_closed, not a key mismatch', async () => {
     const pinnedRealHub = generateX25519KeyPair();
     const mitmHub = generateX25519KeyPair();
     const deviceKeys = await generateMobileDeviceKeyBundle('acc_mobile');
@@ -214,6 +295,8 @@ describe('Browser Noise IK Client & Hub Static Public Key Pinning', () => {
       lookupDevice: () => ({ status: 'ok', deviceId: 'dev_1' }),
     }).catch((e: unknown) => e);
 
+    // The responder cannot read message 1 and closes; a phone cannot tell
+    // that from a dropped network, so it does not claim a key mismatch.
     await expect(
       openMobileNoiseSession(clientL0 as unknown as Transport, {
         staticKeyPair: {
@@ -223,11 +306,71 @@ describe('Browser Noise IK Client & Hub Static Public Key Pinning', () => {
         pinnedHubPubkey: pinnedRealHub.publicKey,
         handshakeTimeoutMs: 2_000,
       }),
-    ).rejects.toThrow(MobileNoiseError);
+    ).rejects.toMatchObject({ name: 'MobileNoiseError', code: 'handshake_closed', closeReason: 'unknown' });
 
     const serverErr = await serverPromise;
     expect(serverErr).toBeInstanceOf(Error);
     expect(clientClosed).toBe(true);
+  });
+
+  it('says why the Hub closed a handshake when the transport carried its reason', async () => {
+    const hubStatic = generateX25519KeyPair();
+    const deviceKeys = await generateMobileDeviceKeyBundle('acc_mobile');
+    const cases: Array<[string, string]> = [
+      ['max_sessions', 'max_sessions'],
+      ['max_handshakes', 'max_handshakes'],
+      ['wss_changed', 'endpoint_restarted'],
+      ['wss_cert_changed', 'endpoint_restarted'],
+      ['wss_disabled', 'endpoint_stopped'],
+      ['handshake timeout', 'handshake_timeout'],
+      ['ws_closed:1006', 'unknown'],
+    ];
+    for (const [hubReason, expected] of cases) {
+      const { client: clientL0, server: serverL0 } = createMemoryTransportPair();
+      // The Hub drops the connection with its reason as soon as message 1 comes.
+      serverL0.lanes.control.onMessage(() => serverL0.close(hubReason));
+      let caught: unknown;
+      try {
+        await openMobileNoiseSession(clientL0 as unknown as Transport, {
+          staticKeyPair: { privateKey: deviceKeys.noisePrivateKey, publicKey: deviceKeys.noisePublicKeyRaw },
+          pinnedHubPubkey: hubStatic.publicKey,
+          handshakeTimeoutMs: 2_000,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(MobileNoiseError);
+      expect([hubReason, (caught as MobileNoiseError).code, (caught as MobileNoiseError).closeReason]).toEqual([
+        hubReason,
+        'handshake_closed',
+        expected,
+      ]);
+    }
+  });
+
+  it('keeps hub_pubkey_mismatch for an answer that fails Noise IK authentication', async () => {
+    const hubStatic = generateX25519KeyPair();
+    const deviceKeys = await generateMobileDeviceKeyBundle('acc_mobile');
+    const { client: clientL0, server: serverL0, link } = createMemoryTransportPair();
+    // Whoever answers on the way tampers with message 2.
+    link.intercept((from, _lane, msg) => {
+      if (from !== 'server') return msg;
+      const forged = msg.slice();
+      forged[forged.byteLength - 1] ^= 0xff;
+      return forged;
+    });
+    void acceptServerSession(serverL0, {
+      staticKeyPair: hubStatic,
+      hello: { proto: { min: 1, max: 1 }, api: { min: 1, max: 1 }, caps: ['mobile.v1'], build: 'hub/1.0' },
+      lookupDevice: () => ({ status: 'ok', deviceId: 'dev_1' }),
+    }).catch(() => {});
+    await expect(
+      openMobileNoiseSession(clientL0 as unknown as Transport, {
+        staticKeyPair: { privateKey: deviceKeys.noisePrivateKey, publicKey: deviceKeys.noisePublicKeyRaw },
+        pinnedHubPubkey: hubStatic.publicKey,
+        handshakeTimeoutMs: 2_000,
+      }),
+    ).rejects.toMatchObject({ code: 'hub_pubkey_mismatch' });
   });
 
   it('surfaces device_revoked rejection cleanly from Hub responder', async () => {
@@ -454,6 +597,73 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
     expect(revokedReason).toBe('device_revoked');
     expect(closeReason).toBe('device_revoked');
     expect(pc.closed).toBe(true);
+  });
+
+  it('a lease that lapsed while the phone slept ends the transport as a drop, not a revocation, and closing revokes the lease', async () => {
+    const rig = await openMockRtc(
+      () => new Response(JSON.stringify({ error: 'lease_expired', message: 'Session lease has expired' }), { status: 410 }),
+    );
+    await rig.rtc.renewLeaseNow();
+    expect(rig.closeReason).toBe('lease_expired');
+    expect(rig.revokedReason).toBeNull();
+    expect(rig.pc.closed).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(rig.calls.some((u) => u.endsWith('/v1/leases/lease_1/revoke'))).toBe(true);
+  });
+
+  it('only Cloud revoking the device, its pairing or the account reads as revoked', async () => {
+    for (const [status, error, revoked] of [
+      [403, 'pairing_revoked', true],
+      [403, 'account_disabled', true],
+      [403, 'lease_revoked', false],
+      [404, 'lease_not_found', false],
+    ] as const) {
+      const rig = await openMockRtc(() => new Response(JSON.stringify({ error }), { status }));
+      await rig.rtc.renewLeaseNow();
+      expect([error, rig.revokedReason]).toEqual([error, revoked ? error : null]);
+      expect(rig.closeReason).not.toBeNull();
+    }
+  });
+
+  it('restarts ICE once the connection stays disconnected, and ends the transport when that cannot help', async () => {
+    // What the timers lead to, waited for as long as a loaded machine takes.
+    const until = async (check: () => boolean) => {
+      const deadline = performance.now() + 5000;
+      while (!check()) {
+        if (performance.now() > deadline) throw new Error('timed out');
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    };
+    // Back on its own path: the restart renegotiates and the transport stays.
+    const back = await openMockRtc(undefined, { iceRestartAfterMs: 10, iceRestartTimeoutMs: 40 });
+    back.pc.connectionState = 'disconnected';
+    back.pc.onconnectionstatechange?.({});
+    await until(() => back.signalWs.sent.filter((m) => (JSON.parse(String(m)) as { type: string }).type === 'offer').length === 2);
+    expect(back.pc.offerCalls.some((c) => c.iceRestart === true)).toBe(true);
+    const restartOffer = back.signalWs.sent.map((m) => JSON.parse(String(m)) as { type: string }).filter((m) => m.type === 'offer');
+    expect(restartOffer).toHaveLength(2);
+    back.pc.connectionState = 'connected';
+    back.pc.onconnectionstatechange?.({});
+    await new Promise((r) => setTimeout(r, 60));
+    expect(back.closeReason).toBeNull();
+
+    // The restart does not connect in time: the transport ends, the caller connects anew.
+    const stuck = await openMockRtc(undefined, { iceRestartAfterMs: 10, iceRestartTimeoutMs: 20 });
+    stuck.pc.connectionState = 'disconnected';
+    stuck.pc.onconnectionstatechange?.({});
+    await until(() => stuck.closeReason !== null);
+    expect(stuck.closeReason).toBe('ice_restart_failed');
+
+    // Without the signaling socket there is no restart: the transport ends.
+    const alone = await openMockRtc(undefined, { iceRestartAfterMs: 10, iceRestartTimeoutMs: 20 });
+    alone.signalWs.readyState = 3;
+    alone.signalWs.onclose?.({ code: 1000, reason: 'signaling done' });
+    expect(alone.closeReason).toBeNull();
+    alone.pc.connectionState = 'disconnected';
+    alone.pc.onconnectionstatechange?.({});
+    await until(() => alone.closeReason !== null);
+    expect(alone.closeReason).toBe('rtc_disconnected');
+    expect(alone.pc.offerCalls.some((c) => c.iceRestart === true)).toBe(false);
   });
 
   it('buildBrowserIceServers splits STUN (without empty credentials) from authenticated TURN entries for Safari compatibility', () => {

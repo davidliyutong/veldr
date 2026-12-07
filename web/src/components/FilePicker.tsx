@@ -11,18 +11,14 @@ import { t } from '../i18n';
 import { errorText } from '../lib/api';
 import { formatSize, listDir as defaultListDir } from '../lib/files';
 import { match, type MatchRange } from '../lib/match';
-import { join as joinPosix, normalizeDir, parentOf, relativePath } from '../lib/paths';
+import { join as joinPosix, normalizeDir, parentOf, relativePosix } from '../lib/paths';
 import { useStore } from '../state/store';
 import { PathBar, folderKey } from './PathBar';
 import { TreeRow } from './tree/TreeRow';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
-/** p relative to root, as the picker labels what it attaches; p itself
- * outside root. */
-export function relativePosix(root: string, p: string): string {
-  return relativePath(normalizeDir(root), p);
-}
+export { relativePosix };
 
 function sortPickerEntries(entries: readonly FilePickerEntry[]): FilePickerEntry[] {
   return [...entries].sort((a, b) => {

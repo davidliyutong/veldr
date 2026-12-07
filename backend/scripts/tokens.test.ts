@@ -34,6 +34,7 @@ const sample = `{
   },
   "metric": { "rowHeight": 26, "radius": 6 },
   "size": { "toolbar": 28 },
+  "touch": { "root": 16, "size": { "row": 44, "keyCap": 40 } },
   "font": { "root": 13, "size": { "base": 13, "small": 11 } }
 }`;
 
@@ -45,6 +46,7 @@ test('parse', () => {
   expect(t.color.background).toEqual({ light: { rgb: 0xffffff, alpha: 1 }, dark: { rgb: 0x0a0a0a, alpha: 1 } });
   expect(t.color.borderStrong!.dark).toEqual({ rgb: 0xffffff, alpha: 0.14 });
   expect([t.metric.rowHeight, t.font.size.base, t.size.toolbar]).toEqual([26, 13, 28]);
+  expect(t.touch).toEqual({ root: 16, size: { row: 44, keyCap: 40 } });
   expect(t.terminal.dark.palette[15]!.rgb).toBe(0x100010);
   expect(t.materials).toEqual([{ id: 'solid' }, { id: 'frost', mac: 'under-window', windows: 'acrylic', chrome: 0.5 }]);
 });
@@ -63,6 +65,11 @@ test('generate', () => {
     '  --ds-font-size-base: 1rem;\n',
     '  --ds-font-size-small: 0.8462rem;\n',
     '  --ds-size-toolbar: 2.1538rem;\n',
+    // Touch sizes are in rem of the touch root, which the pages that use
+    // them set as their root font size.
+    '  --ds-touch-root: 16px;\n',
+    '  --ds-touch-row: 2.75rem;\n',
+    '  --ds-touch-key-cap: 2.5rem;\n',
     '  --ds-git-added: #81b88b;\n',
     '  --ds-chart-blue: #7aa2f7;\n',
     '  --ds-file-icon-light-blue: #5aa3e0;\n',
@@ -74,7 +81,8 @@ test('generate', () => {
   ])
     expect(css).toContain(s);
   // Lengths are written once: the light theme changes only colors.
-  for (const v of ['--ds-metric-radius', '--ds-size-toolbar', '--ds-font-size-base']) expect(css.split(v).length - 1).toBe(1);
+  for (const v of ['--ds-metric-radius', '--ds-size-toolbar', '--ds-font-size-base', '--ds-touch-row'])
+    expect(css.split(v).length - 1).toBe(1);
   // The first theme is the default: it has no selector of its own.
   expect(css).not.toContain("data-accent='first'");
   // So is the first material, the window's own background; another gives
@@ -108,6 +116,9 @@ test('refuses', () => {
     'unknown vibrancy': ['"mac": "under-window"', '"mac": "liquid"'],
     'unknown backdrop': ['"windows": "acrylic"', '"windows": "glass"'],
     'negative size': ['"toolbar": 28', '"toolbar": -28'],
+    'negative touch size': ['"row": 44', '"row": -44'],
+    'no touch root': ['"root": 16, ', ''],
+    'unknown touch field': ['"touch": { "root": 16,', '"touch": { "root": 16, "density": 2,'],
   };
   for (const [name, [from, to]] of Object.entries(edits)) {
     const data = sample.replace(from, to);

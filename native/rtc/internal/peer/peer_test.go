@@ -507,3 +507,49 @@ func TestInProcessICERestartPreservesSessionAndLanes(t *testing.T) {
 		}
 	}
 }
+
+func TestFailedConnectionEndsAfterGrace(t *testing.T) {
+	h := newTestHarness(t, Config{SessionID: 1, Role: RoleAnswerer, FailedGrace: 30 * time.Millisecond})
+	h.sess.handleConnectionState(webrtc.PeerConnectionStateDisconnected)
+	h.sess.handleConnectionState(webrtc.PeerConnectionStateFailed)
+	// A second failed report does not start another timer.
+	h.sess.handleConnectionState(webrtc.PeerConnectionStateFailed)
+	select {
+	case reason := <-h.closedCh:
+		if reason != "peer_connection_failed" {
+			t.Fatalf("closed with %q, want peer_connection_failed", reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a failed connection was not ended after its grace")
+	}
+	time.Sleep(60 * time.Millisecond)
+	h.closedMu.Lock()
+	defer h.closedMu.Unlock()
+	if h.closedCount != 1 {
+		t.Fatalf("closed %d times, want once", h.closedCount)
+	}
+}
+
+func TestFailedConnectionRestartedWithinGraceStays(t *testing.T) {
+	h := newTestHarness(t, Config{SessionID: 1, Role: RoleAnswerer, FailedGrace: 40 * time.Millisecond})
+	h.sess.handleConnectionState(webrtc.PeerConnectionStateFailed)
+	h.sess.handleConnectionState(webrtc.PeerConnectionStateConnected)
+	select {
+	case reason := <-h.closedCh:
+		t.Fatalf("a connection that came back was closed (%q)", reason)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if h.sess.isClosed() {
+		t.Fatal("session closed")
+	}
+	// It may fail again later: then the grace starts anew.
+	h.sess.handleConnectionState(webrtc.PeerConnectionStateFailed)
+	select {
+	case reason := <-h.closedCh:
+		if reason != "peer_connection_failed" {
+			t.Fatalf("closed with %q", reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a connection that failed again was not ended")
+	}
+}

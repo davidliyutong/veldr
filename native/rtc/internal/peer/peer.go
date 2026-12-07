@@ -10,6 +10,9 @@
 //   - Negotiated SCTP MaxMessageSize reported on open (>= 64 KiB).
 //   - Per-lane backpressure via DataChannel BufferedAmount / BufferedAmountLowThreshold.
 //   - In-process ICE restart without closing DataChannels or resetting the L0 session.
+//   - A connection that stays failed (ICE lost the other side: a phone that
+//     locked or left the network) ends after a grace, unless an ICE restart
+//     brings it back meanwhile, so its session does not hold a slot forever.
 package peer
 
 import (
@@ -18,6 +21,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/pion/logging"
 	"github.com/pion/webrtc/v4"
@@ -31,6 +35,9 @@ const (
 	MaxQueuedRemoteICE          = 128
 	RoleOfferer                 = "offerer"
 	RoleAnswerer                = "answerer"
+	// DefaultFailedGrace is how long a connection may stay failed before its
+	// session ends: time for the other side to restart ICE.
+	DefaultFailedGrace = 15 * time.Second
 )
 
 // Callbacks receives events and binary frames emitted by a Session.
@@ -49,10 +56,11 @@ type Config struct {
 	ICEServers      []webrtc.ICEServer
 	HighWaterMark   uint64
 	LowWaterMark    uint64
-	MaxMessageSize  uint32 // Optional SettingEngine.SetSCTPMaxMessageSize override (0 = Pion default)
-	MaxMessageCap   uint32 // Upper cap on reported maxMessage (default 262144)
-	EnableMedia     bool   // Offerer creates the 4th unordered non-retransmitting "media" DataChannel
-	IncludeLoopback bool   // Allow loopback ICE candidates (for local/test environments)
+	MaxMessageSize  uint32        // Optional SettingEngine.SetSCTPMaxMessageSize override (0 = Pion default)
+	MaxMessageCap   uint32        // Upper cap on reported maxMessage (default 262144)
+	EnableMedia     bool          // Offerer creates the 4th unordered non-retransmitting "media" DataChannel
+	IncludeLoopback bool          // Allow loopback ICE candidates (for local/test environments)
+	FailedGrace     time.Duration // How long the connection may stay failed before the session ends (0 = DefaultFailedGrace)
 	LogWriter       io.Writer
 }
 
@@ -71,6 +79,7 @@ type Session struct {
 	lowWaterMark  uint64
 	maxMessageCap uint32
 	enableMedia   bool
+	failedGrace   time.Duration
 	cb            Callbacks
 
 	pc *webrtc.PeerConnection
@@ -84,6 +93,8 @@ type Session struct {
 	restartGen        uint32
 	restarting        bool
 	restartSawNonConn bool
+	failedTimer       *time.Timer
+	failedGen         uint64
 	closed            bool
 	closeReason       string
 }
@@ -147,6 +158,10 @@ func NewSession(cfg Config, cb Callbacks) (*Session, error) {
 		return nil, fmt.Errorf("create peer connection: %w", err)
 	}
 
+	grace := cfg.FailedGrace
+	if grace <= 0 {
+		grace = DefaultFailedGrace
+	}
 	s := &Session{
 		id:            cfg.SessionID,
 		role:          cfg.Role,
@@ -154,6 +169,7 @@ func NewSession(cfg Config, cb Callbacks) (*Session, error) {
 		lowWaterMark:  lwm,
 		maxMessageCap: maxCap,
 		enableMedia:   cfg.EnableMedia,
+		failedGrace:   grace,
 		cb:            cb,
 		pc:            pc,
 	}
@@ -251,10 +267,48 @@ func (s *Session) installPeerCallbacks() {
 			return
 		}
 		s.emitState()
-		if state == webrtc.PeerConnectionStateClosed {
-			s.Close("peer_connection_closed")
-		}
+		s.handleConnectionState(state)
 	})
+}
+
+// handleConnectionState ends the session when the connection closed, and
+// when it failed and stays so for the grace; connecting again (an ICE
+// restart) keeps it.
+func (s *Session) handleConnectionState(state webrtc.PeerConnectionState) {
+	switch state {
+	case webrtc.PeerConnectionStateClosed:
+		s.Close("peer_connection_closed")
+	case webrtc.PeerConnectionStateFailed:
+		s.mu.Lock()
+		if s.closed || s.failedTimer != nil {
+			s.mu.Unlock()
+			return
+		}
+		s.failedGen++
+		gen := s.failedGen
+		s.failedTimer = time.AfterFunc(s.failedGrace, func() {
+			s.mu.Lock()
+			current := gen == s.failedGen && s.failedTimer != nil
+			s.failedTimer = nil
+			s.mu.Unlock()
+			if current {
+				s.Close("peer_connection_failed")
+			}
+		})
+		s.mu.Unlock()
+	case webrtc.PeerConnectionStateConnected:
+		s.stopFailedTimer()
+	}
+}
+
+func (s *Session) stopFailedTimer() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failedTimer != nil {
+		s.failedTimer.Stop()
+		s.failedTimer = nil
+	}
+	s.failedGen++
 }
 
 func (s *Session) createOffererChannels() error {
@@ -777,6 +831,10 @@ func (s *Session) Close(reason string) {
 	s.closed = true
 	s.closeReason = reason
 	s.pendingRemoteICE = nil
+	if s.failedTimer != nil {
+		s.failedTimer.Stop()
+		s.failedTimer = nil
+	}
 	s.mu.Unlock()
 
 	_ = s.pc.Close()

@@ -1,0 +1,42 @@
+/* The home list (HomePage.tsx): the Hub's name leads the bar, its
+   connection the dot beside it; a press opens the Hub switcher. */
+.m-hub-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: var(--touch-bar);
+  padding: 0 8px 0 calc(var(--page-x) - 4px);
+  border: none;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-base);
+  font-weight: 600;
+  line-height: 1.25;
+}
+.m-hub-button:active {
+  background: var(--bg-2);
+}
+.m-hub-button > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-dim);
+}
+.m-empty-title {
+  margin-bottom: 4px;
+  color: var(--fg);
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+/* A session or workspace muted in its layout (rows.tsx MutedMark): the
+   desktop app's bell, as its muted tabs and workspaces show it. */
+.m-muted.lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  margin-left: 6px;
+  color: var(--fg-mute);
+  vertical-align: middle;
+}

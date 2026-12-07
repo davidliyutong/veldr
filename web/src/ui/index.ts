@@ -16,5 +16,5 @@ export { Spinner } from './Spinner';
 export { EmptyState, ErrorState, LoadingState } from './States';
 export { isProblem, toneOf, type Status, type Tone } from './status';
 export { Switch } from './Switch';
-export { ago } from './time';
+export { ago, since } from './time';
 export { useAsyncAction, type ActionState } from './useAsyncAction';

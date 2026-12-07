@@ -9,7 +9,7 @@ import { discard, type Logger } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op, readLine, writeLine, type Header, type Info, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Session as Yamux, type Stream } from '#shared/proto/yamux.ts';
-import { Access, type Grant, type Level } from './access/index.ts';
+import { Access, type DeviceClass, type Grant, type Level } from './access/index.ts';
 import { auditLog } from './audit.ts';
 import type { Change, Store as Settings } from './config/settings/index.ts';
 import { createHub, type Hub } from './hub.ts';
@@ -231,6 +231,8 @@ export interface RequestOptions {
   user?: string;
   /** The paired device of the hublink session (test-device). */
   deviceId?: string;
+  /** The paired device's class (desktop). */
+  deviceClass?: DeviceClass;
   desktop?: boolean;
   headers?: Record<string, string>;
   upgrade?: Peer['upgrade'];
@@ -239,7 +241,14 @@ export interface RequestOptions {
 /** The Peer a test request comes from (RequestOptions). */
 export function testPeer(r: RequestOptions = {}): Peer {
   if (r.desktop) return { desktop: true, upgrade: r.upgrade };
-  return { remote: r.remote ?? '127.0.0.1', desktop: false, deviceId: r.deviceId ?? 'test-device', user: r.user, upgrade: r.upgrade };
+  return {
+    remote: r.remote ?? '127.0.0.1',
+    desktop: false,
+    deviceId: r.deviceId ?? 'test-device',
+    user: r.user,
+    ...(r.deviceClass ? { deviceClass: r.deviceClass } : {}),
+    upgrade: r.upgrade,
+  };
 }
 
 export interface TestHub {

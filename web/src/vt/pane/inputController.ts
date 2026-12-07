@@ -1,7 +1,7 @@
 // Keyboard encoding, IME composition/preedit overlay, clipboard copy/paste,
 // hidden textarea placement, and focus tracking for TermPane.
 
-import type { Appearance } from '../../appearance';
+import type { Appearance } from '../appearance';
 import { isCjkText } from '../../terminal/fonts';
 import type { Metrics } from '../atlas';
 import { forgetProgramClipboard, programClipboard, programClipboardCopied } from '../clipboard';

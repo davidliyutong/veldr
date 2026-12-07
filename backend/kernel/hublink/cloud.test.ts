@@ -956,6 +956,7 @@ describe('Cloud QR pairing lifecycle', () => {
   test('starts QR session with trusted WSS directEndpoints, shows fingerprint, confirms and rolls back cleanly on Cloud failure', async () => {
     const phoneKp = generateX25519KeyPair();
     const phonePubB64 = Buffer.from(phoneKp.publicKey).toString('base64url');
+    const phonePushB64 = Buffer.from(generateX25519KeyPair().publicKey).toString('base64url');
     const expectedFp = keyFingerprint(phoneKp.publicKey);
     let sessionStatus: 'open' | 'claimed' | 'confirmed' = 'open';
     let failConfirm = false;
@@ -1085,6 +1086,7 @@ describe('Cloud QR pairing lifecycle', () => {
               claimedDevicePubkey: sessionStatus === 'open' ? null : phonePubB64,
               claimedDeviceClass: sessionStatus === 'open' ? null : 'mobile',
               claimedDeviceName: sessionStatus === 'open' ? null : 'Pixel 9',
+              claimedPushPubkey: sessionStatus === 'open' ? null : phonePushB64,
               claimedPopVerified: sessionStatus !== 'open',
               confirmedDeviceId: sessionStatus === 'confirmed' ? 'dev_cloud_42' : null,
               expiresAt: Date.now() + 300_000,
@@ -1119,7 +1121,11 @@ describe('Cloud QR pairing lifecycle', () => {
     });
     expect(loadedCreds.token).toBe('tok_pair');
 
+    // The push relay is the configured Cloud's, and only once signed in to it.
+    expect(h.cloud.pushRelay()).toBeNull();
+    expect(h2.cloud.pushRelay()).toBeNull();
     await h2.cloud.reconcile({ url: 'https://cloud.example.com', publish: false, locked: false, endpoints: {} });
+    expect(h2.cloud.pushRelay()).toEqual({ url: 'https://cloud.example.com/v1/push/relay', token: 'tok_pair' });
 
     const started = await h2.cloud.startCloudPair({ user: 'owner', deviceClass: 'mobile' });
     expect(started.sessionId).toBe('pair_1');
@@ -1174,6 +1180,8 @@ describe('Cloud QR pairing lifecycle', () => {
     });
     // Persisted mapping remembers cloud device id for future Hub->Cloud revocation.
     expect(loadCloudCredentials(h.credFile)?.cloudDevices?.[confirmed.device.pubkey]).toBe('dev_cloud_42');
+    // The phone's claimed push key is kept for its notifications; its routing id comes from the phone itself.
+    expect(h2.devices.pushOf(confirmed.device.id)).toEqual({ pushPubkey: phonePushB64, routingId: null, enabled: false });
   });
 
   test('prevents Cloud QR deviceClass privilege escalation (409 conflict) and ignores untrusted claimedDeviceClass overrides', async () => {

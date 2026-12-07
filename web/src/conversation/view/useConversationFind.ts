@@ -1,9 +1,13 @@
 // In-conversation Cmd+F find across all loaded items (including unmounted virtualized items) and DOM match highlighting.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type RefObject } from 'react';
 import { highlightDomMatches } from '../../components/domFind';
-import { useFindTarget } from '../../findTarget';
 import { compileFindQuery } from '../../vt/find';
+import { conversationHost } from '../host';
 import { blocksText, isDiffV2, type Item } from '../model';
+
+/** A client without find targets (conversationHost.useFindTarget): Cmd+F
+ * does not reach the conversation. */
+const noFindTarget = (): void => {};
 
 const EMPTY_COMPILED_FIND: { re?: RegExp; error?: string } = {};
 const EMPTY_FIND_IDS: readonly string[] = [];
@@ -152,6 +156,7 @@ export function useConversationFind({
     scrollRef.current?.focus({ preventScroll: true });
   }, [scrollRef]);
 
+  const useFindTarget = conversationHost.useFindTarget ?? noFindTarget;
   useFindTarget(
     findKey ?? `conv:${sourceId}`,
     convRootRef,

@@ -7,17 +7,11 @@
 // top or bottom edge of the sidebar's list, the pointer scrolls it, so a
 // workspace or machine out of view can be reached.
 
+import { DragClass } from './dragClass';
 import { errorText } from './lib/api';
 import { useStore } from './state/store';
 
-/** The body's classes while a drag lasts (styles/base.css): a resize of
- * columns (col-resize cursor) or of rows (row-resize), or a drag of an item;
- * no text is selected and no iframe takes the pointer meanwhile. */
-export const DragClass = {
-  Resizing: 'resizing',
-  ResizingRow: 'resizing-row',
-  Dragging: 'dragging',
-} as const;
+export { DragClass };
 
 export interface Box {
   left: number;

@@ -18,15 +18,13 @@
 import { actions } from './actions';
 import { host, hostCaps } from './host';
 import { t } from './i18n';
+import { carriesFiles } from './lib/drag';
 import { shellQuote } from './lib/files';
 import { shortPath, type MachineState } from './lib/machine';
 import { useStore } from './state/store';
 import { uploadFiles, useTransfers } from './transfers';
 
-/** Whether a drag carries files from outside the page. */
-export function carriesFiles(dt: DataTransfer | null): boolean {
-  return !!dt && Array.from(dt.types).includes('Files');
-}
+export { carriesFiles };
 
 /** A dropped file or folder, and where it is on disk when the desktop app
  * can tell (empty otherwise). */

@@ -90,7 +90,10 @@ export interface FeatureContext {
   /** Drops what every feature keeps for a removed machine (onForget). */
   forget(machine: string): void;
 
-  /** Sends data to every page as {t: "plugin", plugin: <id>, m, data}. */
+  /** Sends data as {t: "plugin", plugin: <id>, m, data} to every page whose
+   * caller may read the feature's routes of machine m, or with no machine
+   * its routes of the hub's own, as a request to them would be let through
+   * (grants, tags, device class; access/caller.ts mayHear). */
   broadcast(data: unknown, machine?: string): void;
 
   /** Calls an action of a protocol on a machine (kernel/agent.ts). */

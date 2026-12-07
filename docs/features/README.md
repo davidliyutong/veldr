@@ -51,6 +51,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 50 | [Database viewer](50-database-viewer.md) | Default-off tabs of PostgreSQL, MySQL and MongoDB connections opened by the hub with credentials encrypted on its host, and of SQLite files on any machine, read-only until asked, told by their header from the editor; tables, filtered and sorted pages, single-row edits that never overwrite a change made meanwhile. |
 | 51 | [Whiteboard](51-whiteboard.md) | Excalidraw tabs whose boards the hub keeps in SQLite, bound to any workspaces: autosave and Cmd/Ctrl+S with version checks, renames apart from scene saves, a landing of recent boards for new tabs, a sidebar panel of every board. |
 | 52 | [UI components and interaction rules](52-ui-components.md) | The kit every page and plugin draws with (switches, choices, statuses, rows, dialogs, empty and failed states), one meaning per state, feedback and confirmations for actions, and a test that keeps every component styled where it renders. |
+| 53 | [Mobile PWA](53-mobile-pwa.md) | The phone's client of a hub: a home list of what needs the user and what is open in panes, a menu, chat and terminal pages on the browser's history, in the design language at a finger's size; lock-screen notifications of its agents for phones paired through the Cloud, end-to-end encrypted to each phone's push key and relayed by the Cloud the hub is signed in to. |
 
 ## Writing a feature document
 

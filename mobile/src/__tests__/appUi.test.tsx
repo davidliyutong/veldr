@@ -11,10 +11,28 @@ import { setLocale, t } from '../i18n/index.ts';
 import { zhCN } from '../i18n/zh-CN.ts';
 import { MobileActionUncertainError, type MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
+import { APPEARANCE_KEY } from '../app/appearance.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 import { pairingErrorText } from '../ui/pairingText.ts';
+import { navigate } from '../app/navigation.ts';
+import type { NavStack } from '../app/nav.ts';
+import { pickCurtainForm } from '../../../web/src/components/terminalPreview/form.ts';
+import { storage } from '../../../web/src/brand.ts';
+import {
+  CurtainMode,
+  previewKey,
+  TERMINAL_PREVIEW_STORAGE_KEY,
+  useTerminalPreviewState,
+} from '../../../web/src/components/terminalPreview/state.ts';
+import { terminalComposerId } from '../../../web/src/components/terminalPreview/terminalComposer.ts';
+import { draftOf, keepDraft } from '../../../web/src/conversation/composer/drafts.ts';
+import { inputHistory, recordInput } from '../../../web/src/conversation/inputHistory.ts';
+import type { ChatSource } from '../../../web/src/conversation/source.ts';
+import { clientScope, scopedKey } from '../../../web/src/lib/clientScope.ts';
 import { createFakeLink } from './fakeLink.ts';
 import { hubRig, type Cleanups } from './hubRig.ts';
+import { at, button, openRow, row, startAt } from './screens.ts';
+import { teardown } from './teardown.ts';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -35,20 +53,22 @@ const DEV_USER: CloudUser = {
   oidc_linked: false,
 };
 
-afterEach(async () => {
-  if (mountedRoot) {
-    act(() => {
-      mountedRoot!.unmount();
-    });
-    mountedRoot = null;
-  }
-  if (container) {
-    container.remove();
-    container = null;
-  }
-  setLocale('en');
-  while (cleanups.length > 0) await cleanups.pop()!();
-});
+afterEach(() =>
+  teardown(
+    () => {
+      const r = mountedRoot;
+      mountedRoot = null;
+      if (r) act(() => r.unmount());
+    },
+    () => {
+      container?.remove();
+      container = null;
+    },
+    () => setLocale('en'),
+    // Each cleanup runs, also after one that failed.
+    () => teardown(...cleanups.splice(0).reverse()),
+  ),
+);
 
 /** A cloud with no signed-in session. */
 const signedOutCloud = () =>
@@ -94,11 +114,11 @@ async function setInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: 
   });
 }
 
-/** Renders the app signed out on the Hubs tab. */
-async function renderSignedOut(props: Partial<Parameters<typeof App>[0]> = {}) {
+/** Renders the app signed out on the menu's Hubs and pairing page. */
+async function renderSignedOut(props: Partial<Parameters<typeof App>[0]> = {}, stack: NavStack = at({ page: 'menu', menu: 'hubs' })) {
+  startAt(stack);
   useMobileStore.setState({
     locale: 'en',
-    tab: 'hubs',
     account: null,
     pairings: [],
     activeHubId: null,
@@ -120,8 +140,9 @@ async function renderSignedOut(props: Partial<Parameters<typeof App>[0]> = {}) {
   return { store, root: container };
 }
 
-/** Pastes text into the pairing field and submits it. */
+/** Pastes text into the pairing field (the pairing page's) and submits it. */
 async function pastePairing(root: HTMLElement, text: string): Promise<void> {
+  if (!root.querySelector('#mobile-qr-payload')) act(() => navigate({ page: 'menu', menu: 'pair' }));
   const textarea = root.querySelector('#mobile-qr-payload') as HTMLTextAreaElement;
   await setInputValue(textarea, text);
   await act(async () => {
@@ -130,8 +151,7 @@ async function pastePairing(root: HTMLElement, text: string): Promise<void> {
   });
 }
 
-const buttonByText = (root: HTMLElement, text: string) =>
-  Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
+const buttonByText = button;
 
 describe('Mobile PWA i18n & Responsive UI Shell', () => {
   it('keeps EN and zh-CN translation tables strictly in sync with zero empty entries', () => {
@@ -144,7 +164,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     }
   });
 
-  it('hydrates persisted uncertainActions after reload so Dismiss & Resend work, and switches EN/zh-CN cleanly', async () => {
+  it('hydrates persisted uncertainActions after reload so Put aside & Send again work, and switches EN/zh-CN cleanly', async () => {
     const cloud = signedOutCloud();
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     await store.saveSession({
@@ -177,9 +197,9 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       ],
     });
 
+    startAt(at({ page: 'uncertain' }));
     useMobileStore.setState({
       locale: 'en',
-      tab: 'inbox',
       account: DEV_USER,
       activeHubId: 'hub_1',
       connectionStatus: 'connected',
@@ -202,45 +222,45 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     // Both persisted uncertain actions hydrated from IndexedDB into UI AND opsClient!
     expect(container.textContent).toContain('Approve terraform apply');
     expect(container.textContent).toContain('Ship release notes');
-    expect(container.textContent).toContain(t('status.noiseVerified'));
     expect(opsClient!.getUncertainActions().length).toBe(2);
 
-    // Attach a live link and click "Resend now" on first hydrated uncertain action -> sends cleanly!
+    // Attach a live link: "Send again" on the first asks first, then sends it, once.
     const live = createFakeLink();
     opsClient!.attachLink(live.link);
-    const retryButtons = Array.from(container.querySelectorAll('.uncertain-item .btn.primary')) as HTMLButtonElement[];
+    const first = row(container, 'uncertain:u_reload_1')!;
     await act(async () => {
-      retryButtons[0]!.click();
+      button(first, t('uncertain.retryExplicit'))!.click();
+    });
+    expect(live.sent.length).toBe(0);
+    const dialog = document.querySelector('.modal.dialog') as HTMLElement;
+    expect(dialog.textContent).toContain('Approve terraform apply');
+    await act(async () => {
+      (dialog.querySelector('button.primary') as HTMLButtonElement).click();
       await Promise.resolve();
     });
     expect(live.sent.length).toBe(1);
     expect(live.sent[0]!.op).toBe('chat.approve');
     expect(container.textContent).not.toContain('Approve terraform apply');
 
-    // Click "Dismiss" on second hydrated uncertain action -> removes & persists cleanly!
-    const dismissBtn = container.querySelector('.uncertain-item .btn:not(.primary)') as HTMLButtonElement;
+    // "Put aside" on the second removes it, and so does the session's record.
     await act(async () => {
-      dismissBtn.click();
+      button(row(container!, 'uncertain:u_reload_2')!, t('uncertain.dismiss'))!.click();
       await Promise.resolve();
       await Promise.resolve();
     });
     expect(container.textContent).not.toContain('Ship release notes');
     expect((await store.getSession('acc_1', 'hub_1'))?.uncertainActions).toEqual([]);
 
-    // Navigate to Hubs tab and verify isolated namespace & zh-CN toggle
-    const navButtons = Array.from(container.querySelectorAll('.nav-item'));
-    expect(navButtons.length).toBe(4);
+    // The menu's Appearance switches the language, and keeps it on this phone.
+    act(() => navigate({ page: 'menu', menu: 'appearance' }));
+    expect(container.textContent).toContain(t('appearance.language'));
     await act(async () => {
-      (navButtons[3] as HTMLButtonElement).click();
+      (container!.querySelector('[role="radiogroup"][aria-label="Language"] [data-value="zh-CN"]') as HTMLButtonElement).click();
+      await new Promise((r) => setTimeout(r, 0));
     });
-    expect(container.textContent).toContain(t('pair.title'));
-    expect(container.textContent).toContain('acc_1 / hub_1');
-
-    const langBtn = container.querySelector('.top-actions .icon-btn') as HTMLButtonElement;
-    await act(async () => {
-      langBtn.click();
-    });
-    expect(container.textContent).toContain('扫码配对');
+    expect(container.textContent).toContain(zhCN['appearance.language']);
+    expect(JSON.parse(localStorage.getItem(APPEARANCE_KEY)!)).toMatchObject({ language: 'zh-CN' });
+    localStorage.removeItem(APPEARANCE_KEY);
   });
 
   it('prevents uncertainActions from leaking across Hub/Account switches in App + IndexedDB', async () => {
@@ -275,9 +295,9 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       revoked: false,
     });
 
+    startAt(at({ page: 'hubSwitcher' }));
     useMobileStore.setState({
       locale: 'en',
-      tab: 'hubs',
       account: DEV_USER,
       pairings: [p1, p2],
       activeHubId: 'hub_1',
@@ -314,15 +334,14 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     });
     expect((await store.getSession('acc_1', 'hub_1'))?.uncertainActions.map((u) => u.summary)).toEqual(['Hub 1 Secret Approval']);
 
-    // Switch to Hub Two in UI!
-    const hubChips = Array.from(container.querySelectorAll('.uncertain-item .hub-chip')) as HTMLButtonElement[];
-    const hubTwoBtn = hubChips.find((b) => b.textContent?.includes('Hub Two'))!;
+    // Switch to Hub Two in the Hub switcher.
+    await openRow(container, 'hub:hub_2');
     await act(async () => {
-      hubTwoBtn.click();
       await Promise.resolve();
       await Promise.resolve();
     });
 
+    expect(useMobileStore.getState().activeHubId).toBe('hub_2');
     expect(opsClient!.getUncertainActions()).toEqual([]);
     expect(container.textContent).not.toContain('Hub 1 Secret Approval');
 
@@ -339,6 +358,92 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
 
     expect((await store.getSession('acc_1', 'hub_2'))?.uncertainActions.map((u) => u.summary)).toEqual(['Hub 2 Message']);
     expect((await store.getSession('acc_1', 'hub_1'))?.uncertainActions.map((u) => u.summary)).toEqual(['Hub 1 Secret Approval']);
+
+    // The Hub's page names its isolated namespace.
+    act(() => navigate({ page: 'menu', menu: 'hub', hubId: 'hub_2' }));
+    expect(container.textContent).toContain('acc_1 / hub_2');
+  });
+
+  it('keeps what the web UI’s modules hold by a terminal’s or a chat’s ids apart per Hub, and forgets a removed Hub’s', async () => {
+    const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    const pairing = (hubId: string, hubName: string, fill: number) =>
+      store.savePairing({
+        accountId: 'acc_1',
+        hubId,
+        hubName,
+        hubPubkey: base64UrlEncode(new Uint8Array(32).fill(fill)),
+        deviceId: 'dev_1',
+        deviceName: 'Phone',
+        directEndpoints: [],
+        pushRoutingId: null,
+        pushPubkey: null,
+        pairedAt: fill,
+        revoked: false,
+      });
+    const p1 = await pairing('hub_1', 'Hub One', 1);
+    const p2 = await pairing('hub_2', 'Hub Two', 2);
+    startAt(at({ page: 'menu', menu: 'hub', hubId: 'hub_1' }));
+    useMobileStore.setState({
+      locale: 'en',
+      account: DEV_USER,
+      pairings: [p1, p2],
+      activeHubId: 'hub_1',
+      connectionStatus: 'disconnected',
+      uncertainActions: [],
+    });
+    useTerminalPreviewState.getState().resetAll();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    await act(async () => {
+      mountedRoot!.render(<App cloud={signedOutCloud()} store={store} autoConnect={false} />);
+      await Promise.resolve();
+    });
+
+    // Hub One's terminal t1 on machine local: its preview's form, its Send to
+    // Terminal bar's input, a chat's draft.
+    expect(clientScope()).toBe('acc_1/hub_1');
+    const chat = (): ChatSource => ({ id: scopedKey('c1') }) as ChatSource;
+    pickCurtainForm('local', 't1', CurtainMode.Cli);
+    recordInput(terminalComposerId('local', 't1'), 'hub one secret');
+    keepDraft(chat(), { text: 'hub one draft', attachments: [], attachedFiles: [], mentions: [] }, false);
+    const hub1Form = previewKey('local', 't1');
+
+    // Hub Two has a machine and a terminal of the same ids: none of it.
+    act(() => useMobileStore.getState().setActiveHub('hub_2'));
+    expect(clientScope()).toBe('acc_1/hub_2');
+    expect(useTerminalPreviewState.getState().panes[previewKey('local', 't1')]).toBeUndefined();
+    expect(inputHistory(terminalComposerId('local', 't1'))).toEqual([]);
+    expect(draftOf(chat()).text).toBe('');
+    pickCurtainForm('local', 't1', CurtainMode.Fullscreen);
+    recordInput(terminalComposerId('local', 't1'), 'hub two input');
+
+    // Back on Hub One, its own again.
+    act(() => useMobileStore.getState().setActiveHub('hub_1'));
+    expect(useTerminalPreviewState.getState().panes[previewKey('local', 't1')]?.mode).toBe(CurtainMode.Cli);
+    expect(inputHistory(terminalComposerId('local', 't1'))).toEqual(['hub one secret']);
+    expect(draftOf(chat()).text).toBe('hub one draft');
+
+    // Removing Hub One forgets its; Hub Two's stays.
+    await act(async () => {
+      useMobileStore.getState().setActiveHub('hub_2');
+      await Promise.resolve();
+    });
+    act(() => navigate({ page: 'menu', menu: 'hub', hubId: 'hub_1' }));
+    await openRow(container!, 'remove');
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('button.primary.danger')!.click();
+      await Promise.resolve();
+    });
+    await until(() => useMobileStore.getState().pairings.length === 1);
+    expect(useTerminalPreviewState.getState().panes[hub1Form]).toBeUndefined();
+    const stored = Object.keys(JSON.parse(storage.get(TERMINAL_PREVIEW_STORAGE_KEY) ?? '{}') as object);
+    expect(stored).toEqual([previewKey('local', 't1')]);
+    expect(useTerminalPreviewState.getState().panes[previewKey('local', 't1')]?.mode).toBe(CurtainMode.Fullscreen);
+    expect(inputHistory(terminalComposerId('local', 't1'))).toEqual(['hub two input']);
+    act(() => useMobileStore.setState({ activeHubId: 'hub_1', pairings: [p1, p2] }));
+    expect(inputHistory(terminalComposerId('local', 't1'))).toEqual([]);
+    expect(draftOf(chat()).text).toBe('');
   });
 
   it('polls QR pairing confirmation in UI until confirmed and pins the Hub public key', async () => {
@@ -403,9 +508,9 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     });
 
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+    startAt(at({ page: 'menu', menu: 'pair' }));
     useMobileStore.setState({
       locale: 'en',
-      tab: 'hubs',
       account: DEV_USER,
       pairings: [],
       activeHubId: null,
@@ -438,11 +543,12 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     const form = textarea.closest('form')!;
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 60));
     });
+    // The device's keys are made (WebCrypto) before the claim and the polls:
+    // waited out, however long a loaded machine takes, not for a fixed time.
+    await until(() => container!.textContent?.includes(t('pair.confirmed')) === true);
 
     expect(pollCalls).toBe(2);
-    expect(container.textContent).toContain(t('pair.confirmed'));
     const pinned = await store.getPairing('acc_1', 'hub_new');
     expect(pinned?.hubPubkey).toBe(hubPubkey);
     expect(pinned?.deviceId).toBe('dev_ui_99');
@@ -702,8 +808,8 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
 
     // Cloud Sign-In card must not render in direct WSS-only mode
     expect(root.querySelector('[data-testid="cloud-auth-card"]')).toBeNull();
-    expect(root.textContent).not.toContain(t('auth.signInTitle'));
-    expect(root.textContent).toContain(t('pair.title'));
+    expect(root.textContent).not.toContain(t('auth.cloudTitle'));
+    expect(row(root, 'pair')!.textContent).toContain(t('hubs.pairNew'));
 
     // Pasting a v1 cloud QR payload explains Cloud is not configured
     const v1 = JSON.stringify({
@@ -836,9 +942,9 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
       else delete (navigator as unknown as { serviceWorker?: unknown }).serviceWorker;
     });
 
+    startAt(at({ page: 'menu', menu: 'notifications' }));
     useMobileStore.setState({
       locale: 'en',
-      tab: 'hubs',
       account: null,
       pairings: [],
       activeHubId: null,
@@ -854,14 +960,16 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
       await Promise.resolve();
     });
 
-    // Wait for /api/info + /api/auth/me -> push enable button becomes enabled without passing vapidPublicKey prop!
-    await until(() => {
-      const btn = buttonByText(container!, t('push.enable'));
-      return btn !== undefined && !btn.disabled;
-    });
+    // Wait for /api/info + /api/auth/me -> the Hub's lock-screen switch becomes usable without passing vapidPublicKey prop!
+    const pushSwitch = () =>
+      container!.querySelector(
+        `[role="switch"][aria-label="${t('push.lockScreenNamed', { hub: 'Push Hub' })}"]`,
+      ) as HTMLButtonElement | null;
+    await until(() => pushSwitch() !== null && !pushSwitch()!.disabled);
+    expect(pushSwitch()!.getAttribute('aria-checked')).toBe('false');
 
     await act(async () => {
-      buttonByText(container!, t('push.enable'))!.click();
+      pushSwitch()!.click();
       await Promise.resolve();
     });
 
@@ -869,16 +977,17 @@ describe('Cloud Auth (Password + TOTP 2FA + OIDC SSO), Published Hubs & No-Cloud
     expect(subscribedKey).not.toBeNull();
     expect(base64UrlEncode(subscribedKey!)).toBe(vapidB64Url);
     expect((await store.getPairing(DEV_USER.id, 'hub_push_1'))?.pushRoutingId).toBe('rt_from_info_1');
+    await until(() => pushSwitch()!.getAttribute('aria-checked') === 'true');
   });
 });
 
-describe('pairing by code in the Hubs view, without a cloud account', () => {
+describe('pairing by code, without a cloud account', () => {
   it('pastes a pairing text, shows the fingerprint to compare with a countdown, and connects once the Hub approves', async () => {
     const rig = hubRig(cleanups);
     const hub = rig.issueCode();
     const { store, root } = await renderSignedOut({ connectWss: rig.connectTransport });
-    // Signed out, the pairing card still takes a pairing text.
-    expect(root.textContent).toContain(t('auth.signInTitle'));
+    // Signed out, the pairing page still takes a pairing text.
+    expect(root.querySelector('#mobile-auth-username')).not.toBeNull();
 
     await pastePairing(root, rig.offerLink());
     await until(() => root.querySelector('.pair-fingerprint') !== null);
@@ -894,10 +1003,11 @@ describe('pairing by code in the Hubs view, without a cloud account', () => {
     });
     await until(() => root.textContent!.includes(t('pair.paired', { hub: 'Lab Hub' })));
     expect(root.querySelector('.pair-fingerprint')).toBeNull();
-    // The Hub is listed as paired directly, active in the local namespace, and connected.
+    // The Hub's page: paired directly, active in the local namespace, its key pinned, and connected.
+    act(() => navigate({ page: 'menu', menu: 'hub', hubId: rig.identity.hubId }));
     expect(root.textContent).toContain(t('hubs.direct'));
     expect(root.textContent).toContain(`${LOCAL_ACCOUNT_ID} / ${rig.identity.hubId}`);
-    expect(root.textContent).toContain(`Pinned Hub key: ${keyFingerprint(base64UrlDecode(rig.offer().key))}`);
+    expect(row(root, 'key')!.textContent).toContain(keyFingerprint(base64UrlDecode(rig.offer().key)));
     await until(() => useMobileStore.getState().connectionStatus === 'connected');
     expect(useMobileStore.getState().activeHubId).toBe(rig.identity.hubId);
     expect(await store.listPairingsForAccount(LOCAL_ACCOUNT_ID)).toHaveLength(1);
@@ -951,6 +1061,8 @@ describe('pairing by code in the Hubs view, without a cloud account', () => {
       'device_revoked',
       'device_unknown',
       'hub_pubkey_mismatch',
+      'handshake_closed',
+      'handshake_timeout',
       'proto_mismatch',
     ];
     expect(Object.values(PairingErrorCode)).toHaveLength(12);

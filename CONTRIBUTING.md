@@ -10,7 +10,7 @@ Requirements: Bun 1.4.5 (the hub, its machine side and the build's tools in `bac
 make deps            # pnpm install for web/, the extension, desktop/ (with Electron's binary), e2e/ and backend/
 make build           # web UI, extension, native helpers, each platform's executable (hub and machine side, Bun); release archives
 make native          # only the native helpers into dist/native; make native-test runs their tests
-make test            # hub, web and desktop unit tests
+make test            # hub, web, desktop, site and Mobile PWA unit tests
 make test-extended   # every suite's extended tests: real time, programs, compiles (CI runs them too)
 make test-linux      # Linux-specific backend unit/extended/GUI tests inside Docker (from macOS or any Docker host)
 make test-remote     # ship working tree (excluding .env) to LINUX_TEST_HOST and run SUITE=doctor|it|e2e|ci-e2e|win-dockur

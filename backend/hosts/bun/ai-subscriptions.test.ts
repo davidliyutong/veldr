@@ -39,7 +39,7 @@ describe('ai-subscriptions', () => {
 
   // A gate that does not name a kind leaves it unverified: never allowed,
   // whatever its kind declares.
-  test('a kind the gate does not name is not verified', () => {
+  test('a kind the gate does not name is not verified', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ai-subs-gate-'));
     const runner = createBunSubscriptionRunner({
       nodeInstance: 'test',
@@ -59,7 +59,8 @@ describe('ai-subscriptions', () => {
       expect(runner.verified('agy')).toBe(true);
       expect(runner.verified('opencode')).toBe(false);
     } finally {
-      void runner.close();
+      // Closing makes the scratch directory again: it is removed after.
+      await runner.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

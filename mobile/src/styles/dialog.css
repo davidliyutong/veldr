@@ -1,0 +1,40 @@
+/* The kit's dialogs (web/src/ui/Dialog.tsx, styled by the web UI's
+   overlays.css and dialogs.css) on a phone: a sheet at the screen's foot on
+   the sidebar's grey, as a session's actions (ui/sheet.css); no shadow: the
+   backdrop sets it apart. */
+.modal-backdrop {
+  align-items: flex-end;
+  padding: 0;
+}
+.modal.dialog {
+  width: 100%;
+  max-width: var(--page-max);
+  max-height: 85vh;
+  overflow-y: auto;
+  padding-bottom: var(--safe-bottom);
+  border: none;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  background: var(--bg-1);
+  box-shadow: none;
+}
+.modal.dialog .modal-head {
+  height: var(--touch-bar);
+  padding: 0 4px 0 var(--page-x);
+  border-bottom: var(--ds-metric-divider) solid var(--line);
+  font-weight: 600;
+}
+.modal.dialog .modal-head .icon {
+  min-width: var(--touch-bar);
+  height: var(--touch-bar);
+}
+.modal.dialog .dialog-body {
+  padding: 14px var(--page-x) 4px;
+  color: var(--fg-dim);
+}
+.modal.dialog .dialog-actions {
+  padding: 14px var(--page-x) 16px;
+}
+.modal.dialog .dialog-actions button {
+  min-height: var(--touch-ctl);
+  border-radius: var(--radius);
+}

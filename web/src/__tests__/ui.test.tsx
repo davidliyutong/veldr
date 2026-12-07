@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-import { t } from '../i18n';
+import { locale, t } from '../i18n';
 import {
   CopyButton,
   Dialog,
@@ -22,6 +22,7 @@ import {
   Tabs,
   ago,
   isProblem,
+  since,
   toneOf,
   useAsyncAction,
 } from '../ui';
@@ -145,6 +146,17 @@ describe('the UI kit', () => {
     const now = Date.parse('2026-01-01T00:00:00Z');
     expect(ago(now - 2000, now)).toBe(t('ui.justNow'));
     expect(ago(now - 3 * 60_000, now)).toMatch(/3/);
+    // A time to come is told as one.
+    expect(ago(now + 3 * 60_000, now)).toBe(new Intl.RelativeTimeFormat(locale, { numeric: 'auto' }).format(3, 'minute'));
+  });
+
+  it('tells a time that can only have passed never as one to come', () => {
+    const now = Date.parse('2026-01-01T00:00:00Z');
+    expect(since(now - 3 * 60_000, now)).toBe(ago(now - 3 * 60_000, now));
+    expect(since(now - 2 * 86_400_000, now)).toBe(ago(now - 2 * 86_400_000, now));
+    // Stamped by a clock ahead of this one, or after now was read: just now.
+    expect(since(now + 3 * 60_000, now)).toBe(t('ui.justNow'));
+    expect(since(now + 10 * 86_400_000, now)).toBe(t('ui.justNow'));
   });
 
   it('opens a row with one button beside its actions, the actions on hover when asked', () => {

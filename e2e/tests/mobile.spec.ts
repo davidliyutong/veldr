@@ -51,9 +51,14 @@ test('a phone paired as mobile works a terminal of the hub through its WSS endpo
   });
   expect(session.noise.mode).toBe('normal');
   const output: string[] = [];
-  const ops = new MobileOpsClient({
+  const decoder = new TextDecoder();
+  // The output as a terminal view takes it: bytes, acknowledged once read.
+  const ops: MobileOpsClient = new MobileOpsClient({
     onEvent: (ev: MobileWireEvent) => {
-      if (ev.event === 'terminal.output' && ev.data.terminal === shell.address) output.push(String(ev.data.chunk));
+      if (ev.event !== 'terminal.output' || ev.data.terminal !== shell.address) return;
+      const data = ev.data.data as Uint8Array;
+      output.push(decoder.decode(data, { stream: true }));
+      void ops.ackTerminal('local', shell.address, ev.data.s as number, data.byteLength).promise;
     },
   });
   ops.attachLink(new HubOpsLink(session, { hubId: instance.hubId, slug: paths.slug }));

@@ -1,6 +1,7 @@
 // The machines' backends and the clients of /api/v1/term: a backend per
-// machine a client followed, kept until the machine is removed or the hub
-// stops; a client per channel.
+// machine a client or the hub followed, kept until the machine is removed or
+// the hub stops; a client per channel. The hub follows a machine itself
+// (observe) to have its terminals' agents detected while no client does.
 import type { Logger } from '#shared/lib/log.ts';
 import type { CoreChoice } from '#shared/proto/agentproto/index.ts';
 import type { Caller } from '#kernel/access/caller.ts';
@@ -30,6 +31,7 @@ export interface SwitchboardDeps {
   sessions: () => boolean;
   onSessionsChange: (changed: () => void) => () => void;
   onReady?: (m: Machine, ready: boolean) => void;
+  onDoc?: (machine: string, name?: string) => void;
   coreChoice?: (m: Machine) => CoreChoice;
   timing: Timing;
   maxBuffered: number;
@@ -38,6 +40,8 @@ export interface SwitchboardDeps {
 export class Switchboard {
   private readonly backends = new Map<string, Backend>();
   private readonly clients = new Set<TermClient>();
+  /** How many of the hub's observers follow each machine (observe). */
+  private readonly observers = new Map<string, number>();
   /** Ends with the hub: every backend's connection, every client. */
   private readonly life = new AbortController();
   private readonly d: SwitchboardDeps;
@@ -52,8 +56,28 @@ export class Switchboard {
     if (!b) {
       b = new Backend(id, { ...this.d, signal: this.life.signal });
       this.backends.set(id, b);
+      if (this.observers.has(id)) b.setHeld(true);
     }
     return b;
+  }
+
+  /** Follows machine id for the hub until the function returned is called:
+   * its backend keeps its connection to a terminal core that runs, and the
+   * detection of its agents, also without clients (Backend.setHeld). One
+   * backend per machine, whatever the number of observers; a machine
+   * removed and added again under the same id is followed again. */
+  observe(id: string): () => void {
+    this.observers.set(id, (this.observers.get(id) ?? 0) + 1);
+    if (!this.life.signal.aborted) this.backend(id).setHeld(true);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const n = (this.observers.get(id) ?? 1) - 1;
+      if (n > 0) return void this.observers.set(id, n);
+      this.observers.delete(id);
+      this.backends.get(id)?.setHeld(false);
+    };
   }
 
   /** A machine's backend; undefined when it has none. */
@@ -68,6 +92,8 @@ export class Switchboard {
     const b = this.backends.get(id);
     this.backends.delete(id);
     b?.close();
+    // Observed still: a machine added again under the id is followed.
+    if (this.observers.has(id) && !this.life.signal.aborted) this.backend(id);
   }
 
   /** Ends a backend's wait before its next try (its machine connected). */

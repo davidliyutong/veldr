@@ -5,7 +5,8 @@
 //   - `push_keys`:   non-extractable HPKE push private keys per `(accountId, hubId)` (read by Service Worker!)
 //   - `pairings`:    paired Hub records with pinned Hub static public key, scoped by `(accountId, hubId)`
 //   - `sessions`:    active session lease & uncertain-action queue, scoped by `(accountId, hubId)`
-//   - `ui_state`:    inbox seen markers, selected chat/terminal & drafts, scoped by `(accountId, hubId)`
+//   - `ui_state`:    the page shown and the workspace, chat or terminal selected, scoped by `(accountId, hubId)`
+//   - `prefs`:       the phone's own choices the Service Worker needs (the language notifications are worded in)
 //
 // Zero DOM-only dependencies so both the main PWA and Service Worker (`sw.ts`)
 // open and read the exact same IndexedDB stores cleanly.
@@ -20,16 +21,20 @@ import {
   type PersistedPushKeyRecord,
 } from './keys.ts';
 
-export const IDB_VERSION = 1;
+/** 2 added `prefs`; an upgrade only creates the stores a database lacks. */
+export const IDB_VERSION = 2;
 
 /** The namespace's account of hubs paired directly by code over their WSS
  * endpoint (`../auth/directPairing.ts`), which belong to no cloud account.
  * Cloud account ids never take this value. */
 export const LOCAL_ACCOUNT_ID = 'local';
 
-export type StoreName = 'device_keys' | 'push_keys' | 'pairings' | 'sessions' | 'ui_state';
+export type StoreName = 'device_keys' | 'push_keys' | 'pairings' | 'sessions' | 'ui_state' | 'prefs';
 
-const ALL_STORES: readonly StoreName[] = ['device_keys', 'push_keys', 'pairings', 'sessions', 'ui_state'];
+const ALL_STORES: readonly StoreName[] = ['device_keys', 'push_keys', 'pairings', 'sessions', 'ui_state', 'prefs'];
+
+/** The key of the language choice in `prefs`. */
+const LANGUAGE_PREF = 'language';
 
 export interface DirectEndpointRecord {
   readonly kind: 'wss' | 'rtc' | 'lan';
@@ -61,7 +66,7 @@ export interface HubPairingRecord {
 
 export interface UncertainActionRecord {
   readonly id: string;
-  readonly kind: 'approval' | 'chat' | 'terminal';
+  readonly kind: 'approval' | 'chat' | 'terminal' | 'session';
   readonly targetId: string;
   readonly summary: string;
   readonly payload: Record<string, unknown>;
@@ -83,16 +88,18 @@ export interface IsolatedSessionRecord {
   readonly uncertainActions: readonly UncertainActionRecord[];
 }
 
-/** UI workspace state strictly scoped to `(accountId, hubId)`. */
+/** Where the user was on a Hub, strictly scoped to `(accountId, hubId)`:
+ * shown again at the next start (app/uiState.ts). */
 export interface IsolatedUiStateRecord {
   readonly nsKey: string;
   readonly accountId: string;
   readonly hubId: string;
-  readonly activeTab: 'inbox' | 'chat' | 'terminal' | 'hubs';
+  /** The page shown: a chat's, a terminal's, else the home list. */
+  readonly activeTab: 'home' | 'chat' | 'terminal';
   readonly selectedChatId: string | null;
+  readonly selectedChatMachineId?: string | null;
   readonly selectedTerminalId: string | null;
-  readonly chatDrafts: Readonly<Record<string, string>>;
-  readonly seenEventIds: readonly string[];
+  readonly selectedTerminalMachineId?: string | null;
   readonly updatedAt: number;
 }
 
@@ -133,7 +140,7 @@ export class BrowserIndexedDbDriver implements MobileIdbDriver {
     if (typeof indexedDB === 'undefined') {
       return Promise.reject(new Error('IndexedDB is unavailable in this environment'));
     }
-    this.dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
       const req = indexedDB.open(this.dbName, IDB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
@@ -143,13 +150,24 @@ export class BrowserIndexedDbDriver implements MobileIdbDriver {
           }
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        // A newer version of the app (a page, or its Service Worker) upgrades
+        // the database: this connection steps aside, and the next use opens
+        // it again.
+        db.onversionchange = () => {
+          db.close();
+          if (this.dbPromise === opening) this.dbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => {
         this.dbPromise = null;
         reject(req.error ?? new Error('Failed to open IndexedDB'));
       };
     });
-    return this.dbPromise;
+    this.dbPromise = opening;
+    return opening;
   }
 
   async get<T>(store: StoreName, key: string): Promise<T | undefined> {
@@ -445,6 +463,11 @@ export class MobileNamespaceStore {
     return all.filter((p) => p.accountId === accountId).sort((a, b) => b.pairedAt - a.pairedAt);
   }
 
+  /** Every account's pairings (the Service Worker renews their push subscription). */
+  async listAllPairings(): Promise<HubPairingRecord[]> {
+    return this.driver.getAll<HubPairingRecord>('pairings');
+  }
+
   // ---- Sessions isolated by (accountId, hubId) ----
 
   async saveSession(record: Omit<IsolatedSessionRecord, 'nsKey'>): Promise<IsolatedSessionRecord> {
@@ -473,6 +496,21 @@ export class MobileNamespaceStore {
     const rec = await this.driver.get<IsolatedUiStateRecord>('ui_state', encodeNamespaceKey(accountId, hubId));
     if (!rec || rec.accountId !== accountId || rec.hubId !== hubId) return undefined;
     return rec;
+  }
+
+  // ---- The phone's own choices (not of an account or a Hub) ----
+
+  /** Keeps the app's language choice ('auto', or a locale), which the
+   * Service Worker words notifications in: it cannot read the page's
+   * localStorage. */
+  async saveLanguage(choice: string): Promise<void> {
+    await this.driver.put('prefs', LANGUAGE_PREF, choice);
+  }
+
+  /** The language choice kept by saveLanguage, if any. */
+  async getLanguage(): Promise<string | undefined> {
+    const v = await this.driver.get<unknown>('prefs', LANGUAGE_PREF);
+    return typeof v === 'string' ? v : undefined;
   }
 
   // ---- Namespace & Account Purge ----

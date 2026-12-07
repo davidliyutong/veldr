@@ -6,12 +6,13 @@ The web UI follows one design language: neutral greys, one accent for focus, sel
 
 ## Goals / non-goals
 
-Goals: one file of colors, themes, materials, sizes and terminal palettes, read by the web UI, the hub and the desktop shell without a build step; sizes that scale with the UI font size; a theme or a material added as an entry of that file. Non-goals: themes that change the colors of backgrounds or text; user-defined themes; materials in browsers.
+Goals: one file of colors, themes, materials, sizes and terminal palettes, read by the web UI, the Mobile PWA, the hub and the desktop shell without a build step; sizes that scale with the UI font size; a theme or a material added as an entry of that file. Non-goals: themes that change the colors of backgrounds or text; user-defined themes; materials in browsers.
 
 ## Design
 
-- `spec/tokens.json` holds each color's light and dark value, grouped by purpose, the color themes and the window materials (the first of each the default), the terminals' default palettes and the sizes.
+- `spec/tokens.json` holds each color's light and dark value, grouped by purpose, the color themes and the window materials (the first of each the default), the terminals' default palettes, the sizes and the touch sizes.
 - `backend/scripts/tokens.ts` (`make tokens`) writes the checked-in `web/src/tokens.css`: `--ds-*` properties per theme (`data-theme`) and color theme (`data-accent`), sizes in `rem`. `--check`, run by `scripts/check.sh`, fails on a stale file.
+- **Touch sizes** (`touch`: its root font size and the sizes of a row, a bar, a control and a key, in CSS pixels at that root) are for a finger rather than a pointer: `--ds-touch-root` (16 px) and `--ds-touch-row`, `--ds-touch-header`, `--ds-touch-control`, `--ds-touch-key` in rem of that root. The Mobile PWA ([53](53-mobile-pwa.md#visual-design)) sets its root font size to the touch root, so the chrome's rem sizes and type scale grow alike, and draws with the same tokens, the web UI's short variables (`web/src/styles/vars.css`) and no color of its own. The desktop app does not use them; `size` stays in rem of `font.root`, which `web/src/lib/sizes.ts` and the shell's title bar compute with.
 - The hub reads `tokens.json` itself (`backend/kernel/config/ui/tokens.ts`): palettes as defaults of `terminal.colors.*`, theme ids as the values of `appearance.colorTheme`, material ids as the values of `window.material`.
 - `web/src/styles/base.css` defines the chrome's short variables from the tokens: among them the type scale (`--fs-xs` to `--fs-display`) and the radii (`--radius-xs` for a mark such as a bar or a match, `--radius-sm`, `--radius`, `--radius-lg`), which every font size and radius of the other stylesheets names; `backend/scripts/css-tokens.ts --check` fails on a literal one ([52](52-ui-components.md#sizes-come-from-the-tokens)). The accent marks only focus, selection, a place's one primary button, badges and an agent waiting for the user; the active tab adds an outline, so it stands out by more than color (WCAG 1.4.11).
 
@@ -43,10 +44,11 @@ A theme is two independent choices: the color theme (the accent) and the window 
 ## Failure modes
 
 - **`tokens.json` edited without `make tokens`** → `make check` fails naming the stale file.
+- **A color, shadow or backdrop filter in the Mobile PWA's stylesheets** → `backend/scripts/css-tokens.ts --check` names the file and line.
 - **A token removed while CSS uses it** → the property falls back, visibly.
 - **A material the system does not have** (Linux, Windows before 11 22H2, a browser, an id of a newer client) → the window and the page stay opaque; the settings hide the rows where the shell draws none.
 - **The shell and the page get a change at different moments** → for that moment the page is see-through over the opaque window background (a darker shade) or opaque over the material (no change); both settle when each has the setting.
 
 ## Testing
 
-`backend/scripts/tokens.test.ts` (parsing, output, `--check`, what materials it refuses), `backend/kernel/config/ui/ui.test.ts` (themes, materials and terminal defaults), `web/src/__tests__/tokens.test.ts`, `fileIcons.test.ts` and `highlight.test.ts` (contrast), `theme.test.ts` (a material shown only where the shell draws it, every float kept opaque), `vt.test.ts` and `termPane.test.ts` (see-through terminals), `desktop/src/preload.test.ts` and `follow.test.ts` (the materials of each system, the setting).
+`backend/scripts/tokens.test.ts` (parsing, output, the touch sizes, `--check`, what materials it refuses), `backend/kernel/config/ui/ui.test.ts` (themes, materials and terminal defaults), `web/src/__tests__/tokens.test.ts`, `fileIcons.test.ts` and `highlight.test.ts` (contrast), `theme.test.ts` (a material shown only where the shell draws it, every float kept opaque), `vt.test.ts` and `termPane.test.ts` (see-through terminals), `desktop/src/preload.test.ts` and `follow.test.ts` (the materials of each system, the setting).

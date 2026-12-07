@@ -2,7 +2,10 @@
 // browser UI, the desktop app's page and shell): machines, program windows,
 // agents, settings, keybindings, VS Code's bridge, downloads. Terminals
 // have their own channel (/api/v1/term). Messages are JSON objects with a
-// type t; what arrives is dispatched by t to whoever handles it.
+// type t; what arrives is dispatched by t to whoever handles it. A message
+// about a machine or a plugin reaches only the pages whose caller may read
+// it as a request would (docs/features/08-web-access-and-security.md): each
+// sender asks the page's caller.
 import type { Logger } from '#shared/lib/log.ts';
 import type { Access, AccessChangeEvent, Level } from './access/index.ts';
 import type { Caller } from './access/caller.ts';
@@ -165,6 +168,12 @@ export class Pages {
   broadcast(msg: object, to?: (p: Page) => boolean): void {
     const text = JSON.stringify(msg);
     for (const p of this.pages) if (!to || to(p)) p.sendText(text);
+  }
+
+  /** Runs fn for every connected page: what differs by its caller's grants
+   * (the machines it may know of). */
+  each(fn: (p: Page) => void): void {
+    for (const p of [...this.pages]) fn(p);
   }
 
   /** Re-evaluates live authorization for every connected page immediately

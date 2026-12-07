@@ -3,11 +3,12 @@
 // and serves only `client.sock`.
 import { describe, expect, test } from 'bun:test';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { runDir } from '#shared/host/hostdirs.ts';
 import { dataDir } from '#shared/lib/brand.ts';
 import { extended } from '#shared/testdata/extended.ts';
+import { removeAtEnd, tempDir } from '#shared/testdata/tempdir.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublink/hello.ts';
 import { openClientSession } from '#shared/proto/hublink/session.ts';
@@ -21,6 +22,15 @@ import type { RemoteStatus } from '#kernel/hublink/remote-types.ts';
 import { callSocketOwner } from '#kernel/hublink/socket-owner.ts';
 import { describedFeatures } from '#hosts/common/compose.ts';
 import { cloudFlagsRefusal, OPTIONS, urlFlagsRefusal, wssFlagsRefusal } from './serve.ts';
+
+/** A home for serve's instances; it and their runtime directories (outside
+ * the home when its path is long: runDir) are removed when the test run
+ * ends. */
+function serveHome(prefix: string, ...instances: string[]): string {
+  const home = tempDir(prefix);
+  for (const inst of instances) removeAtEnd(runDir(join(home, dataDir(inst))));
+  return home;
+}
 
 /** Starts `serve` on a new instance in home and resolves with its ready line. */
 function startServe(
@@ -141,7 +151,7 @@ describe('serve', () => {
 
   // The executable refuses to start with credentials in a download URL or with removed browser flags.
   test('the hub refuses credentials in download URLs and removed browser flags', () => {
-    const home = mkdtempSync(join(tmpdir(), 'serve-url-'));
+    const home = serveHome('serve-url-', 'e2e-serve-url', 'e2e-serve-flag');
     try {
       for (const args of [
         ['--npm-registry', 'https://u:p@mirror.example/npm'],
@@ -174,8 +184,8 @@ describe('serve', () => {
   test.skipIf(process.platform === 'win32')(
     'headless serve binds only client.sock (0600) with no TCP listener',
     async () => {
-      const home = mkdtempSync(join(tmpdir(), 'serve-sock-'));
       const inst = `e2e-sock-${process.pid}`;
+      const home = serveHome('serve-sock-', inst);
       const child = spawn(process.execPath, [join(import.meta.dir, 'main.ts'), 'serve', '--instance', inst, '--parent-stdio'], {
         env: { PATH: process.env.PATH ?? '', HOME: home },
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -251,8 +261,8 @@ describe('serve', () => {
     'with --wss-listen a paired mobile device reaches the hub over WSS, the only TCP port it binds',
     async () => {
       if (process.platform === 'win32') return; // pairing goes through client.sock
-      const home = mkdtempSync(join(tmpdir(), 'serve-wss-'));
       const inst = `e2e-wss-${process.pid}`;
+      const home = serveHome('serve-wss-', inst);
       const { child, ready } = startServe(home, inst, ['--wss-listen', '127.0.0.1:0', '--machine', 'none']);
       let firstPin = '';
       try {
@@ -348,8 +358,8 @@ describe('serve', () => {
     'an administrator turns the WSS endpoint on and off with PUT /api/backend/settings',
     async () => {
       if (process.platform === 'win32') return; // pairing goes through client.sock
-      const home = mkdtempSync(join(tmpdir(), 'serve-remote-'));
       const inst = `e2e-remote-${process.pid}`;
+      const home = serveHome('serve-remote-', inst);
       const hello = {
         proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
         api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
