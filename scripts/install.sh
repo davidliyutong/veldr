@@ -358,6 +358,9 @@ fi
 
 ARCHIVE="${SLUG}-${PLATFORM}.tar.gz"
 MEMBER="${SLUG}-${PLATFORM}/${SLUG}"
+# The WebRTC helper the hub runs for the Cloud's direct connections, beside
+# it where a compiled hub looks; a release before it was packaged has none.
+RTC_MEMBER="${SLUG}-${PLATFORM}/${SLUG}-rtc"
 
 umask 077
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/${SLUG}-install.XXXXXX")
@@ -371,6 +374,7 @@ trap 'exit 1' HUP INT TERM
 SUMS_FILE="$TMP_DIR/SHA256SUMS"
 ARCHIVE_FILE="$TMP_DIR/$ARCHIVE"
 EXTRACTED_BIN="$TMP_DIR/$SLUG"
+EXTRACTED_RTC="$TMP_DIR/${SLUG}-rtc"
 
 info "Fetching release manifest (${TAG:-latest}) for ${PLATFORM}"
 fetch_file "${BASE_URL}/SHA256SUMS" "$SUMS_FILE" "$MAX_SUMS" 30
@@ -379,6 +383,7 @@ WANT_ARCHIVE=$(lookup_sum "$SUMS_FILE" "$ARCHIVE")
 WANT_EXE=$(lookup_sum "$SUMS_FILE" "$MEMBER")
 [ -n "$WANT_ARCHIVE" ] || err "SHA256SUMS at ${BASE_URL} has no archive entry for ${ARCHIVE} (is a ${SLUG} release published for ${TAG:-latest}?)"
 [ -n "$WANT_EXE" ] || err "SHA256SUMS at ${BASE_URL} has no executable entry for ${MEMBER}"
+WANT_RTC=$(lookup_sum "$SUMS_FILE" "$RTC_MEMBER")
 
 info "Downloading ${ARCHIVE}"
 fetch_file "${BASE_URL}/${ARCHIVE}" "$ARCHIVE_FILE" "$MAX_ARCHIVE" 300
@@ -392,7 +397,20 @@ gunzip -c "$ARCHIVE_FILE" | tar -xf - -O "$MEMBER" > "$EXTRACTED_BIN" || err "fa
 GOT_EXE=$(sha256_file "$EXTRACTED_BIN")
 [ "$GOT_EXE" = "$WANT_EXE" ] || err "extracted ${SLUG} SHA-256 mismatch: got ${GOT_EXE}, expected ${WANT_EXE}"
 
+if [ -n "$WANT_RTC" ]; then
+  gunzip -c "$ARCHIVE_FILE" | tar -xf - -O "$RTC_MEMBER" > "$EXTRACTED_RTC" || err "failed to extract ${RTC_MEMBER} from ${ARCHIVE}"
+  GOT_RTC=$(sha256_file "$EXTRACTED_RTC")
+  [ "$GOT_RTC" = "$WANT_RTC" ] || err "extracted ${SLUG}-rtc SHA-256 mismatch: got ${GOT_RTC}, expected ${WANT_RTC}"
+fi
+
 mkdir -p "$INSTALL_DIR"
+if [ -n "$WANT_RTC" ]; then
+  STAGED_DEST=$(mktemp "$INSTALL_DIR/.${SLUG}-rtc.XXXXXX")
+  cat "$EXTRACTED_RTC" > "$STAGED_DEST"
+  chmod 755 "$STAGED_DEST"
+  mv -f "$STAGED_DEST" "$INSTALL_DIR/${SLUG}-rtc"
+  STAGED_DEST=""
+fi
 STAGED_DEST=$(mktemp "$INSTALL_DIR/.${SLUG}.XXXXXX")
 cat "$EXTRACTED_BIN" > "$STAGED_DEST"
 chmod 755 "$STAGED_DEST"

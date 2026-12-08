@@ -6,7 +6,7 @@ The executables and libraries of our own that the hub, the machines and the desk
 | --- | --- | --- | --- |
 | `pty-holder/` | C11 process holding one terminal's PTY, so terminals outlive the node ([21](../docs/features/21-terminal-core.md)) | darwin, linux (glibc 2.17 and musl), amd64 and arm64 | embedded per platform in the hub's executable |
 | `quic/` | Go QUIC transport between hub and node ([02](../docs/features/02-multi-machine-transport.md)) | darwin, linux, windows-amd64 | embedded per platform for nodes; beside the hub in the desktop app |
-| `rtc/` | Go/Pion WebRTC transport of hublink ([46](../docs/features/46-remote-mode.md)) | darwin, linux, windows-amd64 | beside the hub in the desktop app |
+| `rtc/` | Go/Pion WebRTC transport of hublink ([46](../docs/features/46-remote-mode.md)) | darwin, linux, windows-amd64 | beside the hub: in each release archive (the glibc build in the musl ones) and in the desktop app |
 | `gui-helper/` | Zig window manager, capture, compositor and keeper of program windows ([14](../docs/features/14-gui-windows.md)) | linux amd64 and arm64, static | embedded in Linux executables |
 | `gpupick/` | C `LD_PRELOAD` library choosing NVIDIA GPUs ([14](../docs/features/14-gui-windows.md)) | linux amd64 and arm64, glibc 2.17 | embedded in Linux executables |
 

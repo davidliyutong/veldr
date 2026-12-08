@@ -134,7 +134,7 @@ Then, from the repository root:
    curl -fsSI https://mobile.example.com/ | grep -i '^permissions-policy:'
    ```
 
-7. **Connect a hub.** It needs the WebRTC helper `veldr-rtc` beside its executable: the desktop app carries it; for a headless hub build it with `native/build.sh release rtc` and copy `dist/native/rtc-<os>-<arch>` beside the hub as `veldr-rtc`, or name it with `VELDR_RTC_BIN`. In **Settings › Remote Access** set `remote.cloud.url` to `https://cloud.example.com` (or start the hub with `--cloud-url`), **Sign in to Cloud** (approve the code at `https://cloud.example.com/device`) and turn on **Publish to Cloud**.
+7. **Connect a hub.** It needs the WebRTC helper `veldr-rtc` beside its executable, which the release archives and the desktop app carry and `install.sh` installs (`VELDR_RTC_BIN` names another). In **Settings › Remote Access** set `remote.cloud.url` to `https://cloud.example.com` (or start the hub with `--cloud-url`), **Sign in to Cloud** (approve the code at `https://cloud.example.com/device`) and turn on **Publish to Cloud**.
 8. **Pair phones.** Open `https://mobile.example.com` (on iOS and iPadOS 16.4 and later, add it to the Home Screen and open it from there to get notifications), sign in, scan the hub's **Pair a Device › Cloud QR** code and confirm the fingerprint on the hub. Lock-screen notifications are switched on per hub in the phone's menu; they reach only phones paired through the Cloud ([53](features/53-mobile-pwa.md#notifications)).
 
 To update, apply new D1 migrations and run `make cloud-deploy`, and run `make mobile-deploy`; phones pick up the new PWA when the page is reloaded or the Home Screen app is closed and reopened. Live logs: `cd cloud && pnpm exec wrangler tail --config wrangler.local.toml`.

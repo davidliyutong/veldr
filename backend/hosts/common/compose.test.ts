@@ -10,9 +10,12 @@ import { PairedDevices } from '#kernel/devices/index.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
-import { waitFor } from '#kernel/testing.ts';
+import { testHub, waitFor } from '#kernel/testing.ts';
+import { hubModules } from '#kernel/config/registry.ts';
+import type { FeatureDef } from '#kernel/feature.ts';
+import { payloads as payloadsOf } from '#kernel/payloads.ts';
 import { rig } from '#features/terminals/testing.ts';
-import { phoneNotifications, selectSpecs } from '#hosts/common/compose.ts';
+import { hubFeatures, phoneNotifications, selectSpecs } from '#hosts/common/compose.ts';
 
 describe('selectSpecs', () => {
   const ssh = (id: string, label = id, target = id): Spec => ({ id, label, kind: 'ssh', target, enabled: true });
@@ -244,4 +247,37 @@ describe('phoneNotifications', () => {
       await r.stop();
     }
   });
+});
+
+// A headless hub is the built-in one without windows (docs/architecture.md):
+// whatever a host passes for resources of its own (the desktop app's AI
+// runtime and its proofs' key), the features, their settings and their
+// routes are the same, so no feature reaches one kind of hub alone.
+test('a headless hub has every feature, setting and route of the built-in one', () => {
+  const payloads = payloadsOf({ files: { get: async () => null } });
+  const shape = (features: FeatureDef[]) => ({
+    features: features.map((f) => f.id),
+    settings: hubModules(features).flatMap((m) => Object.keys(m.settings ?? {})),
+    routes: testHub({ features })
+      .hub.http.app.routes.map((r) => `${r.method} ${r.path}`)
+      .sort(),
+  });
+  const codeServer = { seedDirs: [], offline: false, idle: 0 };
+  const headless = hubFeatures({
+    payloads,
+    controlDir: '/nonexistent',
+    verifyKey: '',
+    codeServer,
+    chatSdk: { seedDirs: [] },
+    ai: { seedDirs: [] },
+  });
+  const builtIn = hubFeatures({
+    payloads,
+    controlDir: '/nonexistent',
+    verifyKey: 'desktop-proof-key',
+    codeServer: { ...codeServer, idle: 20 * 60_000 },
+    chatSdk: { seedDirs: [] },
+    ai: { runtimeDir: '/nonexistent/ai-runtime', seedDirs: [] },
+  });
+  expect(shape(headless)).toEqual(shape(builtIn));
 });
