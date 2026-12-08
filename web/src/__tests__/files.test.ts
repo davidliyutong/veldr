@@ -1110,6 +1110,10 @@ describe('FilesPanel', () => {
             { root: { view: { id: 'ed1', plugin: 'files', kind: 'editor', path: '/home/u/src/main.go' } }, focused: 'view:ed1' },
             { root: { view: { id: 'ed2', plugin: 'files', kind: 'editor', path: '/home/u/src/lib/a.go' } }, focused: 'view:ed2' },
             { root: { preview: { id: 'pv1', path: '/home/u/src/lib/b.go' } }, focused: 'preview:pv1' },
+            {
+              root: { view: { id: 'db1', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/home/u/src/lib/c.db' } },
+              focused: 'view:db1',
+            },
           ],
         },
       ],
@@ -1137,12 +1141,13 @@ describe('FilesPanel', () => {
     answers.move = () => ({ status: 200, json: { paths: ['/home/u/lib'] } });
     await act(async () => moveInto('m', ['/home/u/src/lib'], '/home/u'));
     await flush();
-    expect(shownPaths()).toMatchObject({ ed2: '/home/u/lib/a.go', pv1: '/home/u/lib/b.go' });
+    // A SQLite file's pane of the database viewer moves too.
+    expect(shownPaths()).toMatchObject({ ed2: '/home/u/lib/a.go', pv1: '/home/u/lib/b.go', db1: '/home/u/lib/c.db' });
     expect(lastToast()?.msg).toBe(t('files.moved', { what: 'lib', dir: 'u' }));
     await act(async () => lastToast()!.action!.run());
     await flush();
     expect(changes().at(-1)).toEqual(['rename', { path: '/home/u/lib', to: '/home/u/src/lib' }]);
-    expect(shownPaths()).toMatchObject({ ed2: '/home/u/src/lib/a.go', pv1: '/home/u/src/lib/b.go' });
+    expect(shownPaths()).toMatchObject({ ed2: '/home/u/src/lib/a.go', pv1: '/home/u/src/lib/b.go', db1: '/home/u/src/lib/c.db' });
   });
 
   it('offers to put back what it moved to the trash, also with a node that has no untrash', async () => {

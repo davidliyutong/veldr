@@ -372,10 +372,18 @@ export function followMove(m: string, pairs: ReadonlyArray<readonly [string, str
             const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
             const to = path && afterMoves(pairs, path);
             if (to && to !== path) next = L.setViewFields(next, L.viewKey(leaf.view.id), { path: to });
-          } else if (L.isPluginLeaf(leaf) && leaf.view.plugin === 'databases' && typeof leaf.view.sqlitePath === 'string') {
-            const path = leaf.view.sqlitePath;
-            const to = path && afterMoves(pairs, path);
-            if (to && to !== path) next = L.setViewFields(next, L.viewKey(leaf.view.id), { sqlitePath: to });
+          } else if (
+            // A SQLite file's pane of the database viewer: {source: 'sqlite',
+            // path} (plugins/databases/view.ts, which no plugin imports).
+            L.isPluginLeaf(leaf) &&
+            leaf.view.plugin === 'databases' &&
+            leaf.view.source === 'sqlite' &&
+            typeof leaf.view.path === 'string' &&
+            leaf.view.path
+          ) {
+            const path = leaf.view.path;
+            const to = afterMoves(pairs, path);
+            if (to !== path) next = L.setViewFields(next, L.viewKey(leaf.view.id), { path: to });
           } else if (L.isPreviewLeaf(leaf)) {
             const to = afterMoves(pairs, leaf.preview.path);
             if (to !== leaf.preview.path) next = L.setPreviewPath(next, L.previewKey(leaf.preview.id), to);
