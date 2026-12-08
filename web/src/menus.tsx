@@ -55,7 +55,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { actions, closeCount, current, holdFor, lostText, tabName, tabsAt, workspaceTitle } from './actions';
+import { actions, closeCount, current, holdFor, holdForAll, lostText, tabName, tabsAt, workspaceTitle } from './actions';
 import { dockCurrentTab, isDetachedWindow, openDetachedTab } from './detachedWindow';
 import { CodeIcon } from './components/icons';
 import { describeView, isPluginOn, newTabGroups, paneView } from './plugins/registry';
@@ -75,7 +75,7 @@ import { FileExplorerService, resolveService, serviceRegistry } from './plugins/
 import { conn } from './lib/conn';
 import { terms, useTerms } from './state/terms';
 import * as L from './term/layout';
-import { tabId } from './state/multiSelect';
+import { tabId, wsByMachine } from './state/multiSelect';
 import { moveToSidebar, panelOfView } from './panelPanes';
 
 /** A command's key, as menu items show it; none when it is unbound. */
@@ -662,18 +662,30 @@ function workspacesPanes(m: string, ids: readonly string[]): string[] {
   return (terms.layout(m)?.workspaces ?? []).filter((w) => ids.includes(w.id)).flatMap((w) => w.tabs.flatMap(L.tabPanes));
 }
 
-/** The menu of several workspaces of a machine selected together: close
- * them (one undo; held when terminals end, a confirmation naming them
- * when agents at work would end or from the keyboard). */
-export function workspacesMenu(m: string, ids: string[]): MenuEntry[] {
-  if (useStore.getState().viewOnly || !terms.layout(m)) return [];
+/** The menu of several workspaces selected together, of one machine or
+ * several (wsKey keys): mute or unmute them, close them (one undo; held
+ * when terminals end, a confirmation naming them when agents at work
+ * would end or from the keyboard). */
+export function workspacesMenu(keys: string[]): MenuEntry[] {
+  const by = [...wsByMachine(keys)].filter(([m]) => terms.layout(m));
+  if (useStore.getState().viewOnly || !by.length) return [];
+  const n = by.reduce((c, [, ids]) => c + ids.length, 0);
+  const muted = by.every(([m, ids]) => ids.every((id) => terms.layout(m)!.workspaces.find((w) => w.id === id)?.muted));
+  const hold = holdForAll(by.map(([m, ids]) => [m, workspacesPanes(m, ids)]));
   return [
-    closeItem(
-      m,
-      workspacesPanes(m, ids),
-      { label: t('menu.closeWorkspaces', { n: ids.length }), icon: <X /> },
-      (o) => void actions.closeWorkspaces(m, ids, o),
-    ),
+    {
+      label: t(muted ? 'menu.unmuteWorkspaces' : 'menu.muteWorkspaces', { n }),
+      icon: muted ? <Bell /> : <BellOff />,
+      run: () => actions.muteWorkspaces(keys, !muted),
+    },
+    'sep',
+    {
+      label: t('menu.closeWorkspaces', { n }),
+      icon: <X />,
+      danger: true,
+      ...(hold !== undefined ? { hold } : {}),
+      run: () => void actions.closeWorkspacesOf(keys, { held: hold !== undefined }),
+    },
   ];
 }
 

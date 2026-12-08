@@ -40,6 +40,7 @@ import { installSoftKeyboard } from '../terminal/softKeyboard.ts';
 import { getRememberedTerminalFont, setFitted, setRememberedTerminalFont, useTerminalView } from '../terminal/view.ts';
 import { errorText } from './errorText.ts';
 import { KeyBar } from './KeyBar.tsx';
+import { GestureHint, hintSeen } from './GestureHint.tsx';
 import './terminal.css';
 
 /** A size asked of the core is taken as the terminal's until it tells it,
@@ -545,7 +546,10 @@ export function TerminalScreen({
       theme: live.current.theme,
       fontPx: live.current.fontPx,
       onClosed: setClosed,
-      onSelected: () => setSelection('shown'),
+      onSelected: () => {
+        hintSeen('terminal');
+        setSelection('shown');
+      },
       onError: (msg) => live.current.onError(msg),
       onFailed: () => setFailed(true),
       onOverflow: (o) => live.current.onOverflow?.(o),
@@ -626,6 +630,11 @@ export function TerminalScreen({
           </div>
         </div>
         {overlay}
+        {!selection && !closed && !failed && (
+          <GestureHint id="terminal" className="m-term-hint">
+            {t('hint.terminal')}
+          </GestureHint>
+        )}
         {selection && (
           <div className="m-term-selection" role="status">
             <span>

@@ -382,10 +382,45 @@ button.danger:not(.primary):not(:disabled),
   box-shadow: 0 4px 12px var(--shadow);
   pointer-events: none;
 }
-/* Without motion the fill goes in three steps, a countdown. */
+/* Without motion the fill goes in three steps, and the seconds' worth
+   left are counted down beside it: 3, 2, 1 (a registered integer, which
+   an animation steps through; the menu's held items count too). */
+@property --hold-left {
+  syntax: '<integer>';
+  inherits: false;
+  initial-value: 3;
+}
+@keyframes ui-hold-count {
+  from {
+    --hold-left: 3;
+  }
+  to {
+    --hold-left: 0;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .ui-hold[data-holding]::before {
     animation-timing-function: steps(3, jump-end);
+  }
+  .ui-hold[data-holding]::after {
+    content: counter(hold-left);
+    counter-reset: hold-left var(--hold-left);
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    z-index: 5;
+    min-width: 1.6em;
+    padding: 3px 6px;
+    border-radius: var(--radius-sm);
+    /* The accent, opaque under every window material (a page background
+       would show what it covers through it). */
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: var(--fs-sm);
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    pointer-events: none;
+    animation: ui-hold-count var(--hold-ms, 700ms) steps(3, jump-end) forwards;
   }
 }
 

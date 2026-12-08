@@ -7,6 +7,7 @@
 // (docs/features/53-mobile-pwa.md#selecting-rows).
 import { useEffect, useRef, type MouseEvent, type PointerEvent } from 'react';
 import { LONG_PRESS_MS } from '../terminal/gestures.ts';
+import { hintSeen } from './GestureHint.tsx';
 
 /** How far a finger may move and still hold (px). */
 const SLOP_PX = 10;
@@ -40,6 +41,8 @@ export function useLongPress(onLong: (() => void) | undefined): Partial<LongPres
   const fire = () => {
     cancel();
     fired.current = true;
+    // The gesture is known now: its hint goes.
+    hintSeen('rowHold');
     latest.current?.();
   };
   return {

@@ -670,6 +670,13 @@ describe('FilesPanel', () => {
     expect(changes()[3]).toEqual(['remove', { paths: ['/home/u/src/main.go'] }]);
   });
 
+  it("says in a row's tooltip what it takes, which a viewer is not told", async () => {
+    expect(row('/home/u/src/main.go').title).toBe(t('files.fileHint', { path: '/home/u/src/main.go' }));
+    expect(row('/home/u/src/lib').title).toBe(t('files.folderHint', { path: '/home/u/src/lib' }));
+    await act(async () => useStore.getState().setViewOnly(true));
+    expect(row('/home/u/src/main.go').title).toBe('/home/u/src/main.go');
+  });
+
   it('offers no changes when view only', async () => {
     useStore.getState().setViewOnly(true);
     const labels = menuFor('m', ['/home/u/src/main.go'], () => false)

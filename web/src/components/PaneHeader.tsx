@@ -12,6 +12,7 @@ import { CodeIcon } from './icons';
 import { startPaneDrag } from '../paneDrag';
 import { openMenu } from '../contextMenu';
 import { openPaneMenu, paneMenu } from '../menus';
+import { pathMenu } from '../pathMenu';
 import { isMenuKey, isRenameKey } from '../rowKeys';
 import { PaneActions } from './PaneActions';
 import { PluginBoundary } from './PluginBoundary';
@@ -140,7 +141,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
           <span className="pane-title" title={t('code.paneTitle', { machine, folder: leaf.code.folder || '~' })}>
             {title}
           </span>
-          <PanePath path={leaf.code.folder} home={home} />
+          <PanePath m={m} path={leaf.code.folder} isDir home={home} />
         </>
       ) : L.isPluginLeaf(leaf) ? (
         <PluginHeading m={m} pane={pane} view={leaf.view} home={home} />
@@ -155,7 +156,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
           >
             {title}
           </FileTitle>
-          <PanePath path={leaf.preview.path} displayPath={dirname(leaf.preview.path)} home={home} />
+          <PanePath m={m} path={leaf.preview.path} displayPath={dirname(leaf.preview.path)} home={home} />
         </>
       )}
       <PaneActions m={m} pane={pane} leaf={leaf} zoomed={zoomed} />
@@ -164,8 +165,22 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
 });
 
 /** Clickable path subtitle in a pane header: copies the full path to the
- * clipboard with a confirmation toast while still allowing header drags. */
-function PanePath({ path, displayPath, home }: { path?: string; displayPath?: string; home?: string }) {
+ * clipboard with a confirmation toast while still allowing header drags;
+ * its menu is the path's own (pathMenu: Reveal in Explorer and in the
+ * system's file manager, a terminal there), not the pane's. */
+function PanePath({
+  m,
+  path,
+  displayPath,
+  home,
+  isDir = false,
+}: {
+  m: string;
+  path?: string;
+  displayPath?: string;
+  home?: string;
+  isDir?: boolean;
+}) {
   const down = useRef<{ x: number; y: number } | null>(null);
   const full = path ?? '';
   const shown = shortPath(displayPath ?? full, home);
@@ -174,6 +189,11 @@ function PanePath({ path, displayPath, home }: { path?: string; displayPath?: st
       className={full ? 'pane-cwd copyable' : 'pane-cwd'}
       title={full ? t('pane.copyPathHint', { path: full }) : undefined}
       data-path={full || undefined}
+      onContextMenu={(e) => {
+        if (!full) return;
+        e.stopPropagation();
+        openMenu(e, pathMenu(m, full, isDir));
+      }}
       onPointerDown={(e) => {
         down.current = e.button === 0 ? { x: e.screenX, y: e.screenY } : null;
       }}
@@ -208,7 +228,7 @@ function TerminalHeading({ m, terminal, home }: { m: string; terminal: string; h
       {agent && <AgentIcon kind={agent} className="pane-kind" />}
       <PaneTitle m={m} terminal={terminal} title={terminalTitle(record, terminal)} name={paneName(record)} />
       {agent && <span className="pane-agent">{agent}</span>}
-      <PanePath path={cwd} home={home} />
+      <PanePath m={m} path={cwd} isDir home={home} />
     </>
   );
 }
@@ -263,7 +283,7 @@ function PluginHeading({ m, pane, view, home }: { m: string; pane: string; view:
       <ViewTitle m={m} view={view} className="pane-title" tooltip={(gone) => [d.title, d.path, gone].filter(Boolean).join(' · ')}>
         {d.title}
       </ViewTitle>
-      {d.path && <PanePath path={d.path} home={home} />}
+      {d.path && <PanePath m={m} path={d.path} isDir={d.directory === d.path} home={home} />}
     </>
   );
 }

@@ -28,6 +28,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'settings.git.autoFetch.unit': '分钟',
   'settings.git.confirmSync': '拉取和推送前确认',
   'settings.git.confirmSync.desc': '执行拉取、推送和同步更改前先询问。',
+  'settings.git.confirmCommitAll': '提交全部更改前确认',
+  'settings.git.confirmCommitAll.desc': '没有暂存任何更改就提交时，会先暂存全部更改；在此之前先询问。',
   'settings.git.graphPageSize': 'Git 图每页提交数',
   'settings.git.graphPageSize.desc': '滚动时 Git 图每次读取的提交数。',
   'settings.git.graphPageSize.unit': '个提交',

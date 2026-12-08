@@ -364,6 +364,8 @@ export const en = {
   'list.quoted': '“{name}”',
   'menu.closeTabs': 'Close {n} Tabs',
   'menu.closeWorkspaces': 'Close {n} Workspaces',
+  'menu.muteWorkspaces': 'Mute {n} Workspaces',
+  'menu.unmuteWorkspaces': 'Unmute {n} Workspaces',
   'menu.enableMachines': 'Enable {n} Machines',
   'menu.disableMachines': 'Disable {n} Machines…',
   'menu.removeMachines': 'Remove {n} Machines…',
@@ -603,6 +605,9 @@ export const en = {
   'guard.runningPrograms': '{n} running programs',
   'guard.ends': 'Ends {what}.',
   'guard.close': 'Close',
+  'dialog.dontAsk': "Don't ask again",
+  'dialog.dontAskDone': '“{setting}” is off now; you can turn it back on in Settings.',
+  'dialog.openSetting': 'Open Settings',
   'guard.closeTitle': 'Close these?',
   'guard.closePaneTitle': 'Close this pane?',
   'guard.closeTabTitle': 'Close this tab?',
@@ -1211,6 +1216,9 @@ export const en = {
   'settings.layout.undoClose': 'Undo close for',
   'settings.layout.undoClose.desc':
     'How long, in seconds, closed panes, tabs and workspaces can be brought back with Undo Close; their terminals end when it is over.',
+  'settings.layout.confirmBulkClose': 'Confirm closing several terminals',
+  'settings.layout.confirmBulkClose.desc':
+    'Ask before closing several terminals at once, which Undo Close can bring back. Closing what an agent is working in always asks.',
   'settings.layout.swipeTools': 'Up and down swipe direction',
   'settings.layout.swipeTools.desc':
     'Which way swiping up or down with ⌘ held (Alt on Windows and Linux) goes through the sidebar tools, or the workspaces with the pointer over the left sidebar. Standard: where a page would scroll down picks the item below. Automatic: standard on macOS, reversed on Windows and Linux.',

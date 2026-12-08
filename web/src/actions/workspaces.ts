@@ -12,8 +12,10 @@ import { confirmUnsaved } from '../unsaved';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
 import { editWorkspaceDialog, newWorkspaceDialog } from '../dialog';
+import { wsByMachine } from '../state/multiSelect';
 import {
   confirmBulkClose,
+  confirmBulkCloseAll,
   current,
   ensureVaultReady,
   quotedNames,
@@ -135,6 +137,49 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
         list.length === 1 ? t('closed.workspace', { label: workspaceTitle(m, list[0]) }) : t('closed.workspaces', { n: list.length });
       undoable(m, group, closed, message, (g) => self.undoClose(g), true);
       terms.mutate(m, (l) => ids.reduce((acc, id) => L.closeWorkspace(acc, id), l));
+    },
+
+    /** Closes workspaces of several machines (wsKey of state/multiSelect.ts),
+     * as closeWorkspaces does: each machine's unsaved files and detached
+     * tabs asked about, one question for all of them, one Undo Close. */
+    async closeWorkspacesOf(keys: string[], opts: CloseOptions = {}) {
+      const by = wsByMachine(keys);
+      if (by.size <= 1) {
+        const [m, ids] = [...by][0] ?? [];
+        if (m) await self.closeWorkspaces(m, ids!, opts);
+        return;
+      }
+      const lists = [...by].map(([m, ids]) => {
+        const layout = terms.layout(m);
+        return [m, ids.map((id) => layout?.workspaces.find((w) => w.id === id)).filter((w) => w !== undefined)] as const;
+      });
+      const panesOf = lists.map(([m, list]) => [m, list.flatMap((w) => w.tabs.flatMap(L.tabPanes))] as const);
+      for (const [m, panes] of panesOf) {
+        if (!(await confirmUnsaved(m, panes))) return;
+        if (!isDetachedWindow() && !(await confirmDetachedTabs(m, panes))) return;
+      }
+      const titles = lists.flatMap(([m, list]) => list.map((w) => workspaceTitle(m, w)));
+      const sure = await confirmBulkCloseAll(panesOf, {
+        held: opts.held,
+        title: t('guard.closeWorkspacesTitle', { n: titles.length }),
+        subject: t('guard.workspacesNamed', { names: quotedNames(titles) }),
+        confirm: t('menu.closeWorkspaces', { n: titles.length }),
+      });
+      if (!sure) return;
+      const group = closingGroup();
+      const at = Date.now();
+      const closed = lists.flatMap(([m, list]) => {
+        // What they hold now: another client may have changed them meanwhile.
+        const now = terms.layout(m);
+        return now ? list.flatMap((w) => rememberWorkspace(m, now, w.id, at, group) ?? []) : [];
+      });
+      undoable(lists[0][0], group, closed, t('closed.workspaces', { n: titles.length }), (g) => self.undoClose(g), true);
+      for (const [m, list] of lists) terms.mutate(m, (l) => list.reduce((acc, w) => L.closeWorkspace(acc, w.id), l));
+    },
+
+    /** Mutes or unmutes workspaces of several machines (wsKey). */
+    muteWorkspaces(keys: string[], muted: boolean) {
+      for (const [m, ids] of wsByMachine(keys)) terms.mutate(m, (l) => ids.reduce((acc, id) => L.muteWorkspace(acc, id, muted), l));
     },
 
     /** Names a workspace; an empty name shows its folder's again. */

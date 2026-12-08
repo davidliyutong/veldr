@@ -489,11 +489,29 @@ describe('GitPanel', () => {
       box.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await act(async () => button(t('git.commit.button'))!.click());
-    const req = useDialog.getState().current as { resolve(ok: boolean): void };
-    await act(async () => req.resolve(true));
+    const req = useDialog.getState().current as { check?: string; resolve(ok: boolean, checked?: boolean): void };
+    expect(req.check).toBe(t('dialog.dontAsk'));
+    // Not to be asked again: the setting goes off, and the next commit stages at once.
+    useDialog.setState({ current: undefined });
+    await act(async () => req.resolve(true, true));
     await flush();
     expect(posts.map((p) => p.action)).toEqual(['stage', 'commit']);
     expect(posts[0].body).toEqual({ all: true, repo: ROOT });
+    expect(useSettings.getState().values['git.confirmCommitAll']?.value).toBe(false);
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      set.call(box, 'Again');
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => button(t('git.commit.button'))!.click());
+    await flush();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(posts.map((p) => p.action)).toEqual(['stage', 'commit', 'stage', 'commit']);
+    useSettings.setState((st) => {
+      const values = { ...st.values };
+      delete values['git.confirmCommitAll'];
+      return { values };
+    });
   });
 
   it('hides changes when view only', async () => {

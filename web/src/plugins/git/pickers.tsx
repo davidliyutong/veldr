@@ -23,6 +23,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { confirmDialog } from '../../dialog';
+import { confirmOrStopAsking } from '../../askAgain';
 import { settingValue } from '../../settings';
 import { pick, type PickAnchor, type PickerItem } from '../../components/Picker';
 import { useStore } from '../../state/store';
@@ -282,7 +283,9 @@ export const CONFIRM_SYNC = 'git.confirmSync';
  * on. */
 export async function confirmSync(kind: 'pull' | 'push' | 'sync', target: string): Promise<boolean> {
   if (settingValue(CONFIRM_SYNC) !== true) return true;
-  return confirmDialog({
+  return confirmOrStopAsking({
+    setting: CONFIRM_SYNC,
+    page: 'git',
     title: t(`git.${kind}` as 'git.pull'),
     message: t(`git.confirm.${kind}` as 'git.confirm.pull', { target }),
     confirm: t(`git.${kind}` as 'git.pull'),

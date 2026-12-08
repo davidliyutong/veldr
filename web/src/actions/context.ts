@@ -10,6 +10,8 @@ import { withView } from '../state/panes';
 import { agentOf, agentStatus, terminalTitle } from '../lib/machine';
 import { procName, SHELLS } from '../term/place';
 import { confirmDialog } from '../dialog';
+import { confirmOrStopAsking } from '../askAgain';
+import { settingValue } from '../settings';
 import { closingGroup, extendClosed, notifyUndoClose, rememberClosed, undoMs, type ClosedRecord } from '../closedPanes';
 import { nameList } from '../state/multiSelect';
 import { isSettingsSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from '../paneHistory';
@@ -201,7 +203,8 @@ export function undoable(
   onUndo: (group: number) => void,
   always = false,
 ) {
-  for (const c of closed) for (const a of c.terminals) terms.closeLater(m, a, c.deadline);
+  // Each record's own machine: a closing may span machines.
+  for (const c of closed) for (const a of c.terminals) terms.closeLater(c.m ?? m, a, c.deadline);
   if (!closed.length && !always) return;
   notifyUndoClose(
     group,
@@ -257,9 +260,32 @@ export function lostText(c: CloseCount): string {
  * the text of what ends, undefined when the item needs no hold (nothing
  * ends, or agents at work are among them and a confirmation asks). */
 export function holdFor(m: string, panes: readonly string[]): string | undefined {
-  const c = closeCount(m, panes);
+  return holdForAll([[m, panes]]);
+}
+
+/** Panes of several machines, by machine. */
+export type PanesOf = ReadonlyArray<readonly [m: string, panes: readonly string[]]>;
+
+/** closeCount of panes of several machines, added up. */
+export function closeCountAll(of: PanesOf): CloseCount {
+  const out: CloseCount = { terminals: 0, working: 0, running: 0 };
+  for (const [m, panes] of of) {
+    const c = closeCount(m, panes);
+    out.terminals += c.terminals;
+    out.working += c.working;
+    out.running += c.running;
+  }
+  return out;
+}
+
+/** holdFor of panes of several machines. */
+export function holdForAll(of: PanesOf): string | undefined {
+  const c = closeCountAll(of);
   return c.terminals && !c.working ? t('guard.ends', { what: lostText(c) }) : undefined;
 }
+
+/** The setting that asks before several terminals close at once. */
+const CONFIRM_BULK_CLOSE = 'layout.confirmBulkClose';
 
 /** The guard before panes close (docs/features/52-ui-components.md):
  * resolves with whether to go on. It asks, naming what ends and with the
@@ -268,16 +294,25 @@ export function holdFor(m: string, panes: readonly string[]): string | undefined
  * nothing, or one pane or tab without an agent at work, goes on at once
  * (Undo Close brings it back). `held`: the user held the menu item that
  * said what ends, which is the answer. */
-export async function confirmBulkClose(
-  m: string,
-  panes: readonly string[],
-  opts: { title?: string; confirm?: string; bulk?: boolean; held?: boolean; subject?: string } = {},
-): Promise<boolean> {
+export function confirmBulkClose(m: string, panes: readonly string[], opts: BulkCloseOptions = {}): Promise<boolean> {
+  return confirmBulkCloseAll([[m, panes]], opts);
+}
+
+export interface BulkCloseOptions {
+  title?: string;
+  confirm?: string;
+  bulk?: boolean;
+  held?: boolean;
+  subject?: string;
+}
+
+/** confirmBulkClose of panes of several machines: one question for all. */
+export async function confirmBulkCloseAll(of: PanesOf, opts: BulkCloseOptions = {}): Promise<boolean> {
   if (opts.held) return true;
-  const c = closeCount(m, panes);
+  const c = closeCountAll(of);
   if (!c.working && !((opts.bulk ?? true) && c.terminals)) return true;
   const s = Math.round(undoMs() / 1000);
-  return confirmDialog({
+  const ask = {
     title: opts.title ?? t('guard.closeTitle'),
     message: [
       opts.subject,
@@ -288,7 +323,12 @@ export async function confirmBulkClose(
       .join(' '),
     confirm: opts.confirm ?? t('guard.close'),
     danger: true,
-  });
+  };
+  // An agent at work always asks; several terminals Undo Close brings
+  // back ask while the setting says so.
+  if (c.working || s <= 0) return confirmDialog(ask);
+  if (settingValue(CONFIRM_BULK_CLOSE) === false) return true;
+  return confirmOrStopAsking({ ...ask, setting: CONFIRM_BULK_CLOSE, page: 'layout' });
 }
 
 /** How a closing was started: `held` when the user held the menu item

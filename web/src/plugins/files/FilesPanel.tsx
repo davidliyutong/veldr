@@ -624,7 +624,10 @@ export function FilesPanel() {
         dimmed={cut.has(row.path)}
         data-path={row.path}
         data-active={isActive ? 'true' : undefined}
-        title={deco?.tooltip ? `${row.path}\n${deco.tooltip}` : row.path}
+        // What a row takes, as tabs say it; a viewer's moves nothing.
+        title={[viewOnly ? row.path : t(row.dir ? 'files.folderHint' : 'files.fileHint', { path: row.path }), deco?.tooltip]
+          .filter(Boolean)
+          .join('\n')}
         draggable={!renaming && (!viewOnly || canDownload(m))}
         onClick={(ev) => onRowClick(ev, row)}
         onDoubleClick={() => {

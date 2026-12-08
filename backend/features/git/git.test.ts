@@ -443,6 +443,7 @@ test('settings', () => {
     'git.diffWordWrap': false,
     'git.autoFetch': 0,
     'git.confirmSync': false,
+    'git.confirmCommitAll': true,
     'git.graphPageSize': 300,
   });
   for (const [k, bad] of [

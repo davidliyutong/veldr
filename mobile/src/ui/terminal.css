@@ -274,3 +274,15 @@
   flex: 1;
   min-width: 0;
 }
+/* The terminal's gesture hint, at its foot over the text. */
+.m-term-hint {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  right: 8px;
+  z-index: 3;
+  margin: 0;
+  padding: 4px 4px 4px 12px;
+  border-radius: var(--radius);
+  background: var(--bg-1);
+}

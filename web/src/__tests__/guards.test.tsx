@@ -121,6 +121,28 @@ describe('HoldButton', () => {
   });
 });
 
+describe('a hold without motion', () => {
+  // jsdom runs no animations: the stylesheets are read for the countdown
+  // a reduced-motion hold shows (3, 2, 1) beside its fill's three steps.
+  const fs = (
+    globalThis as unknown as { process: { getBuiltinModule(m: 'fs'): { readFileSync(p: string, e: 'utf8'): string } } }
+  ).process.getBuiltinModule('fs');
+  it('counts down, on buttons and on menu items', () => {
+    const ui = fs.readFileSync('src/ui/ui.css', 'utf8');
+    expect(ui).toMatch(/@property --hold-left \{\s*syntax: '<integer>';/);
+    for (const [file, sel] of [
+      ['src/ui/ui.css', '.ui-hold[data-holding]::after'],
+      ['src/styles/menu.css', '.context-item.hold[data-holding]::after'],
+    ]) {
+      const css = fs.readFileSync(file, 'utf8');
+      const reduced = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'));
+      const rule = reduced.slice(reduced.indexOf(sel), reduced.indexOf('}', reduced.indexOf(sel)));
+      expect(rule).toContain('content: counter(hold-left)');
+      expect(rule).toContain('animation: ui-hold-count var(--hold-ms, 700ms) steps(3, jump-end) forwards');
+    }
+  });
+});
+
 describe('a menu item that acts when held', () => {
   const open = (run: () => void) =>
     act(() =>

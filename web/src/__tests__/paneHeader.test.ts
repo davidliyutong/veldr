@@ -271,4 +271,17 @@ describe('PaneHeader', () => {
     expect(writeText).toHaveBeenCalledWith('/home/u/src/notes.md');
     expect(useStore.getState().toasts.at(-1)?.msg).toBe('Copied /home/u/src/notes.md');
   });
+
+  it("opens the path's own menu on the path, not the pane's", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    await render();
+    const cwd = host.querySelector<HTMLElement>('.pane-cwd')!;
+    await act(async () => void cwd.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    const entries = useMenu.getState().menu!.entries.filter((e): e is { label: string; run?: () => void } => typeof e === 'object');
+    // Without the File Explorer: Copy Path alone (with it, the explorer's menu of the folder).
+    expect(entries.map((e) => e.label)).toEqual(['Copy Path']);
+    await act(async () => entries[0].run!());
+    expect(writeText).toHaveBeenCalledWith('/home/u/src');
+  });
 });

@@ -145,6 +145,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'files.sqlite.pluginOff': '查看它需要“数据库”插件，该插件目前已关闭。',
   'files.sqlite.turnOn': '打开“数据库”插件',
   'files.tooLarge': '{name} 太大，无法在这里编辑（超过 32 MB）。',
+  'files.fileHint': '{path} · 双击打开 · 拖动可移动，按住 ⌥/Alt 拖动可复制，拖到终端可粘贴路径 · 按住 ⌘/Ctrl 或 Shift 点击可多选',
+  'files.folderHint': '{path} · 拖动可移动，按住 ⌥/Alt 拖动可复制，拖到终端可粘贴路径 · 按住 ⌘/Ctrl 或 Shift 点击可多选',
   'files.compare.select': '选择以进行比较',
   'files.compare.with': '与“{name}”比较',
   'files.compare.selected': '比较所选项',

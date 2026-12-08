@@ -32,6 +32,8 @@ export const en = {
   'settings.git.autoFetch.unit': 'min',
   'settings.git.confirmSync': 'Confirm pull and push',
   'settings.git.confirmSync.desc': 'Ask before Pull, Push and Synchronize Changes run.',
+  'settings.git.confirmCommitAll': 'Confirm committing every change',
+  'settings.git.confirmCommitAll.desc': 'Ask before a commit with nothing staged stages every change first.',
   'settings.git.graphPageSize': 'Graph page size',
   'settings.git.graphPageSize.desc': 'Commits the Git graph reads at a time as it scrolls.',
   'settings.git.graphPageSize.unit': 'commits',

@@ -1,5 +1,6 @@
 // Rows selected together in the sidebar and the tab bar, to act on them at
-// once: machines, workspaces of one machine, or tabs of one workspace (a
+// once: machines, workspaces (of any machines unfolded in the sidebar, each
+// known by its machine and its id, wsKey), or tabs of one workspace (a
 // tab known by its first pane, since tabs have no ids of their own). A
 // click with ⌘ (Ctrl elsewhere) adds or removes a row, Shift adds the rows
 // from the last one clicked, ⌘/Ctrl+A takes every row of the list and
@@ -12,13 +13,14 @@
 import { create } from 'zustand';
 import { detachedRecordForTab, useDetachedTabs } from '../detachedWindow';
 import * as L from '../term/layout';
+import { readPersistent } from '../lib/persistentState';
 import { terms } from './terms';
 import { useStore } from './store';
 import { clickSelection, rangeOf, selectAll, selectRange, selectToggle, type Selection } from '../ui/selection';
 
 export type MultiKind = 'machine' | 'workspace' | 'tab';
 
-/** Which list: the machines, a machine's workspaces, or a workspace's tabs. */
+/** Which list: the machines, the workspaces, or a workspace's tabs. */
 export interface MultiScope {
   kind: MultiKind;
   m?: string;
@@ -32,14 +34,46 @@ export const useMulti = create<{ sel?: MultiSelection }>(() => ({}));
 /** A tab's id in a selection: its first pane. */
 export const tabId = (tab: L.Tab) => L.tabPanes(tab)[0] ?? '';
 
+/** The workspaces' list, of every machine. */
+export const WORKSPACES: MultiScope = { kind: 'workspace' };
+/** A workspace's id in a selection: its machine and its own. */
+export const wsKey = (m: string, ws: string) => `${m}\u0000${ws}`;
+/** The machine and the workspace of a wsKey. */
+export function ofWsKey(key: string): [m: string, ws: string] {
+  const i = key.indexOf('\u0000');
+  return [key.slice(0, i), key.slice(i + 1)];
+}
+/** Workspace keys by machine, in their order. */
+export function wsByMachine(keys: readonly string[]): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const k of keys) {
+    const [m, ws] = ofWsKey(k);
+    out.set(m, [...(out.get(m) ?? []), ws]);
+  }
+  return out;
+}
+
+/** Whether the sidebar shows machine m's workspaces: unfolded, as the user
+ * left it (this browser keeps it), else unless it is disabled (Sidebar.tsx
+ * MachineItem reads the same). */
+export function machineUnfolded(m: string): boolean {
+  const fold = readPersistent<boolean | null>('sidebar.machineOpen', null, { scope: m });
+  return fold ?? useStore.getState().machines[m]?.status !== 'disabled';
+}
+
 const sameScope = (a: MultiScope, b: MultiScope) => a.kind === b.kind && (a.m ?? '') === (b.m ?? '') && (a.ws ?? '') === (b.ws ?? '');
 
 /** The rows of a list, by id, in their order. */
 export function rowIds(scope: MultiScope): string[] {
   if (scope.kind === 'machine') return useStore.getState().order;
+  // Workspaces folded away are out of sight: nothing acts on them.
+  if (scope.kind === 'workspace')
+    return useStore
+      .getState()
+      .order.filter(machineUnfolded)
+      .flatMap((m) => (terms.layout(m)?.workspaces ?? []).map((w) => wsKey(m, w.id)));
   const layout = scope.m ? terms.layout(scope.m) : undefined;
   if (!layout) return [];
-  if (scope.kind === 'workspace') return layout.workspaces.map((w) => w.id);
   const ws = layout.workspaces.find((w) => w.id === scope.ws);
   if (!ws) return [];
   const records = useDetachedTabs.getState().records;

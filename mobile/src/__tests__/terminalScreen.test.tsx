@@ -46,6 +46,7 @@ import { TerminalScreen } from '../ui/TerminalScreen.tsx';
 import { createFakeLink, type FakeLink, type SentOp } from './fakeLink.ts';
 import { stage, view } from './vtStage.ts';
 import { teardown } from './teardown.ts';
+import { HINTS_KEY, resetHints } from '../ui/GestureHint.tsx';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -494,6 +495,19 @@ describe('the session’s end', () => {
     forgetClientScope('local/hub_zoom');
     expect(getRememberedTerminalFont(M, `extra_${MAX_ZOOM_ENTRIES + 4}`)).toBeNull();
     setClientScope('');
+  });
+
+  it('hints at its gestures until dismissed, then not again', async () => {
+    localStorage.removeItem(HINTS_KEY);
+    resetHints();
+    await mount();
+    await attach();
+    const hint = () => container!.querySelector<HTMLElement>('[data-hint="terminal"]');
+    expect(hint()?.textContent).toBe(t('hint.terminal'));
+    await act(async () => hint()!.querySelector('button')!.click());
+    expect(hint()).toBeNull();
+    resetHints();
+    expect(JSON.parse(localStorage.getItem(HINTS_KEY)!)).toEqual({ terminal: true });
   });
 
   it('remembers the KeyBar page in localStorage across remounts', async () => {

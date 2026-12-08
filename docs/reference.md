@@ -67,6 +67,7 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `window.material` | `opaque`, `glass` | `"opaque"` | – | – | `ui` |
 | `window.opacity` | integer, 30–100 | `80` | – | – | `ui` |
 | `layout.undoClose` | integer, 3–120 | `5` | – | – | `ui` |
+| `layout.confirmBulkClose` | `true`, `false` | `true` | – | – | `ui` |
 | `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
 | `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
 | `notifications.sound` | `true`, `false` | `true` | – | – | `ui` |
@@ -213,6 +214,7 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `git.diffWordWrap` | `true`, `false` | `false` | – | – | `ui` |
 | `git.autoFetch` | integer, 0–240 | `0` | – | – | `ui` |
 | `git.confirmSync` | `true`, `false` | `false` | – | – | `ui` |
+| `git.confirmCommitAll` | `true`, `false` | `true` | – | – | `ui` |
 | `git.graphPageSize` | integer, 50–1000 | `300` | – | – | `ui` |
 | `search.respectIgnoreFiles` | `true`, `false` | `true` | – | – | `ui` |
 | `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – | `ui` |

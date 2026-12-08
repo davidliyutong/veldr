@@ -35,6 +35,7 @@ export {
   current,
   dirname,
   holdFor,
+  holdForAll,
   lostText,
   tabsAt,
   type CloseCount,

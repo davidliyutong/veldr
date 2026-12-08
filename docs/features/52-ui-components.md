@@ -45,7 +45,7 @@ Rows of a list are selected together the same way everywhere, on one model and h
 - Nothing acts on a row out of sight: a row removed, or hidden by a filter or a fold, leaves the selection (`prune`).
 - A right click on a row of the selection acts on all of it, each item counting only the rows it applies to; on any other row it is that row's menu.
 - An action on several rows asks at most once before (one `confirmDialog` that says how many, names them and what is lost, when it cannot be undone) and says the outcome once after; what can be taken back runs at once and offers it in the toast. `runBatch` runs one call per row for endpoints that take one id, a failure of one not stopping the others.
-- Each list has its own selection; the sidebar's machines and workspaces and the tab bar share one (`web/src/state/multiSelect.ts`, [04](04-layout-and-keyboard.md)). On touch screens a list selects in a mode started from a row's sheet ([53](53-mobile-pwa.md#selecting-rows)).
+- Each list has its own selection; the sidebar's machines and workspaces and the tab bar share one (`web/src/state/multiSelect.ts`, [04](04-layout-and-keyboard.md)). The sidebar's workspaces are one list across the machines unfolded there: closing and muting act on them all, one question and one Undo for all machines, while a drag moves a block only of one machine's, since each machine orders its own. On touch screens a list selects in a mode started from a row's sheet ([53](53-mobile-pwa.md#selecting-rows)).
 
 ### Renaming in place
 
@@ -75,5 +75,6 @@ Rules that go with them:
 - A guard counts what ends before it asks (`closeCount`, `confirmBulkClose` and `holdFor` of `web/src/actions/context.ts`); an action that ends nothing has no guard beyond its Undo.
 - A single close asks only when an agent in it is at work; a program in front of a shell does not ask (Undo Close brings it back, still running) but is counted in a bulk close.
 - What a dialog asked about is read again after it answers: another client may have changed it meanwhile.
+- A question about what Undo takes back, or what is harmless to repeat, offers **Don't ask again** (`confirmOrStopAsking` of `web/src/askAgain.ts`): it turns off the setting that asks, and the toast that says so opens that setting's row. The third tier's questions never offer it: nothing a setting can turn off may decide whether a lost turn or what cannot be undone is asked about.
 - Cancel is never styled as dangerous, and a hold is never the only way.
 - On touch screens a hold goes on an explicit button, never on a row: rows keep the long press for their menus.

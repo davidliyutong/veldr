@@ -141,6 +141,9 @@ export const UI = defineModule({
     // How long a close of a pane, tab or workspace can be undone, in
     // seconds (the web UI's Undo Close).
     'layout.undoClose': int({ owner: 'ui', default: 5, min: MIN_UNDO_CLOSE, max: MAX_UNDO_CLOSE, step: 1, section: 'layout', order: 10 }),
+    // Ask before closing several terminals at once, which Undo Close can
+    // take back; closing what an agent is working in always asks.
+    'layout.confirmBulkClose': bool({ owner: 'ui', default: true, section: 'layout', order: 15 }),
     // Which way a swipe with Cmd held (Alt on Windows and Linux) goes
     // through the sidebar's tools or, over the left sidebar, the workspaces
     // (up and down) and the tabs (left and right), the web UI's swipe.ts: "standard" picks the next one where a

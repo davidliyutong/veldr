@@ -14,8 +14,8 @@ import { shortPath, type AgentStatus } from '../../lib/machine';
 import { useStore } from '../../state/store';
 import type { PluginView } from '../../term/layout';
 import type { PaneHeaderViewProps } from '../api';
-import { CollabLinkService, FileExplorerService, serviceRegistry, useService } from '../platform';
-import { copyWithFeedback } from '../../ui/toast';
+import { CollabLinkService, useService } from '../platform';
+import { pathMenu } from '../../pathMenu';
 import { canContinueInTerminal, continueInTerminal } from './handoff';
 import {
   agentName,
@@ -65,14 +65,8 @@ export function useChatKind(m: string, view: PluginView): string | undefined {
   return ref.agent ?? (chatAdapter(stated) ? stated : undefined);
 }
 
-/** The menu of a chat's folder on machine m: the File Explorer's menu of a
- * folder (Open in VS Code and Terminal, Copy Path, Reveal in Explorer and in
- * the system's file manager), else Copy Path. */
-function folderMenu(m: string, dir: string): MenuEntry[] {
-  const explorer = serviceRegistry.peek(FileExplorerService);
-  if (explorer) return explorer.fileMenuEntries(m, [dir], { isDir: () => true });
-  return [{ label: t('chat.manage.copyFolder'), run: () => void copyWithFeedback(dir) }];
-}
+/** The menu of a chat's folder on machine m (menus.tsx pathMenu). */
+export const folderMenu = (m: string, dir: string): MenuEntry[] => pathMenu(m, dir, true);
 
 export function ChatHeader({ m, pane, view, home }: PaneHeaderViewProps) {
   const chat = chatRef(view).chat;

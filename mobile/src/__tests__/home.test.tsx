@@ -25,6 +25,7 @@ import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore, type Hub
 import { HOLD_MS } from '../../../web/src/ui/HoldButton.tsx';
 import { createFakeLink, type FakeLink } from './fakeLink.ts';
 import { button, hold, openRow, row, startAt, until } from './screens.ts';
+import { HINTS_KEY, resetHints } from '../ui/GestureHint.tsx';
 
 /** Holds a row still until its sheet opens. */
 async function holdRow(el: HTMLElement): Promise<void> {
@@ -301,6 +302,18 @@ describe('the home list', () => {
     expect(useMobileStore.getState().nav.some((e) => e.page === 'chat')).toBe(false);
     await act(async () => (sheet().querySelector('[data-action="option:o_session"] .ui-row-main') as HTMLButtonElement).click());
     expect(fake.sent.filter((s) => s.op === 'chat.approve').map((s) => s.params.optionId)).toEqual(['o_session']);
+  });
+
+  it('hints that a row is held for its actions until one is, also after a reload', async () => {
+    localStorage.removeItem(HINTS_KEY);
+    resetHints();
+    await mountHome();
+    const hint = () => container!.querySelector('[data-hint="rowHold"]');
+    expect(hint()?.textContent).toBe(t('hint.rowHold'));
+    await holdRow(row(container!, `attention:chat:m1:${WAITING}`)!);
+    expect(hint()).toBeNull();
+    resetHints();
+    expect(JSON.parse(localStorage.getItem(HINTS_KEY)!)).toEqual({ rowHold: true });
   });
 
   it('a chat row’s "⋯" stops its turn', async () => {

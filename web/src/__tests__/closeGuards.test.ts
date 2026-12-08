@@ -20,6 +20,8 @@ import type { MachineState } from '../lib/machine';
 import { machineMenu, otherTerminals, paneMenu } from '../menus';
 import { isItem, type MenuEntry } from '../contextMenu';
 import { TOAST_PAUSE_MAX, pauseToasts, resumeToasts, useStore } from '../state/store';
+import { useSettings } from '../settings';
+import { t } from '../i18n';
 import type * as L from '../term/layout';
 
 const tab = (terminal: string, name: string): L.Tab => ({ root: { terminal }, focused: terminal, name });
@@ -102,6 +104,32 @@ describe('what a closing ends', () => {
     expect(req).toMatchObject({ title: 'Close 2 tabs?', danger: true });
     expect(req.message).toBe('This ends 2 terminals, 1 running program. Undo Close brings them back for 30 seconds.');
     expect(await asked).toBe(false);
+  });
+
+  it('stops asking before several terminals end when told not to, though an agent at work always asks', async () => {
+    const asked = confirmBulkClose('m', ['p1', 'p3']);
+    const req = await vi.waitFor(() => {
+      const cur = useDialog.getState().current;
+      if (cur?.kind !== 'confirm') throw new Error('no confirmation is shown');
+      return cur;
+    });
+    expect(req.check).toBe(t('dialog.dontAsk'));
+    useDialog.setState({ current: undefined });
+    req.resolve(true, true);
+    expect(await asked).toBe(true);
+    expect(useSettings.getState().values['layout.confirmBulkClose']?.value).toBe(false);
+    expect(toasts().at(-1)?.action?.label).toBe(t('dialog.openSetting'));
+    // Not asked again; an agent at work (p2) still is.
+    expect(await confirmBulkClose('m', ['p1', 'p3'])).toBe(true);
+    expect(useDialog.getState().current).toBeUndefined();
+    const working = confirmBulkClose('m', ['p1', 'p2']);
+    expect((await answerConfirm(false)).check).toBeUndefined();
+    expect(await working).toBe(false);
+    useSettings.setState((st) => {
+      const values = { ...st.values };
+      delete values['layout.confirmBulkClose'];
+      return { values };
+    });
   });
 
   it('asks before one pane closes only when its agent is at work', async () => {

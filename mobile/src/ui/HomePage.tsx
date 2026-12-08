@@ -28,6 +28,7 @@ import { useMobileStore, type AttentionInboxItem } from '../state/mobileStore.ts
 import { AppBar, MoreButton } from './AppBar.tsx';
 import { Notices } from './Notices.tsx';
 import { Group, Page, Rows } from './Page.tsx';
+import { GestureHint } from './GestureHint.tsx';
 import type { RowTarget } from '../app/nav.ts';
 import type { SelectedRow } from '../app/batch.ts';
 import { useListSelection } from '../app/selectMode.ts';
@@ -331,6 +332,7 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
         ) : undefined
       }
     >
+      {hasRows && !selecting && <GestureHint id="rowHold">{t('hint.rowHold')}</GestureHint>}
       {(attention.length > 0 || uncertain.length > 0) && (
         <Group title={t('home.needsYou')} className="m-attention">
           <Rows label={t('home.needsYou')}>

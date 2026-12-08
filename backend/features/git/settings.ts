@@ -28,6 +28,8 @@ export const settings = defineModule({
     'git.autoFetch': int({ owner: 'ui', default: 0, min: 0, max: 240, section, order: 30 }),
     /** Ask before pulling, pushing or synchronizing. */
     'git.confirmSync': bool({ owner: 'ui', default: false, section, order: 31 }),
+    /** Ask before a commit with nothing staged stages every change first. */
+    'git.confirmCommitAll': bool({ owner: 'ui', default: true, section, order: 32 }),
     /** The commits a page of the graph pane reads (the machine's pages are
      * at most 1000). */
     'git.graphPageSize': int({ owner: 'ui', default: 300, min: 50, max: 1000, step: 50, section, order: 40, advanced: true }),

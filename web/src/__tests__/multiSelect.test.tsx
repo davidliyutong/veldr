@@ -22,11 +22,18 @@ import { Sidebar } from '../components/Sidebar';
 import { ContextMenu } from '../components/ContextMenu';
 import { useMenu, isItem, type MenuItem } from '../contextMenu';
 import { useDialog } from '../dialog';
-import { clearMulti, selectedIds, useMulti } from '../state/multiSelect';
+import { clearMulti, ofWsKey, selectedIds, useMulti, WORKSPACES, wsKey } from '../state/multiSelect';
 import { blockSlot } from '../reorderDrag';
 import { actions } from '../actions';
 import { resetClosed } from '../closedPanes';
 import { conn } from '../lib/conn';
+
+/** The workspaces selected, of machine m (the sidebar's selection spans machines). */
+const wsIds = (m = 'm') =>
+  selectedIds(WORKSPACES)
+    .map(ofWsKey)
+    .filter(([x]) => x === m)
+    .map(([, id]) => id);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -160,14 +167,14 @@ describe('tabs selected together', () => {
     expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
   });
 
-  it("closes them with the × of one of them, and a tab outside the selection's × closes that tab alone", async () => {
+  it('closes its own tab with any ×, one of the selection too, whose other tabs stay selected', async () => {
     await render(() => <Workspace />);
     const closeOf = (i: number) => tabs()[i].querySelector<HTMLButtonElement>('.tab-close')!;
     await press(tabs()[1], { ctrlKey: true });
     await press(tabs()[3], { shiftKey: true });
     expect(selectedIds({ kind: 'tab', m: 'm', ws: 'w1w1w1w1' })).toEqual(['p2', 'p3', 'p4']);
-    // A selected tab's × names what it closes; another's names its tab.
-    expect(closeOf(2).getAttribute('aria-label')).toBe('Close 3 Tabs');
+    // Every × names its own tab.
+    expect(closeOf(2).getAttribute('aria-label')).toBe('Close Tab');
     expect(closeOf(0).getAttribute('aria-label')).toBe('Close Tab');
     // The × of a tab outside the selection closes it alone.
     await act(async () => closeOf(0).click());
@@ -177,14 +184,11 @@ describe('tabs selected together', () => {
     actions.undoClose();
     await settle();
     expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
-    // The × of one of them closes them all, with one Undo, and clears the selection.
-    // Several terminals end: it asks first, naming them.
+    // The × of one of them closes that one; the others stay selected.
     await act(async () => closeOf(2).click());
-    expect((await answerConfirm()).message).toContain('3 terminals');
     await settle();
-    expect(tabNames()).toEqual(['a']);
-    expect(useStore.getState().toasts.at(-1)?.msg).toBe('3 tabs closed.');
-    expect(useMulti.getState().sel).toBeUndefined();
+    expect(tabNames()).toEqual(['a', 'b', 'd']);
+    expect(selectedIds({ kind: 'tab', m: 'm', ws: 'w1w1w1w1' })).toEqual(['p2', 'p4']);
     actions.undoClose();
     await settle();
     expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
@@ -245,11 +249,11 @@ describe('workspaces and machines selected together', () => {
     expect(useMulti.getState().sel).toBeUndefined();
     expect(hub.layout('m')!.selected).toBe(1);
     await act(async () => rows()[2].dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })));
-    expect(selectedIds({ kind: 'workspace', m: 'm' })).toEqual(['w2w2w2w2', 'w3w3w3w3']);
+    expect(wsIds()).toEqual(['w2w2w2w2', 'w3w3w3w3']);
     const items = await menuOf(rows()[2]);
-    expect(items.map((i) => i.label)).toEqual(['Close 2 Workspaces']);
+    expect(items.map((i) => i.label)).toEqual(['Mute 2 Workspaces', 'Close 2 Workspaces']);
     const before = hub.layout('m')!.workspaces;
-    items[0].run!();
+    items[1].run!();
     await settle();
     expect(useDialog.getState().current).toBeUndefined();
     expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one']);
@@ -259,6 +263,44 @@ describe('workspaces and machines selected together', () => {
     actions.undoClose();
     await settle();
     expect(hub.layout('m')!.workspaces).toEqual(before);
+  });
+
+  it('selects workspaces of several machines, mutes them, and closes them asking once, with one Undo', async () => {
+    hub.machine('gpu', [FakeHub.term('g1', { cwd: '/srv' })], {
+      version: 2,
+      workspaces: [{ id: 'g1g1g1g1', name: 'train', cwd: '/srv', tabs: [{ root: { terminal: 'g1' }, focused: 'g1' }], selected: 0 }],
+      selected: 0,
+    });
+    hub.model.subscribe('gpu');
+    await settle();
+    await render(() => <Sidebar />);
+    const rowOf = (m: string, ws: string) => host.querySelector<HTMLElement>(`.ws-item[data-m="${m}"][data-ws-id="${ws}"]`)!;
+    await act(async () => rowOf('m', 'w2w2w2w2').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })));
+    await act(async () => rowOf('gpu', 'g1g1g1g1').dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })));
+    // The workspace shown started the selection.
+    expect(selectedIds(WORKSPACES)).toEqual([wsKey('m', 'w1w1w1w1'), wsKey('m', 'w2w2w2w2'), wsKey('gpu', 'g1g1g1g1')]);
+    expect(rowOf('gpu', 'g1g1g1g1').classList.contains('multi')).toBe(true);
+    let items = await menuOf(rowOf('gpu', 'g1g1g1g1'));
+    expect(items.map((i) => i.label)).toEqual(['Mute 3 Workspaces', 'Close 3 Workspaces']);
+    await act(async () => items[0].run!());
+    await settle();
+    expect([hub.layout('m')!.workspaces[1].muted, hub.layout('gpu')!.workspaces[0].muted]).toEqual([true, true]);
+    items = await menuOf(rowOf('m', 'w2w2w2w2'));
+    expect(items[0].label).toBe('Unmute 3 Workspaces');
+    // The menu's item is held when terminals end; Delete asks, once for
+    // both machines' terminals, and one Undo brings them back.
+    expect(items[1].hold).toBe('Ends 6 terminals.');
+    await key(rowOf('gpu', 'g1g1g1g1'), 'Delete');
+    const req = await answerConfirm(true);
+    expect(req.message).toContain('“one”, “two”, “train”');
+    await settle();
+    expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['three']);
+    expect(hub.layout('gpu')!.workspaces).toEqual([]);
+    expect(useStore.getState().toasts.filter((x) => x.msg === '3 workspaces closed.')).toHaveLength(1);
+    actions.undoClose();
+    await settle();
+    expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one', 'two', 'three']);
+    expect(hub.layout('gpu')!.workspaces.map((w) => w.name)).toEqual(['train']);
   });
 
   it('acts on several machines from their menu, asking once, and removes the SSH ones', async () => {
@@ -337,7 +379,7 @@ describe('workspaces and machines selected together', () => {
     await key(rows()[0], 'ArrowDown');
     expect(document.activeElement).toBe(rows()[1]);
     await key(rows()[1], 'ArrowDown', { shiftKey: true });
-    expect(selectedIds({ kind: 'workspace', m: 'm' })).toEqual(['w2w2w2w2', 'w3w3w3w3']);
+    expect(wsIds()).toEqual(['w2w2w2w2', 'w3w3w3w3']);
     // ← goes to the machine, ← again folds it, → unfolds it.
     await key(rows()[2], 'ArrowLeft');
     expect(document.activeElement).toBe(heads()[0]);
@@ -382,10 +424,10 @@ describe('a selection made with the mouse', () => {
   it("moves the keyboard to the row, so Escape, Ctrl+A and Delete are the list's and not the terminal's", async () => {
     await render(() => <Sidebar />);
     await mouse(rows()[1], { ctrlKey: true });
-    expect(selectedIds({ kind: 'workspace', m: 'm' })).toEqual(['w1w1w1w1', 'w2w2w2w2']);
+    expect(wsIds()).toEqual(['w1w1w1w1', 'w2w2w2w2']);
     expect(document.activeElement).toBe(rows()[1]);
     await key(document.activeElement!, 'a', { ctrlKey: true });
-    expect(selectedIds({ kind: 'workspace', m: 'm' })).toHaveLength(3);
+    expect(wsIds()).toHaveLength(3);
     await key(document.activeElement!, 'Escape');
     expect(useMulti.getState().sel).toBeUndefined();
     // A plain press still leaves the keyboard where it was.
@@ -413,7 +455,7 @@ describe('a selection made with the mouse', () => {
     document.body.append(menu);
     await down(menu);
     menu.remove();
-    expect(selectedIds({ kind: 'workspace', m: 'm' })).toHaveLength(2);
+    expect(wsIds()).toHaveLength(2);
     // The sidebar's empty space, or the terminal.
     await down(host.querySelector('.sidebar-scroll')!);
     expect(useMulti.getState().sel).toBeUndefined();

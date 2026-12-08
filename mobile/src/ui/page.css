@@ -248,3 +248,16 @@
   min-width: var(--touch-ctl);
   height: var(--touch-ctl);
 }
+/* A hint of a gesture (GestureHint.tsx): a quiet line, dismissed with ×. */
+.m-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 16px 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.m-hint > span {
+  flex: 1;
+  min-width: 0;
+}

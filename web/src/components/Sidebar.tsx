@@ -68,6 +68,9 @@ import {
   selectedIds,
   targetIds,
   useMulti,
+  ofWsKey,
+  WORKSPACES,
+  wsKey,
   type MultiScope,
 } from '../state/multiSelect';
 import { navigationKey, TypeAhead, type NavRow } from './tree';
@@ -77,16 +80,18 @@ import { isMac } from '../keys';
 import { DragClass } from '../drag';
 
 const MACHINES: MultiScope = { kind: 'machine' };
-const workspacesOf = (m: string): MultiScope => ({ kind: 'workspace', m });
-/** The workspace a machine's layout selects, which starts a selection of its workspaces. */
+/** The workspace a machine's layout selects (its wsKey), which starts a
+ * selection of workspaces. */
 const shownWorkspace = (m: string) => {
   const l = terms.layout(m);
-  return l?.workspaces[l.selected]?.id;
+  const ws = l?.workspaces[l.selected]?.id;
+  return ws ? wsKey(m, ws) : undefined;
 };
 
-/** The menu of a workspace, or of the workspaces selected with it. */
+/** The menu of a workspace, or of the workspaces selected with it, of
+ * any machines. */
 function workspaceMenuFor(m: string, ws: string) {
-  if (inMulti(workspacesOf(m), ws)) return workspacesMenu(m, selectedIds(workspacesOf(m)));
+  if (inMulti(WORKSPACES, wsKey(m, ws))) return workspacesMenu(selectedIds(WORKSPACES));
   clearMulti();
   return workspaceMenu(m, ws);
 }
@@ -124,7 +129,7 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
   const ws = row.dataset.wsId;
   const m = row.dataset.m ?? row.closest<HTMLElement>('[data-machine]')?.dataset.machine;
   const kind = ws ? 'workspace' : row.dataset.machineHead !== undefined ? 'machine' : undefined;
-  const scope = ws && m ? workspacesOf(m) : MACHINES;
+  const scope = ws && m ? WORKSPACES : MACHINES;
   const viewOnly = useStore.getState().viewOnly;
   const done = () => {
     e.preventDefault();
@@ -142,20 +147,20 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
       if (!to) return;
       to.focus();
       to.scrollIntoView?.({ block: 'nearest' });
-      // A selection holds rows of one list: workspaces of one machine, or machines.
+      // A selection holds rows of one list: workspaces (of any machines), or machines.
       const toWs = to.dataset.wsId;
-      const sameList = kind && (kind === 'workspace' ? toWs && to.dataset.m === m : to.dataset.machineHead !== undefined);
+      const sameList = kind && (kind === 'workspace' ? toWs && to.dataset.m : to.dataset.machineHead !== undefined);
       if (action.extend && sameList)
         extendTo(
           scope,
-          kind === 'workspace' ? ws! : m!,
-          kind === 'workspace' ? toWs! : to.closest<HTMLElement>('[data-machine]')!.dataset.machine!,
+          kind === 'workspace' ? wsKey(m!, ws!) : m!,
+          kind === 'workspace' ? wsKey(to.dataset.m!, toWs!) : to.closest<HTMLElement>('[data-machine]')!.dataset.machine!,
         );
     } else if (action.kind === 'expand' || action.kind === 'collapse') elOf(action.id)?.click();
     else if (action.kind === 'selectAll' && kind) selectAllRows(scope, kind === 'workspace' && m ? shownWorkspace(m) : undefined);
     return;
   }
-  const key = kind === 'workspace' ? ws! : m!;
+  const key = kind === 'workspace' ? wsKey(m!, ws!) : m!;
   if (e.key === 'Escape') {
     if (!useMulti.getState().sel) return;
     done();
@@ -168,10 +173,10 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
     clickRow({ shiftKey: false, metaKey: true, ctrlKey: true }, scope, key, kind === 'workspace' && m ? shownWorkspace(m) : undefined);
   } else if (kind && e.key === 'F2' && !viewOnly && m) {
     done();
-    actions.startRename(kind, m, key);
+    actions.startRename(kind, m, kind === 'workspace' ? ws! : m);
   } else if (kind && isDeleteKey(e) && !viewOnly && m) {
     done();
-    if (kind === 'workspace') void actions.closeWorkspaces(m, targetIds(scope, key));
+    if (kind === 'workspace') void actions.closeWorkspacesOf(targetIds(scope, key));
     else void actions.removeMachines(targetIds(scope, key));
   } else if (isMenuKey(e)) {
     done();
@@ -695,7 +700,7 @@ const WorkspaceItem = memo(function WorkspaceItem({
       onMouseDown={selectPress}
       // A click shows it; with ⌘/Ctrl or Shift it selects instead.
       onClick={(e) => {
-        if (editing || clickRow(e, workspacesOf(m.id), w.id, shownWorkspace(m.id))) return;
+        if (editing || clickRow(e, WORKSPACES, wsKey(m.id, w.id), shownWorkspace(m.id))) return;
         actions.selectWorkspace(m.id, w.id);
       }}
       onDoubleClick={(e) =>
@@ -709,8 +714,12 @@ const WorkspaceItem = memo(function WorkspaceItem({
       onPointerDown={(e) => {
         if (e.button !== 0 || viewOnly || editing || (e.target as HTMLElement).closest('button, input')) return;
         if (e.shiftKey || e.metaKey || e.ctrlKey) return;
-        const scope = workspacesOf(m.id);
-        startWorkspaceDrag(e, { m: m.id, ws: w.id, label: name, block: inMulti(scope, w.id) ? selectedIds(scope) : undefined });
+        // A block of the selection moves when it is all of this machine's;
+        // one of several machines' moves nothing (each orders its own).
+        const block = inMulti(WORKSPACES, wsKey(m.id, w.id)) ? selectedIds(WORKSPACES) : undefined;
+        const mine = block?.map(ofWsKey).filter(([bm]) => bm === m.id);
+        if (block && mine!.length !== block.length) return;
+        startWorkspaceDrag(e, { m: m.id, ws: w.id, label: name, block: mine?.map(([, id]) => id) });
       }}
       onContextMenu={(e) => !editing && openMenu(e, workspaceMenuFor(m.id, w.id))}
       title={viewOnly ? about : t('sidebar.workspaceHint', { label: about })}
@@ -788,7 +797,12 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
   const followed = useTerms(() => terms.isSubscribed(m.id));
   const sel = useMulti((s) => s.sel);
   const machinePicked = selectedIds(MACHINES, sel).includes(m.id);
-  const picked = new Set(selectedIds(workspacesOf(m.id), sel));
+  const picked = new Set(
+    selectedIds(WORKSPACES, sel)
+      .map(ofWsKey)
+      .filter(([pm]) => pm === m.id)
+      .map(([, id]) => id),
+  );
   const swipePick = useSidebarPick();
   const box = useRef<HTMLDivElement>(null);
   // One row of the list is its tab stop: the one the keyboard was on last,

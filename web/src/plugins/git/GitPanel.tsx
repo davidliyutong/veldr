@@ -38,7 +38,8 @@ import { confirmDialog } from '../../dialog';
 import { isMac } from '../../keys';
 import { isDeleteKey } from '../../rowKeys';
 import { t, type MessageKey } from '../../i18n';
-import { setSetting, useSettings } from '../../settings';
+import { setSetting, settingValue, useSettings } from '../../settings';
+import { confirmOrStopAsking } from '../../askAgain';
 import { startVisiblePolling } from '../../lib/scheduler';
 import { useSize } from '../../lib/sizes';
 import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
@@ -80,6 +81,9 @@ import { Badge, EmptyState, ErrorState, LoadingState, Marquee, PanelActions, Spi
 import './git.css';
 
 export type Group = 'merge' | 'staged' | 'changes' | 'untracked';
+
+/** The setting that asks before a commit with nothing staged stages all. */
+const CONFIRM_COMMIT_ALL = 'git.confirmCommitAll';
 export const GROUPS: readonly Group[] = ['merge', 'staged', 'changes', 'untracked'];
 
 export interface GroupedFile {
@@ -629,11 +633,16 @@ function RepoView({
         useStore.getState().toast(t('git.commit.nothing'));
         return;
       }
-      const ok = await confirmDialog({
-        title: t('git.commit.stageAllTitle'),
-        message: t('git.commit.stageAll'),
-        confirm: t('git.commit.stageAllConfirm'),
-      });
+      // Asked unless the setting no longer asks (stage all can be undone).
+      const ok =
+        settingValue(CONFIRM_COMMIT_ALL) === false ||
+        (await confirmOrStopAsking({
+          setting: CONFIRM_COMMIT_ALL,
+          page: 'git',
+          title: t('git.commit.stageAllTitle'),
+          message: t('git.commit.stageAll'),
+          confirm: t('git.commit.stageAllConfirm'),
+        }));
       if (!ok || !(await runGit(m, root, 'stage', { all: true }))) return;
     }
     const wasAmend = amend;

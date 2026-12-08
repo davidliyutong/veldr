@@ -148,6 +148,10 @@ export const en = {
   'files.sqlite.pluginOff': 'Browsing it needs the Databases plugin, which is off.',
   'files.sqlite.turnOn': 'Turn On Databases',
   'files.tooLarge': '{name} is too large to edit here (more than 32 MB).',
+  'files.fileHint':
+    '{path} · double-click to open · drag to move, ⌥/Alt-drag to copy, onto a terminal to paste its path · ⌘/Ctrl- or Shift-click to select several',
+  'files.folderHint':
+    '{path} · drag to move, ⌥/Alt-drag to copy, onto a terminal to paste its path · ⌘/Ctrl- or Shift-click to select several',
   'files.compare.select': 'Select for Compare',
   'files.compare.with': 'Compare with “{name}”',
   'files.compare.selected': 'Compare Selected',

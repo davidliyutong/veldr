@@ -27,6 +27,7 @@ import { createElement } from 'react';
 import { create as createStore } from 'zustand';
 import { actions, current } from '../../actions';
 import { confirmDialog } from '../../dialog';
+import { confirmOrStopAsking } from '../../askAgain';
 import { canDownload, startDownload, useDownloads } from '../../download';
 import { droppedItems, filesAreOn } from '../../drop';
 import { t } from '../../i18n';
@@ -445,7 +446,9 @@ export async function trash(m: string, paths: string[]) {
   if (!paths.length) return;
   if (settingValue('files.confirmTrash') === true) {
     const what = paths.length === 1 ? baseName(paths[0]) : t('files.items', { n: paths.length });
-    const ok = await confirmDialog({
+    const ok = await confirmOrStopAsking({
+      setting: 'files.confirmTrash',
+      page: 'files',
       title: t('files.confirm.trashTitle'),
       message: t('files.confirm.trash', { what }),
       confirm: t('files.trash'),

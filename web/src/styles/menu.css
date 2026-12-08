@@ -134,6 +134,14 @@
   .context-item.hold[data-holding]::before {
     animation-timing-function: steps(3, jump-end);
   }
+  /* The countdown (ui.css ui-hold-count) at the item's end. */
+  .context-item.hold[data-holding]::after {
+    content: counter(hold-left);
+    counter-reset: hold-left var(--hold-left);
+    margin-left: 8px;
+    font-variant-numeric: tabular-nums;
+    animation: ui-hold-count var(--hold-ms, 700ms) steps(3, jump-end) forwards;
+  }
 }
 .context-chevron {
   display: inline-flex;

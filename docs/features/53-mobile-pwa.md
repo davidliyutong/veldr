@@ -24,7 +24,7 @@ Where the user is is a stack (`mobile/src/app/nav.ts`), and every place entered 
 
 - **What needs the user first**, then what is open in the panes of each workspace, as in the desktop app. Listing every chat was rejected: a hub keeps every chat it ever ran; the others are the menu's Chats not open.
 - **Approve is held** (`HoldButton`): it cannot be taken back, and a tap in passing must not grant it; a click that cannot be held (a screen reader's) asks in a dialog, and both wait for the hub's answer so nothing is sent twice.
-- **A row's long press is always its sheet** of actions (or its check mark while its list selects); holds to confirm go on buttons, never rows.
+- **A row's long press is always its sheet** of actions (or its check mark while its list selects); holds to confirm go on buttons, never rows. A phone has no hover to tell its gestures, so a quiet line says them (the rows' hold, the terminal's drag, hold and pinch) until the gesture is used once or the line is dismissed; tooltips were rejected, as nothing shows them on touch.
 - **No chat is deleted from the phone**, one or several: it cannot be undone and a tap in passing is easy; archiving, with its Undo, puts a chat away.
 - **Muted sessions are read as the hub reads them** for notifications (`model/workspaces.ts` uses the hub's `backend/shared/push/layout.ts`): never among what needs the user, and no banner or local notification while the app is open.
 - A row's time is never after the phone's now: a hub's or a machine's clock ahead of the phone's says "just now".
