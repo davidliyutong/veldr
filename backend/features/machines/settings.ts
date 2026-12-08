@@ -26,7 +26,7 @@ export const settings = defineModule({
     }),
     [TRANSPORT]: enumOf(TRANSPORT_MODES, {
       owner: 'backend',
-      // yamux until QUIC has had a release of opt-in use (docs/features/02).
+      // yamux; QUIC is opted into (docs/features/02).
       default: 'yamux',
       section: 'machines',
       scope: 'remote-machine',

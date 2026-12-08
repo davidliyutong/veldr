@@ -15,7 +15,8 @@ SITE_WRANGLER_CONFIG = $(if $(wildcard site/wrangler.local.jsonc),wrangler.local
 # Electron's binary runs the desktop app in development; checks and the
 # launcher tests need only its types (ELECTRON_SKIP_BINARY_DOWNLOAD=1, as CI
 # sets), and packaging downloads its own. fetch-deps.ts fetches and verifies
-# the pinned native submodules (vt, encoder, gpupick, gui-helper).
+# the pinned native submodules (vt, encoder; the AI runtime when asked);
+# native/build.sh builds the helpers of native/.
 deps:
 	pnpm -C web install --frozen-lockfile
 	pnpm -C $(EXT) install --frozen-lockfile

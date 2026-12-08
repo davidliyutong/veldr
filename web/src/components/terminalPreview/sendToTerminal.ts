@@ -1,6 +1,6 @@
 // Fullscreen Roll-Down Curtain "Send to terminal" helper.
 //
-// Protocol (PLAN.md §11.1):
+// Protocol (docs/features/35-agent-native-view.md):
 // 1. Recheck terminal state immediately before sending (live, not viewOnly,
 //    agent NOT in `blocked` confirmation state, pane handle registered and
 //    attached so what it is sent reaches the program, and

@@ -6,8 +6,9 @@
 //
 // resolve maps a terminal's foreground program (its pid, command line and
 // directory, as the terminal core reports them) to the id of its agent's
-// session, trying in order the command line (claude --session-id and
-// --resume, codex resume, agy --resume), Claude Code's record of its
+// session, trying in order the command line (each kind's resume and
+// session arguments: claude.ts, codex.ts, agy.ts, kimi.ts, grok.ts,
+// opencode.ts), Claude Code's record of its
 // process (<claude dir>/sessions/<pid>.json), the files the process holds
 // open (Codex's rollouts and thread-writer-locks, Antigravity's presence
 // locks: Linux's /proc, macOS's libproc), the only session of the
@@ -19,14 +20,15 @@
 // again on a change (Claude Code's /clear rewrites its record).
 //
 // locate maps a session id to its transcript. The id is the only thing a
-// browser names: it must be a lower-case UUID before it reaches a path, and
+// browser names: it must be a lower-case UUID (or OpenCode's ses_ id, for
+// opencode: validSessionIdFor) before it reaches a path, and
 // the file found must be a regular file of the user's own with one name
 // inside the kind's own session root once links are resolved; a
 // SessionFile opens it so that this still holds when it is opened (no link
 // followed anywhere on its path, the very file found). A miss is
 // remembered for a few seconds, so asking again and again for unknown ids
 // does not search the session roots each time. Only the agents whose
-// transcripts are read (Kind.transcript "claude" or "codex") have sessions.
+// transcripts are read (Kind.transcript: common.ts Format) have sessions.
 //
 // Everything is read as the user, read-only and asynchronously; nothing is
 // started or written.

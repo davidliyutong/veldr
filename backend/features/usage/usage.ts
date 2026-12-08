@@ -2,9 +2,10 @@
 // status-page deadline by usage.refresh (manual, a fixed interval, or adaptive:
 // faster while a panel is open or a coding agent works), waking immediately on
 // refresh, watch, machine readiness, agent activity, or settings changes. It
-// polls the connected machines one after another, the local one first, passing
-// the accounts already read in skip: an account signed in on several machines
-// is asked once per poll and lists every machine it was seen on. Per account
+// polls the first connected machine (the local one when there) and then the
+// others, POLL_CONCURRENCY at once, passing the accounts already read in skip:
+// an account signed in on several machines is asked about once the first
+// machine told of it, and lists every machine it was seen on. Per account
 // the best answer wins; an answer without numbers keeps the last good ones.
 // After a poll it records the history, fires the alerts and sends the snapshot
 // to the pages. A machine that connects later is asked alone immediately. Every

@@ -18,7 +18,7 @@ Machines are shared Linux or macOS hosts (amd64, arm64), sometimes with old user
 
 ### QUIC upgrade
 
-A ready ssh session may move to QUIC over UDP (`machines.transport`). The default stays `yamux` until QUIC has had a release of opt-in use; `auto` tries QUIC and falls back silently, and any failure keeps the session on yamux. QUIC is tried only towards a host ssh reaches directly, never through `ProxyJump` or a `ProxyCommand`. The node listens on an ephemeral UDP port for that one upgrade only, accepts one peer with the pinned key and token, and closes the listener ([SECURITY](../../SECURITY.md)).
+A ready ssh session may move to QUIC over UDP (`machines.transport`). The default is `yamux`, which every ssh session has; QUIC, which needs UDP to the host and is the newer of the two, is opted into (`quic`, or `auto`, which tries QUIC and falls back silently), and any failure keeps the session on yamux. QUIC is tried only towards a host ssh reaches directly, never through `ProxyJump` or a `ProxyCommand`. The node listens on an ephemeral UDP port for that one upgrade only, accepts one peer with the pinned key and token, and closes the listener ([SECURITY](../../SECURITY.md)).
 
 ### ssh login
 

@@ -1,14 +1,18 @@
 // The repositories the Git plugin follows: their state (branch, status),
 // read while a panel, pane, the file explorer or an editor shows the
-// repository and the page is visible. The machine's watch token (the index,
-// HEAD, the refs) is asked every POLL_MS (ACTIVE_POLL_MS while the
-// repository is active) and the status read when it moved, at least every
-// REFRESH_MS (ACTIVE_REFRESH_MS while active: changes of the working tree
-// do not move the token), at once after a change the UI made, when a
-// command or an agent's turn ended in a terminal there, and when the page
-// is shown or focused again; never more than a fifth of the time (slow
-// reads and timeouts keep the reads further apart). The file explorer's
-// decorations come from these statuses.
+// repository and the page is visible. While the hub pushes a repository's
+// changes (git.watch says it is watching; up to MAX_PUSHED_REPOS per
+// machine), the status is read when its watch token (the index, HEAD, the
+// refs) or its working tree's revision moved, and every DEGRADED_REFRESH_MS
+// when the working tree is beyond the machine's directory watches
+// (degraded). Otherwise the token is asked every POLL_MS (ACTIVE_POLL_MS
+// while the repository is active) and the status read when it moved, at
+// least every REFRESH_MS (ACTIVE_REFRESH_MS while active: changes of the
+// working tree do not move the token). A status is read at once after a change the UI made,
+// when a command or an agent's turn ended in a terminal there, and when the
+// page is shown or focused again; never more than a fifth of the time
+// (slow reads and timeouts keep the reads further apart). The file
+// explorer's decorations come from these statuses.
 
 import { useEffect } from 'react';
 import { create } from 'zustand';

@@ -1,4 +1,4 @@
-// Shared WebGL2 canvas per window (PLAN.md §3 P4):
+// Shared WebGL2 canvas per window (docs/features/26-web-terminals.md#one-webgl2-canvas-per-window):
 //
 // One fixed WebGL2 canvas sits behind the pane DOM per Document/Window
 // (detached windows each own an independent host). All visible WebGL2

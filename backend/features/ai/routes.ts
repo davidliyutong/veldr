@@ -81,9 +81,9 @@ import { completeStats, CompletionLog, latencyBucket, speechStats } from './stat
 import { HABITS_PER_USER, HABITS_TTL_DAYS, utcDay, type AiPersistence } from './store.ts';
 import { collectRecentSubjects, collectStagedDiff } from './tasks/commit.ts';
 
-/** Whose dictation habits a request reads and adds to: the user an
- * authenticating proxy names, "" for requests that name none (the desktop
- * app, a hub on loopback). */
+/** Whose dictation habits a request reads and adds to: the user of the
+ * paired device it came from (its hublink session), "" for the desktop
+ * app's own windows, which name none. */
 const habitsUser = (who: Who | undefined): string => who?.user ?? '';
 
 /** Per-user + per-editor FIM lane key so one user can never cancel another
@@ -472,8 +472,8 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
   });
 
   // The user's last dictations (what was heard, what they kept), which
-  // polishing learns their habits from: one list per user the
-  // authenticating proxy names, one for requests that name none.
+  // polishing learns their habits from: one list per user of a paired
+  // device, one for the desktop app's own windows.
   ctx.api.get('/dictation/habits', async (c) => {
     c.header('Cache-Control', 'no-store');
     return c.json({
