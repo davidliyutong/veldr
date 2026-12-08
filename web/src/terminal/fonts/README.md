@@ -1,11 +1,6 @@
 # Terminal font
 
-JetBrains Mono 2.304, the web fonts of the official release
-(`JetBrainsMono-2.304.zip` from
-https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304, folder
-`fonts/webfonts/`), licensed under the SIL Open Font License 1.1
-(`OFL.txt`). The files are unmodified; each matches the blob of the same
-path in the `v2.304` tag of the JetBrains Mono repository.
+JetBrains Mono 2.304, the web fonts of the official release (`JetBrainsMono-2.304.zip` from https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304, folder `fonts/webfonts/`), licensed under the SIL Open Font License 1.1 (`OFL.txt`). The files are unmodified; each matches the blob of the same path in the `v2.304` tag of the JetBrains Mono repository.
 
 | File | SHA-256 |
 | --- | --- |
@@ -16,6 +11,4 @@ path in the `v2.304` tag of the JetBrains Mono repository.
 | JetBrainsMono-Bold.woff2 | `c503cc5ec5f8b2c7666b7ecda1adf44bd45f2e6579b2eba0fc292150416588a2` |
 | JetBrainsMono-BoldItalic.woff2 | `3a013466c0eee979fb9d42c2d7a8887cd3645dc8b897cfc5b71781cf982efc5a` |
 
-`../fonts.ts` registers them; `web/vite.config.ts` adds `OFL.txt` to the
-generated `licenses.md`. To upgrade, replace the files from a newer release,
-update this table and the version in both places.
+`web/vite.config.ts` adds `OFL.txt` to the generated `licenses.md`. To upgrade, replace the files from a newer release and update this table and the version here and in `web/vite.config.ts`.

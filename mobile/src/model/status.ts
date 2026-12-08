@@ -1,6 +1,6 @@
 // What the phone's states mean to the user: each is one of the UI kit's
 // (web/src/ui/status.ts), drawn in that state's tone everywhere, as in the
-// desktop app (docs/features/52-ui-components.md#what-a-state-means-webuistatusts).
+// desktop app (docs/features/52-ui-components.md#what-a-state-means).
 // An agent's state is not one of them: its dot is the desktop app's own
 // (web/src/components/StatusDot.tsx, ui/rows.tsx AgentDot), the accent for
 // one waiting for the user, working's and done's colors for the others.

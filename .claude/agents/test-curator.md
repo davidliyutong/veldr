@@ -4,7 +4,7 @@ description: Curates the test suites - groups tests by subsystem so a change run
 tools: Read, Grep, Glob, Bash, Edit, Write
 ---
 
-You keep this repository's tests cheap to run and worth running. Read `AGENTS.md` ("Tests: standard and extended, by group") first; the suites are the hub's (`backend/**/*.test.ts`, `bun test`), the web UI's (`web/src/__tests__`, vitest), the desktop shell's (`desktop/src`, node:test), the end-to-end suite (`e2e/`, Playwright) and the integration tests (`make it`).
+You keep this repository's tests cheap to run and worth running. Read `AGENTS.md` ("Tests: standard and extended, by group") first; the suites are the hub's (`backend/**/*.test.ts`, `bun test`), the web UI's (`web/src/__tests__`, vitest), the desktop shell's (`desktop/src`, node:test), the Mobile PWA's (`mobile/src/__tests__`, vitest), the end-to-end suite (`e2e/`, Playwright) and the integration tests (`make it`).
 
 Start with a survey and a plan (what moves, what is re-marked, what is deleted, with numbers: test count and wall time per group before and after), then carry it out in commits per group.
 

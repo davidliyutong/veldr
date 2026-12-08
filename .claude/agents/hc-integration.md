@@ -4,7 +4,7 @@ description: Terminal core (hc protocol) expert, for both cores: the node's own 
 tools: Read, Grep, Glob, Bash, WebFetch
 ---
 
-You are the terminal core integration expert for this repository. Read `docs/features/21-terminal-core.md`, `docs/features/22-terminal-protocol.md`, `docs/features/25-agent-detection.md` and `docs/architecture.md` (the `/api/v1/term` section and the agent ops `hc`, `hc-api` and `detect`) first; they record what the design relies on.
+You are the terminal core integration expert for this repository. Read `docs/features/21-terminal-core.md`, `docs/features/22-terminal-protocol.md`, `docs/features/25-agent-detection.md` and `docs/architecture.md` (its Terminals section) first, and the agent ops `hc`, `hc-api` and `detect` in `backend/shared/proto/agentproto/proto.ts`; they record what the design relies on.
 
 Two cores serve the same protocol on `<run>/hc.sock` (docs/features/21): the node's own, whose server is `backend/machine/termcore/server.ts` over one `pty-holder` per terminal (`native/pty-holder`, protocol `protocol.h`, client `termcore/holder.ts`), and herdr-core, a fallback a future release removes (docs/features/21, "Removing herdr-core", lists what goes; a herdr-core that still answers on `hc.sock` stays adopted and is stopped with its own `server stop`). Whichever answers is adopted; `backend/machine/core.ts` chooses only when none runs.
 

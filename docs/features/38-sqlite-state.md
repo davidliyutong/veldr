@@ -1,43 +1,32 @@
 # 38 · State in SQLite
 
+The state the program keeps for itself (the hub's grants and records, the machines' caches and snapshots, the chat host's journal) is in SQLite databases with versioned schemas, one per owner and host.
+
 ## Context
 
-The hub's grants ([08](08-web-access-and-security.md#users-and-authorization)), chats ([37](37-agent-chats.md)), terminal history ([36](36-terminal-history.md)), the vault's access log ([30](30-variable-vault.md)), AI usage ([29](29-ai-usage.md)), the Hub AI Assistant ([43](43-ai-assistant.md): long-term daily usage aggregates and Git review explanation cache), and whiteboards ([51](51-whiteboard.md): `whiteboards` and `whiteboard_workspaces`, Excalidraw scenes up to 16 MiB per board with optimistic concurrency version checks and many-to-many workspace bindings) need transactions and crash safety without a compiled addon, on homes several hosts may share over NFS, where SQLite's write-ahead log works for one host only.
+The features need transactions and crash safety without a compiled addon, on homes several hosts may share over NFS, where SQLite's write-ahead log works for one host only (its `-shm` is shared memory). What the user edits or backs up stays in JSON files ([13](13-settings-and-appearance.md)).
 
-## Goals / non-goals
+## Decisions
 
-Goals: private databases with versioned schemas, per-host files on shared homes, a newer program's database read and never written. Non-goals: the files the user edits ([13](13-settings-and-appearance.md)); a database shared by processes of different roles; replication.
+### `node:sqlite`, one database per owner
 
-## Design
+`open` and `openShared` of `backend/shared/store` use `node:sqlite`, which Bun and the desktop app's Node both have. Rejected: a native SQLite module, a compiled addon per platform. No two processes of different roles write one database (the hub's, a machine agent's, the chat host's), and several features of one owner share its database, each versioning its own tables. Non-goals: a database shared by processes of different roles, and replication.
 
-`open(path, {migrations})` (`backend/shared/store`, on `node:sqlite`):
+### Off the event loop
 
-- **Private.** Directory 0700, file 0600, the user's and not links, SQLite's `-wal`, `-shm` and `-journal` included (`UnsafeError`); on Windows the profile's ACL.
-- **Connections.** WAL, a busy timeout, `synchronous` NORMAL (a power loss may lose the last transactions, never the database), `IMMEDIATE` transactions; `DB.durable` syncs on return (the vault's release records, history snapshots).
-- **Schema.** `PRAGMA user_version` counts migrations, each applied once; released ones never change. A newer database opens read-only (`NewerError`). Several features of one owner share a database through `openShared`, each versioning its prefixed tables with `DB.migrate`.
+`node:sqlite` is synchronous, so statements run in worker threads (`backend/hosts/bun/state-worker.ts` on machines, `backend/hosts/common/hub-state-worker.ts` in the hub). The exception is the hub's authorization tables: a handful of rows read into memory at startup and written durably on an administrator's change (`backend/kernel/access/store.ts`).
 
-`node:sqlite` is synchronous, so statements run in worker threads (`backend/hosts/bun/state-worker.ts` on machines, `backend/hosts/common/hub-state-worker.ts` in the hub), except the hub's authorization tables (`access_grants`, `access_users`, `access_resource_tags`, `access_pending_pair_requests`), a handful of rows read into memory at startup and written durably on admin changes (`backend/kernel/access/store.ts`). The databases: the hub's `hub-<host>[-<id>].db` beside its settings file in its namespace's data directory, which the hub of the namespace on that host opens (authorization tables, [08](08-web-access-and-security.md#users-and-authorization); access log, AI usage history, AI assistant daily usage and review cache, whiteboards and workspace bindings; [reference](../reference.md#files-and-directories)); in a machine's data directory `machine-<host>[-<id>].db` (terminal history, usage cost cache) and the chat host's `chat-<host>[-<id>].db`. A hub without a settings file keeps its state in memory.
+### Write-ahead log, durable where it matters
+
+Connections use WAL with `synchronous` NORMAL (a power loss may lose the last transactions, never the database) and `IMMEDIATE` transactions; `DB.durable` syncs a commit before it returns where a record must exist before something happens (the vault's release records, history snapshots).
 
 ### Per-host names
 
-Each database is named after its host's key (`hostFile`, [40](40-shared-homes.md)): the sanitized full host name and 8 hex digits of a hash of the machine id (`/etc/machine-id`, macOS's platform UUID, Windows's `MachineGuid`), so clones and equal names on two clusters get separate files; the chat host's logs alike. `pruneHostFiles` removes, at each owner's start, other hosts' databases unused for 30 days, only under SQLite's writer lock taken without waiting, never another instance's, nothing on Windows. The hub also removes this host's database of the old name beside it, `core-<host>[-<id>].db`, unread, unless a process holds it (`tidyHubDBs`).
+A database a process of a machine owns is named for its host with `hostFile`, whose naming rules (the host's id, files of earlier releases adopted where they are) are [40](40-shared-homes.md#the-hosts-name-in-its-files)'s. Rejected: the host's short name, which clones and equal names in two domains would share; and a rollback journal on shared homes, where readers would wait for frequent writers. `pruneHostFiles` removes other hosts' databases unused for 30 days, only under SQLite's writer lock taken without waiting, never another instance's, and none on Windows.
 
-## Alternatives considered
+## Invariants
 
-- **A native SQLite module**: a compiled addon per platform; `node:sqlite` is built in.
-- **The host's short name**: clones and equal names in two domains would share a file.
-- **Rollback journal on shared homes**: readers would wait for frequent writers.
-
-## Failure modes
-
-- **Newer database or unsafe file** → history changes answer `io`, the vault refuses releases (`log_failed`), usage stays in memory, whiteboards open read-only (writes answer `403 read_only`), a chat host does not serve.
-- **Two agents of one instance** → SQLite's locks; history writers take turns through a lease, a capture without it answers `busy`.
-- **File system without locks** → per-host names keep each database to one host; pruning removes nothing it cannot lock.
-
-## Security
-
-Every database is private on its own host. It holds the grants (who may do what: changing the hub's database changes access), chat events (never answers to secret questions), terminal snapshots while `history.capture` is on, access records (never values), usage numbers and project directories: the state databases row of [SECURITY.md](../../SECURITY.md).
-
-## Testing
-
-`backend/shared/store/*.test.ts`, `backend/shared/host/hostid.test.ts`, and each owner's tests for newer and per-host files (`backend/kernel/access/access.test.ts`, `backend/features/history/machine.test.ts`, `backend/features/vault/accesslog.test.ts`, `backend/features/usage/store.test.ts`, `backend/features/ai/store.test.ts`, `backend/features/whiteboard/whiteboard.test.ts`, `backend/features/chat/machine/host/host.test.ts`).
+- Directory 0700, files 0600, the user's and not links, SQLite's `-wal`, `-shm` and `-journal` included (`UnsafeError`); on Windows the profile's ACL.
+- `PRAGMA user_version` counts migrations; a released migration never changes, and a schema change is a new one at the end.
+- A database of a newer version opens read-only (`NewerError`): each owner reads it and writes nothing (history's writes answer `io`, the vault refuses releases, usage keeps its cache in memory, whiteboards open read-only, a chat host does not serve).
+- A hub without a settings file keeps its state in memory.
