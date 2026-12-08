@@ -39,7 +39,8 @@ import { useStore, type ToastKind } from '../../state/store';
 import { useTransfers } from '../../transfers';
 import type { MenuEntry } from '../../contextMenu';
 import { copyWithFeedback, undoToast } from '../../ui';
-import { EDITOR_VIEW, FILES_PLUGIN } from './view';
+import { COMPARE_VIEW, EDITOR_VIEW, FILES_PLUGIN } from './view';
+import { compareEntries } from './compare';
 import { ConflictError, errorText, filesApi, FilesError, type Result } from './api';
 import { decorationsOf } from './decorations';
 import { followFile, recheckGone, useFileGone } from './gone';
@@ -61,7 +62,10 @@ import {
   pickedFiles,
   readEntries,
   uploadInto,
+  askConflicts,
+  type Conflict,
 } from './upload';
+import { shortPath } from '../../lib/machine';
 import {
   baseName,
   join,
@@ -372,6 +376,15 @@ export function followMove(m: string, pairs: ReadonlyArray<readonly [string, str
             const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
             const to = path && afterMoves(pairs, path);
             if (to && to !== path) next = L.setViewFields(next, L.viewKey(leaf.view.id), { path: to });
+          } else if (L.isPluginLeaf(leaf) && leaf.view.plugin === FILES_PLUGIN && leaf.view.kind === COMPARE_VIEW) {
+            // Two files compared: each side goes with its file.
+            const sides: Record<string, string> = {};
+            for (const k of ['left', 'right'] as const) {
+              const path = leaf.view[k];
+              const to = typeof path === 'string' && path ? afterMoves(pairs, path) : undefined;
+              if (to && to !== path) sides[k] = to;
+            }
+            if (Object.keys(sides).length) next = L.setViewFields(next, L.viewKey(leaf.view.id), sides);
           } else if (
             // A SQLite file's pane of the database viewer: {source: 'sqlite',
             // path} (plugins/databases/view.ts, which no plugin imports).
@@ -518,31 +531,216 @@ export async function remove(m: string, paths: string[], why?: string) {
   void recheckGone().catch(() => {});
 }
 
-/** Moves paths into dir (a drop in the tree): what it did, undefined when
- * it failed. The machine refuses a folder moved into itself, also through
- * a link; the names here only spare it the obvious. */
-export async function moveInto(m: string, paths: string[], dir: string): Promise<Result | undefined> {
-  paths = topmost(paths).filter((p) => parentOf(p) !== dir && !within(dir, p));
-  if (!paths.length) return {};
+/** The i-th name beside path's: name-1.ext, name-2.ext… (as the machine
+ * names an upload kept beside one of its name). */
+export function numbered(path: string, i: number): string {
+  const base = baseName(path);
+  const dot = base.lastIndexOf('.');
+  const ext = dot > 0 ? base.slice(dot) : '';
+  return join(parentOf(path), `${base.slice(0, base.length - ext.length)}-${i}${ext}`);
+}
+
+/** The first name beside path's (numbered) that nothing on machine m has
+ * and no earlier one of claimed took. */
+async function freeName(m: string, path: string, claimed: Set<string>): Promise<string> {
+  for (let i = 1; i < 1000; i += 20) {
+    const names = Array.from({ length: 20 }, (_, k) => numbered(path, i + k)).filter((p) => !claimed.has(p));
+    const es = await filesApi.stat(m, names);
+    const k = es.findIndex((e) => !e.exists);
+    if (k >= 0) {
+      claimed.add(names[k]);
+      return names[k];
+    }
+  }
+  throw new FilesError('exists', `no free name for ${path}`);
+}
+
+/** Merges the failures of the changes one placing made. */
+function failedOf(...rs: ReadonlyArray<Result | undefined>): Record<string, string> {
+  return Object.assign({}, ...rs.map((r) => r?.failed ?? {}));
+}
+
+/** What placing (placeInto) found and was told: which paths go as they
+ * are, which kept beside under a free name (a move's), which replace what
+ * is there (its paths), and those that cannot. */
+interface Placing {
+  plain: string[];
+  beside: string[];
+  replaced: string[];
+  failed: Record<string, string>;
+}
+
+/** Asks about the names paths would take in dir that are taken there
+ * (askConflicts): undefined when cancelled. A copy into the folder it is
+ * in is a duplicate ("name copy"), never asked about; nothing replaces a
+ * folder it is in. */
+async function askPlacing(m: string, paths: readonly string[], dir: string, copy: boolean): Promise<Placing | undefined> {
+  const asked = paths.filter((p) => parentOf(p) !== dir);
+  const there = new Map<string, boolean>();
+  try {
+    for (let i = 0; i < asked.length; i += 200) {
+      const chunk = asked.slice(i, i + 200);
+      const es = await filesApi.stat(
+        m,
+        chunk.map((p) => join(dir, baseName(p))),
+      );
+      es.forEach((e, k) => e.exists && there.set(baseName(chunk[k]), !!e.is_dir));
+    }
+  } catch (e) {
+    toast(errorText(e));
+    return undefined;
+  }
+  const taken = [...new Set(asked.map(baseName))].filter((n) => there.has(n));
+  const home = useStore.getState().machines[m]?.info?.home;
+  const decision = taken.length
+    ? await askConflicts(taken, (n) => there.get(n)!, shortPath(dir, home), paths.length > 1, true)
+    : new Map<string, Conflict>();
+  if (!decision) return undefined;
+  const out: Placing = { plain: [], beside: [], replaced: [], failed: {} };
+  for (const p of paths) {
+    const how = parentOf(p) === dir ? undefined : decision.get(baseName(p));
+    const target = join(dir, baseName(p));
+    if (how === 'skip') continue;
+    if (how === 'keep' && !copy) out.beside.push(p);
+    else if (how === 'replace' && within(p, target)) out.failed[p] = 'exists';
+    else {
+      if (how === 'replace') out.replaced.push(target);
+      out.plain.push(p);
+    }
+  }
+  out.replaced = [...new Set(out.replaced)];
+  return out;
+}
+
+/** Puts what replacing takes the place of into the trash: the trash's
+ * pairs (from → in the trash), the paths still there (failed), and
+ * whether placing stops (what no trash takes was not to be deleted for
+ * good). */
+async function clearPlaces(
+  m: string,
+  targets: string[],
+): Promise<{ trashed: Array<readonly [string, string]>; failed: Record<string, string>; cancelled?: boolean }> {
+  if (!targets.length) return { trashed: [], failed: {} };
+  let r: Result;
+  try {
+    r = await filesApi.trash(m, targets);
+  } catch (e) {
+    // One path's failure is the answer's.
+    r = { failed: Object.fromEntries(targets.map((p) => [p, (e as { code?: string }).code ?? 'failed'])) };
+  }
+  const gone = targets.filter((p) => !r.failed?.[p]);
+  const trashed = (r.paths ?? []).length === gone.length ? gone.map((p, i) => [p, r.paths![i]] as const) : [];
+  const failed = { ...r.failed };
+  const noTrash = targets.filter((p) => failed[p] === 'trash_unavailable');
+  if (noTrash.length) {
+    const ok = await confirmDialog({
+      title: t('files.confirm.deleteTitle'),
+      message: t('files.confirm.noTrash') + ' ' + t('files.confirm.replaceDelete', { what: whatOf(noTrash) }),
+      confirm: t('files.delete'),
+      danger: true,
+    });
+    if (!ok) return { trashed, failed, cancelled: true };
+    let d: Result;
+    try {
+      d = await filesApi.remove(m, noTrash);
+    } catch (e) {
+      // One path's failure is the answer's.
+      d = { failed: Object.fromEntries(noTrash.map((p) => [p, (e as { code?: string }).code ?? 'failed'])) };
+    }
+    for (const p of noTrash) {
+      if (d.failed?.[p]) failed[p] = d.failed[p];
+      else delete failed[p];
+    }
+  }
+  return { trashed, failed };
+}
+
+/** Moves (copy: copies) paths into dir, asking about the names taken
+ * there (askPlacing): replaced (what is there goes into the trash first,
+ * and Undo puts it back), kept beside (a move under name-1…, a copy as
+ * "name copy") or skipped; cancelled, nothing goes. What it did, undefined
+ * when it failed or was cancelled. */
+async function placeInto(m: string, paths: string[], dir: string, copy: boolean): Promise<Result | undefined> {
+  const placing = await askPlacing(m, paths, dir, copy);
+  if (!placing) return undefined;
+  const { plain, beside, replaced } = placing;
+  const sources = [...plain, ...beside];
+  let trashed: Array<readonly [string, string]> = [];
+  let moved: Array<readonly [string, string]> = [];
   const r = await attempt(m, () =>
     busy(
-      () => t('files.busy.move', { what: whatOf(paths) }),
-      (signal) => filesApi.move(m, paths, dir, signal),
+      () => t(copy ? 'files.busy.copy' : 'files.busy.move', { what: whatOf(sources) }),
+      async (signal): Promise<Result> => {
+        const cleared = await clearPlaces(m, replaced);
+        trashed = cleared.trashed;
+        if (cleared.cancelled) {
+          const err = new Error('cancelled');
+          err.name = 'AbortError';
+          throw err;
+        }
+        // A source whose place is still taken does not go.
+        const still = (p: string) => cleared.failed[join(dir, baseName(p))];
+        const failed: Record<string, string> = { ...placing.failed };
+        for (const p of plain) if (still(p)) failed[p] = still(p);
+        const go = plain.filter((p) => !still(p));
+        if (copy) {
+          const c = go.length ? await filesApi.copy(m, go, dir, signal) : {};
+          return { paths: c.paths, failed: failedOf(c, { failed }) };
+        }
+        const mv = go.length ? await filesApi.move(m, go, dir, signal) : {};
+        moved = go.filter((p) => !mv.failed?.[p]).map((p) => [p, join(dir, baseName(p))] as const);
+        const claimed = new Set<string>();
+        for (const p of beside) {
+          if (signal.aborted) break;
+          try {
+            const to = await freeName(m, join(dir, baseName(p)), claimed);
+            await filesApi.rename(m, p, to);
+            moved.push([p, to]);
+          } catch (e) {
+            failed[p] = (e as { code?: string }).code ?? 'failed';
+          }
+        }
+        return { paths: moved.map(([, to]) => to), failed: failedOf(mv, { failed }) };
+      },
       { cancellable: true },
     ),
   );
-  reloadDirs([dir, ...paths.map(parentOf)]);
+  reloadDirs([dir, ...(copy ? [] : sources.map(parentOf))]);
   void recheckGone().catch(() => {});
-  if (!r) return r;
-  // Where each path that moved is now: the machine keeps its name.
-  const moved = paths.filter((p) => !r.failed?.[p]).map((p) => [p, join(dir, baseName(p))] as const);
-  followMove(m, moved);
-  if (r.paths?.length) select(r.paths[r.paths.length - 1]);
-  if (moved.length) {
-    const what = moved.length === 1 ? baseName(moved[0][0]) : t('files.items', { n: moved.length });
-    undoToast(t('files.moved', { what, dir: baseName(dir) || dir }), () => moveBack(m, moved));
+  if (!copy) followMove(m, moved);
+  if (r?.paths?.length) select(r.paths[r.paths.length - 1]);
+  const where = baseName(dir) || dir;
+  // A copy that replaced something is undone whole: its copies go into
+  // the trash, what they replaced comes back.
+  const copies = copy ? (r?.paths ?? []) : [];
+  const placed = copy ? copies.length : moved.length;
+  if (!placed) {
+    // Nothing took the places cleared: Undo puts back what is in the trash.
+    if (trashed.length) undoToast(t('files.trashed', { what: whatOf(trashed.map(([p]) => p)) }), () => untrash(m, trashed));
+  } else if (copy) {
+    if (!trashed.length) return r;
+    undoToast(t('files.copiedReplacing', { what: whatOf(sources), dir: where }), async () => {
+      await undoing(() => filesApi.trash(m, copies));
+      await untrash(m, trashed);
+    });
+  } else {
+    const what = whatOf(moved.map(([p]) => p));
+    undoToast(t(trashed.length ? 'files.movedReplacing' : 'files.moved', { what, dir: where }), async () => {
+      await moveBack(m, moved);
+      if (trashed.length) await untrash(m, trashed);
+    });
   }
   return r;
+}
+
+/** Moves paths into dir (a drop in the tree, a paste after a cut), asking
+ * about names taken there (placeInto): what it did, undefined when it
+ * failed or was cancelled. The machine refuses a folder moved into
+ * itself, also through a link; the names here only spare it the obvious. */
+export async function moveInto(m: string, paths: string[], dir: string): Promise<Result | undefined> {
+  paths = topmost(paths).filter((p) => parentOf(p) !== dir && !within(dir, p));
+  if (!paths.length) return {};
+  return placeInto(m, paths, dir, false);
 }
 
 /** Undo of a move: each path back where it was, under its old name. */
@@ -563,18 +761,12 @@ async function moveBack(m: string, moved: ReadonlyArray<readonly [string, string
   if (failure) throw new Error(errorText(failure));
 }
 
+/** Copies paths into dir, asking about names taken there (placeInto); a
+ * copy into the folder it is in is a duplicate, "name copy". */
 export async function copyInto(m: string, paths: string[], dir: string) {
   paths = topmost(paths);
   if (!paths.length) return;
-  const r = await attempt(m, () =>
-    busy(
-      () => t('files.busy.copy', { what: whatOf(paths) }),
-      (signal) => filesApi.copy(m, paths, dir, signal),
-      { cancellable: true },
-    ),
-  );
-  reloadDirs([dir]);
-  if (r?.paths?.length) select(r.paths[r.paths.length - 1]);
+  await placeInto(m, paths, dir, true);
 }
 
 /** Pastes the clipboard's paths into dir: moved after a cut, copied
@@ -819,6 +1011,7 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
     if (paths.length === 1) out.push(...revealEntries(m, target));
     if (paths.length === 1 && !isDir(target) && changed(m, target))
       out.push({ label: t('files.openChangesItem'), run: () => quickDiff()?.openChanges?.(m, target) });
+    out.push(...compareEntries(m, paths, isDir));
   } else {
     // The tree's background: its root.
     out.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, root) });

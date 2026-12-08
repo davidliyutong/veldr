@@ -213,14 +213,21 @@ export function innerFolders(parts: readonly Picked[]): string[] {
 }
 
 /** Asks what to do with each name taken; with the box ticked, the answer
- * holds for the rest. Cancel (Escape) stops the whole upload: undefined.
- * Skip is offered when the upload holds other names (others). */
+ * holds for the rest. Cancel (Escape) stops the whole upload (or move or
+ * copy, placing): undefined. Skip is offered when it holds other names
+ * (others). An upload replaces a folder by merging it, a move or copy
+ * puts what is there into the trash. */
 export async function askConflicts(
   names: readonly string[],
   folder: (n: string) => boolean,
   dir: string,
   others = names.length > 1,
+  placing = false,
 ): Promise<Map<string, Conflict> | undefined> {
+  const exists = (n: string) =>
+    placing
+      ? t(folder(n) ? 'files.place.folderExists' : 'files.place.fileExists', { name: n, dir })
+      : t(folder(n) ? 'files.upload.folderExists' : 'files.upload.fileExists', { name: n, dir });
   const out = new Map<string, Conflict>();
   let all: Conflict | undefined;
   for (let k = 0; k < names.length; k++) {
@@ -232,7 +239,7 @@ export async function askConflicts(
     const left = names.length - k - 1;
     const r = await choiceDialog({
       title: t('files.upload.conflictTitle'),
-      message: t(folder(n) ? 'files.upload.folderExists' : 'files.upload.fileExists', { name: n, dir }),
+      message: exists(n),
       confirm: t('files.upload.replace'),
       alt: t('files.upload.keepBoth'),
       extra: others ? t('files.upload.skip') : undefined,

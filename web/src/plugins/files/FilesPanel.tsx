@@ -59,6 +59,7 @@ import {
   setScrollMemory,
   setSelection,
   showRoot,
+  lastRoot,
   shownDirs,
   shownError,
   treeRows,
@@ -160,8 +161,9 @@ const shownWorkspace = (): string | undefined => current()?.ws?.id;
  * the directory of its terminal or VS Code pane focused last
  * (recentDirectory), else its own, so the tree never shows another
  * workspace's or machine's directory. Without following, the root stays
- * where the user put it on its machine, and another machine starts at its
- * workspace's directory (recentDirectory). */
+ * where the user put it on its machine, also after another machine and a
+ * reload (lastRoot), and a machine never shown starts at its workspace's
+ * directory (recentDirectory). */
 export function rootFor(
   st: Pick<TreeState, 'm' | 'ws' | 'root' | 'follow'>,
   m: string,
@@ -171,7 +173,7 @@ export function rootFor(
 ): string {
   const sameMachine = st.m === m;
   const samePlace = sameMachine && st.ws === ws;
-  const here = st.follow ? (followed ?? (samePlace ? st.root : undefined)) : sameMachine ? st.root : undefined;
+  const here = st.follow ? (followed ?? (samePlace ? st.root : undefined)) : sameMachine ? st.root : lastRoot(m);
   return here ?? recentDirectory() ?? home ?? '/';
 }
 

@@ -10,7 +10,7 @@ The explorer acts with the user's permissions on machines that may be shared, ov
 
 ### The tree follows the focused terminal, once it settles
 
-The tree's root is the focused terminal's directory (or a VS Code pane's folder, or the workspace's). A shell's directory is followed as it changes, another program's only once it stayed there for a moment (`SETTLE_MS` of `web/src/term/place.ts`, shared with the Git panel, the status bar and new terminals): `cd project && claude` moves the tree, a build walking a tree does not.
+The tree's root is the focused terminal's directory (or a VS Code pane's folder, or the workspace's). A shell's directory is followed as it changes, another program's only once it stayed there for a moment (`SETTLE_MS` of `web/src/term/place.ts`, shared with the Git panel, the status bar and new terminals): `cd project && claude` moves the tree, a build walking a tree does not. Without following, each machine's tree comes back to the root it was left at, after another machine and after a reload; the selection and the filter stay the page's.
 
 ### Watching, with polling as the fallback
 
@@ -24,9 +24,9 @@ A save carries the size and modification time the editor loaded; the node receiv
 
 The node opens the file without following links, checks the precondition on that descriptor, truncates, writes and syncs (`backend/features/files/machine/save.ts`), so the inode, hard links, owner, mode, xattrs and ACLs stay and nothing is created beside the file. An atomic save (temporary file renamed over) was rejected: it gives the path another inode, so hard links keep the old text, ownership, xattrs and ACLs are lost, and the temporary file needs a writable directory others could exploit. A write failing after truncation answers `partial_write` and the pane keeps the text.
 
-### Never replace a name; Undo rather than ask
+### Replace only when asked, and undoably; Undo rather than ask
 
-Renames and moves use `renameNoReplace` (`backend/machine/sys/fs.ts`): a taken name fails or gets a free one. Delete moves to the user's trash, on another mount only when that trash is the user's own and closed to others, else the panel offers to delete for good. A rename, a move and Move to Trash run at once with **Undo** in a toast ([52](52-ui-components.md#guards)); Undo of Move to Trash asks the node to put each path back, replacing nothing. Deleting for good asks first. Uploads ask once per taken name; **Replace** merges folders, never removing a folder first, which would lose what the upload does not hold. An upload streams into a private temporary file beside the target and is renamed into place once complete, so a cut-short upload leaves nothing at the path; a replaced file with other hard links or another owner is rewritten in place instead, so its inode and links stay (`uploadFile` of `backend/features/files/machine/save.ts`).
+Renames and moves use `renameNoReplace` (`backend/machine/sys/fs.ts`): on the node a taken name fails or gets a free one. A move or copy onto names taken asks once per name, as an upload does: **Replace** puts what is there into the trash first, so its Undo brings it back (deleted for good only after asking, where no trash takes it), **Keep Both** gives a move a free `name-1` and a copy `name copy`, **Skip** leaves it out. The panel does this with the node's existing actions, so a node of an earlier release does it too; rejected: a replacing move on the node, which nodes of earlier releases would ignore and which would replace without a way back. A copy into its own folder is a duplicate and never asks. Delete moves to the user's trash, on another mount only when that trash is the user's own and closed to others, else the panel offers to delete for good. A rename, a move and Move to Trash run at once with **Undo** in a toast ([52](52-ui-components.md#guards)); Undo of Move to Trash asks the node to put each path back, replacing nothing. Deleting for good asks first. Uploads ask once per taken name; **Replace** merges folders, never removing a folder first, which would lose what the upload does not hold. An upload streams into a private temporary file beside the target and is renamed into place once complete, so a cut-short upload leaves nothing at the path; a replaced file with other hard links or another owner is rewritten in place instead, so its inode and links stay (`uploadFile` of `backend/features/files/machine/save.ts`).
 
 ### Refused paths, compared by identity
 
@@ -42,7 +42,11 @@ Reveal in Finder applies only to the hub's own machine and a page on that comput
 
 ### What showed a moved file follows it
 
-After a rename or a move (and their Undo), editors, previews and database viewer tabs of the path, or of a file below a moved folder, show the new path in place, and an editor's unsaved text goes along, so a later save never writes the old path again.
+After a rename or a move (and their Undo), editors, previews, compare panes and database viewer tabs of the path, or of a file below a moved folder, show the new path in place, and an editor's unsaved text goes along, so a later save never writes the old path again.
+
+### Comparing two files reads, never writes
+
+**Select for Compare** and **Compare with Selected** (or two files selected together) open a read-only diff of two files of one machine, shown as the Git plugin's diffs are by reading its `git.diff*` settings by name, since no plugin imports another. Rejected: editable sides, which would make a second editor of a file beside its own with its own save and conflicts; the file's editor is one click away.
 
 ### Monaco, colored by Shiki
 

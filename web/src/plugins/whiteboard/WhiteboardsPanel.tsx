@@ -8,7 +8,7 @@
 // its version and scene alone, or deleted. The list follows the hub's
 // broadcasts (state.ts applyWhiteboardMessage).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ExternalLink, Pencil, PenTool, Plus, SearchX, Trash2 } from 'lucide-react';
+import { CopyPlus, ExternalLink, Pencil, PenTool, Plus, SearchX, Trash2 } from 'lucide-react';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { canOperateResource, useAccess } from '../../access';
 import { storage } from '../../brand';
@@ -35,6 +35,7 @@ import { normalizeTitle, WHITEBOARD_MAX_TITLE_CHARS, whiteboardErrorText, type W
 import {
   deleteWhiteboard,
   deleteWhiteboards,
+  duplicateWhiteboard,
   isBoundToWorkspace,
   loadWhiteboards,
   openExistingWhiteboard,
@@ -156,12 +157,22 @@ export function WhiteboardsPanel() {
     const out: MenuEntry[] = [];
     if (m) out.push({ label: t('whiteboard.panel.open'), icon: <ExternalLink />, run: () => void openExistingWhiteboard(m, b.id) });
     if (!readOnly)
-      out.push({ label: t('whiteboard.panel.rename'), icon: <Pencil />, hint: 'F2', run: () => setRenaming(b.id) }, 'sep', {
-        label: t('whiteboard.deleteBoard'),
-        icon: <Trash2 />,
-        danger: true,
-        run: () => void deleteWhiteboard(b.id, b.title),
-      });
+      out.push(
+        { label: t('whiteboard.panel.rename'), icon: <Pencil />, hint: 'F2', run: () => setRenaming(b.id) },
+        // The copy is selected, beside its board.
+        {
+          label: t('whiteboard.panel.duplicate'),
+          icon: <CopyPlus />,
+          run: () => void duplicateWhiteboard(b.id).then((id) => id && sel.set({ selection: [id], cursor: id, anchor: id })),
+        },
+        'sep',
+        {
+          label: t('whiteboard.deleteBoard'),
+          icon: <Trash2 />,
+          danger: true,
+          run: () => void deleteWhiteboard(b.id, b.title),
+        },
+      );
     return out;
   };
 

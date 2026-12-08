@@ -218,7 +218,10 @@ describe('a long change', () => {
     try {
       useStore.setState({ toasts: [] });
       let gotSignal: AbortSignal | undefined;
-      vi.stubGlobal('fetch', (_input: string, init?: RequestInit) => {
+      vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+        // Whether the name is taken there: it is not.
+        if (input.endsWith('/stat'))
+          return new Response(JSON.stringify({ entries: [] }), { headers: { 'Content-Type': 'application/json' } });
         gotSignal = init?.signal ?? undefined;
         return new Promise((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
@@ -1114,6 +1117,10 @@ describe('FilesPanel', () => {
               root: { view: { id: 'db1', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/home/u/src/lib/c.db' } },
               focused: 'view:db1',
             },
+            {
+              root: { view: { id: 'cmp1', plugin: 'files', kind: 'compare', left: '/home/u/src/main.go', right: '/home/u/src/lib/a.go' } },
+              focused: 'view:cmp1',
+            },
           ],
         },
       ],
@@ -1128,6 +1135,9 @@ describe('FilesPanel', () => {
     await act(async () => rename('m', '/home/u/src/main.go', 'app.go'));
     await flush();
     expect(shownPaths()).toMatchObject({ ed1: '/home/u/src/app.go', ed2: '/home/u/src/lib/a.go' });
+    // Two files compared: the side of the file renamed goes along.
+    const compared = () => (hub.model.layout('m')!.workspaces[0].tabs.at(-1)!.root as { view: { left: string; right: string } }).view;
+    expect(compared()).toMatchObject({ left: '/home/u/src/app.go', right: '/home/u/src/lib/a.go' });
     // Text an editor kept for the old path is its own still (the pane's save writes the new one).
     expect(movedTo('m', '/home/u/src/main.go')).toBe('/home/u/src/app.go');
     expect(sameFile('m', '/home/u/src/main.go', '/home/u/src/app.go')).toBe(true);
@@ -1143,6 +1153,7 @@ describe('FilesPanel', () => {
     await flush();
     // A SQLite file's pane of the database viewer moves too.
     expect(shownPaths()).toMatchObject({ ed2: '/home/u/lib/a.go', pv1: '/home/u/lib/b.go', db1: '/home/u/lib/c.db' });
+    expect(compared().right).toBe('/home/u/lib/a.go');
     expect(lastToast()?.msg).toBe(t('files.moved', { what: 'lib', dir: 'u' }));
     await act(async () => lastToast()!.action!.run());
     await flush();

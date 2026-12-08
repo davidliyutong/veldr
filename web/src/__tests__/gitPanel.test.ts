@@ -725,6 +725,67 @@ describe('GitPanel', () => {
     expect(host.querySelectorAll('.git-row.selected')).toHaveLength(2);
   });
 
+  /** Lays the list out as a browser would: 300×box px, each group's rows
+   * below a 30 px head; their rows' height. */
+  const layOut = (box: number) => {
+    const list = host.querySelector<HTMLElement>('.git-groups')!;
+    Object.defineProperty(list, 'clientWidth', { value: 300, configurable: true });
+    Object.defineProperty(list, 'clientHeight', { value: box, configurable: true });
+    list.getBoundingClientRect = () => ({ top: 0, left: 0, right: 300, bottom: box, width: 300, height: box, x: 0, y: 0, toJSON() {} });
+    const rowH = parseFloat(list.querySelector<HTMLElement>('.git-row')!.style.height);
+    const tops: number[] = [];
+    let at = 0;
+    for (const rows of list.querySelectorAll<HTMLElement>('.git-rows')) {
+      at += 30;
+      tops.push(at);
+      Object.defineProperty(rows, 'offsetTop', { value: at, configurable: true });
+      at += rows.querySelectorAll('.git-row').length * rowH;
+    }
+    return { list, rowH, tops };
+  };
+
+  it('selects the rows a band covers, across groups, and Escape puts the selection back', async () => {
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+    try {
+      const { list, rowH, tops } = layOut(600);
+      expect(list.classList.contains('ui-marquee-host')).toBe(true);
+      const groups = [...list.querySelectorAll<HTMLElement>('.git-rows')].map((g) =>
+        [...g.querySelectorAll('.git-row')].map((r) => r.textContent),
+      );
+      const pointer = (el: EventTarget, type: string, y: number) =>
+        act(
+          async () => void el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: 5, clientY: y })),
+        );
+      // From inside the first group's last row to inside the second's first.
+      const from = tops[1] - 30 - rowH + 2;
+      await pointer(list, 'pointerdown', from);
+      await pointer(window, 'pointermove', from + 10);
+      await pointer(window, 'pointermove', tops[1] + 2);
+      const picked = () => [...list.querySelectorAll('.git-row.selected')].map((r) => r.textContent);
+      expect(picked()).toEqual([groups[0].at(-1), groups[1][0]]);
+      await act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+      await pointer(window, 'pointerup', tops[1] + 2);
+      expect(picked()).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('scrolls to a row out of view, which has no element', async () => {
+    const { list, rowH, tops } = layOut(rowH0());
+    list.focus();
+    await key(list, 'End');
+    // Where the row at the keyboard ends, in the list's content.
+    const cursor = list.querySelector<HTMLElement>('.git-row.cursor')!;
+    const group = cursor.closest<HTMLElement>('.git-rows')!;
+    const bottom = group.offsetTop + ([...group.querySelectorAll('.git-row')].indexOf(cursor) + 1) * rowH;
+    expect(list.scrollTop).toBe(bottom - list.clientHeight);
+    await key(list, 'Home');
+    expect(list.scrollTop).toBe(tops[0]);
+  });
+  const rowH0 = () => parseFloat(host.querySelector<HTMLElement>('.git-row')!.style.height) * 2;
+
   it('shows the changes as a tree of folders, collapsed together', async () => {
     await act(async () => button(t('git.viewTree'))!.click());
     expect(useSettings.getState().values['git.changesView']?.value).toBe('tree');

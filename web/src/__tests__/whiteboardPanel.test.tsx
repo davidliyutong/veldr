@@ -15,7 +15,8 @@ import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import type * as L from '../term/layout';
 import type { WhiteboardSummary } from '../plugins/whiteboard/api';
-import { applyWhiteboardMessage, useWhiteboards } from '../plugins/whiteboard/state';
+import { applyWhiteboardMessage, copyTitle, useWhiteboards } from '../plugins/whiteboard/state';
+import { useMenu, isItem, type MenuItem } from '../contextMenu';
 import { PANEL_HERE_ONLY_KEY, WhiteboardsActions, WhiteboardsPanel } from '../plugins/whiteboard/WhiteboardsPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -91,6 +92,7 @@ describe('whiteboards panel', () => {
       gamma: summary('gamma', '', now - 86_400_000, []),
     };
     calls = [];
+    const summaryOf = (id: string, title: string) => summary(id, title, now, []);
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -100,6 +102,14 @@ describe('whiteboards panel', () => {
         calls.push({ method, url, ...(body ? { body } : {}) });
         if (url === '/api/p/whiteboard/boards' && method === 'GET') {
           return jsonResponse({ boards: Object.values(boards).sort((a, b) => b.updatedAt - a.updatedAt) });
+        }
+        if (url === '/api/p/whiteboard/boards' && method === 'POST') {
+          const id = `copy${Object.keys(boards).length}`;
+          boards[id] = {
+            ...summaryOf(id, String(body?.title ?? '')),
+            workspaces: (body?.workspaces ?? []) as WhiteboardSummary['workspaces'],
+          };
+          return jsonResponse({ ...boards[id], data: body?.data });
         }
         const m = /^\/api\/p\/whiteboard\/boards\/([^/]+)(\/title)?$/.exec(url);
         const b = m && boards[m[1]];
@@ -112,6 +122,7 @@ describe('whiteboards panel', () => {
           delete boards[b.id];
           return jsonResponse({ ok: true, id: b.id });
         }
+        if (method === 'GET') return jsonResponse({ ...b, data: { elements: [{ id: 'e1' }], appState: {}, files: {} } });
         return jsonResponse({ error: 'not_found' }, 404);
       }),
     );
@@ -240,6 +251,40 @@ describe('whiteboards panel', () => {
     await settle();
     expect(titles()).toContain('Beta');
     expect(calls.filter((c) => c.method !== 'GET')).toHaveLength(1);
+  });
+
+  it('duplicates a board with its scene and workspaces, titled as a copy, and selects the copy', async () => {
+    await render();
+    const duplicate = async (id: string) => {
+      await act(async () => void rowOf(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+      const item = useMenu.getState().menu!.entries.find((e): e is MenuItem => isItem(e) && e.label === 'Duplicate')!;
+      await act(async () => item.run!());
+      await settle();
+    };
+    await duplicate('alpha');
+    expect(calls.filter((c) => c.method === 'POST')).toEqual([
+      {
+        method: 'POST',
+        url: '/api/p/whiteboard/boards',
+        body: {
+          title: 'Alpha copy',
+          data: { elements: [{ id: 'e1' }], appState: {}, files: {} },
+          workspaces: [{ machine: 'local', workspace: 'ws-a' }],
+        },
+      },
+    ]);
+    expect(titles()).toContain('Alpha copy');
+    expect([...host.querySelectorAll('.ui-row.picked')].map((r) => r.getAttribute('data-board-id'))).toEqual(['copy3']);
+    await duplicate('alpha');
+    expect(titles()).toContain('Alpha copy 2');
+    await duplicate('gamma');
+    expect(titles()).toContain('Untitled Whiteboard copy');
+  });
+
+  it('cuts a long title so the hub keeps the copy’s suffix', () => {
+    const long = 'x'.repeat(120);
+    expect(copyTitle(long, new Set())).toBe('x'.repeat(115) + ' copy');
+    expect(copyTitle(long, new Set(['x'.repeat(115) + ' copy']))).toBe('x'.repeat(113) + ' copy 2');
   });
 
   it('deletes a board once the user confirms', async () => {

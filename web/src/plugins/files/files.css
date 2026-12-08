@@ -285,3 +285,11 @@
   top: -4px;
   bottom: auto;
 }
+/* Two files compared (ComparePane.tsx): their names, left ↔ right. */
+.files-compare-names {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-dim);
+}

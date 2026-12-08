@@ -888,6 +888,33 @@ describe('DatabasePane navigation and editing', () => {
       expect(picked()).toEqual([false, false, false]);
     });
 
+    it('keeps the row at the keyboard in view below the header that stays at the top', async () => {
+      stubHub({ rows: three });
+      await render();
+      const wrap = host.querySelector<HTMLElement>('.db-grid-wrap')!;
+      const rect = (top: number, height: number) =>
+        ({ top, left: 0, right: 400, bottom: top + height, width: 400, height, x: 0, y: top, toJSON() {} }) as DOMRect;
+      // A 70 px view: a 30 px header, rows 20 px high below it.
+      Object.defineProperty(wrap, 'clientHeight', { value: 70 });
+      wrap.getBoundingClientRect = () => rect(0, 70);
+      host.querySelector<HTMLElement>('.db-grid thead')!.getBoundingClientRect = () => rect(0, 30);
+      host.querySelectorAll<HTMLElement>('.db-grid tbody tr').forEach((tr, i) => {
+        tr.getBoundingClientRect = () => rect(30 + i * 20 - wrap.scrollTop, 20);
+      });
+      const key = (k: string) =>
+        act(async () => void wrap.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })));
+      await click(gutter(0));
+      await key('ArrowDown');
+      expect(wrap.scrollTop).toBe(0);
+      await key('ArrowDown');
+      expect(wrap.scrollTop).toBe(20);
+      await key('ArrowUp');
+      expect(wrap.scrollTop).toBe(20);
+      // The first row is under the header at 20: not shown.
+      await key('ArrowUp');
+      expect(wrap.scrollTop).toBe(0);
+    });
+
     it('takes every row of the page with ⌘/Ctrl+A and drops them with Escape', async () => {
       stubHub({ rows: three });
       await render();

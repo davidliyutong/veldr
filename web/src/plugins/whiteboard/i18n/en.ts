@@ -44,6 +44,9 @@ export const en = {
   'whiteboard.panel.hereOnly': 'This workspace only',
   'whiteboard.panel.noMatch': 'No whiteboards match.',
   'whiteboard.panel.rename': 'Rename',
+  'whiteboard.panel.duplicate': 'Duplicate',
+  'whiteboard.copyOf': '{title} copy',
+  'whiteboard.copyOfN': '{title} copy {n}',
   'whiteboard.panel.renameNamed': 'Rename {title}',
   'whiteboard.panel.deleteNamed': 'Delete {title}',
 

@@ -41,7 +41,7 @@ import { t, type MessageKey } from '../../i18n';
 import { setSetting, useSettings } from '../../settings';
 import { startVisiblePolling } from '../../lib/scheduler';
 import { useSize } from '../../lib/sizes';
-import { useScrollView, visibleRange } from '../../lib/windowed';
+import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
 import {
   Section,
   TreeRow,
@@ -52,11 +52,13 @@ import {
   selectAddRange,
   navigationKey,
   selectAll,
+  selectBand,
   selectOnly,
   selectRange,
   selectToggle,
   useSectionOpen,
   type NavRow,
+  type Selection,
 } from '../../components/tree';
 import { FileIcon } from '../../fileIcons';
 import { Picker } from '../../components/Picker';
@@ -74,7 +76,7 @@ import { changed, forgetRepos, repoKey, runGit, useGit, useRepo, useReposOf, typ
 import { lastShown, panelMemory, pickedRepo, useKept } from './memory';
 import { Remotes } from './Remotes';
 import { Stashes } from './Stashes';
-import { Badge, EmptyState, ErrorState, LoadingState, PanelActions, Spinner } from '../../ui';
+import { Badge, EmptyState, ErrorState, LoadingState, Marquee, PanelActions, Spinner, useMarquee } from '../../ui';
 import './git.css';
 
 export type Group = 'merge' | 'staged' | 'changes' | 'untracked';
@@ -880,11 +882,43 @@ function RepoView({
     }
   };
 
-  /** Scrolls the list so that a row shows. */
+  /** Where group g's rows start in the list's content, while it shows
+   * them (the list is positioned, ui-marquee-host). */
+  const rowsTop = (g: Group) => list.current?.querySelector<HTMLElement>(`.git-section-${g} .git-rows`)?.offsetTop;
+
+  /** Scrolls the list so that a row shows, from the rows' heights: a row
+   * out of view has no element (Home, End, a page away). */
   const reveal = (id: string) => {
-    const el = list.current?.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
-    el?.scrollIntoView?.({ block: 'nearest' });
+    const el = list.current;
+    const row = byId.get(id);
+    const at = row && rowsTop(row.group);
+    if (!el || !row || at === undefined) return;
+    const top = at + rows[row.group].indexOf(row) * rowH;
+    el.scrollTop = revealTop(el.scrollTop, el.clientHeight, top, top + rowH);
   };
+
+  // A band dragged over the open groups' rows selects them; rows are not
+  // dragged, so a press on one sweeps too. Rows out of view have no
+  // elements: the band is measured against each group's rows' heights.
+  const bandBase = useRef<Selection>({ selection: [] });
+  const marquee = useMarquee({
+    scroller: list,
+    sweep: true,
+    rowSelector: '.git-row',
+    rowsIn: (top, bottom) =>
+      GROUPS.filter((g) => shown(g) && open[g]).flatMap((g) => {
+        const at = rowsTop(g);
+        if (at === undefined) return [];
+        const first = Math.max(0, Math.floor((top - at) / rowH));
+        return rows[g].slice(first, Math.max(first, Math.ceil((bottom - at) / rowH))).map((r) => r.id);
+      }),
+    onStart: () => {
+      bandBase.current = sel;
+      list.current?.focus({ preventScroll: true });
+    },
+    onBand: (ids, additive) => setSel(selectBand(bandBase.current, ids, additive)),
+    onCancel: () => setSel(bandBase.current),
+  });
 
   const isDirFile = (f: StatusFile) => !!(f.submodule || f.path.endsWith('/'));
   const entryPathOf = (p: string) => join(root, p.replace(/\/+$/, ''));
@@ -1239,12 +1273,13 @@ function RepoView({
       )}
       <div
         ref={setList}
-        className="git-groups tree"
+        className="git-groups tree ui-marquee-host"
         role="tree"
         tabIndex={0}
         aria-label={t('git.changes')}
         aria-multiselectable
         onKeyDown={onKey}
+        onPointerDown={marquee.onPointerDown}
         onScroll={(e) => {
           setAnchoredTop(undefined);
           panelMemory(m, root).scroll = e.currentTarget.scrollTop;
@@ -1266,6 +1301,7 @@ function RepoView({
         ))}
         <Stashes m={m} root={root} version={st?.refs ?? 0} />
         <Remotes m={m} root={root} info={info} branch={branch} upstream={status?.upstream} />
+        <Marquee rect={marquee.rect} />
       </div>
       <History key={`${m}\u0000${root}`} m={m} root={root} version={st?.refs ?? 0} branch={branch} head={status?.head} />
     </>

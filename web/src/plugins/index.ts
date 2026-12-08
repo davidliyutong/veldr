@@ -43,7 +43,7 @@ import { browserMessage } from './browser/api';
 import { appIconComponent } from './browser/appIcons';
 import { onWebAppsChange, resolveApp, useBrowserTabIndicator } from './browser/webApps';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './browser/view';
-import { EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './files/view';
+import { COMPARE_VIEW, compareTitle, EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './files/view';
 // The explorer's switches this browser sets over the settings, which their rows say before the panel loads.
 import './files/overrides';
 import { WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PANEL, WHITEBOARD_PANEL_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './whiteboard/view';
@@ -160,6 +160,13 @@ const filesPlugin = lazyPlugin(
       },
       // A scratchpad (files/scratch.ts).
       [SCRATCH_KIND]: { icon: StickyNote, title: () => t('files.scratch.title') },
+      // Two files compared (files/compare.ts).
+      [COMPARE_VIEW]: {
+        icon: FileDiff,
+        title: (_m, v) => compareTitle(v),
+        path: (_m, v) => (typeof v.right === 'string' && v.right) || undefined,
+        directory: (_m, v) => (typeof v.right === 'string' && v.right ? parentOf(v.right) : undefined),
+      },
     },
     newTabItems: [{ id: SCRATCH_KIND, title: 'files.scratch.title', icon: StickyNote, group: NewTabGroup.Notes }],
   },

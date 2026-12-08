@@ -49,6 +49,7 @@ import {
   useSelection,
 } from '../../ui';
 import { clickSelection, selectBand, type Selection } from '../../ui/selection';
+import { revealTop } from '../../lib/windowed';
 
 /** Serializes a single cell value for clipboard copy. */
 export function formatCellCopy(v: unknown): string {
@@ -347,6 +348,18 @@ export function RowsGrid({
   const { set: setSelection } = sel;
   useEffect(() => setSelection({ selection: [] }), [result, setSelection]);
   const wrap = sel.listProps.ref;
+  // The row at the keyboard shows below the header, which stays at the
+  // top: the browser's own scroll on focus counts a row under it as shown.
+  const cursor = sel.state.cursor;
+  useEffect(() => {
+    const el = wrap.current;
+    const row = cursor === undefined ? null : el?.querySelector<HTMLElement>(`tbody tr[data-sel-id="${cursor}"]`);
+    if (!el || !row) return;
+    const head = el.querySelector('thead')?.getBoundingClientRect().height ?? 0;
+    const at = el.getBoundingClientRect().top - el.scrollTop;
+    const { top, bottom } = row.getBoundingClientRect();
+    el.scrollTop = revealTop(el.scrollTop, el.clientHeight - head, top - at - head, bottom - at - head);
+  }, [cursor, wrap]);
   const bandBase = useRef<Selection>({ selection: [] });
   const marquee = useMarquee({
     scroller: wrap,

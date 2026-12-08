@@ -12,7 +12,7 @@ import { httpCode } from '../../lib/api';
 import { listDir, type RemoteStat } from '../../lib/files';
 import { baseName, crumbs, folderProblem, join, parentOf, relativePath, within } from '../../lib/paths';
 import { readPersistent, writePersistent } from '../../lib/persistentState';
-import { loadPref, savePref } from '../../state/store';
+import { loadPref, savePref, useStore } from '../../state/store';
 import { localOverridesChanged, onLocalOverridesChanged } from '../../localOverrides';
 import { settingValue, useSettings } from '../../settings';
 import {
@@ -543,7 +543,29 @@ function memoryOf(k: string): TreeMemory | undefined {
   );
 }
 
-if (typeof window !== 'undefined') window.addEventListener('pagehide', flushKeptTrees);
+// What the tree shows now is kept too, as a root switch keeps it.
+if (typeof window !== 'undefined') window.addEventListener('pagehide', () => (saveTreeMemory(useTree.getState()), flushKeptTrees()));
+
+const ROOTS_KEY = 'files.lastRoot';
+
+/** The root machine m's tree showed last in this browser, which it shows
+ * again when it does not follow the focused terminal (FilesPanel.tsx
+ * rootFor), after another machine and after a reload. */
+export function lastRoot(m: string): string | undefined {
+  const all = readPersistent<unknown>(ROOTS_KEY, {});
+  const root = all && typeof all === 'object' ? (all as Record<string, unknown>)[m] : undefined;
+  return typeof root === 'string' && root.startsWith('/') ? root : undefined;
+}
+
+/** Keeps root as machine m's last, dropping machines the hub no longer
+ * has (none while it has told no machines yet). */
+function keepRoot(m: string, root: string) {
+  const raw = readPersistent<unknown>(ROOTS_KEY, {});
+  const all: Record<string, string> = { ...(raw && typeof raw === 'object' ? (raw as Record<string, string>) : {}), [m]: root };
+  const known = useStore.getState().machines;
+  if (Object.keys(known).length) for (const k of Object.keys(all)) if (!(k in known)) delete all[k];
+  writePersistent(ROOTS_KEY, all);
+}
 
 export const getLastAutoRevealed = () => lastAutoRevealed;
 export const setLastAutoRevealed = (key: string | undefined) => {
@@ -769,6 +791,7 @@ export function showRoot(m: string, root: string, ws?: string) {
     return;
   }
   saveTreeMemory(s);
+  keepRoot(m, root);
   // This page's memory of the root, else what the browser kept of it
   // (after a reload).
   const mem = memoryOf(memKey(m, root));

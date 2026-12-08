@@ -41,6 +41,9 @@ export const zhCN: Record<keyof typeof en, string> = {
   'whiteboard.panel.hereOnly': '仅当前工作区',
   'whiteboard.panel.noMatch': '没有匹配的白板。',
   'whiteboard.panel.rename': '重命名',
+  'whiteboard.panel.duplicate': '创建副本',
+  'whiteboard.copyOf': '{title} 副本',
+  'whiteboard.copyOfN': '{title} 副本 {n}',
   'whiteboard.panel.renameNamed': '重命名“{title}”',
   'whiteboard.panel.deleteNamed': '删除“{title}”',
 

@@ -2,7 +2,7 @@
 // right sidebar with the shown machine's files, and an editor pane for
 // text files. The hub's side is backend/features/files, the machine's
 // backend/features/files/machine.ts.
-import { FilePen, Files, StickyNote } from 'lucide-react';
+import { FileDiff, FilePen, Files, StickyNote } from 'lucide-react';
 import { useEffect } from 'react';
 import { NewTabGroup, type PluginDef } from '../api';
 import { activateByEvent, FileDecorationsService, FileExplorerService, QuickDiffService } from '../platform';
@@ -10,6 +10,7 @@ import type { PluginView } from '../../term/layout';
 import { t } from '../../i18n';
 import { fileDecorationsApi } from './decorations';
 import { FilesPanel } from './FilesPanel';
+import { ComparePane } from './ComparePane';
 import { EditorPane } from './EditorPane';
 import { followFile, useFileGone, watchMessage } from './gone';
 import { fileExplorerApi, openFileMenu, openFolder } from './ops';
@@ -18,7 +19,7 @@ import { quickDiffApi } from './quickDiff';
 import { ScratchPane } from './ScratchPane';
 import { followScratches, openScratchpad } from './scratch';
 import { baseName, parentOf } from './tree';
-import { EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './view';
+import { COMPARE_VIEW, compareTitle, EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './view';
 
 export { registerFileDecorations, refreshDecorations } from './decorations';
 export type { DecorationProvider, FileDecoration } from './decorations';
@@ -84,6 +85,14 @@ export const filesPlugin: PluginDef = {
       icon: StickyNote,
       title: () => t('files.scratch.title'),
       component: ScratchPane,
+    },
+    // Two files compared (compare.ts).
+    [COMPARE_VIEW]: {
+      icon: FileDiff,
+      title: (_m, v) => compareTitle(v),
+      path: (_m, v) => (typeof v.right === 'string' && v.right) || undefined,
+      directory: (_m, v) => (typeof v.right === 'string' && v.right ? parentOf(v.right) : undefined),
+      component: ComparePane,
     },
   },
 };

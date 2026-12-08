@@ -12,6 +12,7 @@ import { useStore } from '../../state/store';
 import { runBatch } from '../../ui/runBatch';
 import {
   whiteboardApi,
+  WHITEBOARD_MAX_TITLE_CHARS,
   WhiteboardChange,
   whiteboardErrorText,
   type WhiteboardChangeEvent,
@@ -223,6 +224,38 @@ export async function createWhiteboard(machine: string, workspace?: string): Pro
   try {
     const workspaces: WorkspaceRef[] = workspace ? [{ machine, workspace }] : [];
     const { data: _data, ...summary } = await whiteboardApi.create({ workspaces });
+    noteBoardSummary(summary);
+    return summary.id;
+  } catch (e) {
+    useStore.getState().toast(whiteboardErrorText(e), undefined, undefined, 'error');
+    return undefined;
+  }
+}
+
+/** The title of a copy of a board titled title: "{title} copy", else
+ * "{title} copy 2"… when a board has it, the title cut so the hub keeps
+ * the suffix. */
+export function copyTitle(title: string, taken = new Set(Object.values(useWhiteboards.getState().boards).map((b) => b.title))): string {
+  const base = title || t('whiteboard.untitled');
+  for (let n = 1; ; n++) {
+    const fill = (b: string) => (n === 1 ? t('whiteboard.copyOf', { title: b }) : t('whiteboard.copyOfN', { title: b, n }));
+    const name = fill(base.slice(0, Math.max(0, WHITEBOARD_MAX_TITLE_CHARS - fill('').length)));
+    if (!taken.has(name)) return name;
+  }
+}
+
+/** Makes a copy of board id: its scene as the hub has it last saved and
+ * its workspaces, under copyTitle. The copy's id, or undefined after
+ * telling the user why it could not. Two existing routes, so every hub
+ * does it. */
+export async function duplicateWhiteboard(id: string): Promise<string | undefined> {
+  try {
+    const src = await whiteboardApi.get(id);
+    const { data: _data, ...summary } = await whiteboardApi.create({
+      title: copyTitle(src.title),
+      data: src.data,
+      workspaces: src.workspaces,
+    });
     noteBoardSummary(summary);
     return summary.id;
   } catch (e) {

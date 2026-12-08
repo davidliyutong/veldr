@@ -20,7 +20,7 @@ import { t } from '../i18n';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { innerFolders, readEntries, uploadInto, type Picked } from '../plugins/files/upload';
-import { menuFor, panelMenu, pasteFiles } from '../plugins/files/ops';
+import { copyInto, menuFor, moveInto, numbered, panelMenu, pasteFiles } from '../plugins/files/ops';
 import { dragOutUrl, FilesPanel } from '../plugins/files/FilesPanel';
 import { useTree } from '../plugins/files/tree';
 import { cancelUpload, uploadPlaced, useTransfers } from '../transfers';
@@ -34,6 +34,8 @@ const pick = (rel: string, size = 3): Picked => ({ rel, file: file(rel.split('/'
 /** What the machine has, by path: true for a folder. */
 let there: Record<string, boolean>;
 const posts: Array<[string, unknown]> = [];
+/** Answers of actions, by action, instead of the default. */
+let acts: Record<string, (body: never) => unknown>;
 
 function stubFetch() {
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
@@ -51,6 +53,7 @@ function stubFetch() {
       there[p] = true;
       return json({ paths: [p] });
     }
+    if (acts[action]) return json(acts[action](body as never));
     if (action === 'mkdirs') {
       for (const p of body.paths) there[p] = true;
       return json({ paths: body.paths });
@@ -80,6 +83,7 @@ beforeEach(() => {
   FakeUpload.reset();
   FakeUpload.reply = (url) => [200, { paths: [new URL(url, 'http://x').searchParams.get('path')] }];
   there = {};
+  acts = {};
   posts.length = 0;
   stubFetch();
   localStorage.clear();
@@ -220,6 +224,104 @@ describe('uploading into a folder', () => {
     expect(posts.some(([a]) => a === 'mkdir')).toBe(false);
     expect(posts.find(([a]) => a === 'mkdirs')).toEqual(['mkdirs', { paths: ['/r/photos/sub'] }]);
     expect(uploads()).toEqual([['/r/photos/sub/a.jpg', true]]);
+  });
+});
+
+describe('moving and copying onto names taken', () => {
+  const changed = () => posts.filter(([a]) => a !== 'stat' && a !== 'list' && !a.startsWith('/api/'));
+  const lastToast = () => useStore.getState().toasts.at(-1);
+
+  it('numbers a name kept beside one of its name as uploads do', () => {
+    expect(numbered('/r/a.txt', 1)).toBe('/r/a-1.txt');
+    expect(numbered('/r/.bashrc', 2)).toBe('/r/.bashrc-2');
+    expect(numbered('/r/dir', 3)).toBe('/r/dir-3');
+  });
+
+  it('replaces what is there by putting it into the trash first, and Undo puts it back', async () => {
+    there = { '/r/a.txt': false, '/r/b.txt': false };
+    acts.trash = () => ({ paths: ['/T/a.txt', '/T/b.txt'] });
+    acts.move = () => ({ paths: ['/r/a.txt', '/r/b.txt'] });
+    const done = moveInto('m', ['/s/a.txt', '/s/b.txt'], '/r');
+    const req = await answer('replace');
+    expect(req.message).toBe(t('files.place.fileExists', { name: 'a.txt', dir: '/r' }));
+    await answer('replace');
+    await done;
+    expect(changed()).toEqual([
+      ['trash', { paths: ['/r/a.txt', '/r/b.txt'] }],
+      ['move', { paths: ['/s/a.txt', '/s/b.txt'], dir: '/r' }],
+    ]);
+    expect(lastToast()?.msg).toBe(t('files.movedReplacing', { what: t('files.items', { n: 2 }), dir: 'r' }));
+    posts.length = 0;
+    await act(async () => lastToast()!.action!.run());
+    expect(changed()).toEqual([
+      ['rename', { path: '/r/a.txt', to: '/s/a.txt' }],
+      ['rename', { path: '/r/b.txt', to: '/s/b.txt' }],
+      ['untrash', { paths: ['/T/a.txt', '/T/b.txt'], dests: ['/r/a.txt', '/r/b.txt'] }],
+    ]);
+  });
+
+  it('keeps one beside under a free name, skips another, and moves nothing when cancelled', async () => {
+    there = { '/r/a.txt': false, '/r/a-1.txt': false, '/r/b': true };
+    let done = moveInto('m', ['/s/a.txt', '/s/b', '/s/c'], '/r');
+    expect((await answer('keep')).message).toBe(t('files.place.fileExists', { name: 'a.txt', dir: '/r' }));
+    expect((await answer('skip')).message).toBe(t('files.place.folderExists', { name: 'b', dir: '/r' }));
+    await done;
+    expect(changed()).toEqual([
+      ['move', { paths: ['/s/c'], dir: '/r' }],
+      ['rename', { path: '/s/a.txt', to: '/r/a-2.txt' }],
+    ]);
+    posts.length = 0;
+    done = moveInto('m', ['/s/a.txt'], '/r');
+    await answer('cancel');
+    await done;
+    expect(changed()).toEqual([]);
+  });
+
+  it('copies beside as "name copy", never asks about a duplicate, and undoes a copy that replaced', async () => {
+    there = { '/r/a.txt': false };
+    acts.copy = () => ({ paths: ['/r/a copy.txt'] });
+    let done = copyInto('m', ['/s/a.txt'], '/r');
+    await answer('keep');
+    await done;
+    expect(changed()).toEqual([['copy', { paths: ['/s/a.txt'], dir: '/r' }]]);
+    // A duplicate in its own folder.
+    posts.length = 0;
+    await copyInto('m', ['/r/a.txt'], '/r');
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(changed()).toEqual([['copy', { paths: ['/r/a.txt'], dir: '/r' }]]);
+    // Replaced: Undo puts the copy into the trash and what it replaced back.
+    posts.length = 0;
+    acts.trash = (b: { paths: string[] }) => ({ paths: b.paths.map((p) => '/T' + p) });
+    acts.copy = () => ({ paths: ['/r/a.txt'] });
+    done = copyInto('m', ['/s/a.txt'], '/r');
+    await answer('replace');
+    await done;
+    expect(lastToast()?.msg).toBe(t('files.copiedReplacing', { what: 'a.txt', dir: 'r' }));
+    await act(async () => lastToast()!.action!.run());
+    expect(changed()).toEqual([
+      ['trash', { paths: ['/r/a.txt'] }],
+      ['copy', { paths: ['/s/a.txt'], dir: '/r' }],
+      ['trash', { paths: ['/r/a.txt'] }],
+      ['untrash', { paths: ['/T/r/a.txt'], dests: ['/r/a.txt'] }],
+    ]);
+  });
+
+  it('deletes what has no trash only after asking, and replaces nothing a source is in', async () => {
+    there = { '/r/a.txt': false, '/r/d': true };
+    acts.trash = () => ({ failed: { '/r/a.txt': 'trash_unavailable' } });
+    const done = moveInto('m', ['/s/a.txt'], '/r');
+    await answer('replace');
+    const ask = await answer('cancel');
+    expect(ask.message).toContain(t('files.confirm.replaceDelete', { what: 'a.txt' }));
+    await done;
+    expect(changed()).toEqual([['trash', { paths: ['/r/a.txt'] }]]);
+    // A folder holding the source is not replaced by it.
+    posts.length = 0;
+    const inside = moveInto('m', ['/r/d/x/d'], '/r');
+    await answer('replace');
+    await inside;
+    expect(changed()).toEqual([]);
+    expect(lastToast()?.kind).toBe('error');
   });
 });
 
