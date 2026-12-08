@@ -2,7 +2,8 @@
 // pane.forward; cmd+[ and cmd+] in the desktop app on macOS), as a browser
 // keeps the pages it showed: going back and forward moves along it, and a
 // place shown otherwise after going back drops what lay ahead. A place is a
-// pane of a machine (going to it shows its machine, workspace and tab) or a
+// pane of a machine (going to it shows its machine, workspace and tab), a
+// workspace shown without a pane (an empty one: going to it shows it), or a
 // page of the settings tab in a scope (going to it shows the settings tab
 // at that page).
 // Panes closed since are passed over, and so are the settings tab's pages
@@ -27,10 +28,18 @@ export interface SettingsSpot {
   machine?: string;
 }
 
+/** A workspace of a machine shown without a pane to focus. */
+export interface WorkspaceSpot {
+  m: string;
+  ws: string;
+}
+
 /** A place the history keeps. */
-export type Place = Spot | SettingsSpot;
+export type Place = Spot | WorkspaceSpot | SettingsSpot;
 
 export const isSettingsSpot = (p: Place): p is SettingsSpot => 'settings' in p;
+export const isWorkspaceSpot = (p: Place): p is WorkspaceSpot => 'ws' in p;
+export const isPaneSpot = (p: Place): p is Spot => 'pane' in p;
 
 export const MAX_HISTORY = 100;
 
@@ -44,13 +53,14 @@ function same(a: Place | undefined, b: Place): boolean {
   if (!a) return false;
   if (isSettingsSpot(a) || isSettingsSpot(b))
     return isSettingsSpot(a) && isSettingsSpot(b) && a.settings === b.settings && a.machine === b.machine;
+  if (isWorkspaceSpot(a) || isWorkspaceSpot(b)) return isWorkspaceSpot(a) && isWorkspaceSpot(b) && a.m === b.m && a.ws === b.ws;
   return a.m === b.m && a.pane === b.pane;
 }
 
-/** Records the place shown now (a pane focused, a page of the settings
- * tab), unless it is where the history is. */
+/** Records the place shown now (a pane focused, an empty workspace, a page
+ * of the settings tab), unless it is where the history is. */
 export function noteFocus(place: Place) {
-  if (!isSettingsSpot(place) && !same(recent[0], place)) recent = [place, ...recent.filter((s) => !same(s, place))].slice(0, MAX_HISTORY);
+  if (isPaneSpot(place) && !same(recent[0], place)) recent = [place, ...recent.filter((s) => !same(s, place))].slice(0, MAX_HISTORY);
   if (same(spots[at], place)) return;
   spots = [...spots.slice(0, at + 1), place].slice(-MAX_HISTORY);
   at = spots.length - 1;
@@ -66,7 +76,7 @@ function target(step: -1 | 1, open: (p: Place) => boolean): number | undefined {
 
 /** The panes focused, the latest first. */
 export function recentSpots(): readonly Spot[] {
-  return spots.filter((p): p is Spot => !isSettingsSpot(p)).reverse();
+  return spots.filter(isPaneSpot).reverse();
 }
 
 /** Machine m's panes focused, the latest first (a closed tab gives way to

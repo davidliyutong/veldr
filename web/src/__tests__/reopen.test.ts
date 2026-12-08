@@ -14,7 +14,7 @@ import '../commands';
 import { MAX_REOPEN, resetClosed, takeClosed } from '../closedPanes';
 import { readPersistent } from '../lib/persistentState';
 import { useDialog } from '../dialog';
-import { canGo, go, isSettingsSpot, noteFocus, recentPanes, recentSpots, resetHistory, type Place } from '../paneHistory';
+import { canGo, go, isSettingsSpot, isWorkspaceSpot, noteFocus, recentPanes, recentSpots, resetHistory, type Place } from '../paneHistory';
 import * as L from '../term/layout';
 
 const t = (terminal: string, extra = {}) => ({ terminal, ...extra });
@@ -347,7 +347,8 @@ describe('closing with a way back, and going back, with a terminal core', () => 
 });
 
 /** A place as the tests name it: a pane's key, or settings:<page>[@machine]. */
-const named = (p: Place | undefined) => p && (isSettingsSpot(p) ? `settings:${p.settings}${p.machine ? `@${p.machine}` : ''}` : p.pane);
+const named = (p: Place | undefined) =>
+  p && (isSettingsSpot(p) ? `settings:${p.settings}${p.machine ? `@${p.machine}` : ''}` : isWorkspaceSpot(p) ? `ws:${p.ws}` : p.pane);
 
 describe('paneHistory', () => {
   beforeEach(resetHistory);
@@ -415,12 +416,13 @@ describe('going back and forward through the settings tab', () => {
   let off: () => void;
   const term = (address: string) => FakeHub.term(address, { pid: 10, cwd: '/srv' });
   const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
-  /** What the main window shows: the settings tab's page or the focused pane. */
+  /** What the main window shows: the settings tab's page, the focused pane,
+   * else the workspace shown (ws:<id>). */
   const shown = () => {
     const st = useStore.getState().settingsTab;
     if (st?.active) return `settings:${st.view.page ?? ''}${st.view.machine ? `@${st.view.machine}` : ''}`;
     const l = hub.model.layout(useStore.getState().machineId!)!;
-    return L.focusedPane(l);
+    return L.focusedPane(l) ?? `ws:${l.workspaces[l.selected]?.id}`;
   };
   const back = () => {
     expect(commandEnabled('pane.back')).toBe(true);
@@ -498,6 +500,20 @@ describe('going back and forward through the settings tab', () => {
     expect(forward()).toBe('t1');
     expect(forward()).toBe('settings:terminal');
     expect(commandEnabled('pane.forward')).toBe(false);
+  });
+
+  it('takes a workspace without a terminal as a step, as the user showed it', async () => {
+    hub.model.mutate('m', (l) => L.createWorkspace(l, 'eeeeeeee', 'empty'));
+    await tick();
+    actions.focusPane('m', 't3');
+    actions.selectWorkspace('m', 'eeeeeeee');
+    expect(shown()).toBe('ws:eeeeeeee');
+    actions.focusPane('m', 't1');
+    // Back lands on the empty workspace, not on the place before it.
+    expect(back()).toBe('ws:eeeeeeee');
+    expect(back()).toBe('t3');
+    expect(forward()).toBe('ws:eeeeeeee');
+    expect(forward()).toBe('t1');
   });
 
   it('takes each page and scope of the settings tab as a step, not a search typed', () => {

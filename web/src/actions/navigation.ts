@@ -4,7 +4,7 @@ import * as L from '../term/layout';
 import { detachedRecordForPane, focusDetachedRecord, isDetachedWindow, shownTabs } from '../detachedWindow';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
-import { go, isSettingsSpot } from '../paneHistory';
+import { go, isSettingsSpot, isWorkspaceSpot } from '../paneHistory';
 import { current, focusDom, focusPaneInLayout, moveTo, paneDirectory, placeOpen, showLayoutTab, tabName, whenLoaded } from './context';
 
 export interface NavigationActionDeps {
@@ -88,11 +88,13 @@ export function createNavigationActions(self: NavigationActionDeps) {
     },
 
     /** Goes back (-1) or forward (1) through the places shown: the panes
-     * focused and the settings tab's pages (paneHistory.ts). */
+     * focused, the empty workspaces shown and the settings tab's pages
+     * (paneHistory.ts). */
     goPane(step: -1 | 1) {
       const p = go(step, placeOpen);
       if (!p) return;
       if (isSettingsSpot(p)) useStore.getState().openSettings({ page: p.settings, machine: p.machine });
+      else if (isWorkspaceSpot(p)) self.selectWorkspace(p.m, p.ws);
       else self.focusPane(p.m, p.pane);
     },
 

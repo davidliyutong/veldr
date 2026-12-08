@@ -14,7 +14,7 @@ import { confirmOrStopAsking } from '../askAgain';
 import { settingValue } from '../settings';
 import { closingGroup, extendClosed, notifyUndoClose, rememberClosed, undoMs, type ClosedRecord } from '../closedPanes';
 import { nameList } from '../state/multiSelect';
-import { isSettingsSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from '../paneHistory';
+import { isSettingsSpot, isWorkspaceSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from '../paneHistory';
 import { pageOf } from '../components/settings/pages';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
@@ -23,9 +23,17 @@ import { errorText } from '../lib/api';
 export const paneRects = L.paneRects;
 
 /** Whether a place of the history is still there: a pane still open, a
- * page of the settings tab while the tab is open. */
-export const placeOpen = (p: Place) =>
-  isSettingsSpot(p) ? !!useStore.getState().settingsTab : paneOpen(useTerms.getState().machines[p.m]?.layout, p.pane);
+ * page of the settings tab while the tab is open, a workspace still there
+ * and not the one shown (going to it would change nothing: it got a pane
+ * since, which the history has after it). */
+export const placeOpen = (p: Place) => {
+  if (isSettingsSpot(p)) return !!useStore.getState().settingsTab;
+  const layout = useTerms.getState().machines[p.m]?.layout;
+  if (!isWorkspaceSpot(p)) return paneOpen(layout, p.pane);
+  if (!layout?.workspaces.some((w) => w.id === p.ws)) return false;
+  const c = useStore.getState().settingsTab?.active ? undefined : current();
+  return !(c?.m === p.m && c.ws?.id === p.ws);
+};
 
 /** The settings tab's view as a place of the history: the page it shows. */
 const settingsSpot = (view: SettingsView): SettingsSpot => ({
@@ -34,12 +42,14 @@ const settingsSpot = (view: SettingsView): SettingsSpot => ({
 });
 
 /** The place shown, as the history keeps it: the settings tab's page while
- * the settings tab is shown, else the focused pane of the tab shown. */
+ * the settings tab is shown, else the focused pane of the tab shown, else
+ * the workspace shown (one without a pane). */
 function shownPlace(): Place | undefined {
   const tab = useStore.getState().settingsTab;
   if (tab?.active) return settingsSpot(tab.view);
   const c = current();
-  return c?.focused ? { m: c.m, pane: c.focused } : undefined;
+  if (c?.focused) return { m: c.m, pane: c.focused };
+  return c?.ws ? { m: c.m, ws: c.ws.id } : undefined;
 }
 
 let moving = 0;
