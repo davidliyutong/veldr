@@ -79,7 +79,7 @@ A phone signed in to a Cloud account pairs through a short-lived Cloud session: 
 
 - Optional, with no Cloud URL built into the hub or the PWA: nothing contacts a Cloud until an administrator sets `remote.cloud.url` and signs in.
 - The Cloud keeps the directory, leases, signaling, TURN credentials and the push relay; Noise IK and authorization stay end to end between device and hub.
-- WebRTC runs in a separate Go/Pion helper (`veldr-rtc`, `native/rtc`) that is only an L0 transport; it starts with the first offer while publishing is on and ends when idle.
+- WebRTC runs in a separate Go/Pion helper (`veldr-rtc`, `native/rtc`) that is only an L0 transport, because the hub's runtime has none (neither Bun nor Node offers `RTCPeerConnection`) and Pion is a complete one in a static program, as quic-go is for the QUIC helper; it starts with the first offer while publishing is on and ends when idle.
 - Sessions found through the Cloud hold short leases that the Cloud checks again (account, device, pairing, publication) at every renewal.
 - Revocation runs both ways and does not depend on the client's signaling socket: a peer-to-peer session outlives it, so the Cloud tells the hub over the hub's own signaling socket.
 
