@@ -9,6 +9,7 @@
 // bounded in-memory snapshot in detachedCache so returning later reconnects
 // incrementally from `last` with zero replay.
 import { useEffect, useMemo } from 'react';
+import { resourceCapability, useAccess } from '../../access';
 import { peekSavedScroll } from '../../conversation/scrollState';
 import type { FileSuggestion } from '../../conversation/source';
 import { listDir } from '../../lib/files';
@@ -46,7 +47,8 @@ function pageHost(conn: ChatConn): ChatSourceHost {
   return {
     conn,
     events: (m, chat, q) => chatApi.events(m, chat, q),
-    viewOnly: () => useStore.getState().viewOnly,
+    // Read-only everywhere, or on m alone (a level of view there).
+    viewOnly: (m) => useStore.getState().viewOnly || resourceCapability(useAccess.getState().capabilities, 'machine', m).level === 'view',
     knownSeq: (m, chat) => useChats.getState().states[m]?.[chat]?.seq ?? 0,
     machine: (m) => {
       const ms = useStore.getState().machines[m];

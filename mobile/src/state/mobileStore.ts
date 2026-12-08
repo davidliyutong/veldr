@@ -107,6 +107,10 @@ export interface MobileAppState {
   /** The code with which each Hub refused this phone's push target (its
    * notifications do not reach the phone), by Hub. */
   pushRefusals: Readonly<Record<string, string>>;
+  /** The user's levels on the active Hub as it told them when the phone
+   * connected (`hub.info`'s capabilities): the Hub's own and each
+   * machine's; null until told. Below operate the phone only observes. */
+  levels: HubLevels | null;
 
   /** The language: 'auto' follows the browser's. */
   setLocaleChoice: (choice: string) => void;
@@ -159,6 +163,7 @@ export interface MobileAppState {
   setHubsNote: (note: 'notPaired' | 'signIn' | null) => void;
   /** A Hub refused the push target (code), or took it (null). */
   setPushRefusal: (hubId: string, code: string | null) => void;
+  setLevels: (levels: HubLevels | null) => void;
   resetNamespaceData: () => void;
 }
 
@@ -181,7 +186,38 @@ function emptyHubData() {
     selectedTerminalId: null as string | null,
     selectedTerminalMachineId: null as string | null,
     uncertainActions: [] as readonly UncertainActionRecord[],
+    levels: null as HubLevels | null,
   };
+}
+
+/** The user's level on the Hub and on each of its machines ("view",
+ * "operate", "admin"; null: none). */
+export interface HubLevels {
+  readonly hub: string | null;
+  readonly machines: Readonly<Record<string, string | null>>;
+}
+
+/** Whether the user only observes machine m (its level, else the Hub's, is
+ * view): nothing it sends there would be taken. Unknown levels do not. */
+export function observesOnly(levels: HubLevels | null, m: string): boolean {
+  if (!levels) return false;
+  const level = m in levels.machines ? levels.machines[m] : levels.hub;
+  return level === 'view';
+}
+
+/** The levels a Hub's config (`GET /api/backend/config`) tells. */
+export function levelsOfConfig(config: unknown): HubLevels | null {
+  if (!config || typeof config !== 'object') return null;
+  const c = config as { level?: unknown; capabilities?: { level?: unknown; machines?: unknown } };
+  const str = (v: unknown) => (typeof v === 'string' ? v : null);
+  const machines: Record<string, string | null> = {};
+  const raw = c.capabilities?.machines;
+  if (raw && typeof raw === 'object') {
+    for (const [id, cap] of Object.entries(raw as Record<string, unknown>)) {
+      if (cap && typeof cap === 'object') machines[id] = str((cap as { level?: unknown }).level);
+    }
+  }
+  return { hub: str(c.capabilities?.level ?? c.level), machines };
 }
 
 /** A terminal agent's session in its record (docs/features/35-agent-native-view.md). */
@@ -407,6 +443,9 @@ export const useMobileStore = create<MobileAppState>((set) => ({
       else delete next[hubId];
       return { pushRefusals: next };
     });
+  },
+  setLevels(levels) {
+    set({ levels });
   },
   setStatusMessage(msg) {
     set({ statusMessage: msg });

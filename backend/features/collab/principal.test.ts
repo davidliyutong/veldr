@@ -155,7 +155,7 @@ describe('agent sessions bound to their caller', () => {
     expect(viaNode.isError).toBe(true);
     expect(viaNode.body.error).toBe('session_principal_mismatch');
 
-    // The session id from the listing (any viewer sees it) is no credential either.
+    // The session id from the listing (whoever may list the sessions sees it) is no credential either.
     const listed = (await (await h.req('GET', '/api/p/collab/sessions', DEVICE_B)).json()) as { sessions: Array<{ sessionId: string }> };
     expect(listed.sessions.map((s) => s.sessionId)).toContain('s_a');
     expect(JSON.stringify(listed)).not.toContain('dev_a');

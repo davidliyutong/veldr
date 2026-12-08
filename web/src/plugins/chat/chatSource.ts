@@ -48,8 +48,9 @@ export interface ChatSourceHost {
   readonly conn: ChatConn;
   /** One page of stored events before or after a sequence number. */
   events(m: string, chat: string, q: { before?: number; after?: number; limit?: number }): Promise<EventsPage>;
-  /** The client is read-only: every control is disabled. */
-  viewOnly(): boolean;
+  /** The client is read-only on machine m (it only observes there): every
+   * control is disabled. */
+  viewOnly(m: string): boolean;
   /** The chat's last sequence number as the client knows it (its state), 0
    * when unknown: a source that has more to load says it is loading. */
   knownSeq(m: string, chat: string): number;
@@ -228,7 +229,7 @@ export class ChatSourceCore implements ChatSource {
 
   /** The page is read-only: every control is disabled. */
   get viewOnly(): boolean {
-    return this.host.viewOnly();
+    return this.host.viewOnly(this.m);
   }
 
   /** Whether this chat's agent is currently active (working, waiting, or starting). */

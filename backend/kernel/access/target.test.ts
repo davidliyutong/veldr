@@ -4,7 +4,7 @@
 // scripts/ownership.ts keeps equal to the composed hub's.
 import { describe, expect, test } from 'bun:test';
 import { ROUTE_OWNERSHIP } from '../ownership.ts';
-import { Access, deviceClassAllows, OPERATIONS } from './index.ts';
+import { Access, deviceClassAllows, levelAllows, OPERATIONS } from './index.ts';
 import { requestTarget } from './target.ts';
 
 /** A path the pattern matches: each parameter and wildcard one segment. */
@@ -55,7 +55,6 @@ describe('request categories', () => {
         'GET /api/m/:id/p/agents/candidates',
         'GET /api/m/:id/p/agents/resolve',
         'GET /api/m/:id/p/agents/tail',
-        'GET /api/p/chat/hosts',
         'GET /api/p/chat/states',
         'GET /api/p/chat/ws',
         'GET /api/m/:id/p/chat/agents',
@@ -82,6 +81,22 @@ describe('request categories', () => {
         'GET /api/m/:id/p/chat/events',
       ].sort(),
     );
+  });
+
+  // A viewer reaches the routes of the categories a phone does, for its own
+  // reason: what it observes (the shell, terminals, the agents' state,
+  // chats) and nothing else; what changes things among them refuses it in
+  // each route (checkGuarded).
+  test('viewers reach the routes of the same categories as phones', () => {
+    const viewed = targets()
+      .filter((t) => levelAllows('view', t.target.operation))
+      .map((t) => t.route)
+      .sort();
+    const phone = targets()
+      .filter((t) => deviceClassAllows('mobile', t.target.operation))
+      .map((t) => t.route)
+      .sort();
+    expect(viewed).toEqual(phone);
   });
 
   // What a user granted some resources only reads without a grant on the
@@ -124,6 +139,7 @@ describe('request categories', () => {
     for (const action of ['start', 'stop', 'restart']) expect(op('POST', `/api/m/local/hc/${action}`)).toBe('machines');
     expect(op('GET', '/api/m/local/privacy')).toBe('machines');
     expect(op('POST', '/api/m/local/p/chat/host/stop')).toBe('machines');
+    expect(op('GET', '/api/p/chat/hosts')).toBe('machines');
     expect(op('GET', '/api/v1/term')).toBe('terminal');
     for (const path of ['/api/p/collab', '/api/p/collab/mcp', '/api/p/collab/sessions', '/api/p/collab/config/publish'])
       expect(op('POST', path)).toBe('collab');

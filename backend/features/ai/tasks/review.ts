@@ -387,11 +387,10 @@ export class ReviewService {
       };
     }
 
-    // Step 1: Read cache hits first (never mutating last_accessed_at for a viewer's review).
+    // Step 1: Read cache hits first.
     const cachedMap = await this.store.getReviewBatch(
       candidates.map((c) => c.cacheKey),
       this.now(),
-      exec.readOnly,
     );
 
     const misses: PlannedHunk[] = [];
@@ -549,8 +548,8 @@ export class ReviewService {
               model,
             };
             ctl?.resolve({ summary, model });
-            // Persist ONLY if not a viewer's review and no matching clear occurred since start.
-            if (!exec.readOnly && !this.wasClearedSince(item.epoch, req.machine, req.repo, item.path, item.contentHash)) {
+            // Persist only if no matching clear occurred since start.
+            if (!this.wasClearedSince(item.epoch, req.machine, req.repo, item.path, item.contentHash)) {
               toPersist.push({
                 cacheKey: item.cacheKey,
                 machine: req.machine,

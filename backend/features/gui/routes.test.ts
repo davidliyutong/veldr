@@ -136,14 +136,15 @@ describe('routes', () => {
     expect(got).toEqual([{ t: 'gui', state: { m: 'm1', phase: 'starting', windows: [] } }]);
   });
 
-  // A machine's program windows reach the users who may view them there:
-  // the pages' states and GET /api/gui alike; a phone, which shows no
-  // program windows, gets none.
+  // A machine's program windows reach the users who may use them there:
+  // the pages' states and GET /api/gui alike; a viewer, which may not use
+  // program windows, and a phone, which shows none, get none.
   test("by the pages' grants and device class", async () => {
     const t = guiHub({
       grants: [
         { subject: 'owner', tag: '*', level: 'admin' },
-        { subject: 'alice', tag: 'machine:m1', level: 'view' },
+        { subject: 'alice', tag: 'machine:m1', level: 'operate' },
+        { subject: 'vic', tag: '*', level: 'view' },
       ],
     });
     t.mgr().display(t.machines.get('m1')!);
@@ -164,14 +165,16 @@ describe('routes', () => {
       return () => got.filter((m) => m.t === 'gui').map((m) => (m.state as { m: string }).m);
     };
     const alice = await page('alice');
+    const vic = await page('vic');
     const owner = await page('owner');
     const phone = await page('owner', 'mobile');
     await waitFor('the states', () => owner().length === 2);
-    expect([alice(), phone()]).toEqual([['m1'], []]);
+    expect([alice(), vic(), phone()]).toEqual([['m1'], [], []]);
     const listed = async (user: string) =>
       ((await (await t.request('GET', '/api/gui', { user })).json()) as Array<{ m: string }>).map((s) => s.m);
     expect(await listed('owner')).toEqual(expect.arrayContaining(['m1', 'local']));
     expect((await t.request('GET', '/api/gui', { user: 'alice' })).status).toBe(403);
+    expect((await t.request('GET', '/api/gui', { user: 'vic' })).status).toBe(403);
   });
 });
 
@@ -236,16 +239,16 @@ describe('browser windows', () => {
   });
 
   // A viewer's browser window views: no input, no control.
+  // Program windows are no operation of a viewer: it is refused a window,
+  // and the machine is told nothing.
   test('a viewer', async () => {
     const { t, agent } = await withWindow('view');
     const w = await openWindow(t, '/m/m1/gui/7/ws');
-    await agent.command(0);
-    w.send(JSON.stringify({ cmd: 'key', keycode: 38, down: true }));
-    w.send(JSON.stringify({ cmd: 'control' }));
-    w.send(JSON.stringify({ cmd: 'refresh' }));
-    expect(await agent.command(1)).toEqual({ cmd: 'refresh', id: 7, codecs: [] });
+    expect(w.res.status).toBe(403);
     await sleep(20);
-    expect(agent.commands.length).toBe(2);
+    expect([w.got, agent.commands.length]).toEqual([[], 0]);
+    const events = t.audit.records().map((r) => r.event);
+    expect([events.includes('denied.access'), events.includes('gui.open')]).toEqual([true, false]);
   });
 
   // A message over the limit ends the connection.

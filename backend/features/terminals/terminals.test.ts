@@ -821,6 +821,41 @@ describe('a passive subscription', () => {
     expect(r.backend().connection()).not.toBeNull();
   });
 
+  // An observer (view) starts nothing: its subscription is passive whatever
+  // it asks, also when it subscribes again without passive.
+  test('an observer starts no terminal core', async () => {
+    const r = await start({ level: 'view', options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
+    const c = await r.client();
+    c.send({ t: 'sub', m: 'x' });
+    expect(await until(c, 'error')).toMatchObject({ m: 'x', state: 'error', code: 'no_core' });
+    c.send({ t: 'sub', m: 'x' });
+    await sleep(100);
+    expect([r.sim.actions.filter((a) => a !== 'status'), r.sim.running]).toEqual([[], false]);
+  });
+
+  // A client lowered to view, or to nothing and then view, observes from
+  // then on: a core that ends is not brought up again for it.
+  test('a client lowered to an observer starts no terminal core again', async () => {
+    for (const via of [['view'], [null, 'view']] as const) {
+      const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, grants: [{ subject: '*', tag: '*', level: 'operate' }] });
+      const c = await r.client();
+      await c.ready();
+      for (const level of via) {
+        if (level) r.tc.access.setGrant({ subject: '*', tag: '*', level });
+        else r.tc.access.deleteGrant('*', '*');
+        await sleep(50);
+      }
+      await waitFor('the machine shows the core while connected', () => r.machines.get('x')!.state().hc?.state === 'ready');
+      const actions = r.sim.actions.length;
+      // An operator elsewhere stops the core: nothing starts it again for the observer.
+      r.tc.access.setGrant({ subject: 'op', tag: '*', level: 'admin' });
+      expect((await r.tc.request('POST', '/api/m/x/hc/stop', { user: 'op' })).status).toBe(200);
+      await until(c, 'error', 'no_core');
+      await sleep(100);
+      expect([via, r.sim.running, r.sim.actions.slice(actions).filter((a) => a !== 'status')]).toEqual([via, false, ['stop']]);
+    }
+  });
+
   test('another client that subscribes starts one, which it hears of', async () => {
     const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
     const reader = await r.client();

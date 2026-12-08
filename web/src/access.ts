@@ -38,6 +38,8 @@ export interface ResourceCapability {
   canView: boolean;
   canOperate: boolean;
   canAdmin: boolean;
+  /** A plugin's operation category, as the hub classifies its routes. */
+  operation?: AccessOperation;
 }
 
 export interface CallerCapabilities {
@@ -48,6 +50,9 @@ export interface CallerCapabilities {
   level: Level | null;
   canAdmin: boolean;
   operations: Partial<Record<AccessOperation, boolean>>;
+  /** The operations a level of view permits; absent from a hub of an
+   * earlier release, which let a viewer read everything. */
+  viewOperations?: AccessOperation[];
   machines: Record<string, ResourceCapability>;
   workspaces: Record<string, ResourceCapability>;
   plugins: Record<string, ResourceCapability>;
@@ -100,6 +105,7 @@ function normalizeResourceMap(raw: unknown): Record<string, ResourceCapability> 
       canView: typeof item.canView === 'boolean' ? item.canView : canView(level),
       canOperate: typeof item.canOperate === 'boolean' ? item.canOperate : canOperate(level),
       canAdmin: typeof item.canAdmin === 'boolean' ? item.canAdmin : canAdmin(level),
+      ...(typeof item.operation === 'string' ? { operation: item.operation as AccessOperation } : {}),
     };
   }
   return out;
@@ -131,6 +137,9 @@ export function parseCapabilities(raw: unknown): CallerCapabilities | null {
     level,
     canAdmin: canAdminFlag,
     operations,
+    ...(Array.isArray(o.viewOperations)
+      ? { viewOperations: o.viewOperations.filter((x): x is AccessOperation => typeof x === 'string') }
+      : {}),
     machines: normalizeResourceMap(o.machines),
     workspaces: normalizeResourceMap(o.workspaces),
     plugins: normalizeResourceMap(o.plugins),
@@ -161,6 +170,24 @@ export const canPerformOperation = (caps: CallerCapabilities | null, op: AccessO
   if (op in caps.operations) return caps.operations[op] === true;
   return caps.deviceClass !== 'mobile' || op === 'hub' || op === 'attention' || op === 'chat' || op === 'terminal';
 };
+
+/** Whether the caller may use op: its device class permits it, and its
+ * level (on machine, else the hub's) is not one of view that does not (a
+ * viewer observes terminals, agents and chats, and nothing else). The hub
+ * decides; this only keeps what it refuses out of sight. */
+export function canUseOperation(caps: CallerCapabilities | null, op: AccessOperation, machine?: string): boolean {
+  if (!caps) return true;
+  if (!canPerformOperation(caps, op)) return false;
+  const level = machine ? resourceCapability(caps, 'machine', machine).level : caps.level;
+  return level !== 'view' || !caps.viewOperations || caps.viewOperations.includes(op);
+}
+
+/** Whether the caller may use the plugin of this id, by its operation
+ * category (a plugin the hub does not classify is not hidden). */
+export function canUsePlugin(caps: CallerCapabilities | null, id: string): boolean {
+  const op = caps?.plugins?.[id]?.operation;
+  return !op || canUseOperation(caps, op);
+}
 
 export interface AccessStoreState {
   loaded: boolean;

@@ -19,6 +19,8 @@ import {
   canOperate,
   canOperateResource,
   canPerformOperation,
+  canUseOperation,
+  canUsePlugin,
   canView,
   canViewResource,
   levelAtLeast,
@@ -124,6 +126,44 @@ describe('web/src/access.ts capability helpers', () => {
     expect(canPerformOperation(caps, 'files')).toBe(false);
     expect(canPerformOperation(caps, 'vault')).toBe(false);
     expect(canPerformOperation(caps, 'access')).toBe(false);
+  });
+
+  // A viewer uses only the operations the hub names for view (terminals,
+  // agents, chats, the shell): on a machine by its level there, and a
+  // plugin by its category; a hub of an earlier release names none and
+  // hides nothing.
+  it('keeps out of sight what a viewer may not use', () => {
+    const caps: CallerCapabilities = {
+      rev: 1,
+      user: 'bob',
+      client: 'remote',
+      deviceClass: 'desktop',
+      level: 'view',
+      canAdmin: false,
+      operations: {},
+      viewOperations: ['hub', 'attention', 'chat', 'terminal'],
+      machines: { dev: { level: 'operate', tags: [], canView: true, canOperate: true, canAdmin: false } },
+      workspaces: {},
+      plugins: {
+        files: { level: 'view', tags: [], canView: true, canOperate: false, canAdmin: false, operation: 'files' },
+        chat: { level: 'view', tags: [], canView: true, canOperate: false, canAdmin: false, operation: 'chat' },
+        theme: { level: 'view', tags: [], canView: true, canOperate: false, canAdmin: false },
+      },
+    };
+    expect([canUseOperation(caps, 'terminal'), canUseOperation(caps, 'files'), canUseOperation(caps, 'files', 'dev')]).toEqual([
+      true,
+      false,
+      true,
+    ]);
+    expect([canUsePlugin(caps, 'files'), canUsePlugin(caps, 'chat'), canUsePlugin(caps, 'theme'), canUsePlugin(caps, 'none')]).toEqual([
+      false,
+      true,
+      true,
+      true,
+    ]);
+    const { viewOperations: _, ...older } = caps;
+    expect(canUsePlugin(older, 'files')).toBe(true);
+    expect(canUsePlugin(null, 'files')).toBe(true);
   });
 
   it('populates store from /api/config (both full capabilities and legacy level-only)', async () => {

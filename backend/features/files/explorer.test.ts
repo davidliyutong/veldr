@@ -21,13 +21,10 @@ const hub = (o: { level?: Level; platform?: string } = {}) =>
   });
 
 // Everything but the stat and the usage (POSTs for the length of their
-// paths) changes files or runs a program: refused to other sites and to
-// viewers.
+// paths) changes files or runs a program: refused to other sites. A viewer
+// is refused them all, the reads too: files are no operation of a viewer.
 test('the routes that change things are guarded', async () => {
-  const { problems, checked } = await checkGuarded(hub(), hub({ level: 'view' }), {
-    machine: 'local',
-    viewAllowed: ['POST /api/m/:id/p/files/stat', 'POST /api/m/:id/p/files/usage'],
-  });
+  const { problems, checked } = await checkGuarded(hub(), hub({ level: 'view' }), { machine: 'local' });
   expect(problems).toEqual([]);
   const want = [
     'stat',
@@ -426,20 +423,22 @@ describe('through the machine', () => {
     }
   });
 
-  test('a viewer gets changes refused and polls', async () => {
+  // Files are no operation of a viewer: its changes and its reads (the
+  // polls) alike are refused, and the machine is not asked.
+  test('a viewer gets changes and polls refused', async () => {
     const ro = await filesHub({ plugin, level: 'view' });
+    const before = calls.length;
     try {
-      let res = await fetch(`${ro.url}/api/m/local/p/files/write?path=/f&new=1`, { method: 'POST', body: 'x' });
-      expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
-      res = await fetch(`${ro.url}/api/m/local/p/files/stat`, { method: 'POST', body: '{"paths":["/x"]}' });
-      expect(res.status).toBe(200);
-      res = await fetch(`${ro.url}/api/m/local/p/files/usage`, { method: 'POST', body: '{"paths":["/x"]}' });
-      expect(res.status).toBe(200);
-      res = await fetch(`${ro.url}/api/m/local/p/files/find?dir=/repo&query=Btn&limit=10`);
-      expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({
-        matches: [{ path: '/repo/src/Button.tsx', rel: 'src/Button.tsx', name: 'Button.tsx' }],
-      });
+      for (const [method, path, body] of [
+        ['POST', '/api/m/local/p/files/write?path=/f&new=1', 'x'],
+        ['POST', '/api/m/local/p/files/stat', '{"paths":["/x"]}'],
+        ['POST', '/api/m/local/p/files/usage', '{"paths":["/x"]}'],
+        ['GET', '/api/m/local/p/files/find?dir=/repo&query=Btn&limit=10', undefined],
+      ] as const) {
+        const res = await fetch(`${ro.url}${path}`, { method, body });
+        expect([path, res.status, ((await res.json()) as { error: string }).error]).toEqual([path, 403, 'forbidden']);
+      }
+      expect(calls.length).toBe(before);
     } finally {
       await ro.stop();
     }

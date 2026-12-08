@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { Op, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { openShared } from '#shared/store/index.ts';
-import { Access, type Level } from '#kernel/access/index.ts';
+import { Access, type Grant, type Level } from '#kernel/access/index.ts';
 import { Fail } from '#kernel/fail.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
 import { createHub } from '#kernel/hub.ts';
@@ -123,6 +123,8 @@ function makeAiHub(o: {
   enabled?: boolean;
   /** Every user's level (admin by default). */
   level?: Level;
+  /** The grants instead of level. */
+  grants?: readonly Grant[];
   settings?: Record<string, string | boolean>;
   /** API providers' keys, by type (openai, anthropic). */
   keys?: Record<string, string>;
@@ -145,7 +147,7 @@ function makeAiHub(o: {
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
+    access: new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
     logger: discard,
     machines,
     settings: settingsStore,
@@ -226,10 +228,15 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
-  test('passes checkGuarded and enforces the conditional viewer policy per task (including zero-mutation SQLite review)', async () => {
+  // AI is no operation of a viewer: every route and every task, the
+  // queries (explain, translate, review) too, is refused it before a
+  // provider is asked or the review cache is read.
+  test('passes checkGuarded and refuses a viewer every task (zero-mutation SQLite review)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ai-routes-ro-'));
     const dbPath = join(dir, 'hub-ro.db');
+    let fetched = 0;
     const fakeFetch = async (_url: string, init?: RequestInit) => {
+      fetched++;
       const reqBody = String(init?.body ?? '');
       const text = reqBody.includes('p0_h1') ? JSON.stringify({ items: [{ hunkId: 'p0_h1', summary: 'Reviewed hunk.' }] }) : 'ok';
       return new Response(JSON.stringify({ output_text: text, usage: { input_tokens: 10, output_tokens: 5 } }), { status: 200 });
@@ -264,7 +271,6 @@ describe('AI feature routes & security guardrails', () => {
     try {
       const { problems } = await checkGuarded(rw, ro, {
         machine: 'local',
-        viewAllowed: ['POST /api/p/ai/run'],
         writableGET: ['GET /api/p/ai/speech/ws'],
       });
       expect(problems).toEqual([]);
@@ -273,7 +279,9 @@ describe('AI feature routes & security guardrails', () => {
       const seed = await rw.request('POST', '/api/p/ai/run', { body: JSON.stringify(sampleReviewBody()) });
       expect(seed.status).toBe(200);
 
-      // Model mutations, cache clear & speech WebSocket are refused to a viewer.
+      const asked = fetched;
+
+      // Model mutations, cache clear, the habits, the stats & speech WebSocket are refused to a viewer.
       for (const [method, path, body] of [
         ['POST', '/api/p/ai/models/silero-vad/install', undefined],
         ['DELETE', '/api/p/ai/models/silero-vad/install', undefined],
@@ -283,6 +291,8 @@ describe('AI feature routes & security guardrails', () => {
         ['DELETE', '/api/p/ai/runtime', undefined],
         ['DELETE', '/api/p/ai/cache', JSON.stringify({ scope: 'all' })],
         ['DELETE', '/api/p/ai/dictation/habits', undefined],
+        ['GET', '/api/p/ai/dictation/habits', undefined],
+        ['GET', '/api/p/ai/stats', undefined],
         ['GET', '/api/p/ai/speech/ws', undefined],
       ] as const) {
         const res = await ro.request(method, path, body ? { body } : undefined);
@@ -290,30 +300,22 @@ describe('AI feature routes & security guardrails', () => {
         expect(await res.json()).toMatchObject({ error: 'forbidden' });
       }
 
-      // Write/edit-adjacent tasks are refused to a viewer.
+      // Every task is refused to a viewer: the write/edit-adjacent ones and
+      // the queries alike, review's cached hit and live miss too.
       for (const body of [
         { task: 'commit', machine: 'local', repo: '/r' },
         { task: 'polish', text: 'um fix the bug' },
         { task: 'complete', prefix: 'const x = ' },
+        { task: 'explain', text: 'const x = 1;' },
+        { task: 'translate', text: 'hello', targetLanguage: 'zh-CN' },
+        sampleReviewBody(),
+        sampleReviewBody({ language: 'zh-CN' }),
       ]) {
         const res = await ro.request('POST', '/api/p/ai/run', { body: JSON.stringify(body) });
-        expect(res.status).toBe(403);
+        expect([body.task, res.status]).toEqual([body.task, 403]);
         expect(await res.json()).toMatchObject({ error: 'forbidden' });
       }
-
-      // A viewer's explain, translate, and review (both cached hit and live miss) succeed without mutating SQLite.
-      const exp = await ro.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'explain', text: 'const x = 1;' }) });
-      expect(exp.status).toBe(200);
-      const tr = await ro.request('POST', '/api/p/ai/run', {
-        body: JSON.stringify({ task: 'translate', text: 'hello', targetLanguage: 'zh-CN' }),
-      });
-      expect(tr.status).toBe(200);
-      const revHit = await ro.request('POST', '/api/p/ai/run', { body: JSON.stringify(sampleReviewBody()) });
-      expect(revHit.status).toBe(200);
-      expect(await revHit.json()).toMatchObject({ items: [{ status: 'cached', summary: 'Reviewed hunk.' }] });
-      const revMiss = await ro.request('POST', '/api/p/ai/run', { body: JSON.stringify(sampleReviewBody({ language: 'zh-CN' })) });
-      expect(revMiss.status).toBe(200);
-      expect(await revMiss.json()).toMatchObject({ items: [{ status: 'ok', summary: 'Reviewed hunk.' }] });
+      expect(fetched).toBe(asked);
 
       // SQLite DB still has only the 1 seeded row with untouched last_accessed_at === 1000.
       const db = openShared(dbPath);
@@ -388,10 +390,11 @@ describe('AI feature routes & security guardrails', () => {
       await h.close();
     }
 
-    // A viewer reads their list but neither adds to it nor clears it.
+    // A viewer neither reads their list, nor adds to it, nor clears it (AI
+    // is no operation of a viewer).
     const ro = makeAiHub({ level: 'view' });
     try {
-      expect((await ro.request('GET', '/api/p/ai/dictation/habits')).status).toBe(200);
+      expect((await ro.request('GET', '/api/p/ai/dictation/habits')).status).toBe(403);
       const body = JSON.stringify({ surface: 'chat', raw: 'a', final: 'b' });
       expect(
         (await ro.request('POST', '/api/p/ai/dictation/habits', { body, headers: { 'Content-Type': 'application/json' } })).status,
@@ -1978,4 +1981,27 @@ describe('AI feature routes & security guardrails', () => {
       await h.close();
     }
   });
+});
+
+// The AI routes read a machine's repositories only for whoever may read them
+// there: operate on the AI plugin alone does not reach a machine viewed.
+test("AI reads a machine's repositories only for whoever may read them there", async () => {
+  const h = makeAiHub({
+    grants: [
+      { subject: '*', tag: 'plugin:ai', level: 'operate' },
+      { subject: '*', tag: 'machine:local', level: 'view' },
+    ],
+  });
+  try {
+    const run = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'commit', machine: 'local', repo: '/repo' }) });
+    const runBody = await run.text();
+    expect([run.status, runBody]).toEqual([403, runBody]);
+    expect(JSON.parse(runBody).error).toBe('forbidden');
+    const cache = await h.request('GET', '/api/p/ai/cache?machine=local&repo=%2Frepo&path=a.ts');
+    expect(cache.status).toBe(403);
+    // Its summary of every machine's cache tells no machine's files.
+    expect((await h.request('GET', '/api/p/ai/cache')).status).toBe(200);
+  } finally {
+    await h.close();
+  }
 });

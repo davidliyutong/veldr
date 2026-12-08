@@ -53,6 +53,14 @@ export type Operation = (typeof OPERATIONS)[number];
  * excluded. */
 export const MOBILE_OPERATIONS_V1: ReadonlySet<Operation> = new Set<Operation>(['hub', 'attention', 'chat', 'terminal']);
 
+/** The operations open to a caller whose level is view, an observer: the
+ * hub's shell, its terminals as an observer, the agents' state and the
+ * chats, read only. Everything else (files, git, search, databases,
+ * history, the vault, monitor, usage, AI, ...) needs operate
+ * (docs/features/08-web-access-and-security.md). The same set as a phone's
+ * for another reason: a phone's is what its screens reach. */
+export const VIEW_OPERATIONS: ReadonlySet<Operation> = new Set<Operation>(['hub', 'attention', 'chat', 'terminal']);
+
 export const RESOURCE_KINDS = ['machine', 'workspace', 'plugin'] as const;
 export type ResourceKind = (typeof RESOURCE_KINDS)[number];
 
@@ -240,6 +248,9 @@ export interface ResourceCapability {
   canView: boolean;
   canOperate: boolean;
   canAdmin: boolean;
+  /** A plugin's operation category (target.ts), whose use its level and
+   * the device class decide. */
+  operation?: Operation;
 }
 
 export interface CallerCapabilities {
@@ -249,7 +260,11 @@ export interface CallerCapabilities {
   deviceClass: DeviceClass;
   level: Level | null;
   canAdmin: boolean;
+  /** The operations the device class permits (operationsForDeviceClass). */
   operations: Record<Operation, boolean>;
+  /** The operations a level of view permits (VIEW_OPERATIONS); a resource
+   * where the caller's level is view offers these alone. */
+  viewOperations: Operation[];
   machines: Record<string, ResourceCapability>;
   workspaces: Record<string, ResourceCapability>;
   plugins: Record<string, ResourceCapability>;
@@ -296,6 +311,15 @@ export const isResourceKind = (v: unknown): v is ResourceKind => typeof v === 's
 export function deviceClassAllows(deviceClass: DeviceClass, operation?: Operation): boolean {
   if (deviceClass === 'desktop') return true;
   return operation !== undefined && MOBILE_OPERATIONS_V1.has(operation);
+}
+
+/** Whether level (none: undefined) permits operation: view only the
+ * operations VIEW_OPERATIONS names (a request of no category is refused to
+ * it, failing closed), operate and admin every one. */
+export function levelAllows(level: Level | undefined, operation?: Operation): boolean {
+  if (level === undefined) return false;
+  if (level !== 'view') return true;
+  return operation !== undefined && VIEW_OPERATIONS.has(operation);
 }
 
 /** Full map of operations allowed for deviceClass. */

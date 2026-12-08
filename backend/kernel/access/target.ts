@@ -19,6 +19,8 @@ export interface RequestTarget {
 
 const PLUGIN_OPS: Record<string, Operation> = {
   agents: 'attention',
+  // No routes of its own: the category of its messages on /ws (Caller.mayHear).
+  terminals: 'terminal',
   chat: 'chat',
   files: 'files',
   vault: 'vault',
@@ -39,13 +41,15 @@ const PLUGIN_OPS: Record<string, Operation> = {
   transfers: 'files',
 };
 
-/** The routes of a plugin below /api/m/:id/p/<plugin>/<sub> whose category
- * is not the plugin's: the chat host's lifecycle (stopping it ends every
- * chat's agent on the machine) is the machine's management, as the terminal
- * core's is; letting a chat join its workspace's collaboration is
- * collaboration's, which phones do not reach. */
+/** The routes of a plugin below /api/m/:id/p/<plugin>/<sub> (and
+ * /api/p/<plugin>/<sub>) whose category is not the plugin's: the chat host's
+ * lifecycle (stopping it ends every chat's agent on the machine) and the
+ * hosts' overview (their processes, sockets and settings) are the machines'
+ * management, as the terminal core's is; letting a chat join its workspace's
+ * collaboration is collaboration's, which phones do not reach. */
 const PLUGIN_SUB_OPS: Record<string, Operation> = {
   'chat/host': 'machines',
+  'chat/hosts': 'machines',
   'chat/collab': 'collab',
 };
 
@@ -136,12 +140,12 @@ export function requestTarget(method: string, path: string, access: Access): Req
   }
 
   // Global plugin route: /api/p/:plugin(/...)
-  const p = /^\/api\/p\/([^/]+)(?:\/|$)/.exec(path);
+  const p = /^\/api\/p\/([^/]+)(?:\/([^/]+))?(?:\/|$)/.exec(path);
   if (p) {
-    const [, plugin] = p;
+    const [, plugin, sub] = p;
     return {
       tags: access.tagsFor('plugin', plugin),
-      operation: pluginOperation(plugin),
+      operation: pluginOperation(plugin, sub),
       // The chat page's WebSocket serves every machine's chats and checks each
       // attach and command against its machine (caller.ts), as /api/v1/term;
       // the chats' states are the snapshot of what /ws tells of them, each

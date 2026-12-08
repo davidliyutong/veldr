@@ -48,6 +48,7 @@ function fixture(o: Partial<MachinesFeatureOptions> = {}) {
     machines,
     rw,
     viewer: () => hub('view'),
+    operator: () => hub('operate'),
     forgotten,
     stored: () => Registry.open(path).specs(),
     audited: () => rw.audit.text(),
@@ -348,8 +349,11 @@ describe('machines API', () => {
       ['gpu', 'ssh', 'connecting'],
       ['extra', 'ssh', 'connecting'],
     ]);
-    // The hub process's use of the system, also for viewers.
-    const res = await viewer.request('GET', '/api/perf', { host: 'localhost:7780' });
+    // The hub process's use of the system, for those who operate: a viewer
+    // is refused it (monitoring is no operation of a viewer).
+    const refused = await viewer.request('GET', '/api/perf', { host: 'localhost:7780' });
+    expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
+    const res = await f.operator().request('GET', '/api/perf', { host: 'localhost:7780' });
     const u = (await res.json()) as Record<string, number>;
     expect(res.status).toBe(200);
     expect(Object.keys(u).sort()).toEqual(['cpu_ms', 'cpus', 'memory', 'uptime_ms']);

@@ -11,9 +11,11 @@
 //
 // On the hub's own machine a search stays out of the hub's state directory
 // as the file routes do (files/guard.ts): a directory there is refused below
-// admin, the protected directories below the one searched are excluded from
-// the search, and the files of the answer are filtered again, which also
-// catches hard links and case variants the excludes cannot name.
+// admin; the protected directories below the one searched (an
+// administrator's, the secret files) are always excluded from the search,
+// before the caller's own patterns, so the machine never reads them (a
+// search where they cannot be named, or no longer fit, is refused); and the
+// files of the answer are filtered again, for hard links elsewhere.
 import { posix } from 'node:path';
 import { z } from 'zod';
 import { defineFeature } from '#kernel/feature.ts';
@@ -86,30 +88,29 @@ export async function searchOf(req: Request): Promise<SearchParams> {
   return r.data;
 }
 
-/** The exclude patterns with extra ones first (so the machine's bound on
- * the number of patterns never drops them), or undefined to keep them as
- * they are: no extra ones, or too long together, which the answer's filter
- * then covers alone. */
+/** The exclude patterns with extra ones first, so the machine's bound on
+ * the number of patterns never drops them; bad_request (400) when they no
+ * longer fit the machine's bound together: the hub's are never left out. */
 export function withExcludes(exclude: string | undefined, extra: readonly string[]): string | undefined {
-  if (extra.length === 0) return undefined;
+  if (extra.length === 0) return exclude;
   const all = [...extra, ...(exclude ? [exclude] : [])].join(',');
-  return Buffer.byteLength(all) <= MAX_GLOBS ? all : undefined;
+  if (Buffer.byteLength(all) > MAX_GLOBS) throw new Fail('bad_request', 400, 'the exclude patterns are too long here');
+  return all;
 }
 
 type SearchAnswer = z.infer<typeof searchResult>;
 
 /** The answer without the files denied names (paths relative to its dir),
- * its match count lowered by theirs. */
-export function withoutDenied(r: SearchAnswer, denied: ((abs: string) => boolean) | undefined): SearchAnswer {
-  if (!denied) return r;
-  let dropped = 0;
-  const files = r.files.filter((f) => {
-    if (!denied(posix.join(r.dir, f.path))) return true;
-    for (const m of f.matches) dropped += m.ranges.length || 1;
-    return false;
-  });
-  if (files.length === r.files.length) return r;
-  return { ...r, files, matchCount: Math.max(0, r.matchCount - dropped) };
+ * and how many it left out. With one left out, the match count is the kept
+ * files' own, never the answer's less theirs (which would tell how many
+ * matched past their previews). */
+export function withoutDenied(r: SearchAnswer, denied: ((abs: string) => boolean) | undefined): { answer: SearchAnswer; dropped: number } {
+  if (!denied) return { answer: r, dropped: 0 };
+  const files = r.files.filter((f) => !denied(posix.join(r.dir, f.path)));
+  const dropped = r.files.length - files.length;
+  if (dropped === 0) return { answer: r, dropped };
+  const matchCount = files.reduce((n, f) => n + f.matches.reduce((k, m) => k + (m.ranges.length || 1), 0), 0);
+  return { answer: { ...r, files, matchCount }, dropped };
 }
 
 export const searchFeature = (o: SearchOptions = {}) =>
@@ -121,12 +122,15 @@ export const searchFeature = (o: SearchOptions = {}) =>
       ctx.machineApi.post('/search', async (c) => {
         const p = await searchOf(c.req.raw);
         const scope: HubReadScope = { machine: c.var.machine, level: c.var.level, settingsPath: ctx.settings.path };
-        if (isLocalHubPathDenied({ ...scope, action: HubFileAction.Read, paths: [p.dir] })) {
+        const refuse = () => {
           ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path: p.dir });
-          throw forbidden();
-        }
-        const excluded = withExcludes(p.exclude, hubStateExcludes({ ...scope, dir: p.dir }));
-        if (excluded !== undefined) p.exclude = excluded;
+          return forbidden();
+        };
+        if (isLocalHubPathDenied({ ...scope, action: HubFileAction.Read, paths: [p.dir] })) throw refuse();
+        const extra = hubStateExcludes({ ...scope, dir: p.dir });
+        if (!extra) throw refuse();
+        const exclude = withExcludes(p.exclude, extra);
+        if (exclude !== undefined) p.exclude = exclude;
         const deadline = AbortSignal.timeout(limit);
         try {
           // The session's own limit comes after the deadline: the deadline
@@ -135,8 +139,10 @@ export const searchFeature = (o: SearchOptions = {}) =>
             signal: AbortSignal.any([c.req.raw.signal, deadline]),
             timeoutMs: limit + 5_000,
           });
+          const { answer, dropped } = withoutDenied(r, localHubReadDenier(scope));
+          if (dropped > 0) ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path: p.dir, files: dropped });
           c.header('Cache-Control', 'no-store');
-          return c.json(withoutDenied(r, localHubReadDenier(scope)));
+          return c.json(answer);
         } catch (e) {
           if (deadline.aborted) throw new Fail('timeout', 504, 'the machine did not answer in time');
           throw e;

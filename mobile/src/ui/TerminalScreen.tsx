@@ -29,7 +29,7 @@ import type { ThemeKind } from '../../../web/src/vt/appearance.ts';
 import { resolveTheme, useAppearance } from '../app/appearance.ts';
 import { t } from '../i18n/index.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
-import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
+import { observesOnly, sessionKey, useMobileStore } from '../state/mobileStore.ts';
 import { phoneAppearance, SCROLLBACK_LINES, TERMINAL_FONT_PX } from '../terminal/appearance.ts';
 import { attachHistoryLines, clampFont, fitWidthFont, MAX_ZOOM, maxZoomFont, moreHistory, READABLE_FONT_PX } from '../terminal/fit.ts';
 import { installGestures } from '../terminal/gestures.ts';
@@ -151,7 +151,7 @@ class PhoneTerminal {
             fn(now);
           });
         },
-        viewOnly: () => false,
+        viewOnly: () => observesOnly(useMobileStore.getState().levels, m),
         appKey: () => false,
         activate: () => {},
         linkContext: () => ({ m, pane: terminal }),

@@ -416,14 +416,21 @@ describe('/api/web-apps routes', () => {
     return { file, webApps, audit, desktopEvents, remoteEvents, req, stop };
   }
 
+  // A remote client the access policy lets through gets 404 whatever its
+  // level; a viewer is refused before (403): the web apps are of the
+  // settings' category, which a viewer may not use.
   test('owner is ui and remote clients always receive 404', async () => {
     expect(WEBAPPS_ROUTE_OWNER).toBe('ui');
-    for (const level of ['admin', 'view'] as const) {
+    for (const [level, status, error] of [
+      ['admin', 404, 'not_found'],
+      ['operate', 404, 'not_found'],
+      ['view', 403, 'forbidden'],
+    ] as const) {
       const s = setupRoutes({ level });
       const getRes = await s.req('GET', { desktop: false });
-      expect([getRes.status, getRes.body.error]).toEqual([404, 'not_found']);
+      expect([level, getRes.status, getRes.body.error]).toEqual([level, status, error]);
       const putRes = await s.req('PUT', { desktop: false, body: { version: 1, apps: [], profiles: [] } });
-      expect([putRes.status, putRes.body.error]).toEqual([404, 'not_found']);
+      expect([level, putRes.status, putRes.body.error]).toEqual([level, status, error]);
       s.stop();
     }
   });

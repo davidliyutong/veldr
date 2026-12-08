@@ -98,9 +98,16 @@ describe('databasesFeature (Hub routes, authorization, auditing & SQLite bridge)
     expect(problems).toEqual([]);
     expect(checked.length).toBeGreaterThanOrEqual(11);
 
-    // Viewer can read connection list.
+    // A viewer cannot read the connection list either (databases are no
+    // operation of a viewer); one who operates can.
     const listRes = await viewer.request('GET', '/api/p/databases/connections');
-    expect(listRes.status).toBe(200);
+    expect([listRes.status, (await body(listRes)).error]).toEqual([403, 'forbidden']);
+    const operator = testHub({
+      features: [databasesFeature({ openDriver: opener.openDriver })],
+      settings: { [SWITCH]: true },
+      level: 'operate',
+    });
+    expect((await operator.request('GET', '/api/p/databases/connections')).status).toBe(200);
 
     // Mobile device class is denied database operations.
     const mobileRes = await rw.hub.fetch(new Request(`${ORIGIN}/api/p/databases/connections`, { headers: { Host: '127.0.0.1:7780' } }), {

@@ -8,6 +8,7 @@ import {
   atLeast,
   DEFAULT_GRANTS,
   deviceClassAllows,
+  levelAllows,
   MAX_PENDING_PAIR_REQUESTS,
   MOBILE_OPERATIONS_V1,
   normalizeTagSelector,
@@ -15,8 +16,10 @@ import {
   PAIR_REQUEST_TTL_MS,
   sanitizeDeviceName,
   sanitizeRemote,
+  VIEW_OPERATIONS,
   type ApprovedPairDevice,
   type Grant,
+  type Operation,
 } from './index.ts';
 import { AccessStore, loadGrants } from './store.ts';
 
@@ -129,8 +132,25 @@ describe('Access evaluation & tag selectors', () => {
       canOperate: true,
       canAdmin: true,
     });
-    expect(annCaps.plugins['git']).toEqual({ level: 'operate', tags: ['vcs'], canView: true, canOperate: true, canAdmin: false });
-    expect(annCaps.plugins['files']).toEqual({ level: 'view', tags: [], canView: true, canOperate: false, canAdmin: false });
+    // A plugin's capability names its operation category: a level of view
+    // offers only viewOperations (git and files are not among them).
+    expect(annCaps.plugins['git']).toEqual({
+      level: 'operate',
+      tags: ['vcs'],
+      canView: true,
+      canOperate: true,
+      canAdmin: false,
+      operation: 'git',
+    });
+    expect(annCaps.plugins['files']).toEqual({
+      level: 'view',
+      tags: [],
+      canView: true,
+      canOperate: false,
+      canAdmin: false,
+      operation: 'files',
+    });
+    expect(annCaps.viewOperations.sort()).toEqual(['attention', 'chat', 'hub', 'terminal']);
     expect(annCaps.tags).toEqual({
       requested: ['gpu', 'prod'],
       level: 'operate',
@@ -307,6 +327,46 @@ describe('device class policy (desktop vs mobile)', () => {
     expect(a.evaluate({ user: 'alice', deviceClass: 'desktop', resourceTags: ['prod'], requiredLevel: 'view', operation: 'chat' })).toEqual(
       { allowed: false, level: undefined, reason: 'no_grant' },
     );
+  });
+});
+
+describe('level policy (an observer: view)', () => {
+  // A level of view uses the hub's shell, the terminals, the agents' state
+  // and the chats only; operate and admin every operation. A request of no
+  // category is refused to view (fails closed).
+  test('view is allowed exactly hub, attention, chat and terminal; operate and admin every operation', () => {
+    expect([...VIEW_OPERATIONS].sort()).toEqual(['attention', 'chat', 'hub', 'terminal']);
+    const a = new Access([
+      { subject: 'vic', tag: '*', level: 'view' },
+      { subject: 'olga', tag: '*', level: 'operate' },
+      { subject: 'ada', tag: '*', level: 'admin' },
+    ]);
+    const ops: Array<Operation | undefined> = [...OPERATIONS, undefined];
+    for (const op of ops) {
+      const viewer = op !== undefined && VIEW_OPERATIONS.has(op);
+      expect([op, levelAllows('view', op), levelAllows('operate', op), levelAllows('admin', op), levelAllows(undefined, op)]).toEqual([
+        op,
+        viewer,
+        true,
+        true,
+        false,
+      ]);
+      expect([op, a.evaluate({ user: 'vic', requiredLevel: 'view', operation: op })]).toEqual([
+        op,
+        viewer ? { allowed: true, level: 'view' } : { allowed: false, level: 'view', reason: 'insufficient_level' },
+      ]);
+      for (const [user, level] of [
+        ['olga', 'operate'],
+        ['ada', 'admin'],
+      ] as const) {
+        expect([op, a.evaluate({ user, requiredLevel: 'operate', operation: op })]).toEqual([op, { allowed: true, level }]);
+      }
+      // The desktop app's own windows are admin whatever the grants.
+      expect([op, a.evaluate({ user: 'vic', client: 'desktop', requiredLevel: 'view', operation: op })]).toEqual([
+        op,
+        { allowed: true, level: 'admin' },
+      ]);
+    }
   });
 });
 

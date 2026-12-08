@@ -622,10 +622,13 @@ describe('routes', () => {
       expect((await op.request('DELETE', '/claude')).status).toBe(403);
       expect((await op.request('PATCH', '/claude', { visibleModels: ['opus'] })).status).toBe(200);
       expect((await op.request('PATCH', '/claude', { name: 'Renamed' })).status).toBe(403);
+      expect((await op.request('GET', '/')).status).toBe(200);
+      // A viewer is refused the providers, reads too (AI is no operation of
+      // a viewer).
       const viewer = makeHub({ level: 'view' });
       try {
         expect((await viewer.request('PATCH', '/claude', { enabled: false })).status).toBe(403);
-        expect((await viewer.request('GET', '/')).status).toBe(200);
+        expect((await viewer.request('GET', '/')).status).toBe(403);
       } finally {
         await viewer.stop();
       }

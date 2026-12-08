@@ -39,7 +39,9 @@ describe('Caller', () => {
     const access = new Access([
       { subject: 'alice', tag: 'machine:a', level: 'operate' },
       { subject: 'bob', tag: 'plugin:usage', level: 'view' },
+      { subject: 'bob', tag: 'plugin:agents', level: 'view' },
       { subject: 'carol', tag: '*', level: 'admin' },
+      { subject: 'dave', tag: '*', level: 'view' },
     ]);
     const alice = new Caller(access, { user: 'alice' }, 'remote', 'desktop');
     expect([
@@ -50,20 +52,27 @@ describe('Caller', () => {
       alice.mayHear('whiteboard', ''),
     ]).toEqual([true, true, false, false, false]);
     expect(alice.pluginLevel('usage')).toBeUndefined();
+    // A level of view hears a plugin only of an operation a viewer may use
+    // (the agents' attention, the chats): nothing of usage, whatever its
+    // grant.
     const bob = new Caller(access, { user: 'bob' }, 'remote', 'desktop');
-    expect([bob.pluginLevel('usage'), bob.mayHear('usage', ''), bob.mayHear('usage', 'a'), bob.mayHear('chat', 'a')]).toEqual([
-      'view',
-      true,
-      true,
-      false,
-    ]);
-    // An administrator's phone: chats and the agents' attention, of every
-    // machine; nothing of the categories a phone does not reach, nor of a
+    expect([
+      bob.pluginLevel('usage'),
+      bob.mayHear('usage', ''),
+      bob.mayHear('usage', 'a'),
+      bob.pluginLevel('agents'),
+      bob.mayHear('agents', ''),
+      bob.mayHear('agents', 'a'),
+      bob.mayHear('chat', 'a'),
+    ]).toEqual([undefined, false, false, 'view', true, true, false]);
+    // An administrator's phone: chats, the agents' attention and the
+    // terminals' layouts, of every machine; nothing of the categories a phone does not reach, nor of a
     // plugin of none.
     const phone = new Caller(access, { user: 'carol' }, 'remote', 'mobile');
     const heard = [
       'chat',
       'agents',
+      'terminals',
       'git',
       'files',
       'vault',
@@ -76,9 +85,14 @@ describe('Caller', () => {
       'ai',
       'nameless',
     ];
-    expect(heard.filter((p) => phone.mayHear(p, 'a'))).toEqual(['chat', 'agents']);
-    expect(heard.filter((p) => phone.mayHear(p, ''))).toEqual(['chat', 'agents']);
+    expect(heard.filter((p) => phone.mayHear(p, 'a'))).toEqual(['chat', 'agents', 'terminals']);
+    expect(heard.filter((p) => phone.mayHear(p, ''))).toEqual(['chat', 'agents', 'terminals']);
     expect(heard.filter((p) => new Caller(access, { user: 'carol' }, 'remote', 'desktop').mayHear(p, 'a'))).toEqual(heard);
+    // A viewer of everything on a desktop: the chats, the agents' attention
+    // and the terminals' layouts alone, as an administrator's phone.
+    const viewer = new Caller(access, { user: 'dave' }, 'remote', 'desktop');
+    expect(heard.filter((p) => viewer.mayHear(p, 'a'))).toEqual(['chat', 'agents', 'terminals']);
+    expect(heard.filter((p) => viewer.mayHear(p, ''))).toEqual(['chat', 'agents', 'terminals']);
   });
 
   test('current after each change, which it is told of', () => {

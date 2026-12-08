@@ -54,7 +54,7 @@ Committed IME text is typed as Unicode KeySyms on transient keycodes the node ma
 
 ### Several hubs: one controls, the others view
 
-Several hubs ([39](39-nodes.md)) attach to one window manager. One controls (input, focus, closing); the others view and may take control, and when the controller leaves the hub attached longest takes over. Commands to the agent are built by the hub, never forwarded from the browser. Users below `operate` only watch, and a display is prepared by the hub itself (a machine ready, a setting changed), never by a page, so a viewer's page installs and starts nothing.
+Several hubs ([39](39-nodes.md)) attach to one window manager. One controls (input, focus, closing); the others view and may take control, and when the controller leaves the hub attached longest takes over. Commands to the agent are built by the hub, never forwarded from the browser. Users below `operate` reach no window (a viewer only observes terminals, [08](08-web-access-and-security.md)), and a display is prepared by the hub itself (a machine ready, a setting changed), never by a page, so a page installs and starts nothing.
 
 ### Closing and collapsing
 

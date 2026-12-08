@@ -1,5 +1,6 @@
-// Project Search's route: a read, also a viewer's; its parameters,
-// checked before the machine is asked; what reaches a machine (a fake of
+// Project Search's route: a read, refused to a viewer (search is no
+// operation of a viewer); its parameters, checked before the machine is
+// asked; what reaches a machine (a fake of
 // the node's plugin op) and passes back; its time limit.
 import { afterEach, expect, test } from 'bun:test';
 import { linkSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -23,19 +24,24 @@ afterEach(async () => {
 
 const errorOf = async (res: Response) => [res.status, ((await res.json()) as { error: string }).error];
 
-// One route, a machine's, that only reads: a viewer searches too.
+// One route, a machine's, that only reads, refused to a viewer: search is
+// no operation of a viewer.
 test('routes', async () => {
-  const { problems, checked } = await checkGuarded(offlineHub(), offlineHub('view'), {
-    machine: 'far',
-    viewAllowed: ['POST /api/m/:id/p/search/search'],
-  });
+  const { problems, checked } = await checkGuarded(offlineHub(), offlineHub('view'), { machine: 'far' });
   expect([problems, checked]).toEqual([[], ['POST /api/m/:id/p/search/search']]);
   const viewer = offlineHub('view');
   expect(await errorOf(await viewer.request('POST', '/api/m/far/p/search/search', { body: '{"dir":"~","query":"a"}' }))).toEqual([
+    403,
+    'forbidden',
+  ]);
+  expect(viewer.audit.records().map((r) => r.event)).toEqual(['denied.access']);
+  // One who operates searches: the machine is offline here.
+  const operator = offlineHub('operate');
+  expect(await errorOf(await operator.request('POST', '/api/m/far/p/search/search', { body: '{"dir":"~","query":"a"}' }))).toEqual([
     409,
     'offline',
   ]);
-  expect(viewer.audit.records().filter((r) => String(r.event).startsWith('search'))).toEqual([]);
+  expect(operator.audit.records().filter((r) => String(r.event).startsWith('search'))).toEqual([]);
 });
 
 test('params', async () => {
@@ -158,7 +164,8 @@ test('settings: search.respectIgnoreFiles is UI-owned and defaults to true', () 
 // directory: a directory there is refused below admin; a search above it
 // excludes it (an administrator's, its secret files only); and the answer
 // is filtered again, also of a hard link to a secret file elsewhere, even
-// when the machine ignored the excludes (as the fake here does).
+// when the machine ignored the excludes (as the fake here does). A viewer
+// may not search at all.
 test.skipIf(process.platform === 'win32')('the hub state directory', async () => {
   const home = tempDir('search-guard-');
   const state = join(home, '.hubstate');
@@ -195,6 +202,13 @@ test.skipIf(process.platform === 'win32')('the hub state directory', async () =>
     const search = (dir: string, exclude?: string) =>
       tc.request('POST', '/api/m/local/p/search/search', { body: JSON.stringify({ dir, query: 'sk', exclude }) });
 
+    if (level === 'view') {
+      for (const dir of ['~/.hubstate', '~', '~/proj']) expect([dir, (await search(dir)).status]).toEqual([dir, 403]);
+      expect(calls).toEqual([]);
+      expect(tc.audit.records().map((r) => r.event)).toEqual(['denied.access', 'denied.access', 'denied.access']);
+      continue;
+    }
+
     let res = await search('~/.hubstate');
     if (level === 'admin') {
       expect(res.status).toBe(200);
@@ -217,14 +231,61 @@ test.skipIf(process.platform === 'win32')('the hub state directory', async () =>
       expect(excludes).toContain('/.hubstate');
       expect([level, r.files.map((f) => f.path), r.matchCount]).toEqual([level, ['proj/notes.txt'], 1]);
     }
+    // What the filter left out is audited: the hard link, and an
+    // administrator's secret file the fake answered from the state directory.
+    expect(tc.audit.records().filter((x) => x.event === 'denied.hub_file' && x.files)).toHaveLength(level === 'admin' ? 2 : 1);
+
+    // Patterns of the caller's that leave no room for the hub's: refused,
+    // never sent without them.
+    const asked = calls.length;
+    res = await search('~', 'x'.repeat(MAX_GLOBS));
+    expect([level, res.status, calls.length]).toEqual([level, 400, asked]);
   }
 });
 
-test('excludes the hub adds come first, and only while they fit', () => {
-  expect(withExcludes('*.log', [])).toBeUndefined();
+// A state directory whose path a glob names (a space, letters of any
+// script) is excluded; one it cannot name plainly (a comma, glob syntax)
+// makes a search above it refused, never left to the filter.
+test.skipIf(process.platform === 'win32')('a state directory of any name', async () => {
+  for (const [name, named] of [
+    ['hub state 状态', true],
+    ['hub,state', false],
+    ['hub[state]', false],
+  ] as const) {
+    const home = tempDir('search-guard-name-');
+    const state = join(home, name);
+    mkdirSync(state);
+    const calls: Array<Record<string, unknown>> = [];
+    const serve = async (h: Header, conn: AgentStream) => {
+      try {
+        const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
+        calls.push(params);
+        await writeLine(conn.stream, { ok: true, plugin: { engine: 'rg', dir: home, files: [], matchCount: 0 } });
+      } finally {
+        conn.reader.release();
+        closeStream(conn.stream);
+      }
+    };
+    const machines = testMachines([localSpec()], { dial: agentDialer({ serve, info: { ...TEST_INFO, home, data_dir: state } }) });
+    const tc = testHub({ features: [searchFeature()], machines, level: 'operate', settings: { ...ON } });
+    stops.push(running(tc.hub));
+    await waitFor('local ready', () => machines.get('local')!.ready);
+    const res = await tc.request('POST', '/api/m/local/p/search/search', { body: JSON.stringify({ dir: '~', query: 'sk' }) });
+    if (named) {
+      expect(res.status).toBe(200);
+      expect(String(calls[0]?.exclude).split(',')).toContain(`/${name}`);
+    } else {
+      expect([name, res.status, calls.length]).toEqual([name, 403, 0]);
+    }
+  }
+});
+
+test('excludes the hub adds come first, and are never left out', () => {
+  expect(withExcludes('*.log', [])).toBe('*.log');
+  expect(withExcludes(undefined, [])).toBeUndefined();
   expect(withExcludes(undefined, ['/.s'])).toBe('/.s');
   expect(withExcludes('*.log,tmp', ['/.s', '/.t'])).toBe('/.s,/.t,*.log,tmp');
-  expect(withExcludes('x'.repeat(MAX_GLOBS), ['/.s'])).toBeUndefined();
+  expect(() => withExcludes('x'.repeat(MAX_GLOBS), ['/.s'])).toThrow('too long');
 });
 
 // A search the machine does not answer in time is a 504; the machine's

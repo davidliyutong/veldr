@@ -4,7 +4,7 @@ A **Search** panel in the right sidebar, as VS Code's search view, over the fold
 
 ## Context
 
-The files are on remote machines, so the search runs there and only its result crosses the ssh link. The walker runs in the node, which serves every hub's terminals on one thread, and viewers may search.
+The files are on remote machines, so the search runs there and only its result crosses the ssh link. The walker runs in the node, which serves every hub's terminals on one thread. A search needs `operate`: a viewer only observes ([08](08-web-access-and-security.md)).
 
 ## Decisions
 
@@ -31,5 +31,5 @@ Replacing across files, searching file names, indexing, several machines at once
 ## Invariants
 
 - A search reads what the agent's user can read and writes nothing; the route is not mutating, so nothing is audited but a refusal of the hub's state directory.
-- On the hub's own machine a search stays out of the hub's state directory as the file routes do: a folder there is refused below `admin`; a search above it excludes the state directory (an administrator's, its secret files), and the hub filters the answer again, because a hard link or a case variant elsewhere is beyond any exclude pattern.
+- On the hub's own machine a search stays out of the hub's state directory as the file routes do: a folder there is refused below `admin`; a search above it always excludes the state directory (an administrator's, its secret files), ahead of the caller's own patterns, so the machine never reads it; a search where the hub cannot (the patterns leave no room, or a pattern cannot name the directory) is refused rather than filtered, as what the machine read would still show in whether it stopped early. The hub filters the answer again for hard links elsewhere.
 - Match ranges are in UTF-16 code units, as Monaco counts them (`machine/excerpt.ts`).

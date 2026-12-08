@@ -233,6 +233,9 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
   test('routes HTTP and /ws through Hub guards with mapped user, ignores spoofed user header, enforces sameHost=false & deviceClass', async () => {
     const access = new Access([
       { subject: 'viewer', tag: '*', level: 'view' },
+      // Port forwarding is no operation of a viewer: operate on that plugin
+      // alone, to see sameHost below.
+      { subject: 'viewer', tag: 'plugin:browser', level: 'operate' },
       { subject: 'mobileop', tag: '*', level: 'operate' },
     ]);
     const rig = makeTestRig({ access });
@@ -278,12 +281,15 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
     expect(badOrigin.status).toBe(403);
 
     // The hub serves no UI files: the desktop shell has them. A paired
-    // session gets no page, whatever the path.
-    for (const path of ['/', '/index.html', '/assets/app.js', '/m/m1/gui/1', '/licenses.md']) {
+    // session gets no page, whatever the path; a viewer is refused a GUI
+    // window's page before (no operation of a viewer).
+    for (const path of ['/', '/index.html', '/assets/app.js', '/licenses.md']) {
       const page = await sendHublinkRequest(sess1, { method: 'GET', url: `https://${host}${path}`, headers: { Host: host } });
       expect(page.status, path).toBe(404);
       expect(((await page.json()) as { error: string }).error, path).toBe('not_found');
     }
+    const guiPage = await sendHublinkRequest(sess1, { method: 'GET', url: `https://${host}/m/m1/gui/1`, headers: { Host: host } });
+    expect([guiPage.status, ((await guiPage.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
 
     // Mutating route rejected for viewer.
     const mutRes = await sendHublinkRequest(sess1, {

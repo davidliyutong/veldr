@@ -1,6 +1,7 @@
 // The plugins the app has and which of them are on (api.ts).
 import { createElement, useSyncExternalStore, type MouseEvent } from 'react';
 import { create } from 'zustand';
+import { canUsePlugin, useAccess } from '../access';
 import { PluginBoundary, type PluginBoundaryProps } from '../components/PluginBoundary';
 import { t } from '../i18n';
 import { statusRank, type AgentStatus } from '../lib/machine';
@@ -132,27 +133,40 @@ function pluginSwitchOn(p: PluginDef, values = useSettings.getState().values): b
 
 /** Whether p is on: enabled by its switch (or per-machine override) AND not
  * suspended by the error circuit breaker. */
-export function pluginOn(p: PluginDef, values = useSettings.getState().values): boolean {
+export function pluginOn(p: PluginDef, values = useSettings.getState().values, caps = useAccess.getState().capabilities): boolean {
   if (isPluginSuspended(p.id)) return false;
-  return pluginSwitchOn(p, values);
+  return pluginSwitchOn(p, values) && canUsePlugin(caps, p.id);
 }
 
 pluginHost.setEnabledCheck((id) => {
   const p = plugins.find((x) => x.id === id);
-  return !!p && pluginSwitchOn(p);
+  return !!p && pluginSwitchOn(p) && canUsePlugin(useAccess.getState().capabilities, id);
 });
 
-useSettings.subscribe((st, prev) => {
-  if (st.values === prev.values) return;
+/** Activates or deactivates each plugin as its switch and the caller's
+ * access now have it. */
+function followSwitches(): void {
+  const values = useSettings.getState().values;
+  const caps = useAccess.getState().capabilities;
   for (const p of plugins) {
     const state = pluginHost.getState(p.id);
-    const enabled = pluginSwitchOn(p, st.values);
+    const enabled = pluginSwitchOn(p, values) && canUsePlugin(caps, p.id);
     if ((state === 'active' || state === 'activating') && !enabled) {
       pluginHost.deactivate(p.id);
     } else if (state === 'deactivated' && enabled && p.activate && lazyStubs.get(p.id) !== p && !isPluginSuspended(p.id)) {
       void pluginHost.activate(p.id);
     }
   }
+}
+
+// A plugin whose operation the caller may not use (a viewer's files, git,
+// search, ...) is off as if its switch were: the hub refuses it anyway.
+useAccess.subscribe((st, prev) => {
+  if (st.capabilities !== prev.capabilities) followSwitches();
+});
+
+useSettings.subscribe((st, prev) => {
+  if (st.values !== prev.values) followSwitches();
 });
 
 /** Turns the plugin of this id on or off. Resolves to an error message, or undefined. */
@@ -185,9 +199,10 @@ export const isPluginOn = (id: string): boolean => activePlugins().some((p) => p
  * suspension state change. */
 export function useActivePlugins(): PluginDef[] {
   const values = useSettings((s) => s.values);
+  const caps = useAccess((s) => s.capabilities);
   usePluginList((s) => s.list);
   useSuspendedPlugins();
-  return plugins.filter((p) => pluginOn(p, values));
+  return plugins.filter((p) => pluginOn(p, values, caps));
 }
 
 /** Whether the plugin of this id is on, for components. */

@@ -9,7 +9,8 @@ import { discard, type Logger } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op, readLine, writeLine, type Header, type Info, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Session as Yamux, type Stream } from '#shared/proto/yamux.ts';
-import { Access, type DeviceClass, type Grant, type Level } from './access/index.ts';
+import { Access, VIEW_OPERATIONS, type DeviceClass, type Grant, type Level } from './access/index.ts';
+import { requestTarget } from './access/target.ts';
 import { auditLog } from './audit.ts';
 import type { Change, Store as Settings } from './config/settings/index.ts';
 import { createHub, type Hub } from './hub.ts';
@@ -317,23 +318,27 @@ export function mutatingRoutes(hub: Hub, writableGET: readonly string[] = []): s
 /** Checks each route that changes state (mutatingRoutes) of two hubs
  * built alike, one of them giving every user view only: a request from
  * another site is refused by the guard, and so is any request of a viewer,
- * with 403 forbidden, unless viewAllowed names the route. Path parameters
- * are filled in with machine, a machine both hubs have. Returns what is
- * wrong, and the routes checked. */
+ * with 403 forbidden, unless viewAllowed names the route. A viewer's read
+ * (GET) of a route whose operation category is not one a viewer may use
+ * (VIEW_OPERATIONS) is refused too. Path parameters are filled in with
+ * machine, a machine both hubs have. Returns what is wrong, and the routes
+ * that change state checked. */
 export async function checkGuarded(
   rw: TestHub,
   viewer: TestHub,
   o: { machine: string; writableGET?: readonly string[]; viewAllowed?: readonly string[] },
 ): Promise<{ problems: string[]; checked: string[] }> {
   const problems: string[] = [];
+  const fill = (pattern: string) =>
+    pattern
+      .replace(/:id\b/g, o.machine)
+      .replace(/:[A-Za-z_]+/g, 'x')
+      .replace(/\*/g, 'x');
   const checked = mutatingRoutes(rw.hub, o.writableGET);
   for (const route of checked) {
     const [m, pattern] = route.split(' ');
     const method = m === 'ALL' ? 'POST' : m;
-    const path = pattern
-      .replace(/:id\b/g, o.machine)
-      .replace(/:[A-Za-z_]+/g, 'x')
-      .replace(/\*/g, 'x');
+    const path = fill(pattern);
     const body = method === 'GET' || method === 'HEAD' ? undefined : '{}';
     for (const origin of ['https://evil.example', 'null', 'http://ide.example.com']) {
       const res = await rw.request(method, path, { origin, body });
@@ -344,6 +349,15 @@ export async function checkGuarded(
     const res = await viewer.request(method, path, { origin: TEST_ORIGIN, body });
     const text = await res.text();
     if (res.status !== 403 || !text.includes('"error":"forbidden"')) problems.push(`${route} for a viewer: ${res.status} ${text}`);
+  }
+  for (const r of viewer.hub.http.app.routes) {
+    if (r.method !== 'GET' || checked.includes(`GET ${r.path}`) || r.path.endsWith('*')) continue;
+    const path = fill(r.path);
+    const op = requestTarget('GET', path, viewer.hub.http.options.access).operation;
+    if (op !== undefined && VIEW_OPERATIONS.has(op)) continue;
+    const res = await viewer.request('GET', path, { origin: TEST_ORIGIN });
+    const text = await res.text();
+    if (res.status !== 403) problems.push(`GET ${r.path} (${op ?? 'no category'}) read by a viewer: ${res.status} ${text.slice(0, 200)}`);
   }
   return { problems, checked };
 }

@@ -15,7 +15,7 @@ import { finalizeConfirmedPairing, pairWithOffer, type CloudDirectoryHub, type Q
 import { t } from '../i18n/index.ts';
 import { customHubName, hubLabel, hubNameOfConfig, shortHubFingerprint } from '../model/hubName.ts';
 import { MobileOpsClient } from '../ops/index.ts';
-import { useMobileStore } from '../state/mobileStore.ts';
+import { levelsOfConfig, observesOnly, useMobileStore } from '../state/mobileStore.ts';
 import {
   LOCAL_ACCOUNT_ID,
   MemoryIndexedDbDriver,
@@ -141,6 +141,22 @@ describe('how a paired Hub is named', () => {
     expect(hubNameOfConfig(null)).toBeUndefined();
     expect(customHubName('  实验室 \u0007')).toBe('实验室');
     expect(customHubName('   ')).toBe('');
+  });
+});
+
+// The user's levels the Hub tells with its name: below operate on a
+// machine (or on the Hub, for a machine it does not list) the phone only
+// observes there; a Hub that tells none observes nothing.
+describe('the user’s levels on the Hub', () => {
+  it('are read from what the Hub tells of itself, a machine’s before the Hub’s', () => {
+    const levels = levelsOfConfig({
+      level: 'view',
+      capabilities: { level: 'view', machines: { dev: { level: 'operate' }, lab: { level: null } } },
+    });
+    expect(levels).toEqual({ hub: 'view', machines: { dev: 'operate', lab: null } });
+    expect([observesOnly(levels, 'dev'), observesOnly(levels, 'lab'), observesOnly(levels, 'other')]).toEqual([false, false, true]);
+    expect(observesOnly(levelsOfConfig({ level: 'operate' }), 'dev')).toBe(false);
+    expect([levelsOfConfig(null), observesOnly(null, 'dev')]).toEqual([null, false]);
   });
 });
 

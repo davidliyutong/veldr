@@ -11,7 +11,7 @@ import type { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { whoOf, type Audit, type AuditFields } from '../audit.ts';
-import { atLeast, type Access, type DeviceClass, type Level } from '../access/index.ts';
+import { atLeast, levelAllows, type Access, type DeviceClass, type Level } from '../access/index.ts';
 import { requestTarget } from '../access/target.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
@@ -100,7 +100,12 @@ export class Http {
           secure(c);
           return;
         }
-        if (decision.reason === 'no_grant' && target.isBootstrapRead && o.access.hasAnyGrant(who, client)) {
+        if (
+          decision.reason === 'no_grant' &&
+          target.isBootstrapRead &&
+          levelAllows('view', target.operation) &&
+          o.access.hasAnyGrant(who, client)
+        ) {
           level = 'view';
         } else {
           o.audit.log(who, 'denied.access', {

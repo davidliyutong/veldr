@@ -412,16 +412,20 @@ export function localHubReadDenier(o: HubReadScope): ((abs: string) => boolean) 
   };
 }
 
-/** A path relative to a search's directory that a glob may name as it is. */
-const PLAIN_REL = /^[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)*$/;
+/** A path relative to a search's directory that a glob names as it is: no
+ * glob syntax (ripgrep's and the walker's), no comma (which separates
+ * patterns), no control character. */
+const PLAIN_REL = /^[^*?[\]{}\\,!\u0000-\u001f]+$/;
 
 /** Anchored exclude globs (Project Search's "/path" form) that keep a search
  * of dir out of what the caller may not read: the protected directories
- * below dir, or for an administrator only their secret files. Only a
- * shortcut, so that the machine neither reads them nor spends its matches
- * there; the answer is still filtered with localHubReadDenier. A directory
- * whose path a glob cannot name plainly is left to that filter. */
-export function hubStateExcludes(o: HubReadScope & { dir: string }): string[] {
+ * below dir, or for an administrator only their secret files, so that the
+ * machine never reads them (the answer is filtered again with
+ * localHubReadDenier, for hard links and case variants). Undefined when a
+ * protected directory below dir has a path no glob names plainly: such a
+ * search is refused, as filtering alone would still let what the machine
+ * read there show in the answer (whether it stopped early). */
+export function hubStateExcludes(o: HubReadScope & { dir: string }): string[] | undefined {
   if (!o.machine.local) return [];
   const dataDirs = protectedDataDirs(o.machine, o.settingsPath, o.extraDataDirs);
   if (dataDirs.length === 0) return [];
@@ -435,7 +439,7 @@ export function hubStateExcludes(o: HubReadScope & { dir: string }): string[] {
         for (const dir of new Set([normSep(d), realDir(d)])) {
           if (!withinPath(dir, top)) continue;
           const rel = samePath(dir, top) ? '' : dir.slice(top === '/' ? 1 : top.length + 1);
-          if (rel && !PLAIN_REL.test(rel)) continue;
+          if (rel && !PLAIN_REL.test(rel)) return undefined;
           if (isAdmin) for (const secret of HUB_SECRET_FILES) out.add(`/${rel ? `${rel}/` : ''}${secret}`);
           else if (rel) out.add(`/${rel}`);
         }

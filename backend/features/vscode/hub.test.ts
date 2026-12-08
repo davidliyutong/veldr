@@ -63,8 +63,8 @@ test('routes follow the plugins.vscode.enabled switch', async () => {
 });
 
 // Requests from other sites are refused, and so is a viewer's request of
-// everything that changes something but stopping code-server (it frees
-// resources) and the redirect to the proxy.
+// anything of VS Code (no operation of a viewer): its status, stopping
+// code-server and the redirect to the proxy too. One who operates stops it.
 test('guards', async () => {
   const rw = await newHub();
   const viewer = await newHub({ level: 'view' });
@@ -74,10 +74,7 @@ test('guards', async () => {
       request: (method: string, path: string, o: { origin?: string; body?: string } = {}) =>
         vc.request(method, path, { body: o.body, headers: o.origin ? { Origin: o.origin } : {} }),
     }) as unknown as TestHub;
-  const { problems, checked } = await checkGuarded(asTestHub(rw), asTestHub(viewer), {
-    machine: 'local',
-    viewAllowed: ['POST /api/m/:id/code/stop', 'ALL /m/:id/code'],
-  });
+  const { problems, checked } = await checkGuarded(asTestHub(rw), asTestHub(viewer), { machine: 'local' });
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual([
     'ALL /m/:id/code',
@@ -86,12 +83,21 @@ test('guards', async () => {
     'POST /api/m/:id/code/start',
     'POST /api/m/:id/code/stop',
   ]);
-  // A viewer: no VS Code at all, its status still.
-  expect(await errorOf(await viewer.request('GET', '/m/local/code/'))).toBe('forbidden');
-  expect((await viewer.request('GET', '/api/m/local/code/status')).status).toBe(200);
-  const stop = await viewer.request('POST', '/api/m/local/code/stop');
+  // A viewer: no VS Code at all, nor its status, nor stopping it.
+  for (const [method, path] of [
+    ['GET', '/m/local/code/'],
+    ['GET', '/m/local/code'],
+    ['GET', '/api/m/local/code/status'],
+    ['POST', '/api/m/local/code/stop'],
+  ]) {
+    expect([method, path, await errorOf(await viewer.request(method, path))]).toEqual([method, path, 'forbidden']);
+  }
+  expect(viewer.audit.records().find((r) => r.event === 'code_server.stop')).toBeUndefined();
+  const operator = await newHub({ level: 'operate' });
+  expect((await operator.request('GET', '/api/m/local/code/status')).status).toBe(200);
+  const stop = await operator.request('POST', '/api/m/local/code/stop');
   expect([stop.status, await stop.json()]).toEqual([200, { ok: true }]);
-  expect(viewer.audit.records().find((r) => r.event === 'code_server.stop')).toMatchObject({ machine: 'local', status: 200 });
+  expect(operator.audit.records().find((r) => r.event === 'code_server.stop')).toMatchObject({ machine: 'local', status: 200 });
 });
 
 // Turning plugins.vscode.enabled off ends open WebSockets and rejects new requests.

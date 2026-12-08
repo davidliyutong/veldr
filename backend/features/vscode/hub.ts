@@ -6,7 +6,7 @@
 //
 //   GET  /api/m/:id/code/status   preparing code-server: phase, progress, error
 //   POST /api/m/:id/code/start    prepares (installs, starts) code-server again
-//   POST /api/m/:id/code/stop     stops it (always allowed: it frees resources)
+//   POST /api/m/:id/code/stop     stops it (whoever operates: it frees resources)
 //   ALL  /m/:id/code/…            code-server itself (proxy.ts, relay.ts)
 //   POST /api/m/:id/bridge        a command for a VS Code window (bridge.ts)
 //

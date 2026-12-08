@@ -1,8 +1,8 @@
 // The routes of program windows. A browser window showing a program window
 // is the app shell on /m/{id}/gui/{win} (the web UI's files serve it, with
 // the app's policy) and has its own WebSocket on /m/{id}/gui/{win}/ws:
-// JSON events and binary frames out, commands in (input refused for a
-// viewer, a user below operate). Closing it closes the program window (POST
+// JSON events and binary frames out, commands in (a viewer reaches no gui
+// route: the category needs operate, kernel/access/types.ts). Closing it closes the program window (POST
 // /m/{id}/gui/{win}/close, sent by the page with its Origin, which the
 // guard checks). POST /api/m/{id}/gui/enable types the display's
 // variables into open terminals; POST /api/m/{id}/gui/override changes
@@ -69,7 +69,8 @@ export function routes(ctx: FeatureContext, mgr: Manager, o: RoutesOptions): voi
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
     const codecs = parseCodecs(c.req.query('video') ?? '');
     const who = c.var.who;
-    // A viewer (a user below operate) views: no input, no control.
+    // Only those who operate reach this route; input is gated by the level
+    // again, as the window router's viewers are.
     const input = atLeast(c.var.level, 'operate');
     // Frames are compressed pictures already.
     return c.env.upgrade(

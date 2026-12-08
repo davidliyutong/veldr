@@ -320,6 +320,13 @@ export class Backend implements AgentHost {
     }
   }
 
+  /** Makes c, a subscriber, passive (its client may no longer start a
+   * terminal core: it observes now); nothing is sent, as its state and
+   * terminals stay what it has. */
+  demote(c: Subscriber): void {
+    if (this.subs.has(c)) this.passive.add(c);
+  }
+
   /** Tells c, a subscriber, the backend's state and, when it is ready, its
    * terminals again: its client's streams of the machine ended without the
    * backend's doing (what the client may do there changed), and it attaches

@@ -201,15 +201,35 @@ describe('mutating routes', () => {
   });
 
   // For a viewer (a user below operate) both refuse, before the body is
-  // read, and nothing is audited.
+  // read, and nothing is audited, on the routes of an operation a viewer
+  // may use (the chats'). A route of another operation, or of none, access
+  // refuses a viewer before them, audited as denied.access.
   test('a viewer', async () => {
-    const t = testHub({ features: [feature({})], settings: { 'plugins.thing.enabled': true }, level: 'view' });
-    expect(await json(await t.request('PUT', '/api/m/local/things/n1', { body: '{' }))).toEqual([
+    const chat = defineFeature({
+      id: 'chat',
+      setup(ctx) {
+        ctx.machineApi.put('/things/:name', ctx.mutating('put'), jsonBody(z.object({ v: z.number() })), (c) => c.json({ ok: true }));
+        ctx.api.post('/w', ctx.writable, (c) => c.json({ ok: true }));
+      },
+    });
+    const t = testHub({ features: [chat], settings: { 'plugins.chat.enabled': true }, level: 'view' });
+    expect(await json(await t.request('PUT', '/api/m/local/p/chat/things/n1', { body: '{' }))).toEqual([
       403,
       { error: 'forbidden', message: 'not allowed' },
     ]);
-    expect(await json(await t.request('POST', '/api/p/thing/w'))).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
+    expect(await json(await t.request('POST', '/api/p/chat/w'))).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
     expect(t.audit.lines).toEqual([]);
+
+    const other = testHub({ features: [feature({})], settings: { 'plugins.thing.enabled': true }, level: 'view' });
+    expect(await json(await other.request('PUT', '/api/m/local/things/n1', { body: '{' }))).toEqual([
+      403,
+      { error: 'forbidden', message: 'not allowed' },
+    ]);
+    expect(await json(await other.request('POST', '/api/p/thing/w'))).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
+    expect(other.audit.records().map((r) => [r.event, r.path])).toEqual([
+      ['denied.access', '/api/m/local/things/n1'],
+      ['denied.access', '/api/p/thing/w'],
+    ]);
   });
 
   // Who did it: authenticated Peer.user only (HTTP proxy headers are ignored).

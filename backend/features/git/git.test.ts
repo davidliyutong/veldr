@@ -77,11 +77,12 @@ async function withMachine(
 }
 
 // Reads are GETs, not guarded; a read with a body (summaries) is a POST
-// refused to other sites only; every change is a POST, refused to other
-// sites and to viewers.
+// refused to other sites; every change is a POST, refused to other sites.
+// A viewer is refused all of them, reads too: git is no operation of a
+// viewer.
 test('routes', async () => {
   const bodyReads = BODY_READS.map((r) => `POST /api/m/:id/p/git/${r}`);
-  const { problems, checked } = await checkGuarded(offlineHub(), offlineHub('view'), { machine: 'x', viewAllowed: bodyReads });
+  const { problems, checked } = await checkGuarded(offlineHub(), offlineHub('view'), { machine: 'x' });
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual([...WRITES.map((w) => `POST /api/m/:id/p/git/${w}`), ...bodyReads].sort());
   const reads = offlineHub('view')
@@ -283,9 +284,9 @@ test('through the machine', async () => {
 // with the working tree's: typed by its name (never HTML, PDFs without the
 // sandbox their viewer refuses), never sniffed, its ETag the blob's id, 304
 // for the blob the client holds (the machine sends nothing then), 404 for a
-// file the version does not have, 413 over MAX_RAW; open to viewers, as
-// every read. The query's parameters reach the machine; a hash only from
-// If-None-Match.
+// file the version does not have, 413 over MAX_RAW; open to those who
+// operate, as every read (to no viewer: routes). The query's parameters
+// reach the machine; a hash only from If-None-Match.
 test('raw', async () => {
   const oid = 'ab'.repeat(20);
   const bytes = Buffer.from('%PDF-1.7\n\u0000\u00ffbinary\n%%EOF\n', 'latin1');
@@ -309,7 +310,7 @@ test('raw', async () => {
       return { ok: true, plugin: { exists: true, oid, size: bytes.length } };
     },
     {
-      level: 'view',
+      level: 'operate',
       stream: async (_a, p, s) => {
         if (p.hash === oid || p.path === 'gone.png' || p.path === 'huge.pdf') return;
         if (p.path === 'streamed-over-64m.pdf') {
@@ -372,8 +373,9 @@ test('raw', async () => {
 });
 
 // A file of the hub's own state on its host is refused to blob and raw as
-// the file routes refuse it (files/guard.ts): to a viewer anything in the
-// state directory, to everyone its secrets; the machine is not asked.
+// the file routes refuse it (files/guard.ts): below admin anything in the
+// state directory, to everyone its secrets; the machine is not asked. A
+// viewer may read nothing of git at all.
 test('the hub state on its host', async () => {
   const home = mkdtempSync(join(tmpdir(), 'git-hub-guard-'));
   dirs.push(home);
@@ -386,14 +388,22 @@ test('the hub state on its host', async () => {
   const read = async (tc: Hub, action: string, path: string) =>
     (await tc.request('GET', `/api/m/local/p/git/${action}?repo=${encodeURIComponent(home)}&path=${encodeURIComponent(path)}&source=head`))
       .status;
+  const operator = await withMachine(reply, { level: 'operate', local });
+  for (const action of ['blob', 'raw']) {
+    expect([action, await read(operator.tc, action, '.hubstate/settings.json')]).toEqual([action, 403]);
+    expect([action, await read(operator.tc, action, '.hubstate/hub-identity.json')]).toEqual([action, 403]);
+    expect([action, await read(operator.tc, action, 'proj/a.png')]).toEqual([action, action === 'raw' ? 404 : 200]);
+  }
+  expect(operator.calls.map((c) => c.params.path)).toEqual(['proj/a.png', 'proj/a.png']);
+  expect(operator.tc.audit.records().filter((r) => r.event === 'denied.hub_file').length).toBe(4);
   const viewer = await withMachine(reply, { level: 'view', local });
   for (const action of ['blob', 'raw']) {
-    expect([action, await read(viewer.tc, action, '.hubstate/settings.json')]).toEqual([action, 403]);
-    expect([action, await read(viewer.tc, action, '.hubstate/hub-identity.json')]).toEqual([action, 403]);
-    expect([action, await read(viewer.tc, action, 'proj/a.png')]).toEqual([action, action === 'raw' ? 404 : 200]);
+    for (const path of ['.hubstate/settings.json', 'proj/a.png']) {
+      expect([action, path, await read(viewer.tc, action, path)]).toEqual([action, path, 403]);
+    }
   }
-  expect(viewer.calls.map((c) => c.params.path)).toEqual(['proj/a.png', 'proj/a.png']);
-  expect(viewer.tc.audit.records().filter((r) => r.event === 'denied.hub_file').length).toBe(4);
+  expect(viewer.calls).toEqual([]);
+  expect(viewer.tc.audit.records().map((r) => r.event)).toEqual(Array(4).fill('denied.access'));
   const admin = await withMachine(reply, { local });
   expect(await read(admin.tc, 'raw', '.hubstate/hub-identity.json')).toBe(403);
   expect(await read(admin.tc, 'raw', '.hubstate/settings.json')).toBe(404);

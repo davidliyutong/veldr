@@ -19,7 +19,7 @@ import type { ChatSource, WindowState } from '../../../web/src/conversation/sour
 import type { SourceEvent } from '../../../web/src/conversation/model.ts';
 import { inClientScope, onForgetClientScope, scopedKey } from '../../../web/src/lib/clientScope.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
-import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
+import { observesOnly, sessionKey, useMobileStore } from '../state/mobileStore.ts';
 import { MobileChatConnection } from './connection.ts';
 
 /** Chats whose events are kept once their page is left, and their bytes. */
@@ -94,7 +94,7 @@ export function phoneSourceHost(ops: MobileOpsClient): ChatSourceHost {
         hasLater: r.hasLater === true,
       };
     },
-    viewOnly: () => false,
+    viewOnly: (m) => observesOnly(useMobileStore.getState().levels, m),
     knownSeq: (m, chat) => useMobileStore.getState().chatStates[m]?.[chat]?.seq ?? 0,
     machine: (m) => {
       const st = useMobileStore.getState().machines.find((x) => x.id === m);

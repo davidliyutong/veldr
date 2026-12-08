@@ -412,11 +412,17 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     expect(deps.effectiveClaudeSdk().version).toBe(CLAUDE_SDK.version);
   });
 
+  // Operators read and change nothing; a viewer is refused the reads too
+  // (the dependencies are of the settings' category, no operation of a
+  // viewer).
   test('non-admin callers receive 403 forbidden on mutating routes while read routes succeed and passes checkGuarded', async () => {
-    for (const level of ['view', 'operate'] as const) {
+    for (const [level, read] of [
+      ['view', 403],
+      ['operate', 200],
+    ] as const) {
       const { req } = makeDepsHub({ level });
-      expect((await req('/api/p/deps/status')).status).toBe(200);
-      expect((await req('/api/p/deps/doctor')).status).toBe(200);
+      expect([level, (await req('/api/p/deps/status')).status]).toEqual([level, read]);
+      expect([level, (await req('/api/p/deps/doctor')).status]).toEqual([level, read]);
       expect((await req('/api/p/deps/check', { method: 'POST' })).status).toBe(403);
       expect(
         (

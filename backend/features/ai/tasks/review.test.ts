@@ -154,7 +154,6 @@ describe('ReviewService', () => {
     const precheck = await svc.run(makeReq({ cacheOnly: true }), {
       provider: 'openai',
       model: 'gpt-4.1-mini',
-      readOnly: false,
       signal: new AbortController().signal,
       generate,
     });
@@ -164,7 +163,6 @@ describe('ReviewService', () => {
     const first = await svc.run(req, {
       provider: 'openai',
       model: 'gpt-4.1-mini',
-      readOnly: false,
       signal: new AbortController().signal,
       generate,
     });
@@ -178,7 +176,6 @@ describe('ReviewService', () => {
     const second = await svc.run(makeReq({ cacheOnly: true }), {
       provider: 'openai',
       model: 'gpt-4.1-mini',
-      readOnly: false,
       signal: new AbortController().signal,
       generate,
     });
@@ -205,7 +202,6 @@ describe('ReviewService', () => {
     const batchRes = await svc.run(makeReq({ scope: 'batch', files: [{ path: 'src/big.ts', hunks: manyHunks }] }), {
       provider: 'openai',
       model: 'gpt-4.1-mini',
-      readOnly: false,
       signal: new AbortController().signal,
       generate: async (gReq) => {
         calls++;
@@ -263,7 +259,6 @@ describe('ReviewService', () => {
       {
         provider: 'anthropic',
         model: 'claude-haiku-4-5',
-        readOnly: false,
         signal: new AbortController().signal,
         generate: async () => ({
           text: JSON.stringify({ items: [{ hunkId: 'h0', summary: 'Ambiguous bare id' }] }),
@@ -285,7 +280,7 @@ describe('ReviewService', () => {
       await gate;
       return { text: JSON.stringify({ items: [{ hunkId: 'p0_h1', summary: 'Explained by the agent.' }] }), model: 'claude-sonnet-4-5' };
     };
-    const exec = () => ({ provider: 'claude', model: '', readOnly: false, signal: new AbortController().signal, generate });
+    const exec = () => ({ provider: 'claude', model: '', signal: new AbortController().signal, generate });
     const first = svc.run(makeReq(), exec());
     const joined = svc.run(makeReq(), exec());
     release();
@@ -302,7 +297,6 @@ describe('ReviewService', () => {
     const quiet = await new ReviewService(new MemoryAiStore()).run(makeReq(), {
       provider: 'openai',
       model: 'gpt-4.1-mini',
-      readOnly: false,
       signal: new AbortController().signal,
       generate: async () => ({ text: JSON.stringify({ items: [{ hunkId: 'p0_h1', summary: 'Quiet.' }] }), model: '' }),
     });
@@ -326,14 +320,12 @@ describe('ReviewService', () => {
     const p1 = svc.run(makeReq(), {
       provider: 'openai',
       model: 'gpt-4.1-mini',
-      readOnly: false,
       signal: new AbortController().signal,
       generate,
     });
     const p2 = svc.run(makeReq(), {
       provider: 'openai',
       model: 'gpt-4.1-mini',
-      readOnly: false,
       signal: new AbortController().signal,
       generate,
     });
@@ -341,7 +333,6 @@ describe('ReviewService', () => {
     const p3Aborted = svc.run(makeReq(), {
       provider: 'openai',
       model: 'gpt-4.1-mini',
-      readOnly: false,
       signal: waiterAc.signal,
       generate,
     });
@@ -362,7 +353,6 @@ describe('ReviewService', () => {
       svc.run(makeReq(), {
         provider: 'openai',
         model: 'gpt-4.1-mini',
-        readOnly: false,
         signal: new AbortController().signal,
         generate: async () => {
           throw new Fail('provider_error', 502, 'boom');
@@ -393,7 +383,6 @@ describe('ReviewService', () => {
       const preClear = svc.run(makeReq(), {
         provider: 'openai',
         model: 'gpt-4.1-mini',
-        readOnly: false,
         signal: new AbortController().signal,
         generate: async () => {
           genCount++;
@@ -412,7 +401,6 @@ describe('ReviewService', () => {
       const postClear = await svc.run(makeReq(), {
         provider: 'openai',
         model: 'gpt-4.1-mini',
-        readOnly: false,
         signal: new AbortController().signal,
         generate: async () => {
           genCount++;
@@ -430,7 +418,6 @@ describe('ReviewService', () => {
       const verify = await svc.run(makeReq({ cacheOnly: true }), {
         provider: 'openai',
         model: 'gpt-4.1-mini',
-        readOnly: false,
         signal: new AbortController().signal,
         generate: async () => {
           throw new Error('should not invoke');
@@ -448,7 +435,6 @@ describe('ReviewService', () => {
     const exec = () => ({
       provider: 'openai',
       model: 'gpt-4.1-mini',
-      readOnly: false,
       signal: new AbortController().signal,
       generate: async (gReq: { user: string }) => {
         calls++;
@@ -520,7 +506,6 @@ describe('ReviewService', () => {
       {
         provider: 'openai',
         model: 'gpt-4.1-mini',
-        readOnly: false,
         signal: new AbortController().signal,
         generate: async (gReq) => {
           prompts.push(gReq.user);
@@ -546,7 +531,6 @@ describe('ReviewService', () => {
       await rwSvc.run(makeReq(), {
         provider: 'openai',
         model: 'gpt-4.1-mini',
-        readOnly: false,
         signal: new AbortController().signal,
         generate: async () => ({
           text: JSON.stringify({ items: [{ hunkId: 'p0_h1', summary: 'Cached explanation.' }] }),
@@ -560,7 +544,6 @@ describe('ReviewService', () => {
       const hit = await roSvc.run(makeReq(), {
         provider: 'openai',
         model: 'gpt-4.1-mini',
-        readOnly: true,
         signal: new AbortController().signal,
         generate: async () => {
           throw new Error('should hit cache');
@@ -572,7 +555,6 @@ describe('ReviewService', () => {
       const miss = await roSvc.run(missReq, {
         provider: 'openai',
         model: 'gpt-4.1-mini',
-        readOnly: true,
         signal: new AbortController().signal,
         generate: async () => ({
           text: JSON.stringify({ items: [{ hunkId: 'p0_h1', summary: 'Live read-only explanation.' }] }),

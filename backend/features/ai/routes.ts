@@ -21,17 +21,14 @@
 //   GET    /api/p/ai/speech/ws           — realtime 16 kHz PCM speech dictation WebSocket
 //
 // Security invariants:
-//   - All routes inherit Host/Origin, proxy-secret and plugin_disabled guards.
-//   - A viewer (a user below operate) is refused write/edit-adjacent
-//     operations (commit, complete, polish, model install/remove, speech/ws,
-//     cache clear) while allowed bounded explain, translate and
-//     zero-mutation review queries.
+//   - All routes inherit the Host/Origin and plugin_disabled guards; a
+//     viewer reaches none of them (the ai category needs operate,
+//     kernel/access/types.ts VIEW_OPERATIONS).
 //   - Audit and runtime logs record ONLY metadata (task, provider, model,
 //     duration, cached count and outcome/error code) — never prompts, source
 //     code, responses or API keys.
 import { randomUUID } from 'node:crypto';
 import { estimateAiCostMicros } from '#shared/pricing/index.ts';
-import { atLeast } from '#kernel/access/index.ts';
 import { ProviderFail, type ProviderInfo } from '#features/providers/errors.ts';
 import { parsePurpose } from '#features/providers/purpose.ts';
 import type { Registry } from '#features/providers/registry.ts';
@@ -124,9 +121,6 @@ export interface ReviewExecContext {
   /** The registry entry's id. */
   provider: string;
   model: string;
-  /** The request's user is a viewer (below operate): the review cache is
-   * read without being touched and not written. */
-  readOnly: boolean;
   signal: AbortSignal;
   generate: (req: GenerateRequest) => Promise<GenerateResult>;
 }
@@ -513,14 +507,12 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
 
   ctx.api.post('/run', jsonBody(runRequestSchema, { limit: MAX_RUN_BODY_BYTES }), async (c) => {
     const body = c.req.valid('json');
-    // A viewer is refused write/edit-adjacent tasks (commit, complete,
-    // polish) while permitted bounded explain, translate and review queries,
-    // which mutate no review cache.
-    const viewer = !atLeast(c.var.level, 'operate');
-    if (viewer && (body.task === 'commit' || body.task === 'complete' || body.task === 'polish')) {
-      throw forbidden();
-    }
+    // A viewer reaches no AI route (the ai category needs operate,
+    // kernel/access/types.ts VIEW_OPERATIONS). A commit message reads the
+    // machine's staged diff and history: only for whoever may read its
+    // repositories there, whatever the AI plugin's grant.
     checkRunPayloadBounds(body);
+    if (body.task === 'commit' && !ctx.caller(c).machineLevel(body.machine, 'git', 'git')) throw forbidden();
 
     // Pure cache-hydration lookups for review never invoke a provider, never
     // occupy a concurrency slot, never emit ai.run audit rows, and never inflate
@@ -535,7 +527,6 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
         const res = await deps.runReview(body, {
           provider,
           model,
-          readOnly: viewer,
           signal: ts.signal,
           generate: async () => {
             throw new Fail('internal', 500, 'cacheOnly review cannot invoke provider');
@@ -670,7 +661,6 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
           const res = await deps.runReview(body, {
             provider,
             model: exec.model,
-            readOnly: viewer,
             signal: ts.signal,
             generate: async (gReq) => {
               const g = await invoke(gReq);
@@ -681,7 +671,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
             },
           });
           cacheHits = res.items.filter((i) => i.status === 'cached').length;
-          if (!viewer && !body.cacheOnly && res.items.some((i) => i.status === 'ok' && i.summary)) {
+          if (!body.cacheOnly && res.items.some((i) => i.status === 'ok' && i.summary)) {
             ctx.broadcast({ type: 'cache_changed', scope: 'file' });
           }
           if (res.items.length > 0 && res.items.every((i) => i.status === 'error')) {
@@ -860,6 +850,8 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     // A repository's cached explanations per file (only the given paths).
     const q = cacheFilesQuerySchema.safeParse({ machine, repo, paths });
     if (!q.success) throw new Fail('bad_request', 400, 'machine and repo are required; path is repeated at most 64 times');
+    // Explanations of a machine's files: only for whoever may read its repositories.
+    if (!ctx.caller(c).machineLevel(q.data.machine, 'git', 'git')) throw forbidden();
     const [summary, listing] = await Promise.all([
       deps.store.cacheSummary(deps.now()),
       deps.store.cacheFiles(q.data.machine, q.data.repo, q.data.paths, deps.now()),

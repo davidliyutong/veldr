@@ -230,17 +230,33 @@ describe('answers', () => {
   });
 
   // A viewer (a user below operate) is refused writable and mutating
-  // routes, and reads.
+  // routes of an operation it may use (the chats'), unaudited, and reads
+  // the hub's shell. A request of an operation it may not use, or of none,
+  // access refuses before the route, audited.
   test('a viewer', async () => {
     const { http, request, audit } = testHttp({}, [{ subject: '*', tag: '*', level: 'view' }]);
+    http.app.post('/api/p/chat/w', http.writable, (c) => c.text('w'));
+    http.app.post('/api/p/chat/m', http.mutating('x.y'), (c) => c.text('m'));
     http.app.post('/w', http.writable, (c) => c.text('w'));
-    http.app.post('/m', http.mutating('x.y'), (c) => c.text('m'));
-    for (const path of ['/w', '/m']) {
+    http.app.get('/api/p/git/r', (c) => c.text('r'));
+    for (const path of ['/api/p/chat/w', '/api/p/chat/m']) {
       const res = await request('localhost', { path, method: 'POST' });
       expect([path, res.status, await res.json()]).toEqual([path, 403, { error: 'forbidden', message: 'not allowed' }]);
     }
     expect((await request('localhost')).status).toBe(200);
     expect(audit.lines).toEqual([]);
+
+    for (const [method, path] of [
+      ['POST', '/w'],
+      ['GET', '/api/p/git/r'],
+    ]) {
+      const res = await request('localhost', { path, method });
+      expect([path, res.status, await res.json()]).toEqual([path, 403, { error: 'forbidden', message: 'not allowed' }]);
+    }
+    expect(audit.records().map((r) => [r.event, r.path])).toEqual([
+      ['denied.access', '/w'],
+      ['denied.access', '/api/p/git/r'],
+    ]);
   });
 
   // A remote peer with no matching grant is refused every request, audited; the

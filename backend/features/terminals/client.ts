@@ -307,16 +307,21 @@ export class TermClient implements Subscriber {
         if (had) {
           // A passive subscription subscribed again without passive: the
           // client uses the machine's terminals now, and has its core
-          // brought up (never the other way round).
-          if (had.passive && !m.passive) {
+          // brought up (never the other way round); an observer's stays
+          // passive, as it starts nothing.
+          if (had.passive && !m.passive && atLeast(this.level(m.m), 'operate')) {
             had.passive = false;
             if (had.allowed) had.b.subscribe(this);
           }
           return;
         }
-        const sub: Subscription = { b: this.d.backend(m.m), pending: new AbortController(), allowed: false, passive: m.passive };
+        // An observer (below operate) follows a machine's terminals but
+        // starts no terminal core for them: its subscription is passive.
+        const level = this.level(m.m);
+        const passive = m.passive || !atLeast(level, 'operate');
+        const sub: Subscription = { b: this.d.backend(m.m), pending: new AbortController(), allowed: false, passive };
         this.subs.set(m.m, sub);
-        if (this.level(m.m)) return this.allow(sub);
+        if (level) return this.allow(sub);
         this.audit('denied.term', { machine: m.m, reason: Code.Forbidden });
         return this.forbid(m.m);
       }
@@ -430,6 +435,12 @@ export class TermClient implements Subscriber {
     }
     for (const [machine, sub] of this.subs) {
       const level = this.level(machine);
+      // An observer now starts no terminal core: its subscription becomes
+      // passive (never the other way round: the client asks for that).
+      if (level && !atLeast(level, 'operate') && !sub.passive) {
+        sub.passive = true;
+        if (sub.allowed) sub.b.demote(this);
+      }
       if (!level && sub.allowed) {
         sub.allowed = false;
         sub.pending.abort();

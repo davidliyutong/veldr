@@ -360,19 +360,23 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
     const rw = makeHub({ store: sharedStore, level: 'operate' });
     const viewer = makeHub({ store: sharedStore, level: 'view' });
 
-    // checkGuarded verifies every mutating route rejects foreign origins and view-only callers.
+    // checkGuarded verifies every mutating route rejects foreign origins and view-only callers, and every read view-only callers.
     const { problems, checked } = await checkGuarded(rw, viewer, { machine: 'local' });
     expect(checked).toContain('PUT /api/p/whiteboard/boards/:boardId/title');
     expect(problems).toEqual([]);
 
-    // Viewer can read board list and board contents.
-    const viewList = await viewer.request('GET', '/api/p/whiteboard/boards');
-    expect(viewList.status).toBe(200);
-    expect((await jsonOf<{ boards: WhiteboardSummary[] }>(viewList)).boards.map((b) => b.id)).toEqual([seed.board.id]);
+    // A viewer cannot read the board list or a board's contents either
+    // (whiteboards are no operation of a viewer); one who operates can.
+    expect((await viewer.request('GET', '/api/p/whiteboard/boards')).status).toBe(403);
+    expect((await viewer.request('GET', `/api/p/whiteboard/boards/${seed.board.id}`)).status).toBe(403);
 
-    const viewGet = await viewer.request('GET', `/api/p/whiteboard/boards/${seed.board.id}`);
-    expect(viewGet.status).toBe(200);
-    expect((await jsonOf<WhiteboardRecord>(viewGet)).title).toBe('Shared Board');
+    const opList = await rw.request('GET', '/api/p/whiteboard/boards');
+    expect(opList.status).toBe(200);
+    expect((await jsonOf<{ boards: WhiteboardSummary[] }>(opList)).boards.map((b) => b.id)).toEqual([seed.board.id]);
+
+    const opGet = await rw.request('GET', `/api/p/whiteboard/boards/${seed.board.id}`);
+    expect(opGet.status).toBe(200);
+    expect((await jsonOf<WhiteboardRecord>(opGet)).title).toBe('Shared Board');
 
     // Viewer is refused all writes with 403 forbidden.
     expect((await viewer.request('POST', '/api/p/whiteboard/boards', { body: '{}' })).status).toBe(403);

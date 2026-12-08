@@ -13,8 +13,10 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { moveRailId, orderRailItems, useStore } from '../state/store';
 import { useSettings } from '../settings';
+import { resetAccessForTests, useAccess, type CallerCapabilities } from '../access';
 import {
   activePanels,
+  activePlugins,
   allPlugins,
   definePlugins,
   describeView,
@@ -91,6 +93,32 @@ describe('plugins', () => {
     host.remove();
     definePlugins(saved);
     vi.unstubAllGlobals();
+  });
+
+  // A viewer's plugins of operations it may not use are off as if switched
+  // off, and come back when its level rises.
+  it('are off for a viewer whose level does not reach their operation', () => {
+    const caps = (level: 'view' | 'operate'): CallerCapabilities => ({
+      rev: 1,
+      user: 'bob',
+      client: 'remote',
+      deviceClass: 'desktop',
+      level,
+      canAdmin: false,
+      operations: {},
+      viewOperations: ['hub', 'attention', 'chat', 'terminal'],
+      machines: {},
+      workspaces: {},
+      plugins: { files: { level, tags: [], canView: true, canOperate: level === 'operate', canAdmin: false, operation: 'files' } },
+    });
+    try {
+      useAccess.setState({ loaded: true, rev: 1, capabilities: caps('view') });
+      expect(activePlugins().map((p) => p.id)).toEqual(['git']);
+      useAccess.setState({ loaded: true, rev: 2, capabilities: caps('operate') });
+      expect(activePlugins().map((p) => p.id)).toEqual(['files', 'git']);
+    } finally {
+      resetAccessForTests();
+    }
   });
 
   it('are on unless their setting is false; the built-in ones are listed', () => {

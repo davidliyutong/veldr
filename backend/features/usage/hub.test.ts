@@ -233,7 +233,7 @@ test('a session’s numbers', async () => {
 
 // Only a kind whose sessions are priced and a valid session id (or absolute cwd) reach the machine.
 test('a session’s params', async () => {
-  const { request, of, st } = await withHub(answers, 'view');
+  const { request, of, st } = await withHub(answers, 'operate');
   for (const [kind, id] of [
     ['', SESSION],
     ['nope', SESSION],
@@ -257,7 +257,7 @@ test('a session’s params', async () => {
     expect([qs, res.status, ((await res.json()) as { error: string }).error]).toEqual([qs, 400, 'bad_request']);
   }
   expect(of('session')).toEqual([]);
-  // Valid ones are asked, also by a viewer.
+  // Valid ones are asked, also by one who operates.
   for (const kind of ['claude', 'codex', 'grok', 'kimi', 'agy']) expect((await session(request, kind, SESSION)).status).toBe(200);
   expect((await session(request, 'opencode', 'ses_test1234')).status).toBe(200);
   expect((await request('GET', '/api/m/box/p/usage/session?kind=grok&cwd=/work/repo&pid=42')).status).toBe(200);
@@ -273,6 +273,11 @@ test('a session’s params', async () => {
     { kind: 'grok', session: '', cwd: '/work/repo', pid: 42 },
     { kind: 'codex', session: '', cwd: '/work/repo', codexHomes: ['/srv/codex-alt'] },
   ]);
+  // A viewer is refused usage (no operation of a viewer): nothing is asked.
+  const viewer = await withHub(answers, 'view');
+  const res = await session(viewer.request, 'claude', SESSION);
+  expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
+  expect(viewer.of('session')).toEqual([]);
 });
 
 test('a session of a provider turned off', async () => {

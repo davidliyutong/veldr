@@ -33,7 +33,7 @@ import { setTerminalPreviewHost } from '../../../web/src/components/terminalPrev
 import { CurtainMode, useTerminalPreviewState } from '../../../web/src/components/terminalPreview/state.ts';
 import type { TerminalRecord } from '../../../web/src/term/protocol.ts';
 import { terminalDirectory, type HubTerminalRecord } from '../model/workspaces.ts';
-import { useMobileStore } from '../state/mobileStore.ts';
+import { observesOnly, useMobileStore } from '../state/mobileStore.ts';
 
 export { CurtainMode, pickCurtainForm, type CurtainForm };
 
@@ -92,8 +92,9 @@ const asRecord = (rec: HubTerminalRecord | undefined) => rec as unknown as Termi
 setTerminalPreviewHost({
   useRecord: (m, terminal) => asRecord(useMobileStore((s) => s.terminalRecords[m]?.[terminal])),
   record: (m, terminal) => asRecord(useMobileStore.getState().terminalRecords[m]?.[terminal]),
-  useViewOnly: () => false,
-  viewOnly: () => false,
+  // The Hub's own level: the curtain is not of one machine.
+  useViewOnly: () => useMobileStore((s) => observesOnly(s.levels, '')),
+  viewOnly: () => observesOnly(useMobileStore.getState().levels, ''),
   useEnabled: (rec) => tellsSession(rec as { readonly [key: string]: unknown } | undefined),
   useMinimap: () => false,
   useHome: (m) => useMobileStore((s) => s.machines.find((x) => x.id === m)?.info?.home),

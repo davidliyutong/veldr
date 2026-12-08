@@ -120,12 +120,19 @@ describe('download', () => {
     expect(records.filter((r) => (r.paths as string[])[0] === at('nope'))).toEqual([]);
   });
 
-  test('a viewer downloads, as it is shown files', async () => {
+  // A download is a read of files, as showing them is: one who operates
+  // downloads; a viewer, who is shown no files, is refused it.
+  test('one who operates downloads, as it is shown files; a viewer does not', async () => {
+    const op = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'operate' });
     const ro = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'view' });
     try {
-      const res = await fetch(`${ro.url}/api/m/local/download?${query({ path: at('proj/a.txt') })}`);
+      let res = await fetch(`${op.url}/api/m/local/download?${query({ path: at('proj/a.txt') })}`);
       expect([res.status, await res.text()]).toEqual([200, 'alpha']);
+      res = await fetch(`${ro.url}/api/m/local/download?${query({ path: at('proj/a.txt') })}`);
+      expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
+      expect(ro.tc.audit.records().filter((r) => r.event === 'file.download')).toEqual([]);
     } finally {
+      await op.stop();
       await ro.stop();
     }
   });

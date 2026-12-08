@@ -41,6 +41,7 @@ import {
   isDeviceClass,
   isLevel,
   isResourceKind,
+  levelAllows,
   levelRank,
   MAX_GRANTS,
   MAX_PENDING_PAIR_REQUESTS,
@@ -69,7 +70,9 @@ import {
   type ResourceTag,
   type SubmitPairRequestInput,
   type UpdateUserInput,
+  VIEW_OPERATIONS,
 } from './types.ts';
+import { pluginOperation } from './target.ts';
 
 export * from './types.ts';
 export * from './tags.ts';
@@ -272,7 +275,7 @@ export class Access {
     if (level === undefined) {
       return { allowed: false, level: undefined, reason: 'no_grant' };
     }
-    if (!atLeast(level, input.requiredLevel)) {
+    if (!atLeast(level, input.requiredLevel) || !levelAllows(level, input.operation)) {
       return { allowed: false, level, reason: 'insufficient_level' };
     }
     if (!deviceClassAllows(deviceClass, input.operation)) {
@@ -343,7 +346,8 @@ export class Access {
     const pluginIds = new Set<string>([...(opts.pluginIds ?? []), ...this.resourceIdsOf('plugin')]);
     for (const id of [...pluginIds].sort()) {
       const pLevel = this.levelOf(who, client, this.tagsFor('plugin', id));
-      plugins[id] = capabilityOf(pLevel, this.customTagsOf('plugin', id));
+      const operation = pluginOperation(id);
+      plugins[id] = { ...capabilityOf(pLevel, this.customTagsOf('plugin', id)), ...(operation ? { operation } : {}) };
     }
 
     const out: CallerCapabilities = {
@@ -354,6 +358,7 @@ export class Access {
       level: level ?? null,
       canAdmin,
       operations,
+      viewOperations: [...VIEW_OPERATIONS],
       machines,
       workspaces,
       plugins,

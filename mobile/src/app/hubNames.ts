@@ -9,7 +9,7 @@
 import type { CloudDirectoryHub } from '../auth/index.ts';
 import { hubNameOfConfig, ownHubName } from '../model/hubName.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
-import { useMobileStore } from '../state/mobileStore.ts';
+import { levelsOfConfig, useMobileStore } from '../state/mobileStore.ts';
 import type { HubPairingRecord, MobileNamespaceStore } from '../storage/index.ts';
 import { cleanHubName } from '../../../backend/shared/proto/pairing/offer.ts';
 
@@ -20,10 +20,13 @@ export function showPairing(updated: HubPairingRecord): void {
   setPairings(pairings.map((p) => (p.nsKey === updated.nsKey ? updated : p)));
 }
 
-/** Reads what the connected Hub of pairing tells of itself and keeps its
- * name when it changed. Nothing when the Hub tells none or the read fails. */
+/** Reads what the connected Hub of pairing tells of itself: keeps its name
+ * when it changed (nothing when the Hub tells none or the read fails), and
+ * the user's levels there (useMobileStore's levels). */
 export async function learnHubName(storage: MobileNamespaceStore, ops: MobileOpsClient, pairing: HubPairingRecord): Promise<void> {
   const reply = await ops.hubInfo().promise.catch(() => null);
+  if (reply?.ok && useMobileStore.getState().activeHubId === pairing.hubId)
+    useMobileStore.getState().setLevels(levelsOfConfig(reply.result));
   const name = reply?.ok ? hubNameOfConfig(reply.result) : undefined;
   if (!name) return;
   const updated = await storage.renamePairing(pairing.accountId, pairing.hubId, { hubName: name }).catch(() => undefined);

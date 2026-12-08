@@ -18,7 +18,7 @@ Calls pass only an allowlist of terminal and document methods (`backend/features
 
 ### Levels per machine, per message
 
-One channel serves every machine, and a user with a grant on any machine opens it ([08](08-web-access-and-security.md#users-and-authorization)), so the level is asked at each subscription, call, attach and input frame for the machine the message names, never once for the channel. Below `view` nothing of the machine's core is asked; below `operate` the client is a viewer: writes refused, every attach an observer, and `terminal.read` without history `lines`, since with them herdr-core scrolls a program on the alternate screen for every viewer. A change of the grants applies to open channels at once: what no longer fits the client's level ends, and it attaches anew in the mode it has now.
+One channel serves every machine, and a user with a grant on any machine opens it ([08](08-web-access-and-security.md#users-and-authorization)), so the level is asked at each subscription, call, attach and input frame for the machine the message names, never once for the channel. Below `view` nothing of the machine's core is asked; below `operate` the client is a viewer: writes refused, every attach an observer, its subscription passive (it starts no terminal core), and `terminal.read` without history `lines`, since with them herdr-core scrolls a program on the alternate screen for every viewer. A change of the grants applies to open channels at once: what no longer fits the client's level ends, and it attaches anew in the mode it has now.
 
 ### One backend per machine
 

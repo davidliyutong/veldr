@@ -293,72 +293,110 @@ describe('hub state file API permission boundary', () => {
       symlinkSync(fx.dataDir, dirLink);
       linkSync(fx.credsPath, credHard);
 
-      for (const level of ['view', 'operate'] as const) {
-        const h = await startFixtureHub({
-          level,
-          home: fx.home,
-          dataDir: fx.dataDir,
-          uploads: fx.uploads,
-          settingsPath: fx.settingsPath,
-        });
-
-        // Direct, tilde, relative, traversal, symlink, symlinked dir, and hard-link reads of ai-credentials.json are all 403.
-        const blockedReads = [
-          fx.credsPath,
-          '~/.hubstate/ai-credentials.json',
-          '.hubstate/ai-credentials.json',
-          join(fx.proj, '..', '.hubstate', 'ai-credentials.json'),
-          credLink,
-          join(dirLink, 'ai-credentials.json'),
-          credHard,
-          // Other hub secrets / state files in the hub state directory are also blocked for non-admins.
-          fx.vaultPath,
-          fx.dbPath,
-          fx.providersPath,
-        ];
-        for (const p of blockedReads) {
-          const res = await h.req('GET', `/api/m/local/file?path=${enc(p)}`);
-          const text = await res.text();
-          expect([level, p, res.status]).toEqual([level, p, 403]);
-          expect(text).not.toContain('sk-top-secret');
-          expect(text).not.toContain('cipher');
-        }
-
-        // Single-file and archive downloads targeting ai-credentials.json, hub state dir, or ancestor (~) are 403.
-        for (const p of [fx.credsPath, credLink, credHard, fx.dataDir, dirLink, fx.home]) {
-          const res = await h.req('GET', `/api/m/local/download?path=${enc(p)}`);
-          expect([level, 'download', p, res.status]).toEqual([level, 'download', p, 403]);
-        }
-
-        // Listing and searching inside hub state dir are 403.
-        expect((await h.req('GET', `/api/m/local/list?path=${enc(fx.dataDir)}`)).status).toBe(403);
-        expect((await h.req('GET', `/api/m/local/list?path=${enc(dirLink)}`)).status).toBe(403);
-        expect((await h.req('GET', `/api/m/local/p/files/find?dir=${enc(fx.dataDir)}`)).status).toBe(403);
-        // Measuring (Properties) inside it, or a secret file, is 403 as its listing is.
-        for (const p of [fx.dataDir, dirLink, fx.credsPath, credHard]) {
-          const res = await h.req('POST', '/api/m/local/p/files/usage', JSON.stringify({ paths: [fx.userFile, p] }));
-          expect([level, 'usage', p, res.status]).toEqual([level, 'usage', p, 403]);
-        }
-
-        // Normal files outside the hub state dir remain readable and downloadable.
-        const okFile = await h.req('GET', `/api/m/local/file?path=${enc(fx.userFile)}`);
-        expect([okFile.status, await okFile.text()]).toEqual([200, 'hello world']);
-        const okDl = await h.req('GET', `/api/m/local/download?path=${enc(fx.proj)}`);
-        expect(okDl.status).toBe(200);
-        await okDl.text();
-        // Audit recorded denied.hub_file attempts without leaking secret contents.
-        expect(h.audit.records().some((r) => r.event === 'denied.hub_file')).toBe(true);
-        expect(h.audit.text()).not.toContain('sk-top-secret');
+      // A viewer is refused the files outright (no operation of a viewer),
+      // the state directory's and every other alike, before this guard: the
+      // machine is not asked.
+      const viewer = await startFixtureHub({
+        level: 'view',
+        home: fx.home,
+        dataDir: fx.dataDir,
+        uploads: fx.uploads,
+        settingsPath: fx.settingsPath,
+      });
+      const viewed: Array<[string, string, string?]> = [
+        ['GET', `/api/m/local/file?path=${enc(fx.credsPath)}`],
+        ['GET', `/api/m/local/file?path=${enc(fx.vaultPath)}`],
+        ['GET', `/api/m/local/file?path=${enc(fx.userFile)}`],
+        ['GET', `/api/m/local/download?path=${enc(fx.proj)}`],
+        ['GET', `/api/m/local/list?path=${enc(fx.proj)}`],
+        ['GET', `/api/m/local/p/files/find?dir=${enc(fx.proj)}`],
+        ['POST', '/api/m/local/p/files/usage', JSON.stringify({ paths: [fx.userFile] })],
+      ];
+      for (const [method, path, body] of viewed) {
+        const res = await viewer.req(method, path, body);
+        const text = await res.text();
+        expect(['view', path, res.status]).toEqual(['view', path, 403]);
+        expect(text).not.toContain('sk-top-secret');
       }
+      expect(viewer.writes).toEqual([]);
+      expect(viewer.audit.records().map((r) => r.event)).toEqual(viewed.map(() => 'denied.access'));
+
+      // One who operates is refused the hub state directory by the guard.
+      const level = 'operate';
+      const h = await startFixtureHub({
+        level,
+        home: fx.home,
+        dataDir: fx.dataDir,
+        uploads: fx.uploads,
+        settingsPath: fx.settingsPath,
+      });
+
+      // Direct, tilde, relative, traversal, symlink, symlinked dir, and hard-link reads of ai-credentials.json are all 403.
+      const blockedReads = [
+        fx.credsPath,
+        '~/.hubstate/ai-credentials.json',
+        '.hubstate/ai-credentials.json',
+        join(fx.proj, '..', '.hubstate', 'ai-credentials.json'),
+        credLink,
+        join(dirLink, 'ai-credentials.json'),
+        credHard,
+        // Other hub secrets / state files in the hub state directory are also blocked for non-admins.
+        fx.vaultPath,
+        fx.dbPath,
+        fx.providersPath,
+      ];
+      for (const p of blockedReads) {
+        const res = await h.req('GET', `/api/m/local/file?path=${enc(p)}`);
+        const text = await res.text();
+        expect([level, p, res.status]).toEqual([level, p, 403]);
+        expect(text).not.toContain('sk-top-secret');
+        expect(text).not.toContain('cipher');
+      }
+
+      // Single-file and archive downloads targeting ai-credentials.json, hub state dir, or ancestor (~) are 403.
+      for (const p of [fx.credsPath, credLink, credHard, fx.dataDir, dirLink, fx.home]) {
+        const res = await h.req('GET', `/api/m/local/download?path=${enc(p)}`);
+        expect([level, 'download', p, res.status]).toEqual([level, 'download', p, 403]);
+      }
+
+      // Listing and searching inside hub state dir are 403.
+      expect((await h.req('GET', `/api/m/local/list?path=${enc(fx.dataDir)}`)).status).toBe(403);
+      expect((await h.req('GET', `/api/m/local/list?path=${enc(dirLink)}`)).status).toBe(403);
+      expect((await h.req('GET', `/api/m/local/p/files/find?dir=${enc(fx.dataDir)}`)).status).toBe(403);
+      // Measuring (Properties) inside it, or a secret file, is 403 as its listing is.
+      for (const p of [fx.dataDir, dirLink, fx.credsPath, credHard]) {
+        const res = await h.req('POST', '/api/m/local/p/files/usage', JSON.stringify({ paths: [fx.userFile, p] }));
+        expect([level, 'usage', p, res.status]).toEqual([level, 'usage', p, 403]);
+      }
+
+      // Normal files outside the hub state dir remain readable and downloadable.
+      const okFile = await h.req('GET', `/api/m/local/file?path=${enc(fx.userFile)}`);
+      expect([okFile.status, await okFile.text()]).toEqual([200, 'hello world']);
+      const okDl = await h.req('GET', `/api/m/local/download?path=${enc(fx.proj)}`);
+      expect(okDl.status).toBe(200);
+      await okDl.text();
+      // Audit recorded denied.hub_file attempts without leaking secret contents.
+      expect(h.audit.records().some((r) => r.event === 'denied.hub_file')).toBe(true);
+      expect(h.audit.text()).not.toContain('sk-top-secret');
     },
   );
 
   // A search of names below home reaches the state directory below it: its
   // entries leave the answer as its own reads are refused, and an
-  // administrator's still lacks the secret files.
+  // administrator's still lacks the secret files. A viewer may not search
+  // (files are no operation of a viewer).
   test.skipIf(process.platform === 'win32')('a search of names below home leaves out what its reads would refuse', async () => {
     const fx = makeLocalFixture();
-    for (const level of ['view', 'operate', 'admin'] as const) {
+    const viewer = await startFixtureHub({
+      level: 'view',
+      home: fx.home,
+      dataDir: fx.dataDir,
+      uploads: fx.uploads,
+      settingsPath: fx.settingsPath,
+    });
+    expect((await viewer.req('GET', `/api/m/local/p/files/find?dir=${enc('~')}&match=name&hidden=1`)).status).toBe(403);
+    expect(viewer.writes).toEqual([]);
+    for (const level of ['operate', 'admin'] as const) {
       const h = await startFixtureHub({ level, home: fx.home, dataDir: fx.dataDir, uploads: fx.uploads, settingsPath: fx.settingsPath });
       const res = await h.req('GET', `/api/m/local/p/files/find?dir=${enc('~')}&match=name&hidden=1`);
       const found = ((await res.json()) as { matches: Array<{ rel: string }> }).matches.map((m) => m.rel);
@@ -550,16 +588,19 @@ describe('hub state file API permission boundary', () => {
         (await h.req('POST', `/api/m/local/p/files/write?path=${enc(fx.providersPath)}&force=1`, '{"version":1,"providers":[]}')).status,
       ).toBe(200);
 
-      // Remote SSH machines are not guarded against the hub's local state directory.
-      const remoteView = await startFixtureHub({
-        level: 'view',
+      // Remote SSH machines are not guarded against the hub's local state
+      // directory (by one who operates: a viewer reads no files at all).
+      const remoteOp = await startFixtureHub({
+        level: 'operate',
         home: fx.home,
         dataDir: fx.dataDir,
         uploads: fx.uploads,
         settingsPath: fx.settingsPath,
         remoteMachine: true,
       });
-      expect((await remoteView.req('GET', `/api/m/far/file?path=${enc(fx.userFile)}`)).status).toBe(200);
+      expect((await remoteOp.req('GET', `/api/m/far/file?path=${enc(fx.userFile)}`)).status).toBe(200);
+      expect((await remoteOp.req('GET', `/api/m/far/file?path=${enc(fx.providersPath)}`)).status).toBe(200);
+      expect((await remoteOp.req('GET', `/api/m/local/file?path=${enc(fx.providersPath)}`)).status).toBe(403);
     },
   );
 
