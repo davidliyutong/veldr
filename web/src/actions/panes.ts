@@ -13,6 +13,7 @@ import { confirmUnsaved } from '../unsaved';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
 import { paneName } from '../lib/machine';
+import { restartArgv } from '../agentTerminal';
 import { confirmDialog, newWorkspaceDialog } from '../dialog';
 import {
   axisOf,
@@ -393,7 +394,8 @@ export function createPaneActions(self: PaneActionDeps) {
       const layout = terms.layout(m);
       const at = layout && L.locate(layout, terminal);
       const workspace = at ? layout.workspaces[at.workspace]?.id : undefined;
-      const argv = Array.isArray(r.argv) && r.argv.length && r.argv.every((x) => typeof x === 'string') ? (r.argv as string[]) : undefined;
+      const ran = Array.isArray(r.argv) && r.argv.length && r.argv.every((x) => typeof x === 'string') ? (r.argv as string[]) : undefined;
+      const argv = restartArgv(r, ran);
       const cwd = (typeof r.cwd === 'string' && r.cwd) || terms.directory(m, terminal);
       const name = paneName(r);
       const labels = r.labels as Record<string, unknown> | undefined;

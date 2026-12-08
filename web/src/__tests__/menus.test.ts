@@ -16,6 +16,7 @@ import { machineMenu, paneMenu, sidebarMenu, surfaceMenu, tabMenu, tabsMenu, wor
 import type * as L from '../term/layout';
 import { rememberWorkspaceMachine } from '../state/recentDirs';
 import { actions } from '../actions';
+import { restartArgv } from '../agentTerminal';
 import { useKeys } from '../keybindings';
 import { commandEnabled, keyHint, runCommand } from '../keymap';
 import '../commands';
@@ -519,6 +520,26 @@ describe('menus', () => {
       ratio: 0.3,
       children: [{ terminal: 't1' }, { terminal: 'p4' }],
     });
+  });
+
+  // An agent that is the terminal's own program comes back with the session
+  // it ran (else afresh), never with the session arguments it was started
+  // with; a shell that runs an agent restarts as the shell.
+  it('restarts an agent with its session, not the arguments it was started with', () => {
+    const uuid = '0d6e5c3e-6f51-4f6a-9a1d-2b8a4d7f0c11';
+    const other = '7a1c0f7e-3b9b-4d7e-8f30-5c9e2d4b6a10';
+    const rec = (argv: string[], agent?: string, session?: string) =>
+      FakeHub.term('a1', { argv, ...(agent ? { agent } : {}), ...(session ? { agent_session: session } : {}) });
+    expect(restartArgv(rec(['claude', '--resume', other], 'claude', uuid), ['claude', '--resume', other])).toEqual([
+      'claude',
+      '--resume',
+      uuid,
+    ]);
+    expect(
+      restartArgv(rec(['/usr/local/bin/claude', '--session-id', other], 'claude'), ['/usr/local/bin/claude', '--session-id', other]),
+    ).toEqual(['claude']);
+    expect(restartArgv(rec(['zsh'], 'claude', uuid), ['zsh'])).toEqual(['zsh']);
+    expect(restartArgv(rec(['make', 'watch']), ['make', 'watch'])).toEqual(['make', 'watch']);
   });
 
   it('lets a new workspace from no machine’s menu choose its machine, the last one used first', async () => {

@@ -17,13 +17,13 @@
 // the terminal, the page adds the agent and its program's pid to the leaf
 // and keeps the leaf's session (rememberAgents). Until then the leaf's
 // session says which terminal is about to run it (sessionTerminal).
-import { agentKind, isSessionId, PLACEHOLDER } from './conversation/kinds';
+import { agentKind, isSessionId, PLACEHOLDER, startArgv } from './conversation/kinds';
 import { agentOf } from './lib/machine';
 import { withView } from './state/panes';
 import { useStore } from './state/store';
 import { terms, useTerms } from './state/terms';
 import * as L from './term/layout';
-import { isLive } from './term/protocol';
+import { isLive, type TerminalRecord } from './term/protocol';
 
 /** The argv that resumes a session of an agent kind by its id (the
  * kind's resumeById with the session in place of "{id}"); undefined when
@@ -32,6 +32,20 @@ export function resumeArgv(kind: string | undefined, session: string | undefined
   const tokens = agentKind(kind)?.resumeById;
   if (!tokens?.length || !isSessionId(session)) return undefined;
   return tokens.map((tok) => tok.split(PLACEHOLDER).join(session));
+}
+
+/** The argv that runs a terminal's program again (Restart Program): an
+ * agent that is the terminal's own program (its argv's command is the
+ * kind's) resumes the session it ran, else starts afresh, never repeating
+ * the session arguments it was started with (an id it took, a resume of
+ * another session); any other program runs as it was. */
+export function restartArgv(r: TerminalRecord | undefined, argv: string[] | undefined): string[] | undefined {
+  const kind = agentOf(r);
+  const start = startArgv(kind);
+  const command = (s: string) => s.slice(s.lastIndexOf('/') + 1);
+  if (!argv?.length || !start?.length || command(argv[0]) !== command(start[0])) return argv;
+  const session = typeof r?.agent_session === 'string' ? r.agent_session : undefined;
+  return resumeArgv(kind, session) ?? start;
 }
 
 export interface AgentTerminalOptions {
