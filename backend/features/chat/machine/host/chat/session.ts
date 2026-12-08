@@ -196,6 +196,7 @@ async function startAdapterSession(h: SessionRuntimeHost, st: Start, resume: str
     client: h.client,
     settings,
     ...(collab ? { mcpServers: [collab] } : {}),
+    ...(h.row.chat.sideOf ? { side: true } : {}),
     procs: h.procs,
     logger: (l) => h.logger(`chat ${id}: ${l}`),
   };

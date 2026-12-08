@@ -40,7 +40,7 @@ Constraints: an agent runs where its files are, as the user, with the user's sig
 
 - **Two processes never write one session.** The page refuses a session a terminal's agent runs, the host one another process runs (`in_terminal`); **Continue in Terminal** ends the chat's agent first, and the host imports what the terminal did when the chat is used again.
 - **Switching agents carries context selected deterministically from the journal**, within a budget, not a model's summary, each turn attributed to the agent that wrote it (`host/handoff.ts`).
-- **A side chat (`/btw`) is only the agent's own fork** of the session through its newest finished turn, so the chat's running turn goes on untouched; where the agent cannot fork there the request is refused, since a chat seeded with a digest would be another conversation. An ordinary fork falls back to seeding a new chat after a warning; rewind needs the agent's own rollback.
+- **A side chat (`/btw`) is only the agent's own fork** of the session through its newest finished turn, so the chat's running turn goes on untouched; where the agent cannot fork there the request is refused, since a chat seeded with a digest would be another conversation. An ordinary fork falls back to seeding a new chat after a warning; rewind needs the agent's own rollback. Codex runs a side chat in an app-server of its own, which would start the user's MCP servers a second time for one question: the adapter reads their names (`config/read`) and keeps them off for that thread by request, never by writing the user's configuration; the session's own servers (collaboration's) stay.
 
 ### The hub and the page
 

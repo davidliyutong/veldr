@@ -24,7 +24,7 @@ import {
 } from '#shared/proto/chatproto/index.ts';
 import type { HandoffMessage, PromptParams, RewindParams, RewindResult, Session, Sink, StartParams } from '../adapter.ts';
 import type { AgentProcess } from '../agentproc.ts';
-import { COMMANDS, Models, Opt, hasEffort, isMode, threadParams, type Settings } from './config.ts';
+import { COMMANDS, Models, Opt, hasEffort, isMode, threadParams, userMcpNames, type Settings } from './config.ts';
 import { ItemType, Mapper, Tool, cutText, isObj, noticeEvent } from './mapping.ts';
 import { Conn } from './rpc.ts';
 import { ApprovalBridge, type ApprovalHost } from './approvals.ts';
@@ -307,6 +307,18 @@ export class CodexSession implements Session {
 
   // ---- the app-server ----
 
+  /** The MCP servers of the user's configuration as seen from the
+   * session's directory (config/read), but the session's own; none when
+   * the app-server cannot tell. */
+  private async userMcpServers(conn: Conn, signal: AbortSignal): Promise<string[]> {
+    try {
+      return userMcpNames(await conn.call('config/read', { cwd: this.p.cwd }, signal), this.p.mcpServers);
+    } catch (e) {
+      this.logf(`config/read: ${(e as Error).message}; the side chat starts the user's MCP servers`);
+      return [];
+    }
+  }
+
   /** Starts an app-server and takes the session's thread on it: a new one
    * (resume ""), or resume's. first is the session's start: the models and
    * the settings are found then. */
@@ -348,11 +360,15 @@ export class CodexSession implements Session {
             `the model ${JSON.stringify(wants[0])} is not offered; ${model !== '' ? JSON.stringify(model) : "the thread's own"} is used`,
           );
       }
+      // A side chat starts none of the user's MCP servers again: its chat's
+      // run already, and it asks one question (a Codex that cannot tell
+      // them starts them as before).
+      const off = this.p.side ? await this.userMcpServers(conn, deadline) : [];
       const method = resume !== '' ? 'thread/resume' : 'thread/start';
       const res =
         resume !== ''
-          ? await conn.call('thread/resume', threadParams(resume, this.p.cwd, model, this.p.mcpServers), deadline)
-          : await conn.call('thread/start', threadParams('', this.p.cwd, model, this.p.mcpServers), deadline);
+          ? await conn.call('thread/resume', threadParams(resume, this.p.cwd, model, this.p.mcpServers, off), deadline)
+          : await conn.call('thread/start', threadParams('', this.p.cwd, model, this.p.mcpServers, off), deadline);
       const id = isObj(res) && isObj(res.thread) && typeof res.thread.id === 'string' ? res.thread.id : '';
       if (id === '') throw perr(Code.StartFailed, `${method} answered no thread`);
       if (first) this.thread = id;

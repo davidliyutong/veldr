@@ -595,6 +595,24 @@ describe('configuration, sign-in and threads', () => {
     expect(f.requests(1, 'thread/start').length).toBe(0);
   });
 
+  // A side chat (/btw) asks Codex which MCP servers the user's
+  // configuration has and keeps them off for its thread, by request; a
+  // chat of its own asks nothing of the kind.
+  test("a side chat's thread starts none of the user's MCP servers again", async () => {
+    for (const side of [true, false]) {
+      const sc = new Script();
+      sc.reply(sc.request('initialize'), { userAgent: 'x/1' });
+      sc.reply(sc.request('account/read'), { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
+      if (side) sc.reply(sc.request('config/read'), { config: { mcp_servers: { mine: { command: '/x' } } }, origins: {} });
+      sc.fail(sc.request('thread/resume'), 'enough');
+      const f = new FakeRun('', HANDSHAKE, sc.file());
+      await codeOf(adapter().start({ ...f.params(tempDir(), {}, THREAD), side }, new TestSink(), AbortSignal.timeout(PATIENCE)));
+      expect(f.requests(1, 'config/read').length).toBe(side ? 1 : 0);
+      const config = f.requests(1, 'thread/resume')[0]?.config as Record<string, unknown> | undefined;
+      expect([side, config?.['mcp_servers.mine.enabled']]).toEqual([side, side ? false : undefined]);
+    }
+  });
+
   test("a thread another Codex has open (a terminal's) is not taken up: the app-server's refusal is in_terminal", async () => {
     const sc = new Script();
     sc.reply(sc.request('initialize'), { userAgent: 'x/1' });

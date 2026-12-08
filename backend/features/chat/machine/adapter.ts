@@ -281,6 +281,10 @@ export interface StartParams extends RunParams {
    * configuration (the collaboration server of a chat that collaborates,
    * Request.collab), without writing that configuration; none when absent. */
   mcpServers?: readonly McpServer[];
+  /** A side chat (/btw): a short question beside its chat, whose agent
+   * starts none of the MCP servers of its own configuration again (an
+   * adapter that can say so per session, by request), only mcpServers. */
+  side?: boolean;
 }
 
 /** What sessions lists. */

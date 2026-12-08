@@ -38,6 +38,7 @@ const REQUESTS = [
   'initialize',
   'model/list',
   'account/read',
+  'config/read',
   'thread/start',
   'thread/resume',
   'thread/fork',

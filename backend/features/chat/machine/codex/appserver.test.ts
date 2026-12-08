@@ -15,7 +15,7 @@ import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { MODES } from '#shared/proto/chatproto/index.ts';
 import { CODEX_VERSION, SCHEMA_SHA256 } from './appserver.gen.ts';
 import type { McpServer } from '../adapter.ts';
-import { forkParams, modelListParams, policy, threadParams, turnParams } from './config.ts';
+import { forkParams, modelListParams, policy, threadParams, turnParams, userMcpNames } from './config.ts';
 import { toUserInput } from './mapping.ts';
 import { ServerRequest, type Conn } from './rpc.ts';
 import { initialize, refuse } from './session.ts';
@@ -149,6 +149,14 @@ describe("Codex's app-server schema", () => {
     expect(threadParams('t', '/w', '', mcp).config).toEqual(config);
     expect(threadParams('', '/w', 'm').config).toBeUndefined();
     expect(threadParams('', '/w', 'm', []).config).toBeUndefined();
+    // A side chat's thread keeps the user's MCP servers off, by request,
+    // and still gets the session's own; config/read's answer names them.
+    const off = userMcpNames({ config: { mcp_servers: { mine: { command: '/x' }, 'test-collab': {}, 'bad name': {} } }, origins: {} }, mcp);
+    expect(off).toEqual(['mine']);
+    expect(threadParams('t', '/w', '', mcp, off).config).toEqual({ 'mcp_servers.mine.enabled': false, ...config });
+    expect(request('thread/resume', threadParams('t', '/w', 'm', mcp, off))).toBe('');
+    expect(request('config/read', { cwd: '/w' })).toBe('');
+    expect([userMcpNames(undefined), userMcpNames({ config: {} })]).toEqual([[], []]);
     expect(request('thread/start', threadParams('', '/w', 'm', mcp))).toBe('');
     expect(request('thread/resume', threadParams('t', '/w', 'm', mcp))).toBe('');
     for (const model of ['', 'm']) {
