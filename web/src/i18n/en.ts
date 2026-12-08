@@ -1248,7 +1248,7 @@ export const en = {
   'keys.problem.unknown': 'unknown command',
   'keys.problem.parse': 'not a JSON array; nothing is saved until it is fixed',
   'keys.problem.gesture': 'this command cannot be a modifier held or tapped twice',
-  'keys.conflict': 'Also runs: {commands}',
+  'keys.conflict': 'Also bound to: {commands} (where both apply, the one you set wins)',
   'keys.remove': 'Remove this key',
   'keys.add': 'Add Keybinding…',
   'keys.reset': 'Reset Keybinding',

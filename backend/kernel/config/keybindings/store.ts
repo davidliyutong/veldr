@@ -307,7 +307,11 @@ export class Keybindings {
     return structuredClone(this.#cachedState);
   }
 
-  /** The rules applied to the defaults on a platform. */
+  /** The rules applied to the defaults on a platform. Clients run the
+   * first binding of a key that applies, so a rule of the user's goes before
+   * the first one of its key: where it and another command's binding both
+   * apply, the user's runs (a conflict still reported), and where only the
+   * other applies, that one does. A key of its own is added at the end. */
   #effective(platform: Platform): Rule[] {
     let out = this.defaults(platform);
     for (const r of this.#rules) {
@@ -317,7 +321,10 @@ export class Keybindings {
         continue;
       }
       const rule: Rule = { key: r.key, command: r.command, when: r.when ?? this.#byId.get(r.command)!.when };
-      if (!out.some((e) => e.key === rule.key && e.command === rule.command && e.when === rule.when)) out.push(rule);
+      if (out.some((e) => e.key === rule.key && e.command === rule.command && e.when === rule.when)) continue;
+      const at = out.findIndex((e) => e.key === rule.key);
+      if (at < 0) out.push(rule);
+      else out.splice(at, 0, rule);
     }
     return out;
   }

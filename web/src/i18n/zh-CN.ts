@@ -1211,7 +1211,7 @@ export const zhCN: Messages = {
   'keys.problem.unknown': '未知命令',
   'keys.problem.parse': '不是 JSON 数组；修复之前不会保存任何修改',
   'keys.problem.gesture': '这个命令不能绑定为按住或双击修饰键',
-  'keys.conflict': '同时触发：{commands}',
+  'keys.conflict': '也绑定到：{commands}（两者都适用时，以你设置的为准）',
   'keys.remove': '移除这个按键',
   'keys.add': '添加快捷键…',
   'keys.reset': '重置快捷键',

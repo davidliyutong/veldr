@@ -327,8 +327,10 @@ describe('keybindings', () => {
     expect(effective(st, 'linux', 'tab.new')).toEqual(['ctrl+t@terminal', 'cmd+alt+t@terminal']);
     expect(effective(st, 'mac', 'pane.zoom')).toEqual(['ctrl+k z@always']);
     expect(st.problems).toEqual([{ index: 4, code: 'unknown', detail: 'future.command' }]);
-    // cmd+w closes the pane and the tab now.
-    expect(st.conflicts['mac']).toEqual([{ key: 'cmd+w', commands: ['pane.close', 'tab.close'] }]);
+    // cmd+w is bound to the pane's close and the user's tab close: reported,
+    // and the user's runs where both apply.
+    expect(st.conflicts['mac']).toEqual([{ key: 'cmd+w', commands: ['tab.close', 'pane.close'] }]);
+    expect(run(st.effective['mac'], ['cmd+w'], 'terminal')).toEqual(['run:tab.close']);
     expect(changed).toBe(1);
 
     // The file keeps every entry as written, unknown ones included.

@@ -26,7 +26,7 @@ Several windows and clients show a hub's machines: the desktop app's windows, it
 ### Keybindings
 
 - Commands are registered in the hub with a context and default keys per platform (the desktop app on macOS, Windows and Linux), and the hub computes the effective bindings and conflicts, so clients only match keys. Rejected: clients working out the effective bindings, a second implementation of the rules. The choice of defaults is in [04](04-layout-and-keyboard.md#keybindings).
-- The user's file has VS Code's shape: rules applied after the defaults on every platform, `"command": "-<id>"` removing one, conflicts reported rather than refused.
+- The user's file has VS Code's shape: rules applied after the defaults on every platform, `"command": "-<id>"` removing one, conflicts reported rather than refused. Where a rule of the user's and another command's binding share a key and both apply, the user's runs: the hub puts it before the first binding of its key, and clients run the first that applies. Rejected: leaving it after the defaults, where a key the user chose for one command kept running the default command it was taken from.
 - The second press of a chord's first stroke goes to the terminal's key encoder (`ctrl+k ctrl+k` types `ctrl+k`). Rejected: sending the stroke as its control character, which works only for `ctrl` with a letter.
 - Only a command held down (`gestures`, push-to-talk, [43](43-ai-assistant.md)) may also be bound to a modifier gesture: a modifier held alone or tapped twice. The page's matcher never runs a gesture; the command's plugin listens for it. A gesture bound to another command is refused.
 
