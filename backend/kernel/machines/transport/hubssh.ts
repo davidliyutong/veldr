@@ -1,0 +1,266 @@
+// The hub's own ssh setup: every ssh the hub runs reads a config file the
+// hub writes at each start (`-F`, which ssh passes on to the ssh of a
+// ProxyJump too, where `-o` options would not reach), naming the hub's own
+// known hosts file and no global one, then including the user's and the
+// system's configuration, so aliases, ProxyJump, keys and agents work as
+// in the user's own ssh. The first value of an option wins in ssh's
+// configuration, so the hub's lines come first.
+//
+// Hence the keys the hub trusts are its own: the user's known_hosts is
+// neither read (but once, the first start, for the machines the hub has:
+// knownhosts.ts importKnownHosts) nor written, and a key the user accepts
+// in the hub (the sign-in's question, askpass.ts) is not one their own ssh
+// trusts. StrictHostKeyChecking is ask whatever the user's configuration
+// says: a key no one accepted is never taken silently.
+//
+// The config file sits in the private control directory, whose path has
+// no spaces (ssh writes the -F path unquoted into the command of a
+// ProxyJump); a hub without one (Windows) keeps it beside its settings.
+import { execa } from 'execa';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join } from 'node:path';
+import { settingsPath } from '#kernel/config/paths.ts';
+import { userHomeDir } from '#shared/host/hostdirs.ts';
+import { NAME } from '#shared/lib/brand.ts';
+import type { Logger } from '#shared/lib/log.ts';
+import { checkPrivateDir } from './controldir.ts';
+import { DeployCode, Unsupported } from './errors.ts';
+import { importKnownHosts, knownName, type Resolved } from './knownhosts.ts';
+
+/** The most targets resolved for the import, and jump hops followed. */
+const MAX_TARGETS = 128;
+const MAX_HOPS = 4;
+
+/** ssh on the hub's host: its path, or undefined when there is none (on
+ * PATH, with Windows' extensions). */
+export function findSSH(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
+  const exts = platform === 'win32' ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean) : [''];
+  for (const dir of (env.PATH ?? env.Path ?? '').split(platform === 'win32' ? ';' : delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const p = join(dir, `ssh${ext.toLowerCase()}`);
+      try {
+        const st = statSync(p);
+        if (st.isFile() && (platform === 'win32' || (st.mode & 0o111) !== 0)) return p;
+      } catch {
+        // not here
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Refuses to dial an ssh machine from a host without ssh: the machine's
+ * failure says so by its code (ssh_missing), which the UI explains with
+ * how to install it. Checked at each dial, so installing it is enough. */
+export function requireSSH(env: NodeJS.ProcessEnv = process.env, platform = process.platform): void {
+  if (!findSSH(env, platform)) throw new Unsupported(DeployCode.SSHMissing, "there is no ssh on the hub's computer");
+}
+
+/** A path as ssh's configuration takes it: quoted, % doubled (its tokens);
+ * undefined for one it cannot hold. */
+function configPath(p: string): string | undefined {
+  const s = p.replaceAll('\\', '/');
+  if (/["\n\r]|\$\{/.test(s)) return undefined;
+  return `"${s.replaceAll('%', '%%')}"`;
+}
+
+/** The config file's text. userConfig: the user's own (~/.ssh/config of
+ * the hub's home, which is the hub's notion of the user as for every other
+ * file; ssh's own ~ would be the account's, whatever HOME says). */
+export function sshConfigText(knownHosts: string, platform = process.platform, userConfig = '~/.ssh/config'): string | undefined {
+  const kh = configPath(knownHosts);
+  const user = userConfig.startsWith('~') ? userConfig : configPath(userConfig);
+  if (!kh || !user) return undefined;
+  const system = platform === 'win32' ? '__PROGRAMDATA__/ssh/ssh_config' : '/etc/ssh/ssh_config';
+  return [
+    `# Written by ${NAME} at each start of its hub: the hub's ssh reads this`,
+    `# file (-F), which keeps the hosts it trusts apart from yours. Edits are lost.`,
+    'Host *',
+    `  UserKnownHostsFile ${kh}`,
+    '  GlobalKnownHostsFile none',
+    '  StrictHostKeyChecking ask',
+    `Include ${user}`,
+    `Include ${system}`,
+    '',
+  ].join('\n');
+}
+
+/** What ssh -G says of a destination: the options asked. */
+async function sshG(ssh: string, args: string[], signal?: AbortSignal): Promise<Map<string, string> | undefined> {
+  const r = await execa(ssh, ['-G', ...args], { reject: false, timeout: 5000, windowsHide: true, cancelSignal: signal, stdin: 'ignore' });
+  if (r.exitCode !== 0) return undefined;
+  const out = new Map<string, string>();
+  for (const line of String(r.stdout).split('\n')) {
+    const i = line.indexOf(' ');
+    if (i > 0) out.set(line.slice(0, i).toLowerCase(), line.slice(i + 1).trim());
+  }
+  return out;
+}
+
+/** A ProxyJump hop (`[user@]host[:port]`, IPv6 in brackets) as ssh -G's
+ * arguments. */
+function hopArgs(hop: string): string[] | undefined {
+  const m = /^(?:[^@\s]+@)?(\[[^\]]+\]|[^:\s]+)(?::(\d+))?$/.exec(hop.trim());
+  if (!m) return undefined;
+  const host = m[1]!.replace(/^\[|\]$/g, '');
+  if (host.startsWith('-')) return undefined;
+  return m[2] ? ['-p', m[2], '--', host] : ['--', host];
+}
+
+/** The names ssh checks the keys of targets under, and their jump hosts',
+ * and the known hosts files the user's ssh reads for them, as the user's
+ * own configuration resolves them (ssh -G); without ssh, nothing. */
+export async function resolveTargets(ssh: string | undefined, targets: readonly string[], home: string): Promise<Resolved> {
+  const names = new Set<string>();
+  const files = new Set<string>();
+  if (!ssh) return { names: [], files: [] };
+  const expand = (f: string) => (f.startsWith('~/') ? join(home, f.slice(2)) : f);
+  const queue: Array<{ args: string[]; depth: number }> = targets.slice(0, MAX_TARGETS).map((t) => ({ args: ['--', t], depth: 0 }));
+  const seen = new Set<string>();
+  while (queue.length) {
+    const { args, depth } = queue.shift()!;
+    const key = args.join(' ');
+    if (seen.has(key) || seen.size >= MAX_TARGETS * 2) continue;
+    seen.add(key);
+    const o = await sshG(ssh, args).catch(() => undefined);
+    if (!o) continue;
+    // ssh knows a host by its HostKeyAlias as it is, without the port.
+    const alias = o.get('hostkeyalias');
+    const host = o.get('hostname');
+    const port = Number(o.get('port') ?? 22) || 22;
+    if (alias && alias !== 'none') names.add(alias);
+    else if (host) names.add(knownName(host, port));
+    for (const k of ['userknownhostsfile', 'globalknownhostsfile'])
+      for (const f of (o.get(k) ?? '').split(/\s+/)) if (f && f !== 'none') files.add(expand(f));
+    const jump = o.get('proxyjump');
+    if (jump && jump !== 'none' && depth < MAX_HOPS)
+      for (const hop of jump.split(',')) {
+        const a = hopArgs(hop);
+        if (a) queue.push({ args: a, depth: depth + 1 });
+      }
+  }
+  return { names: [...names], files: [...files] };
+}
+
+export class HubSSH {
+  /** The hub's known hosts file, beside its settings. */
+  readonly knownHosts: string;
+  /** The config file every ssh of the hub reads; '' when it could not be
+   * written (ssh then reads the user's, as before this release). */
+  readonly config: string;
+  private started: Promise<void> = Promise.resolve();
+  private readonly logger: Logger;
+  /** What the config file says, and the private directory it is in (the
+   * control directory; '' beside the settings). */
+  private text = '';
+  private privateDir = '';
+
+  /** settingsFile: the hub's settings file ('' for none: no files, ssh as
+   * the user's); controlDir: where the config file goes when given. */
+  constructor(settingsFile: string, controlDir: string, logger: Logger) {
+    this.logger = logger;
+    this.knownHosts = settingsFile ? join(dirname(settingsFile), 'known_hosts') : '';
+    let config = '';
+    if (this.knownHosts) {
+      let home = '';
+      try {
+        home = userHomeDir();
+      } catch {
+        // ssh's own ~
+      }
+      const text = sshConfigText(this.knownHosts, process.platform, home ? join(home, '.ssh', 'config') : undefined);
+      const file = join(controlDir || dirname(settingsFile), 'ssh_config');
+      try {
+        if (!text) throw new Error(`its path cannot be written in ssh's configuration: ${this.knownHosts}`);
+        writePrivateText(file, text);
+        config = file;
+        this.text = text;
+        this.privateDir = process.platform === 'win32' ? '' : controlDir;
+      } catch (e) {
+        logger(`ssh: the hub's own ssh configuration is not written, so ssh uses yours and your known hosts: ${(e as Error).message}`);
+      }
+    }
+    this.config = config;
+  }
+
+  /** The options every ssh the hub runs takes first. The config file is
+   * checked first: ssh does not check a -F file's owner or mode, and a
+   * cleaner of /tmp may remove the control directory while the hub runs,
+   * which another user could then make again. A directory that is not the
+   * user's alone refuses the ssh (throws); a file that is not as written
+   * is written again. */
+  args(): string[] {
+    if (!this.config) return [];
+    if (this.privateDir) {
+      for (const d of [dirname(this.privateDir), this.privateDir]) {
+        try {
+          mkdirSync(d, { mode: 0o700 });
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        }
+        checkPrivateDir(d);
+      }
+      let same = false;
+      try {
+        const st = lstatSync(this.config);
+        same = st.isFile() && st.uid === process.getuid!() && (st.mode & 0o077) === 0 && readFileSync(this.config, 'utf8') === this.text;
+      } catch {
+        // gone: written again
+      }
+      if (!same) writePrivateText(this.config, this.text);
+    }
+    return ['-F', this.config];
+  }
+
+  /** Starts the one-time import of the known hosts of the hub's machines'
+   * targets (and their jump hosts) from the user's files; ready() waits
+   * for it. */
+  start(targets: () => readonly string[]): void {
+    if (!this.config) return;
+    this.started = (async () => {
+      const ssh = findSSH();
+      if (!ssh) this.logger(`ssh: there is no ssh on this computer; ssh machines cannot be reached until it is installed`);
+      try {
+        const home = userHomeDir();
+        const resolved = await resolveTargets(ssh, targets(), home);
+        const header = `# ${NAME}'s hub trusts these hosts' keys; ssh adds those you accept in the app.`;
+        const r = importKnownHosts(this.knownHosts, resolved, header);
+        if (r.made) this.logger(`ssh: the hub keeps its own known hosts in ${this.knownHosts}; ${r.lines} lines were taken from yours`);
+      } catch (e) {
+        this.logger(`ssh: the known hosts were not taken from yours: ${(e as Error).message}`);
+        // The file is there all the same, private, for ssh to add to.
+        try {
+          if (!existsSync(this.knownHosts)) writePrivateText(this.knownHosts, `# ${NAME}'s hub trusts these hosts' keys.\n`);
+        } catch {
+          // ssh makes it
+        }
+      }
+    })();
+  }
+
+  /** Resolves once the known hosts file is there to read. */
+  ready(): Promise<void> {
+    return this.started;
+  }
+}
+
+/** The hub's ssh setup for a namespace's instance (its settings beside it). */
+export function hubSSHFor(nodeInstance: string, controlDir: string, logger: Logger): HubSSH {
+  let settingsFile = '';
+  try {
+    settingsFile = settingsPath(userHomeDir(), nodeInstance);
+  } catch {
+    // no home: ssh as the user's
+  }
+  return new HubSSH(settingsFile, controlDir, logger);
+}
+
+/** Writes text to a file private to the user (0600), by a rename. */
+function writePrivateText(file: string, text: string): void {
+  const tmp = `${file}.${process.pid}`;
+  rmSync(tmp, { force: true });
+  writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' });
+  if (process.platform !== 'win32') chmodSync(tmp, 0o600);
+  renameSync(tmp, file);
+}

@@ -299,6 +299,8 @@ export const zhCN: Messages = {
   'machine.failure.cpu_unsupported':
     '这台机器的处理器缺少机器端构建所需的 SSE4.2（使用 QEMU 默认处理器型号的虚拟机就是这样：请改用宿主机的处理器型号）。',
   'machine.failure.libs_missing': 'musl 版的机器端构建需要这台机器上有 libstdc++ 和 libgcc。在 Alpine 上：apk add libstdc++ libgcc。',
+  'machine.failure.ssh_missing':
+    '这台电脑没有 ssh，应用要用它连接 ssh 机器。Windows 上请添加可选功能“OpenSSH 客户端”（设置 › 系统 › 可选功能）；Linux 上请安装 openssh-client 软件包（Debian、Ubuntu）或 openssh（Fedora、Arch、Alpine）。装好后机器会自动连接。',
   'machine.failure.build_unavailable':
     '无法获得机器端构建：机器无法从发布页下载它，这台电脑的机器端构建目录（--agent-dir）和缓存中也没有，且无法下载。请把发布页中适用于这台机器的机器端构建放入该目录，或让这台电脑或机器能访问发布页。',
   'machine.error.unknown': '这台机器已不在列表中。',
@@ -741,6 +743,12 @@ export const zhCN: Messages = {
   'auth.connecting': '正在连接…',
   'auth.connect': '连接',
   'auth.unlock': '解锁',
+  'auth.title.hostkey': '新的主机密钥 · {machine}',
+  'auth.hostKey.new': 'ssh 从未见过 {host} 出示的这个密钥。它的指纹：',
+  'auth.hostKey.check':
+    '请与机器自己的密钥核对（在机器上运行 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub）。信任之后，应用的 ssh 连接它时不再询问，换了密钥则会拒绝。',
+  'auth.hostKey.adminOnly': '只有管理员才能信任新的密钥。',
+  'auth.hostKey.trust': '信任密钥并继续',
   'auth.continue': '继续',
   'auth.again': '重试',
   'auth.useTerminal': '改用终端…',
@@ -753,7 +761,8 @@ export const zhCN: Messages = {
   'auth.saved': '已将 {machine} 的登录凭据保存到变量库。',
   'auth.notSaved': '已登录 {machine}，但登录凭据未保存：{detail}',
   'auth.failed.denied': '机器拒绝了这次登录。',
-  'auth.failed.host_key': '机器的主机密钥是新的或已变更。请在终端里确认。',
+  'auth.failed.host_key':
+    '机器的主机密钥不是应用信任的：没有被信任，或已变更。如果机器的密钥是有意更换的，请在“设置 › 机器 › 已知主机”里移除旧密钥，再重新登录。',
   'auth.failed.timeout': '登录超时。',
   'auth.failed.cancelled': '登录已取消。',
   'auth.failed.failed': 'ssh 未能登录。',
@@ -843,6 +852,16 @@ export const zhCN: Messages = {
   'settings.machine.editTarget': '编辑',
   'settings.machine.saveTarget': '保存',
   'settings.machine.status': '连接',
+  'settings.knownHosts.title': '已知主机',
+  'settings.knownHosts.desc':
+    '应用的 ssh 所信任的主机密钥，与你自己 ssh 的分开存放（{file}）。管理员在机器登录时信任某个密钥后，它会加入这里；机器有意更换密钥后，请移除旧密钥再重新登录。',
+  'settings.knownHosts.none': '还没有主机密钥。',
+  'settings.knownHosts.hashed': '已哈希的主机名',
+  'settings.knownHosts.revoked': '已吊销',
+  'settings.knownHosts.ca': '证书颁发机构',
+  'settings.knownHosts.remove': '移除密钥…',
+  'settings.knownHosts.removeTitle': '移除 {names} 的密钥？',
+  'settings.knownHosts.removeMessage': '应用的 ssh 将不再信任它：出示它的机器在下次登录时会再次询问。你自己 ssh 的已知主机不受影响。',
   'settings.machine.secret': '已保存的登录凭据',
   'settings.machine.secret.password': '已保存密码',
   'settings.machine.secret.passphrase': '已保存密钥口令',

@@ -11,6 +11,8 @@ export const errorsEn = {
   'failure.withDetail': '{text} — {detail}',
   // The app's own (lib/api.ts ClientCode).
   'error.file': 'The file has errors; fix it first.',
+  'error.host_key_forbidden': 'Only an administrator can trust a new host key.',
+  'error.host_key_mismatch': 'The sign-in asks about another key now. Look at it again.',
   'error.invalid_response': 'The provider sent an answer the app can’t read.',
   'error.locked': 'This is fixed by a command-line flag.',
   'error.network': 'Could not reach the Hub.',

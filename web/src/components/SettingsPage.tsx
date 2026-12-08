@@ -48,6 +48,7 @@ import {
 import { MachineSettingsOverview } from './settings/MachineSettingsOverview';
 import { useRememberedScroll } from './settings/memory';
 import { MACHINES_PAGE, MachinesLinks } from './settings/MachinesArea';
+import { KnownHosts } from './settings/KnownHosts';
 import { groupSettingsPages, KEYS_PAGE, MACHINE_PAGE, pageOf, PLUGINS_PAGE, settingsPages, useCorePages } from './settings/pages';
 import { Performance } from './settings/Performance';
 import { PluginHeader, PluginsPage } from './settings/PluginsPage';
@@ -319,6 +320,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
                     </PluginSettingsBoundary>
                   )) ||
                   (current === 'performance' && !machine && <Performance />) ||
+                  (current === MACHINES_PAGE && !machine && caps?.canAdmin === true && <KnownHosts viewOnly={viewOnly} />) ||
                   (current === 'deps' && !machine && (
                     <DependenciesPanel key={depsRev} viewOnly={viewOnly} isAdmin={caps?.canAdmin === true} />
                   ))

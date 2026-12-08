@@ -50,6 +50,7 @@ import { dialNode } from '#kernel/machines/transport/local.ts';
 import { resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from '#kernel/machines/transport/quic.ts';
 import { dialWithLogin } from '#kernel/machines/transport/askpass.ts';
 import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
+import { requireSSH, type HubSSH } from '#kernel/machines/transport/hubssh.ts';
 import { DOWNLOAD, TRANSPORT } from '#features/machines/settings.ts';
 import { machinesFeature } from '#features/machines/hub.ts';
 import { terminalsFeature, type TerminalsFeature } from '#features/terminals/hub.ts';
@@ -82,6 +83,8 @@ export interface FeatureInputs {
   payloads: Payloads;
   /** The directory of ssh's control sockets; empty on Windows. */
   controlDir: string;
+  /** The hub's own ssh configuration and known hosts (hubssh.ts). */
+  hubSSH?: HubSSH;
   /** The desktop app's key for its proofs; empty on the command line. */
   verifyKey: string;
   /** A terminal on the hub's host, for an interactive ssh login. */
@@ -152,7 +155,7 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
   return [
     providers,
     deps,
-    machinesFeature({ home: () => userHomeDir(), controlDir: o.controlDir, pty: o.pty, secrets: () => vault.ssh() }),
+    machinesFeature({ home: () => userHomeDir(), controlDir: o.controlDir, hubSSH: o.hubSSH, pty: o.pty, secrets: () => vault.ssh() }),
     terminals,
     gui,
     ...vscodeFeatures({ ...o.codeServer, bridgeVSIX: () => payloads.bridgeVSIX() }),
@@ -454,6 +457,9 @@ export interface ComposeOptions {
   flags?: Record<string, string>;
   payloads: Payloads;
   controlDir: string;
+  /** The hub's own ssh configuration and known hosts (hubssh.ts); without
+   * it ssh reads the user's. */
+  hubSSH?: HubSSH;
   /** Connects the local machine only, and the ssh targets of ssh. */
   localMachineOnly: boolean;
   /** ssh targets connected besides the stored machines (--ssh). */
@@ -543,6 +549,10 @@ export function composeHub(o: ComposeOptions): Composed {
   const extra = ssh.map((t) => ({ id: t, label: t, target: t, enabled: true }));
   const specs = selectSpecs(loadSpecs(registry.specs(), extra, defaultHubName() || hostname()), o.localMachineOnly, ssh, o.only ?? []);
 
+  // The known hosts of the machines there are now come from the user's
+  // files once; ssh reads the hub's own from then on.
+  o.hubSSH?.start(() => specs.flatMap((s) => (s.kind === 'ssh' && s.target ? [s.target] : [])));
+
   const builds = payloads.machine.bind(payloads);
   const downloadFailures = new DownloadFailures();
   const installs: Installs = new Map();
@@ -555,11 +565,15 @@ export function composeHub(o: ComposeOptions): Composed {
         const session = await dialNode({ instance: nodeInstance, builds, sshConnection: process.env.SSH_CONNECTION, logger, signal });
         return { session, platform: `${process.platform}/${process.arch === 'x64' ? 'amd64' : process.arch}` };
       }
+      // No ssh on the hub's host: said by its code, which the UI explains.
+      requireSSH();
+      await o.hubSSH?.ready();
       const ssh = () =>
         dialSSH(
           {
             target: spec.target ?? '',
             controlDir,
+            config: o.hubSSH?.args(),
             builds,
             logger,
             instance: nodeInstance,

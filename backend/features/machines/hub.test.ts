@@ -382,6 +382,8 @@ test('mutating routes are guarded', async () => {
     // Changes nothing, but only adding a machine needs the hub host's ssh
     // aliases: guarded as the changes are.
     'GET /api/ssh/hosts',
+    // The keys the hub trusts: an administrator's.
+    'GET /api/machines/known-hosts',
   ];
   const { problems, checked } = await checkGuarded(make('admin'), make('view'), { machine: 'x', writableGET });
   expect(problems).toEqual([]);
@@ -389,8 +391,10 @@ test('mutating routes are guarded', async () => {
     'DELETE /api/m/:id',
     'DELETE /api/m/:id/auth/login',
     'DELETE /api/m/:id/auth/secret',
+    'DELETE /api/machines/known-hosts/:id',
     'GET /api/m/:id/auth',
     'GET /api/m/:id/auth/secret',
+    'GET /api/machines/known-hosts',
     'GET /api/ssh/hosts',
     'POST /api/m/:id/auth/login',
     'POST /api/machines',
@@ -564,6 +568,29 @@ describe('ssh login', () => {
     p2.b.close();
     await sleep(10);
     expect(pty.kills()).toBe(kills + 1);
+  });
+
+  // ssh asks the terminal about a key never seen: only an administrator
+  // may trust one there, as in the sign-in prompt.
+  test("refuses a new host key in an operator's terminal", async () => {
+    const spawned: string[][] = [];
+    const pty = fakePty(spawned, []);
+    const machines = testMachines([sshSpec('gpu', 'u@gpu')]);
+    const t = testHub({
+      features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl', pty: pty.spawn, ptyDrainMs: 300 })],
+      machines,
+      level: 'operate',
+    });
+    const p = channelPair();
+    p.b.adopt(() => ({ message: () => {} }));
+    await t.request('GET', '/api/m/gpu/auth?cols=80&rows=24', {
+      upgrade: (open: ChannelOpen) => {
+        p.a.adopt(open);
+        return new Response(null);
+      },
+    });
+    expect(spawned).toEqual([authCommand('/tmp/ctl', 'u@gpu', ['-o', 'StrictHostKeyChecking=yes'])]);
+    p.b.close();
   });
 });
 

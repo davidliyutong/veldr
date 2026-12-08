@@ -139,6 +139,8 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/ssh/hosts', 'backend'),
   r('POST', '/api/machines', 'backend'),
   r('PUT', '/api/machines/order', 'backend'),
+  r('GET', '/api/machines/known-hosts', 'backend'),
+  r('DELETE', '/api/machines/known-hosts/:id', 'backend'),
   r('DELETE', '/api/m/:id', 'backend'),
   r('PUT', '/api/m/:id/label', 'backend'),
   r('PUT', '/api/m/:id/target', 'backend'),

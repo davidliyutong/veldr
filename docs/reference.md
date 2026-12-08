@@ -409,7 +409,8 @@ Authorization ([08](features/08-web-access-and-security.md)) and remote publishi
 | `GET /api/ssh/hosts` | The hub host's ssh configuration's host aliases not yet machines. |
 | `DELETE /api/m/{id}`, `PUT /api/m/{id}/label`, `PUT /api/m/{id}/target`, `PUT /api/m/{id}/enabled` | Removes, renames, retargets, enables or disables a machine. |
 | `GET /api/m/{id}/auth` | Interactive ssh login in a terminal (WebSocket). |
-| `POST /api/m/{id}/auth/login`, `DELETE /api/m/{id}/auth/login` | An ssh sign-in whose prompts the page answers ([02](features/02-multi-machine-transport.md)); ends it. |
+| `POST /api/m/{id}/auth/login`, `DELETE /api/m/{id}/auth/login` | An ssh sign-in whose prompts the page answers ([02](features/02-multi-machine-transport.md)), `accept_host_key` trusting a key never seen (administrators); ends it. |
+| `GET /api/machines/known-hosts`, `DELETE /api/machines/known-hosts/{id}` | The host keys the hub's ssh trusts; removes one (administrators). |
 | `GET /api/m/{id}/auth/secret`, `DELETE /api/m/{id}/auth/secret` | Which sign-in secrets are saved in the vault (one per kind); forgets them, or the one of `?kind=password\|passphrase`. |
 | `GET /api/m/{id}/hc`, `POST /api/m/{id}/hc/{action}` | The terminal core's state; `start`, `stop` or `restart` it. |
 | `GET /api/m/{id}/privacy` | macOS Full Disk Access of the node and the terminal core. |
@@ -603,6 +604,7 @@ On the hub host, in `<data>` of the hub's namespace (`--node-instance`):
 
 - `settings.json`, `keybindings.json`: settings and key rules, editable by hand.
 - `machines.json`: the SSH machines and their order.
+- `known_hosts`: the host keys the hub's ssh trusts, apart from the user's ([02](features/02-multi-machine-transport.md)); `ssh_config` beside it on Windows, where there is no control directory.
 - `vault.json`: the variable vault, its values encrypted ([30](features/30-variable-vault.md)).
 - `ai-providers.json`, `ai-credentials.json`: AI provider entries, editable by hand, and their keys ([44](features/44-ai-providers.md)).
 - `web-apps.json`: the desktop app's Web Apps and profiles.
@@ -613,7 +615,7 @@ On the hub host, in `<data>` of the hub's namespace (`--node-instance`):
 - `hub-<host>.db`: the hub's SQLite database ([38](features/38-sqlite-state.md)); `hub-<host>.lock`, held while the namespace's hub runs on the host, so that a second one does not start.
 - `audit.log`: the desktop app's built-in hub's audit log (`serve` writes `--audit-log`).
 
-Elsewhere on the hub host: ssh control sockets in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance); machine release archives and the Agent SDK tarball for machines in `~/.veldr/cache/`; code-server downloads, local AI models and the downloaded AI runtime in `veldr/` of the user cache directory.
+Elsewhere on the hub host: ssh control sockets and the hub's ssh configuration (`ssh_config`, written at each start, which every ssh of the hub reads with `-F`) in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance); machine release archives and the Agent SDK tarball for machines in `~/.veldr/cache/`; code-server downloads, local AI models and the downloaded AI runtime in `veldr/` of the user cache directory.
 
 On machines:
 

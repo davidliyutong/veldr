@@ -9,16 +9,29 @@ import { join } from 'node:path';
  * the password when the key was skipped; the password, then a one-time
  * code; whether to trust its key, then the password; nothing; or nothing
  * for a long time. */
-export type FakeMode = 'password' | 'key-then-password' | 'key-and-password' | 'password-then-otp' | 'hostkey' | 'none' | 'hang';
+export type FakeMode =
+  | 'password'
+  | 'key-then-password'
+  | 'key-and-password'
+  | 'password-then-otp'
+  | 'hostkey'
+  | 'hostkey-new'
+  | 'hostkey-other'
+  | 'none'
+  | 'hang';
 
 export const PASSWORD_PROMPT = "u@gpu's password:";
 export const PASSPHRASE_PROMPT = "Enter passphrase for key '/home/u/.ssh/id_ed25519':";
+/** The key the fake asks about in hostkey-new. */
+export const HOST_KEY_FINGERPRINT = 'SHA256:JyyutlTR7iGTjw2rtgkCWuVAs8lv7uw6gX7fzVtKLdI';
 /** What ssh asks after a wrong passphrase. */
 export const BAD_PASSPHRASE_PROMPT = 'Bad passphrase, try again for /home/u/.ssh/id_ed25519:';
 export const OTP_PROMPT = '(u@gpu) Verification code:';
 
 const SCRIPT = `#!/bin/sh
 d=$(dirname "$0")
+# ssh -G: how the target resolves (not counted as a run).
+if [ "$1" = -G ]; then printf 'hostname gpu\\nport 22\\nproxyjump none\\n'; exit 0; fi
 mode=$(cat "$d/mode")
 want=$(cat "$d/want")
 n=$(cat "$d/runs" 2>/dev/null || echo 0); echo $((n+1)) > "$d/runs"
@@ -48,6 +61,18 @@ password-then-otp)
   [ "$a" = "$(cat "$d/otp")" ] || denied;;
 hostkey)
   a=$(SSH_ASKPASS_PROMPT=confirm "$SSH_ASKPASS" "The authenticity of host 'gpu (10.0.0.1)' can't be established. Are you sure you want to continue connecting (yes/no/[fingerprint])? ") || { echo "Host key verification failed." >&2; exit 255; }
+  password;;
+hostkey-new)
+  a=$(SSH_ASKPASS_PROMPT=confirm "$SSH_ASKPASS" "The authenticity of host 'gpu (10.0.0.1)' can't be established.
+ED25519 key fingerprint is ${HOST_KEY_FINGERPRINT}.
+This key is not known by any other names.
+Are you sure you want to continue connecting (yes/no/[fingerprint])? ") && [ "$a" = yes ] || { echo "Host key verification failed." >&2; exit 255; }
+  echo "Warning: Permanently added 'gpu' (ED25519) to the list of known hosts." >&2
+  password;;
+hostkey-other)
+  a=$(SSH_ASKPASS_PROMPT=confirm "$SSH_ASKPASS" "The authenticity of host 'bastion (10.0.0.9)' can't be established.
+ED25519 key fingerprint is ${HOST_KEY_FINGERPRINT}.
+Are you sure you want to continue connecting (yes/no/[fingerprint])? ") && [ "$a" = yes ] || { echo "Host key verification failed." >&2; exit 255; }
   password;;
 esac
 exit 0

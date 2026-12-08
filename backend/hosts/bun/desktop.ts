@@ -18,6 +18,7 @@ import { noAudit } from '#kernel/audit.ts';
 import { settingsPath } from '#kernel/config/paths.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { controlDir as makeControlDir } from '#kernel/machines/transport/controldir.ts';
+import { hubSSHFor } from '#kernel/machines/transport/hubssh.ts';
 import { composeHub, hubFeatures, type Composed } from '#hosts/common/compose.ts';
 import type { DesktopControlChannel, HubStart, Port } from '#hosts/desktop/bridge.ts';
 import { startProblem } from '#hosts/desktop/check.ts';
@@ -48,6 +49,7 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
   const problem = startProblem(s);
   if (problem) throw new Error(problem);
   const controlDir = process.platform === 'win32' ? '' : makeControlDir(s.instance);
+  const hubSSH = hubSSHFor(s.nodeInstance, controlDir, logger);
   const payloads = await openPayloads({
     agentDir: s.agentDir ?? '',
     extDir: '',
@@ -58,6 +60,7 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
   const features = hubFeatures({
     payloads,
     controlDir,
+    hubSSH,
     verifyKey: s.verifyKey,
     pty: process.platform === 'win32' ? undefined : bunPty,
     codeServer: { seedDirs: s.seedDirs ?? [], offline: false, idle: 20 * 60_000 },
@@ -79,6 +82,7 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
     features,
     payloads,
     controlDir,
+    hubSSH,
     localMachineOnly: s.localMachineOnly,
     // The app's windows are its clients over stdio: its origin is the one
     // the guard lets in. Paired devices come over hublink once published.

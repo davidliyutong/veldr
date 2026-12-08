@@ -5,6 +5,8 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'failure.unexpected': '意外错误（{code}）。',
   'failure.withDetail': '{text}——{detail}',
   'error.file': '该文件有错误，请先修正。',
+  'error.host_key_forbidden': '只有管理员才能信任新的主机密钥。',
+  'error.host_key_mismatch': '登录现在询问的是另一个密钥，请重新查看。',
   'error.invalid_response': '提供方返回了无法识别的内容。',
   'error.locked': '此项已由命令行参数固定。',
   'error.network': '无法连接到 Hub。',

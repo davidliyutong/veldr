@@ -18,19 +18,29 @@
 // password), so a changed password is never offered twice and no account
 // is locked out by retries.
 import { randomBytes } from 'node:crypto';
-import type { Audit } from '#kernel/audit.ts';
+import type { Audit, Who } from '#kernel/audit.ts';
 import { Fail, failOf } from '#kernel/fail.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
-import type { Askpass, LoginResult, Prompt } from '#kernel/machines/transport/askpass.ts';
+import { TRUST_HOST_KEY, type Askpass, type LoginResult, type Prompt } from '#kernel/machines/transport/askpass.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { SSHSecrets, SSHUse, SSHVaultState } from '#features/vault/ops/ssh.ts';
 import type { SSHSecret, SSHSecretKind } from '#features/vault/store.ts';
 
 /** What a page is asked or told next: ssh's prompt to answer (remember:
- * whether its answer can be kept), or how the sign-in ended (saved: the
- * answer was kept; save_error: why it was not). */
+ * whether its answer can be kept; a host key never seen with its host and
+ * fingerprint, which only acceptHostKey answers), or how the sign-in ended
+ * (saved: the answer was kept; save_error: why it was not). */
 export type LoginStep =
-  | { login: string; prompt: { kind: 'password' | 'passphrase' | 'other'; text: string; remember: boolean } }
+  | {
+      login: string;
+      prompt: {
+        kind: 'password' | 'passphrase' | 'hostkey' | 'other';
+        text: string;
+        remember: boolean;
+        host?: string;
+        fingerprint?: string;
+      };
+    }
   | { done: true; ok: boolean; code?: string; detail?: string; saved?: boolean; save_error?: string };
 
 /** A machine's saved secrets as pages see them (one per kind; saved: the
@@ -129,6 +139,8 @@ export class SSHLogins {
         target: m.target,
         signal: login.stop.signal,
         timeoutMs: this.o.loginTimeoutMs ?? 5 * 60_000,
+        // A key never seen is the page's to accept (acceptHostKey).
+        hostKeys: true,
         ask: (prompt) =>
           new Promise<string | null>((resolve) => {
             // ssh asks one thing at a time; a prompt left unanswered is refused.
@@ -158,12 +170,34 @@ export class SSHLogins {
     if (!login || !p) throw new Fail('login_gone', 409, 'the sign-in ended or waits for no answer');
     login.pending = undefined;
     clearTimeout(p.timer);
+    // A host key is accepted only by acceptHostKey: an answer declines it.
+    if (p.prompt.hostKey) {
+      p.resolve(null);
+      return this.step(login);
+    }
     // An answer to the prompt asked again replaces the one before (it was
     // wrong); a kind answered at another prompt keeps the newest.
     const kind = p.prompt.kind;
     login.remember = login.remember.filter((r) => r.prompt !== p.prompt.text && r.kind !== kind);
     if (remember && savable(kind) && value !== '') login.remember.push({ kind, prompt: p.prompt.text, secret: value });
     p.resolve(value);
+    return this.step(login);
+  }
+
+  /** Trusts the host key a sign-in asks about, by its fingerprint, which
+   * must be the one asked: ssh is answered its own "yes" and adds the key
+   * to the hub's known hosts. The caller is one who may (an administrator:
+   * the route says). */
+  acceptHostKey(machine: string, id: string, fingerprint: string, who: Who | null = null): Promise<LoginStep> {
+    const login = this.logins.get(machine);
+    const p = login?.id === id ? login.pending : undefined;
+    if (!login || !p) throw new Fail('login_gone', 409, 'the sign-in ended or waits for no answer');
+    const asked = p.prompt.hostKey;
+    if (!asked || asked.fingerprint !== fingerprint) throw new Fail('host_key_mismatch', 409, 'the sign-in asks about no such key');
+    login.pending = undefined;
+    clearTimeout(p.timer);
+    this.o.audit.log(who, 'machine.ssh.hostkey_accepted', { machine, host: asked.host, fingerprint });
+    p.resolve(TRUST_HOST_KEY);
     return this.step(login);
   }
 
@@ -189,8 +223,12 @@ export class SSHLogins {
     for (;;) {
       if (login.done) return login.done;
       if (login.pending) {
-        const { kind, text } = login.pending.prompt;
-        // A host key is never asked (askpass.ts refuses it).
+        const { kind, text, hostKey } = login.pending.prompt;
+        if (hostKey)
+          return {
+            login: login.id,
+            prompt: { kind: 'hostkey', text, remember: false, host: hostKey.host, fingerprint: hostKey.fingerprint },
+          };
         return { login: login.id, prompt: { kind: kind === 'hostkey' ? 'other' : kind, text, remember: savable(kind) } };
       }
       await new Promise<void>((r) => (login.wake = r));

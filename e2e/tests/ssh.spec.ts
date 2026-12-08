@@ -10,6 +10,9 @@ import { TermClient } from '../harness/term';
 import { explorer, focusTerminal, newTerminalTab, run, terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 import type { Locator, Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { paths } from '../harness/paths';
 
 /** The SSH machine of the hub, once its state is `status`. */
 async function remote(inst: Instance, status = 'ready', timeout = 60_000) {
@@ -173,4 +176,34 @@ test('a chat on an SSH machine shows it offline and goes on, and nothing stays w
   await instance.stopHub();
   await waitFor(async () => (await pidOf(sshd, /node dial/)).length === 0, { what: 'node dial to end on the machine', timeout: 30_000 });
   await waitFor(async () => (await pidOf(sshd, mine)).length === 0, { what: 'the node to end on the machine', timeout: 45_000 });
+});
+
+test.describe('a machine whose host key the hub does not trust yet', () => {
+  test.use({ sshdOptions: { trusted: false } });
+
+  test("asks in the sign-in with the key's fingerprint, and trusts it in the hub's own known hosts only", async ({
+    app,
+    instance,
+    sshd,
+  }) => {
+    const userKnown = join(instance.home, '.ssh', 'known_hosts');
+    const before = readFileSync(userKnown, 'utf8');
+    await instance.api('POST', '/api/machines', { target: ALIAS, label: '' });
+    // The hub's ssh does not read the user's known hosts: it asks.
+    await remote(instance, 'auth_required');
+    await app
+      .locator('.machine')
+      .filter({ has: app.locator('.machine-label', { hasText: ALIAS }) })
+      .getByRole('button', { name: 'Sign in…' })
+      .click();
+    const dialog = app.getByRole('dialog', { name: `New host key · ${ALIAS}` });
+    await expect(dialog.locator('[data-fingerprint]')).toHaveText(sshd.fingerprint);
+    await dialog.getByRole('button', { name: 'Trust Key and Continue' }).click();
+    await remote(instance, 'ready');
+    // The key is in the hub's file, through ProxyJump-safe -F; the user's
+    // own file is as it was.
+    const hubKnown = readFileSync(join(instance.home, `.${paths.slug}-${instance.name}`, 'known_hosts'), 'utf8');
+    expect(hubKnown).toContain(sshd.hostKey.split(' ')[1]);
+    expect(readFileSync(userKnown, 'utf8')).toBe(before);
+  });
 });

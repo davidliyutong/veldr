@@ -5,11 +5,17 @@
 // Vault and never sends back.
 import { answer, jsonInit, request } from './api';
 
-export type PromptKind = 'password' | 'passphrase' | 'other';
+export type PromptKind = 'password' | 'passphrase' | 'hostkey' | 'other';
 
-/** What ssh asks next, or how the sign-in ended. */
+/** What ssh asks next, or how the sign-in ended. A host key never seen
+ * comes with its host and fingerprint, and may_accept: whether this page
+ * may trust it (an administrator). */
 export type LoginStep =
-  | { login: string; prompt: { kind: PromptKind; text: string; remember: boolean } }
+  | {
+      login: string;
+      prompt: { kind: PromptKind; text: string; remember: boolean; host?: string; fingerprint?: string };
+      may_accept?: boolean;
+    }
   | { done: true; ok: boolean; code?: string; detail?: string; saved?: boolean; save_error?: string };
 
 /** Whether the vault can keep or give a secret now. */
@@ -34,8 +40,10 @@ export const forgetSecret = async (m: string, kind?: SecretKind): Promise<{ remo
   answer<{ removed: boolean }>(await request(`${base(m)}/secret${kind ? `?kind=${kind}` : ''}`, { method: 'DELETE' }));
 
 /** Starts a sign-in (no login) or answers the prompt it waits on. */
-export const loginStep = async (m: string, body: { login?: string; value?: string; remember?: boolean } = {}): Promise<LoginStep> =>
-  answer<LoginStep>(await request(`${base(m)}/login`, jsonInit('POST', body)));
+export const loginStep = async (
+  m: string,
+  body: { login?: string; value?: string; remember?: boolean; accept_host_key?: string } = {},
+): Promise<LoginStep> => answer<LoginStep>(await request(`${base(m)}/login`, jsonInit('POST', body)));
 
 /** Ends a sign-in under way; failures do not matter (it ends by itself). */
 export const cancelLogin = (m: string, login?: string): void => {

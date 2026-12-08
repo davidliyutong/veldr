@@ -110,6 +110,42 @@ describe('ssh sign-in prompt', () => {
     expect(api.loginStep).toHaveBeenLastCalledWith('gpu', { login: 'L1', value: 'hunter2', remember: false });
   });
 
+  it('shows a key never seen with its fingerprint; only who may trusts it, by that fingerprint', async () => {
+    const FP = `SHA256:${'A'.repeat(43)}`;
+    const HOSTKEY = {
+      login: 'L1',
+      prompt: {
+        kind: 'hostkey',
+        text: "The authenticity of host 'gpu' can't be established.",
+        remember: false,
+        host: 'gpu (10.0.0.1)',
+        fingerprint: FP,
+      },
+      may_accept: true,
+    };
+    api.secretStatus.mockResolvedValue({ saved: null, vault: 'unlocked' });
+    api.loginStep.mockResolvedValueOnce(HOSTKEY).mockResolvedValueOnce(PASSWORD);
+    await open();
+    expect(q('.ssh-prompt')?.getAttribute('aria-label')).toBe(t('auth.title.hostkey', { machine: 'gpu-box' }));
+    expect(q('[data-row="hostkey"]')?.textContent).toContain('gpu (10.0.0.1)');
+    expect(q('[data-fingerprint]')?.textContent).toBe(FP);
+    // No field: nothing typed can answer it.
+    expect(q('.ssh-prompt input')).toBeNull();
+    await click(q('[data-action="trust"]')!);
+    await flush();
+    expect(api.loginStep).toHaveBeenLastCalledWith('gpu', { login: 'L1', accept_host_key: FP });
+    expect(q('.ssh-prompt-text')?.textContent).toBe("u@gpu's password:");
+
+    // A page that may not: it is told so and has no Trust.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    api.loginStep.mockReset();
+    api.loginStep.mockResolvedValueOnce({ ...HOSTKEY, may_accept: false });
+    await open();
+    expect(q('[data-hint="admin"]')?.textContent).toBe(t('auth.hostKey.adminOnly'));
+    expect(q('[data-action="trust"]')).toBeNull();
+  });
+
   it('offers no remembering for a one-time code or without a vault', async () => {
     api.secretStatus.mockResolvedValue({ saved: null, vault: 'unlocked' });
     api.loginStep.mockResolvedValueOnce({ login: 'L1', prompt: { kind: 'other', text: '(u@gpu) Verification code:', remember: false } });

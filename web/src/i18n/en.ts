@@ -307,6 +307,8 @@ export const en = {
     'This machine’s processor lacks SSE4.2, which the machine build needs (a virtual machine given QEMU’s default processor model is one: give it the host’s).',
   'machine.failure.libs_missing':
     'The machine build for musl needs libstdc++ and libgcc on this machine. On Alpine: apk add libstdc++ libgcc.',
+  'machine.failure.ssh_missing':
+    'This computer has no ssh, which the app runs to reach ssh machines. On Windows, add the optional feature “OpenSSH Client” (Settings › System › Optional features); on Linux, install the openssh-client package (Debian, Ubuntu) or openssh (Fedora, Arch, Alpine). The machine connects once it is there.',
   'machine.failure.build_unavailable':
     'The machine build could not be had: the machine could not download it from the release, and this computer has it neither in its machine build directory (--agent-dir) nor in its cache, nor could download it. Put the release’s machine build for this machine into that directory, or let this computer or the machine reach the release.',
   'machine.error.unknown': 'the machine is no longer there.',
@@ -753,6 +755,12 @@ export const en = {
   'auth.connecting': 'Connecting…',
   'auth.connect': 'Connect',
   'auth.unlock': 'Unlock',
+  'auth.title.hostkey': 'New host key · {machine}',
+  'auth.hostKey.new': 'ssh has never seen the key {host} presents. Its fingerprint:',
+  'auth.hostKey.check':
+    'Compare it with the machine’s own (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub on it). Once trusted, the app’s ssh connects to it without asking, and refuses another key in its place.',
+  'auth.hostKey.adminOnly': 'Only an administrator can trust a new key.',
+  'auth.hostKey.trust': 'Trust Key and Continue',
   'auth.continue': 'Continue',
   'auth.again': 'Try again',
   'auth.useTerminal': 'Use the terminal…',
@@ -767,7 +775,8 @@ export const en = {
   'auth.saved': 'Saved the sign-in for {machine} in the Variable Vault.',
   'auth.notSaved': 'Signed in to {machine}, but the sign-in was not saved: {detail}',
   'auth.failed.denied': 'The machine refused the sign-in.',
-  'auth.failed.host_key': 'The machine’s host key is new or has changed. Confirm it in the terminal.',
+  'auth.failed.host_key':
+    'The machine’s host key is not one the app trusts: it was not trusted, or it changed. If the machine’s key changed on purpose, remove its old key in Settings › Machines › Known Hosts and sign in again.',
   'auth.failed.timeout': 'The sign-in took too long.',
   'auth.failed.cancelled': 'The sign-in was cancelled.',
   'auth.failed.failed': 'ssh could not sign in.',
@@ -858,6 +867,17 @@ export const en = {
   'settings.machine.editTarget': 'Edit',
   'settings.machine.saveTarget': 'Save',
   'settings.machine.status': 'Connection',
+  'settings.knownHosts.title': 'Known Hosts',
+  'settings.knownHosts.desc':
+    'The host keys the app’s ssh trusts, apart from your own ssh’s ({file}). A key is added when an administrator trusts it in a machine’s sign-in; remove one whose machine changed its key on purpose, and sign in to it again.',
+  'settings.knownHosts.none': 'No host keys yet.',
+  'settings.knownHosts.hashed': 'A hashed host name',
+  'settings.knownHosts.revoked': 'Revoked',
+  'settings.knownHosts.ca': 'Certificate authority',
+  'settings.knownHosts.remove': 'Remove Key…',
+  'settings.knownHosts.removeTitle': 'Remove the key of {names}?',
+  'settings.knownHosts.removeMessage':
+    'The app’s ssh no longer trusts it: a machine that presents it is asked about again at its next sign-in. Your own ssh’s known hosts are not touched.',
   'settings.machine.secret': 'Saved sign-in',
   'settings.machine.secret.password': 'Password saved',
   'settings.machine.secret.passphrase': 'Key passphrase saved',

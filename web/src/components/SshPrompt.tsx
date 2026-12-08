@@ -3,7 +3,10 @@
 // one-time code) to this dialog one question at a time (lib/sshLogin.ts).
 // A password or passphrase can be remembered: the hub keeps it sealed in
 // the Variable Vault once ssh has authenticated and signs in with it from
-// then on. What the prompt cannot do (a new host key) the terminal does.
+// then on. A key ssh has never seen is shown with its fingerprint, and an
+// administrator may trust it here: ssh adds it to the hub's own known
+// hosts. A key that changed is refused, and
+// its old entry is removed in Settings › Machines.
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { ApiError, codeText, errorText } from '../lib/api';
@@ -98,6 +101,21 @@ export function SshPrompt({ m, label, onTerminal, onClose }: { m: string; label:
   const submit = () => {
     const here = live.current;
     if (!prompt || busy) return;
+    // A host key: trusted by its fingerprint, which only this button sends.
+    if (prompt.prompt.kind === 'hostkey') {
+      if (!prompt.may_accept || !prompt.prompt.fingerprint) return;
+      setBusy(true);
+      void loginStep(m, { login: prompt.login, accept_host_key: prompt.prompt.fingerprint }).then(
+        (s) => here.open && take(s),
+        (e) => {
+          if (!here.open) return;
+          setBusy(false);
+          setPrompt(undefined);
+          setError(errorText(e));
+        },
+      );
+      return;
+    }
     // A password or passphrase is never empty; another answer may be.
     if (!value && prompt.prompt.kind !== 'other') return;
     setBusy(true);
@@ -117,9 +135,16 @@ export function SshPrompt({ m, label, onTerminal, onClose }: { m: string; label:
   const lockedSaved = status?.saved && status.vault === 'locked';
   return (
     <Dialog
-      title={t(kind === 'passphrase' ? 'auth.title.passphrase' : kind === 'other' ? 'auth.title.other' : 'auth.title.password', {
-        machine: label,
-      })}
+      title={t(
+        kind === 'passphrase'
+          ? 'auth.title.passphrase'
+          : kind === 'hostkey'
+            ? 'auth.title.hostkey'
+            : kind === 'other'
+              ? 'auth.title.other'
+              : 'auth.title.password',
+        { machine: label },
+      )}
       onCancel={onClose}
       onSubmit={(e) => {
         e.preventDefault();
@@ -134,7 +159,20 @@ export function SshPrompt({ m, label, onTerminal, onClose }: { m: string; label:
             {t('auth.savedLocked')}
           </div>
         )}
-        {prompt ? (
+        {prompt?.prompt.kind === 'hostkey' ? (
+          <div className="ssh-hostkey" data-row="hostkey">
+            <div>{t('auth.hostKey.new', { host: prompt.prompt.host ?? label })}</div>
+            <code className="ssh-hostkey-fp" data-fingerprint={prompt.prompt.fingerprint}>
+              {prompt.prompt.fingerprint}
+            </code>
+            <div className="muted small">{t('auth.hostKey.check')}</div>
+            {!prompt.may_accept && (
+              <div className="muted small" data-hint="admin">
+                {t('auth.hostKey.adminOnly')}
+              </div>
+            )}
+          </div>
+        ) : prompt ? (
           <>
             <label>
               <span className="ssh-prompt-text">{prompt.prompt.text}</span>
@@ -189,7 +227,13 @@ export function SshPrompt({ m, label, onTerminal, onClose }: { m: string; label:
         <button type="button" onClick={onClose}>
           {t('dialog.cancel')}
         </button>
-        {prompt ? (
+        {kind === 'hostkey' ? (
+          prompt?.may_accept && (
+            <button type="submit" className="primary" data-action="trust" disabled={busy}>
+              {t('auth.hostKey.trust')}
+            </button>
+          )
+        ) : prompt ? (
           <button type="submit" className="primary" disabled={busy || (!value && kind !== 'other')}>
             {t(kind === 'passphrase' ? 'auth.unlock' : kind === 'other' ? 'auth.continue' : 'auth.connect')}
           </button>

@@ -811,6 +811,16 @@
       "kind": "http"
     },
     {
+      "method": "GET",
+      "path": "/api/machines/known-hosts",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/machines/known-hosts/:id",
+      "kind": "http"
+    },
+    {
       "method": "PUT",
       "path": "/api/machines/order",
       "kind": "http"
@@ -1895,6 +1905,8 @@
     "handshake_failed",
     "has_passphrase",
     "host_key",
+    "host_key_forbidden",
+    "host_key_mismatch",
     "host_not_allowed",
     "hub_not_running",
     "internal",

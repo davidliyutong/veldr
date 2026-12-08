@@ -4,23 +4,15 @@
 // The node reports them in its Info: the hub knows a machine is the one it
 // was by them (a kept port forward, features/browser/forwards.ts), over the
 // connection ssh already checked against its known hosts.
-import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fingerprintOf } from '#shared/lib/sshkey.ts';
+
+export { fingerprintOf };
 
 const DIR = '/etc/ssh';
 /** At most this many keys are told (a machine has three or four). */
 const MAX_KEYS = 8;
-
-/** A public key line's fingerprint ("ssh-ed25519 AAAA… comment"); undefined
- * for a line that is none. */
-export function fingerprintOf(line: string): string | undefined {
-  const blob = line.trim().split(/\s+/)[1];
-  if (!blob || !/^[A-Za-z0-9+/]+={0,2}$/.test(blob)) return undefined;
-  const raw = Buffer.from(blob, 'base64');
-  if (raw.length < 16) return undefined;
-  return `SHA256:${createHash('sha256').update(raw).digest('base64').replace(/=+$/, '')}`;
-}
 
 let cached: string[] | undefined;
 

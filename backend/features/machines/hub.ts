@@ -19,9 +19,11 @@ import type { Caller } from '#kernel/access/caller.ts';
 import type { Page } from '#kernel/pages.ts';
 import { Askpass } from '#kernel/machines/transport/askpass.ts';
 import { authCommand } from '#kernel/machines/transport/ssh.ts';
+import type { HubSSH } from '#kernel/machines/transport/hubssh.ts';
+import { knownHosts, readKnownHosts, removeKnownHost } from '#kernel/machines/transport/knownhosts.ts';
 import type { SpawnPty } from '#kernel/pty.ts';
 import type { SSHSecrets } from '#features/vault/ops/ssh.ts';
-import { MAX_ANSWER, SSHLogins, type SSHLoginsOptions } from './sshlogin.ts';
+import { MAX_ANSWER, SSHLogins, type LoginStep, type SSHLoginsOptions } from './sshlogin.ts';
 import { read as readSSHConfig, type Host } from './sshconfig.ts';
 
 /** A label: short, without control characters (no odd bytes in the audit
@@ -71,6 +73,8 @@ export interface MachinesFeatureOptions {
   /** The directory of ssh's control sockets; "" where ssh shares no
    * connections (Windows): there is no login in the UI then. */
   controlDir: string;
+  /** The hub's own ssh configuration and known hosts (hubssh.ts). */
+  hubSSH?: HubSSH;
   /** Terminals on the hub's host, for the ssh login; undefined where the
    * host has none. */
   pty?: SpawnPty;
@@ -153,7 +157,7 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
       // a secret the user saved in the vault (sshlogin.ts). The hosts' dial
       // asks for the latter when ssh could not authenticate without the user.
       const logins = new SSHLogins({
-        askpass: o.askpass ?? new Askpass({ dir: o.controlDir }),
+        askpass: o.askpass ?? new Askpass({ dir: o.controlDir, hubSSH: o.hubSSH }),
         secrets: () => o.secrets?.(),
         audit: ctx.audit,
         logger: ctx.logger,
@@ -210,6 +214,26 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
           return c.json(m.state(), 201);
         },
       );
+
+      // The hub's own known hosts (hubssh.ts): the keys its ssh trusts,
+      // which an administrator sees and removes one of (a machine whose key
+      // changed is refused until its old key goes). Hosts hashed in the
+      // file are listed by their key only.
+      api.get('/machines/known-hosts', ctx.writable, (c) => {
+        if (!atLeast(c.var.level, 'admin')) throw new Fail('forbidden', 403, "the hub's known hosts are an administrator's");
+        const file = o.hubSSH?.knownHosts ?? '';
+        c.header('Cache-Control', 'no-store');
+        return c.json({ file, hosts: file ? knownHosts(readKnownHosts(file)) : [] });
+      });
+      api.delete('/machines/known-hosts/:id', ctx.admin('known_host_remove'), (c) => {
+        const file = o.hubSSH?.knownHosts ?? '';
+        const id = c.req.param('id');
+        if (!/^[0-9a-f]{16}$/.test(id)) throw new Fail('invalid', 400, 'id: a known host entry');
+        const entry = file ? knownHosts(readKnownHosts(file)).find((h) => h.id === id) : undefined;
+        if (!entry) throw new Fail('not_found', 404, 'no such known host');
+        Object.assign(c.var.audit, { fingerprint: entry.fingerprint, hosts: entry.hashed ? ['(hashed)'] : entry.hosts });
+        return c.json({ removed: saving(() => removeKnownHost(file, id)) });
+      });
 
       // Puts the machines in an order, each once; every page gets the list.
       api.put(
@@ -317,6 +341,16 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
       // passphrase in the vault once ssh has authenticated. Each answer is
       // the next prompt or how the sign-in ended; a secret is in no answer,
       // audit record or log.
+      //
+      // A host key never seen is trusted by `accept_host_key`, its
+      // fingerprint, and only by an administrator: whoever trusts it vouches
+      // for every connection to the machine from then on, the hub's
+      // machines are an administrator's to vouch for, and the terminal
+      // sign-in refuses a new key to everyone else (/auth). A paired
+      // administrator sees the fingerprint relayed by the hub it paired
+      // with, which is not who it guards against (whoever is between the
+      // hub and the machine). Others are told the question (may_accept
+      // false) and may decline it.
       one.post(
         '/auth/login',
         ctx.mutating('ssh.login'),
@@ -325,6 +359,7 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
             login: z.string().max(64).optional(),
             value: z.string().max(MAX_ANSWER).optional().default(''),
             remember: z.boolean().optional().default(false),
+            accept_host_key: z.string().max(64).optional(),
           }),
           { limit: 16 << 10, code: 'invalid' },
         ),
@@ -332,13 +367,24 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
           const m = loginTarget(c);
           const body = c.req.valid('json');
           c.var.audit.target = m.target;
-          c.var.audit.step = body.login ? 'answer' : 'start';
-          const step = await (body.login ? logins.answer(m.id, body.login, body.value, body.remember) : logins.start(m));
+          const mayAccept = atLeast(c.var.level, 'admin');
+          let step: LoginStep;
+          if (body.login && body.accept_host_key !== undefined) {
+            c.var.audit.step = 'host_key';
+            if (!mayAccept) throw new Fail('host_key_forbidden', 403, 'a host key is trusted by an administrator');
+            c.var.audit.fingerprint = body.accept_host_key;
+            step = await logins.acceptHostKey(m.id, body.login, body.accept_host_key, c.var.who);
+          } else {
+            c.var.audit.step = body.login ? 'answer' : 'start';
+            step = await (body.login ? logins.answer(m.id, body.login, body.value, body.remember) : logins.start(m));
+          }
           if ('done' in step) {
             Object.assign(c.var.audit, { ok: step.ok, ...(step.code ? { code: step.code } : {}), ...(step.saved ? { saved: true } : {}) });
             if (step.ok) m.wake();
-          } else c.var.audit.prompt = step.prompt.kind;
-          return c.json(step);
+            return c.json(step);
+          }
+          c.var.audit.prompt = step.prompt.kind;
+          return c.json(step.prompt.kind === 'hostkey' ? { ...step, may_accept: mayAccept } : step);
         },
       );
 
@@ -347,7 +393,7 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
         c.json({ cancelled: logins.cancel(c.var.machine.id, c.req.query('login') || undefined) }),
       );
 
-      one.get('/auth', ctx.writable, (c) => {
+      one.get('/auth', ctx.writable, async (c) => {
         const m = c.var.machine;
         if (m.kind !== 'ssh') throw new Fail('not_ssh', 400, 'not an ssh machine');
         // A stored target validTarget refuses never reaches ssh.
@@ -359,8 +405,12 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
         const rows = Number(c.req.query('rows'));
         const size = cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000 ? { cols, rows } : { cols: 100, rows: 24 };
         const spawn = o.pty;
+        await o.hubSSH?.ready();
         return c.env.upgrade((ch) => {
-          const pty = spawn(authCommand(o.controlDir, m.target), size);
+          // ssh asks the terminal about a key never seen: only an
+          // administrator may trust one there, as in the prompt.
+          const strict = atLeast(c.var.level, 'admin') ? [] : ['-o', 'StrictHostKeyChecking=yes'];
+          const pty = spawn(authCommand(o.controlDir, m.target, [...(o.hubSSH?.args() ?? []), ...strict]), size);
           let last = Date.now();
           pty.onData((d) => {
             last = Date.now();

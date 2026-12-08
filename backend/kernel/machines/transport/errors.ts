@@ -15,6 +15,8 @@ export const DeployCode = {
    * the hub has it neither in its directory, its cache nor its own
    * executable, and cannot download it either. */
   BuildUnavailable: 'build_unavailable',
+  /** The hub's own host has no ssh to reach the machine with. */
+  SSHMissing: 'ssh_missing',
 } as const;
 export type DeployCode = (typeof DeployCode)[keyof typeof DeployCode];
 

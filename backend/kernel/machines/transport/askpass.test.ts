@@ -6,10 +6,10 @@ import { readdirSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
-import { Askpass, classifyPrompt, dialWithLogin, type Prompt } from './askpass.ts';
+import { Askpass, classifyPrompt, dialWithLogin, unknownHost, type Prompt } from './askpass.ts';
 import { AuthRequiredError } from './ssh.ts';
 import { ASKPASS_SOCK, ASKPASS_TOKEN } from './askpass-client.ts';
-import { fakeSSH, OTP_PROMPT, PASSPHRASE_PROMPT, PASSWORD_PROMPT } from './testdata/fakessh.ts';
+import { fakeSSH, HOST_KEY_FINGERPRINT, OTP_PROMPT, PASSPHRASE_PROMPT, PASSWORD_PROMPT } from './testdata/fakessh.ts';
 
 test('prompts', () => {
   const kinds = (list: Array<[string, string?]>) => list.map(([t, hint]) => classifyPrompt(t, hint));
@@ -135,6 +135,52 @@ describe.skipIf(process.platform === 'win32')('sign-in', () => {
       },
     });
     expect([r.ok, r.code, asked]).toEqual([false, 'host_key', []]);
+  });
+
+  test("a key never seen is asked about with its fingerprint when the sign-in takes it, and only ssh's yes trusts it", async () => {
+    const { ssh, askpass } = setup();
+    ssh.server('hostkey-new', { password: 'right' });
+    // Without hostKeys it is refused as before.
+    let asked: Prompt[] = [];
+    let r = await askpass.login({ target: 'u@gpu', ask: async (p) => (asked.push(p), 'yes') });
+    expect([r.ok, r.code, asked]).toEqual([false, 'host_key', []]);
+    // With it, the page's words never reach ssh: anything but yes declines.
+    asked = [];
+    r = await askpass.login({
+      target: 'u@gpu',
+      hostKeys: true,
+      ask: async (p) => (asked.push(p), p.kind === 'hostkey' ? 'Yes!' : 'right'),
+    });
+    expect([r.ok, r.code]).toEqual([false, 'host_key']);
+    expect(asked.map((p) => [p.kind, p.hostKey])).toEqual([['hostkey', { host: 'gpu (10.0.0.1)', fingerprint: HOST_KEY_FINGERPRINT }]]);
+    asked = [];
+    r = await askpass.login({ target: 'u@gpu', hostKeys: true, ask: async (p) => (asked.push(p), p.kind === 'hostkey' ? 'yes' : 'right') });
+    expect(r.ok).toBe(true);
+    expect(asked.map((p) => p.kind)).toEqual(['hostkey', 'password']);
+    // A question without one fingerprint, or about a key that changed, is never asked.
+    ssh.server('hostkey', { password: 'right' });
+    asked = [];
+    r = await askpass.login({ target: 'u@gpu', hostKeys: true, ask: async (p) => (asked.push(p), 'yes') });
+    expect([r.ok, r.code, asked]).toEqual([false, 'host_key', []]);
+  });
+
+  test('tells a question about a key never seen from every other', () => {
+    const q = (fp = HOST_KEY_FINGERPRINT) =>
+      `The authenticity of host '[gpu]:2222 ([10.0.0.1]:2222)' can't be established.\nED25519 key fingerprint is ${fp}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?`;
+    expect(unknownHost(q())).toEqual({ host: '[gpu]:2222 ([10.0.0.1]:2222)', fingerprint: HOST_KEY_FINGERPRINT });
+    expect(unknownHost(q('MD5:aa:bb'))).toBeUndefined();
+    // A key of another type for a host whose key is known.
+    expect(
+      unknownHost(
+        `The authenticity of host 'gpu (10.0.0.1)' can't be established\nbut keys of different type are already known for this host.\nECDSA key fingerprint is ${HOST_KEY_FINGERPRINT}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?`,
+      ),
+    ).toBeUndefined();
+    expect(unknownHost(`${q()}\nRSA key fingerprint is SHA256:${'b'.repeat(43)}.`)).toBeUndefined();
+    expect(
+      unknownHost(
+        `Warning: the ECDSA host key for 'gpu' differs from the key for the IP address '10.0.0.1'\nOffending key for IP in /k:1\nMatching host key in /k:2\nAre you sure you want to continue connecting (yes/no)?`,
+      ),
+    ).toBeUndefined();
   });
 
   test('a skipped passphrase, then the password; a one-time code after it', async () => {

@@ -981,3 +981,16 @@
   gap: 10px;
   padding: 4px 0;
 }
+
+/* Settings › Machines › Known Hosts (KnownHosts.tsx): the hosts, and each
+   key's type and fingerprint read character by character. */
+.known-hosts {
+  flex-wrap: wrap;
+}
+.known-hosts .ui-list {
+  flex-basis: 100%;
+}
+.known-hosts-fp {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+}

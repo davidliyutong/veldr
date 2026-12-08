@@ -14,8 +14,8 @@
 // whose runner is gone. No other container or image is touched.
 
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -85,13 +85,22 @@ function freePort(): Promise<number> {
 export class SSHMachine {
   readonly container: string;
   readonly hostname: string;
+  /** The container's host key ("ssh-ed25519 AAAA…") and its fingerprint,
+   * once it runs. */
+  hostKey = '';
+  fingerprint = '';
+  /** Whether the hub's own known hosts have the key (an administrator
+   * trusted it), as for every test but those of trusting it. */
+  private readonly trusted: boolean;
   port = 0;
   private removed = false;
 
   private constructor(
     private inst: Instance,
     private image = IMAGE,
+    trusted = true,
   ) {
+    this.trusted = trusted;
     const id = randomBytes(4).toString('hex');
     this.container = `${paths.slug}-e2e-${id}`;
     this.hostname = `sshd-${id}`;
@@ -99,9 +108,9 @@ export class SSHMachine {
 
   /** Starts a container for the instance and writes the instance's ssh
    * setup for it; answers once ssh signs in. */
-  static async start(inst: Instance, options: { image?: string } = {}): Promise<SSHMachine> {
+  static async start(inst: Instance, options: { image?: string; trusted?: boolean } = {}): Promise<SSHMachine> {
     sshUnavailable();
-    const m = new SSHMachine(inst, options.image);
+    const m = new SSHMachine(inst, options.image, options.trusted ?? true);
     try {
       await m.launch();
     } catch (e) {
@@ -156,7 +165,20 @@ export class SSHMachine {
       timeout: 20_000,
     });
     const hostKey = (await this.root('cat /etc/ssh/ssh_host_ed25519_key.pub')).trim().split(/\s+/).slice(0, 2).join(' ');
+    this.hostKey = hostKey;
+    this.fingerprint = `SHA256:${createHash('sha256')
+      .update(Buffer.from(hostKey.split(' ')[1]!, 'base64'))
+      .digest('base64')
+      .replace(/=+$/, '')}`;
     writeFileSync(join(dir, 'known_hosts'), `${ALIAS} ${hostKey}\n`, { mode: 0o600 });
+    // The hub's ssh trusts its own known hosts only (backend/kernel/
+    // machines/transport/hubssh.ts), which the hub makes at its start: the
+    // key goes there once it is, as after an administrator trusted it.
+    if (this.trusted) {
+      const hubKnown = join(this.inst.home, `.${paths.slug}-${this.inst.name}`, 'known_hosts');
+      await waitFor(async () => existsSync(hubKnown), { what: "the hub's known hosts", timeout: 20_000 });
+      appendFileSync(hubKnown, `${ALIAS} ${hostKey}\n`);
+    }
     const config = [
       `Host ${ALIAS}`,
       `  HostName 127.0.0.1`,

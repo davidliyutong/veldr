@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { Registry } from '#kernel/machines/registry.ts';
 import { LOCAL_ID, type Spec } from '#kernel/machines/spec.ts';
 import { Askpass } from '#kernel/machines/transport/askpass.ts';
-import { fakeSSH, OTP_PROMPT, PASSWORD_PROMPT, type FakeSSH } from '#kernel/machines/transport/testdata/fakessh.ts';
+import { fakeSSH, HOST_KEY_FINGERPRINT, OTP_PROMPT, PASSWORD_PROMPT, type FakeSSH } from '#kernel/machines/transport/testdata/fakessh.ts';
 import { localSpec, sshSpec, testHub, testMachines } from '#kernel/testing.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { vaultFeature } from '#features/vault/hub.ts';
@@ -38,7 +38,7 @@ interface F {
   stored(): Array<{ machine: string; kind: string }>;
 }
 
-async function fixture(o: { controlDir?: string; passphrase?: boolean } = {}): Promise<F> {
+async function fixture(o: { controlDir?: string; passphrase?: boolean; other?: 'view' | 'operate' } = {}): Promise<F> {
   const dir = tempDir('sshlogin-');
   const ssh = fakeSSH(tempDir('fakessh-'));
   const vaultPath = join(tempDir('vault-'), 'vault.json');
@@ -47,7 +47,7 @@ async function fixture(o: { controlDir?: string; passphrase?: boolean } = {}): P
   const machines = testMachines([localSpec(), GPU], { registry: reg });
   // Each hub has its own vault (a feature is set up once); the viewer's
   // only shows what a viewer is refused.
-  const make = (level: 'admin' | 'view', path: string, ms: typeof machines) => {
+  const make = (level: 'admin' | 'operate' | 'view', path: string, ms: typeof machines) => {
     const vault = vaultFeature({ path, store: { kdf: { time: 1, memory: 8 << 10, threads: 1 } }, accessLog: { db: '' } });
     return testHub({
       features: [
@@ -66,7 +66,11 @@ async function fixture(o: { controlDir?: string; passphrase?: boolean } = {}): P
     });
   };
   const hub = make('admin', vaultPath, machines);
-  const viewer = make('view', join(tempDir('vault-'), 'vault.json'), testMachines([localSpec(), GPU]));
+  // The other hub's user: a viewer, or an operator (sharing the machines).
+  const viewer =
+    o.other === 'operate'
+      ? make('operate', join(tempDir('vault-'), 'vault.json'), machines)
+      : make('view', join(tempDir('vault-'), 'vault.json'), testMachines([localSpec(), GPU]));
   const f: F = {
     ssh,
     vaultPath,
@@ -238,6 +242,56 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
     expect((await f.call('DELETE', '/api/m/gpu/auth/secret?kind=password')).json).toEqual({ removed: true });
     expect(f.stored().map((e) => e.kind)).toEqual(['passphrase']);
     expect((await f.call('DELETE', '/api/m/gpu/auth/secret?kind=otp')).status).toBe(400);
+  });
+
+  test('a key never seen is trusted in the sign-in by an administrator only, by the key asked about', async () => {
+    const f = await fixture({ other: 'operate' });
+    f.ssh.server('hostkey-new', { password: SECRET });
+    // An operator is told the question, with the key, and may not trust it.
+    let step = (await f.call('POST', '/api/m/gpu/auth/login', {}, true)).json;
+    expect(step.prompt).toEqual({
+      kind: 'hostkey',
+      text: expect.stringContaining('authenticity'),
+      remember: false,
+      host: 'gpu (10.0.0.1)',
+      fingerprint: HOST_KEY_FINGERPRINT,
+    });
+    expect(step.may_accept).toBe(false);
+    const refused = await f.call('POST', '/api/m/gpu/auth/login', { login: step.login, accept_host_key: HOST_KEY_FINGERPRINT }, true);
+    expect([refused.status, refused.json.error]).toEqual([403, 'host_key_forbidden']);
+    // An answer declines it: words never reach ssh's question.
+    const declined = (await f.call('POST', '/api/m/gpu/auth/login', { login: step.login, value: 'yes' }, true)).json;
+    expect([declined.done, declined.ok, declined.code]).toEqual([true, false, 'host_key']);
+
+    // An administrator (a paired device as well as the app's own window)
+    // may trust it, by the key asked about only.
+    step = (await f.call('POST', '/api/m/gpu/auth/login', {})).json;
+    expect(step.may_accept).toBe(true);
+    const other = await f.call('POST', '/api/m/gpu/auth/login', { login: step.login, accept_host_key: `SHA256:${'x'.repeat(43)}` });
+    expect([other.status, other.json.error]).toEqual([409, 'host_key_mismatch']);
+    step = (await f.call('POST', '/api/m/gpu/auth/login', { login: step.login, accept_host_key: HOST_KEY_FINGERPRINT })).json;
+    expect(step.prompt.kind).toBe('password');
+    const done = (await f.call('POST', '/api/m/gpu/auth/login', { login: step.login, value: SECRET })).json;
+    expect([done.done, done.ok]).toEqual([true, true]);
+    // Who trusted it, and what, are in the audit log.
+    const records = f.hub.audit.records();
+    expect(records.find((r) => r.event === 'machine.ssh.hostkey_accepted')).toMatchObject({
+      machine: 'gpu',
+      host: 'gpu (10.0.0.1)',
+      fingerprint: HOST_KEY_FINGERPRINT,
+    });
+    expect(records.find((r) => r.event === 'machine.ssh.login' && r.step === 'host_key' && r.status === 200)).toMatchObject({
+      fingerprint: HOST_KEY_FINGERPRINT,
+    });
+    // A saved secret's sign-in never trusts a key.
+    expect(f.audited().match(/hostkey_accepted/g)).toHaveLength(1);
+  });
+
+  test("a question about another host than the target's (a ProxyCommand's own ssh) is never asked", async () => {
+    const f = await fixture();
+    f.ssh.server('hostkey-other', { password: SECRET });
+    const step = (await f.call('POST', '/api/m/gpu/auth/login', {})).json;
+    expect([step.done, step.ok, step.code]).toEqual([true, false, 'host_key']);
   });
 
   test('one-time codes are never kept', async () => {

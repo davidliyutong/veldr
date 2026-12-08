@@ -27,6 +27,7 @@ import { Guard } from '#kernel/http/guard.ts';
 import { cloudUrlRefusal, parseListenAddress } from '#kernel/hublink/listen.ts';
 import { validTarget, MAX_TARGET_LEN } from '#kernel/machines/spec.ts';
 import { controlDir as makeControlDir } from '#kernel/machines/transport/controldir.ts';
+import { hubSSHFor } from '#kernel/machines/transport/hubssh.ts';
 import { composeHub, hubFeatures } from '#hosts/common/compose.ts';
 import { openPayloads } from './payloads.ts';
 import { dirsFor } from '#shared/host/hostdirs.ts';
@@ -134,6 +135,7 @@ export async function serve(argv: string[]): Promise<void> {
       );
 
   const controlDir = process.platform === 'win32' ? '' : makeControlDir(instance);
+  const hubSSH = hubSSHFor(nodeInstance, controlDir, logger);
   const payloads = await openPayloads({ agentDir: f['agent-dir'], extDir: f['ext-dir'], logger });
   let codeServerIdle: number;
   try {
@@ -144,6 +146,7 @@ export async function serve(argv: string[]): Promise<void> {
   const features = hubFeatures({
     payloads,
     controlDir,
+    hubSSH,
     // Paired remote sessions derive a per-session verify key from the Noise
     // handshake hash; desktop stdio proofs belong to `<slug> desktop`.
     verifyKey: '',
@@ -210,6 +213,7 @@ export async function serve(argv: string[]): Promise<void> {
     flags: settingValues,
     payloads,
     controlDir,
+    hubSSH,
     localMachineOnly: false,
     ssh: f.ssh,
     only: f.machine,

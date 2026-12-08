@@ -78,7 +78,7 @@ interface TestFixtures {
    * the test skips without Docker. */
   sshd: SSHMachine;
   /** What the SSH fixture launches (test.use). */
-  sshdOptions: { image?: string };
+  sshdOptions: { image?: string; trusted?: boolean };
   /** What the standalone desktop fixture launches the app with (test.use). */
   desktopOptions: DesktopOptions;
   /** Standalone all-in-one desktop app on an instance of its own (harness/desktop.ts). */

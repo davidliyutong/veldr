@@ -49,6 +49,9 @@ export class SSHTimeoutError extends Error {
 export interface SSHOptions {
   target: string;
   controlDir: string;
+  /** The options every ssh of the hub takes first: its own configuration
+   * (hubssh.ts HubSSH.args); none in tests. */
+  config?: readonly string[];
   builds: BuildSource;
   logger: Logger;
   /** Selects the agent's state directory (brand.dataDir). */
@@ -177,8 +180,8 @@ export function checkRuntimeRuns(p: Probe): void {
  * an interactive authentication (authCommand) be reused by the BatchMode
  * connections that follow; without a controlDir (Windows) every connection
  * authenticates on its own. */
-export function sshArgs(controlDir: string, batch: boolean): string[] {
-  const args: string[] = [];
+export function sshArgs(controlDir: string, batch: boolean, config: readonly string[] = []): string[] {
+  const args: string[] = [...config];
   if (controlDir) args.push('-o', 'ControlMaster=auto', '-o', `ControlPath=${join(controlDir, '%C')}`, '-o', 'ControlPersist=600');
   args.push('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=5');
   if (batch) args.push('-o', 'BatchMode=yes', '-o', 'NumberOfPasswordPrompts=0');
@@ -187,8 +190,8 @@ export function sshArgs(controlDir: string, batch: boolean): string[] {
 }
 
 /** Run in an interactive terminal to authenticate a target. */
-export function authCommand(controlDir: string, target: string): string[] {
-  return ['ssh', ...sshArgs(controlDir, false), '-t', '--', target, `echo ${NAME}: authenticated; sleep 1`];
+export function authCommand(controlDir: string, target: string, config: readonly string[] = []): string[] {
+  return ['ssh', ...sshArgs(controlDir, false, config), '-t', '--', target, `echo ${NAME}: authenticated; sleep 1`];
 }
 
 /** ssh's arguments: options, then "--", so that ssh reads no option after
@@ -204,12 +207,12 @@ export const shQuote = (s: string): string => `'${s.replaceAll("'", `'"'"'`)}'`;
 export const remoteSh = (script: string): string => `exec /bin/sh -c ${shQuote(script)}`;
 
 /** ssh's arguments for running a script on the target. */
-export const runArgs = (o: Pick<SSHOptions, 'controlDir' | 'target'>, script: string): string[] =>
-  sshCommand(['-T', ...sshArgs(o.controlDir, true)], o.target, remoteSh(script));
+export const runArgs = (o: Pick<SSHOptions, 'controlDir' | 'target' | 'config'>, script: string): string[] =>
+  sshCommand(['-T', ...sshArgs(o.controlDir, true, o.config)], o.target, remoteSh(script));
 
 /** ssh's arguments for stopping the target's control master. */
-export const stopArgs = (o: Pick<SSHOptions, 'controlDir' | 'target'>): string[] =>
-  sshCommand(['-o', `ControlPath=${join(o.controlDir, '%C')}`, '-O', 'stop'], o.target);
+export const stopArgs = (o: Pick<SSHOptions, 'controlDir' | 'target' | 'config'>): string[] =>
+  sshCommand([...(o.config ?? []), '-o', `ControlPath=${join(o.controlDir, '%C')}`, '-O', 'stop'], o.target);
 
 const lastLines = (s: string, n: number) => s.trim().split('\n').slice(-n).join('\n');
 
@@ -296,7 +299,15 @@ export function counted(bytes: Buffer, onSent: (sent: number) => void, chunk = 6
  * Sessions already open through it keep running. */
 export async function stopMaster(o: SSHOptions): Promise<void> {
   if (!o.controlDir) return;
-  const r = await execa('ssh', stopArgs(o), { ...SSH_OPTIONS, all: true, timeout: 5000 });
+  let args: string[];
+  try {
+    args = stopArgs(o);
+  } catch (e) {
+    // The hub's ssh configuration is refused (hubssh.ts): no ssh runs.
+    o.logger(`ssh ${o.target}: stopping the control master: ${(e as Error).message}`);
+    return;
+  }
+  const r = await execa('ssh', args, { ...SSH_OPTIONS, all: true, timeout: 5000 });
   if (r.exitCode !== 0)
     o.logger(
       `ssh ${o.target}: stopping the control master: ${r.exitCode === undefined ? r.shortMessage : `exit status ${r.exitCode}`}: ${(r.all ?? '').trim()}`,
@@ -451,9 +462,9 @@ export function installScript(o: {
  * connection of its own, non-interactively): for the hub's HTTPS through
  * the machine (tunnel.ts). It fails with ssh's words when the machine's
  * sshd forbids forwarding (AllowTcpForwarding no). */
-export function sshTunnel(o: Pick<SSHOptions, 'controlDir' | 'target'>): OpenStream {
+export function sshTunnel(o: Pick<SSHOptions, 'controlDir' | 'target' | 'config'>): OpenStream {
   return async (host, port) => {
-    const p = spawn('ssh', [...sshArgs(o.controlDir, true), '-W', `${host}:${port}`, '--', o.target], {
+    const p = spawn('ssh', [...sshArgs(o.controlDir, true, o.config), '-W', `${host}:${port}`, '--', o.target], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });

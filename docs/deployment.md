@@ -46,10 +46,10 @@ Started from Finder or a desktop launcher, the app runs no shell startup files: 
 
 The app needs Windows' OpenSSH Client (installed by default on Windows 10 1809 and later and on Windows 11). The setup is unsigned: at SmartScreen choose **More info** → **Run anyway**. It installs per user, without administrator rights.
 
-The hub there has no local machine and reaches SSH machines only (a WSL distribution running an ssh server can be added as one). Windows' ssh has no ControlMaster, hence no **Sign in…**: before adding a machine, accept its host key and put a key with a passphrase into the ssh agent, then **Retry** the machine.
+The hub there has no local machine and reaches SSH machines only (a WSL distribution running an ssh server can be added as one). Windows' ssh has no ControlMaster, hence no **Sign in…**: before adding a machine, accept its host key into the hub's own known hosts (the hub's ssh does not read yours) and put a key with a passphrase into the ssh agent, then **Retry** the machine.
 
 ```powershell
-ssh user@host            # once: accept the host key, then exit
+ssh -F "$env:USERPROFILE\.veldr\ssh_config" user@host   # once: accept the host key, then exit
 # once, in a PowerShell run as administrator: start Windows' ssh agent with the system
 Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent
 ssh-add                  # adds ~/.ssh/id_* to the agent
@@ -226,7 +226,8 @@ Each computer keeps veldr's state in its user's home; [reference](reference.md#f
 - the hub database `hub-<host>.db`: users and grants, paired devices, whiteboards, agent collaboration (copy it while the hub is stopped);
 - `hub-identity.json`, the hub's key: without it every paired device must pair again;
 - the AI providers' `ai-providers.json` and `ai-credentials.json`, the database viewer's `databases.json`, `databases-credentials.json` and the `databases.key` that seals them;
-- `collab-config/` (the managed agent configuration's Git repository) and `deps-overrides.json`.
+- `collab-config/` (the managed agent configuration's Git repository) and `deps-overrides.json`;
+- `known_hosts`, the host keys the hub's ssh trusts (its own, apart from `~/.ssh/known_hosts`): keys are added when an administrator trusts them in a sign-in and removed in Settings › Machines; losing it means confirming each machine's key again.
 
 `ai-credentials.json`, `databases.key`, `hub-identity.json`, `hub-wss.json` (the WSS endpoint's own certificate) and `hub-cloud.json` (the Cloud sign-in) are secrets; keep their backups as such. `~/.veldr/cache/` and `veldr/` in the user cache directory (`~/Library/Caches`, `~/.cache`, `%LocalAppData%`: code-server downloads, local AI models and runtime) cost only downloads to lose.
 
