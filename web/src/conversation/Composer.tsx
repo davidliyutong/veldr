@@ -134,6 +134,8 @@ export const Composer = memo(function Composer({
   agent,
   base,
   branch,
+  onProjectMenu,
+  onBranchOpen,
   activity,
   modelPicker,
   compactOptions,
@@ -604,6 +606,8 @@ export const Composer = memo(function Composer({
         projectName={projectName}
         projectDir={base?.dir}
         branch={branch}
+        onProjectMenu={onProjectMenu}
+        onBranchOpen={onBranchOpen}
         model={model}
         effort={effort}
         mode={mode}

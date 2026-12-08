@@ -131,6 +131,8 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.config_file_exists': '已存在同名文件。',
   'error.host_key': '需要在终端中确认主机密钥。',
   'error.invalid_config_encoding': '文件不是有效的 UTF-8 文本。',
+  'error.not_stopped': '这个智能体没有停止。',
+  'error.release_in_use': '这个版本是最新的，或有机器正在运行或保留它。',
   'error.workspace_busy': '工作区中有内容无法停止，未移除任何内容。',
   'error.machine_exists': '该机器已存在。',
   'error.machine_offline': '机器未连接。',

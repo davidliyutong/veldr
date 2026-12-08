@@ -19,6 +19,47 @@ const m = (path: string) => `/api/m/gpu/p/chat/${path}`;
 const kinds = agentkinds.chatKinds().map((k) => k.id);
 
 describe('routes', () => {
+  test("a user's hidden sessions are left out of their list only, and shown again", async () => {
+    const r = await start({
+      host: (f) =>
+        void (f.sessions = [
+          { sessionId: 's1', cwd: '/w' },
+          { sessionId: 's2', cwd: '/w' },
+        ]),
+    });
+    const as = async (user: string, method: string, path: string, body?: string) => {
+      const res = await r.request(method, path, { body, user });
+      return [res.status, (await res.json()) as Record<string, unknown>] as const;
+    };
+    const list = async (user: string) =>
+      (
+        (await as(user, 'POST', m('sessions?kind=codex&cwd=/w&refresh=1')))[1].sessions as Array<{ sessionId: string; hidden?: boolean }>
+      ).map((s) => `${s.sessionId}${s.hidden ? ' hidden' : ''}`);
+    const hide = (user: string, body: Record<string, unknown>) => as(user, 'POST', m('sessions/hide'), JSON.stringify(body));
+    expect(await hide('ann', { kind: 'codex', sessionId: 's1', hidden: true })).toEqual([200, { ok: true }]);
+    expect(r.lastAudit()).toMatchObject({ event: 'chat.sessions_hide', kind: 'codex', session: 's1', hidden: true });
+    expect(await list('ann')).toEqual(['s1 hidden', 's2']);
+    // Another user, another kind: not hidden.
+    expect(await list('bob')).toEqual(['s1', 's2']);
+    expect(
+      ((await as('ann', 'POST', m('sessions?kind=claude&cwd=/w&refresh=1')))[1].sessions as Array<{ hidden?: boolean }>).some(
+        (s) => s.hidden,
+      ),
+    ).toBe(false);
+    for (const bad of [
+      { kind: 'bash', sessionId: 's1', hidden: true },
+      { kind: 'codex', sessionId: '../x', hidden: true },
+      { kind: 'codex', sessionId: 's1' },
+    ])
+      expect((await hide('ann', bad))[0]).toBe(400);
+    expect(await hide('ann', { kind: 'codex', sessionId: 's1', hidden: false })).toEqual([200, { ok: true }]);
+    expect(await list('ann')).toEqual(['s1', 's2']);
+    // A removed machine takes them.
+    await hide('ann', { kind: 'codex', sessionId: 's2', hidden: true });
+    r.hub.forget('gpu');
+    expect(await list('ann')).toEqual(['s1', 's2']);
+  });
+
   test('the routes, and the guards of those that change', async () => {
     const r = await start();
     const routes = r.hub.http.app.routes
@@ -33,6 +74,7 @@ describe('routes', () => {
       'POST /api/m/:id/p/chat/agents',
       'GET /api/m/:id/p/chat/chats',
       'POST /api/m/:id/p/chat/sessions',
+      'POST /api/m/:id/p/chat/sessions/hide',
       'POST /api/m/:id/p/chat/new',
       'POST /api/m/:id/p/chat/close',
       'DELETE /api/m/:id/p/chat/chat',
@@ -56,7 +98,7 @@ describe('routes', () => {
     const ro = await start({ level: 'view' });
     const { problems, checked } = await checkGuarded(r as unknown as TestHub, ro as unknown as TestHub, { machine: 'gpu' });
     expect(problems).toEqual([]);
-    expect(checked.length).toBe(17);
+    expect(checked.length).toBe(18);
     // Off, every route answers plugin_disabled.
     r.settings.set('plugins.chat.enabled', '', false);
     expect(await r.call('GET', '/api/p/chat/states')).toEqual([404, { error: 'plugin_disabled', message: 'plugin_disabled' }]);
@@ -109,7 +151,7 @@ describe('routes', () => {
     ])
       expect([q, ...(await r.call('POST', m('sessions?' + q)))]).toMatchObject([q, 400, { error: 'bad_request' }]);
     [code, out] = await r.call('POST', m('sessions?kind=codex&cwd=/w/x&cursor=c1'));
-    expect([code, out]).toEqual([200, { sessions: [{ sessionId: '0c1d', cwd: '/w', title: 'earlier' }], nextCursor: 'next' }]);
+    expect([code, out]).toEqual([200, { sessions: [{ sessionId: '0c1d', cwd: '/w', title: 'earlier' }], nextCursor: 'next', hides: true }]);
     expect(r.lastAudit()).toMatchObject({ event: 'chat.sessions', kind: 'codex', cwd: '/w/x', status: 200 });
     expect(f.requests.at(-1)).toEqual({ op: 'sessions', kind: 'codex', cwd: '/w/x', cursor: 'c1' });
     // Listing sessions may run the agent: the host took the settings before.

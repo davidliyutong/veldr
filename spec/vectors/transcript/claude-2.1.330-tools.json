@@ -293,6 +293,10 @@
           {
             "newText": "hello",
             "oldText": "hi",
+            "patch": {
+              "format": "unified",
+              "text": "@@ -1,1 +1,1 @@\n-hi\n\\ No newline at end of file\n+hello\n\\ No newline at end of file"
+            },
             "path": "/home/dev/project/hello.txt",
             "type": "diff"
           }

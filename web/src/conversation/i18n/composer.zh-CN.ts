@@ -145,6 +145,7 @@ export const composerZhCN: Record<keyof typeof composerEn, string> = {
   'conversation.config.fullOffHint': '此机器的对话已关闭完全访问：设置「允许完全访问」可以打开它。',
   'conversation.config.fullViewOnly': '{name}（仅查看的窗口不可用）',
   'conversation.project.label': '项目：{path}',
+  'conversation.branch.open': 'Git 分支：{branch}。打开 Git 面板',
   'conversation.branch.label': 'Git 分支：{branch}',
   'conversation.usage.label': '用量',
   'conversation.usage.sessionTitle': '当前会话上下文',

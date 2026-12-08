@@ -1564,6 +1564,28 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(q('.conv-meta-left [data-meta="project"]')?.textContent).toBe('webherdr');
     expect(q('.conv-meta-left [data-meta="project"]')?.getAttribute('title')).toContain('/home/u/projects/webherdr');
     expect(q('.conv-meta-left .conv-branch')?.textContent).toBe('main');
+    // As text unless the pane gives what they open.
+    expect(q('.conv-meta-left button')).toBeNull();
+  });
+
+  it('#8 opens the project folder’s menu and the Git panel from the meta bar when the pane offers them', async () => {
+    const s = new FakeSource();
+    const onProjectMenu = vi.fn();
+    const onBranchOpen = vi.fn();
+    await renderComposer({
+      source: s,
+      base: { m: 'local', dir: '/home/u/projects/webherdr' },
+      branch: 'main',
+      onProjectMenu,
+      onBranchOpen,
+    });
+    const project = q<HTMLButtonElement>('.conv-meta-left button[data-meta="project"]')!;
+    await click(project);
+    expect(onProjectMenu).toHaveBeenCalledTimes(1);
+    await act(async () => void project.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    expect(onProjectMenu).toHaveBeenCalledTimes(2);
+    await click(q<HTMLButtonElement>('.conv-meta-left button.conv-branch')!);
+    expect(onBranchOpen).toHaveBeenCalledTimes(1);
   });
 
   it('#9 compacts context immediately by default and via options popover when compactOptions is enabled, plus /compact instructions', async () => {

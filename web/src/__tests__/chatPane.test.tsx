@@ -902,6 +902,7 @@ describe('the Chats panel', () => {
     const labels = () => (useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label);
     expect(labels()).toEqual([
       t('chat.openN', { n: 3 }),
+      t('chat.exportN', { n: 3 }),
       t('chat.closeN', { n: 2 }),
       t('chat.archiveN', { n: 3 }),
       t('chat.deleteN', { n: 3 }),
@@ -963,6 +964,69 @@ describe('the Chats panel', () => {
 
     function barButton2(label: string): HTMLButtonElement {
       return [...q('.ui-selection-bar')!.querySelectorAll('button')].find((b) => b.textContent === label)!;
+    }
+  });
+
+  it('exports the selected chats as one zip, also on a read-only page, saying those it could not', async () => {
+    useStore.setState({ toasts: [], viewOnly: true });
+    applyStates(
+      'm',
+      [
+        st(A, { title: 'one', updated: '2026-11-22T10:04:00Z' }),
+        st(B, { title: 'two', updated: '2026-11-22T10:03:00Z' }),
+        st(C, { title: 'three', updated: '2026-11-22T10:02:00Z' }),
+      ],
+      true,
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const chat = new URL(String(url), 'http://x').searchParams.get('chat');
+        if (chat === C) return new Response(JSON.stringify({ error: 'gone' }), { status: 404 });
+        return new Response(JSON.stringify({ markdown: `# chat ${chat}` }), { status: 200 });
+      }),
+    );
+    const saved: Array<{ name: string; bytes: Uint8Array }> = [];
+    const blobs = new Map<string, Blob>();
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((b: Blob | MediaSource) => {
+      const u = `blob:test/${blobs.size}`;
+      blobs.set(u, b as Blob);
+      return u;
+    });
+    URL.revokeObjectURL = vi.fn();
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      const b = blobs.get(this.href)!;
+      void b.arrayBuffer().then((buf) => saved.push({ name: this.download, bytes: new Uint8Array(buf) }));
+    });
+    try {
+      await act(async () => root.render(createElement(Fragment, null, panel(), createElement(ContextMenu))));
+      const main = (title: string) => qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes(title))!;
+      for (const title of ['one', 'two', 'three'])
+        await act(async () => void main(title).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })));
+      const bar = q('.ui-selection-bar')!;
+      // A read-only page has Export alone.
+      expect([...bar.querySelectorAll('button')].map((b) => b.textContent).filter((l) => l !== t('ui.selection.clear'))).toContain(
+        t('chat.exportN', { n: 3 }),
+      );
+      const exp = [...bar.querySelectorAll('button')].find((b) => b.textContent === t('chat.exportN', { n: 3 }))!;
+      await act(async () => void exp.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+      const md = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === t('chat.export.markdown'))!;
+      await act(async () => md.run!());
+      await tick();
+      await tick();
+      expect(saved.map((x) => x.name)).toEqual([expect.stringMatching(/^chats-\d{4}-\d{2}-\d{2}-md\.zip$/)]);
+      const text = new TextDecoder().decode(saved[0].bytes);
+      expect(text).toContain(`one-${A.slice(0, 8)}.md`);
+      expect(text).toContain(`# chat ${B}`);
+      expect(text).not.toContain(`three-${C.slice(0, 8)}`);
+      expect(useStore.getState().toasts.at(-1)!.msg).toContain(t('ui.batch.failed', { failed: 1, n: 3, error: '' }).slice(0, 8));
+    } finally {
+      clickSpy.mockRestore();
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      useStore.setState({ viewOnly: false });
     }
   });
 

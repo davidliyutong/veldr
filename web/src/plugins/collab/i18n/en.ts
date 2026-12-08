@@ -151,6 +151,7 @@ export const en = {
   'collab.agents.stopHold': 'Ends the turn “{name}” is working on.',
   'collab.agents.stopHoldN': 'Ends {n} agents, and the turns they are working on.',
   'collab.agents.stopTree': 'Stop with the Agents It Started ({n})',
+  'collab.agents.resume': 'Resume',
   'collab.agents.stoppedN': '{n} agents stopped.',
   'collab.agents.delete': 'Delete',
   'collab.agents.deleteTitle': 'Delete “{name}”?',
@@ -299,6 +300,10 @@ export const en = {
   'collab.config.retained': 'Retained: {versions}',
   'collab.config.activations': 'Node activations',
   'collab.config.copyVersion': 'Copy Version',
+  'collab.config.remove': 'Remove from List…',
+  'collab.config.removeTitle': 'Remove {version} from the list?',
+  'collab.config.removeMessage':
+    'The version leaves the list of versions and cannot be activated from it again. Its commit and tag stay in the managed config’s repository, the record of what ran where.',
   'collab.config.copyCommit': 'Copy Commit',
   'collab.config.activateTitle': 'Activate version {version}?',
   'collab.config.activateMessage':

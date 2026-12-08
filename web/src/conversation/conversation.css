@@ -728,6 +728,15 @@
 .conv-dl.del::before {
   color: var(--ds-git-deleted);
 }
+/* A line that opens its file there. */
+.conv-diff-lines.linked .conv-dl[data-line] {
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .conv-diff-lines.linked .conv-dl[data-line]:hover {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+}
 .conv-dl.hunk {
   margin: 2px 0;
   background: var(--bg-1);

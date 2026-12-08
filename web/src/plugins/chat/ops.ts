@@ -32,6 +32,7 @@ import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { runBatch } from '../../ui/runBatch';
+import { zip } from '../../lib/zip';
 import { copyWithFeedback } from '../../ui/toast';
 import {
   ChatFailure,
@@ -699,8 +700,8 @@ export function chatExportFileName(title: string | undefined, kind: string | und
   return `${stem}-${chat.slice(0, 8)}.${ext}`;
 }
 
-function saveDownload(text: string, name: string, mime: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: mime }));
+function saveDownload(data: string | Uint8Array<ArrayBuffer>, name: string, mime: string) {
+  const url = URL.createObjectURL(new Blob([data], { type: mime }));
   const a = document.createElement('a');
   a.href = url;
   a.download = name;
@@ -742,6 +743,43 @@ export async function exportChatJson(m: string, chat: string, o: { upToSeq?: num
     toast(failureText(e, agentName(kind), 'chat.exportFailed'));
     return false;
   }
+}
+
+/** Exports several chats as one zip download, each as it would download
+ * alone; the chats that could not be exported are said once, and the
+ * others are still saved. Resolves to those in the archive. */
+export async function exportChats(m: string, chats: readonly string[], format: 'md' | 'json'): Promise<string[]> {
+  if (!chats.length) return [];
+  const maxBytes = customHandoffBytes();
+  const files = new Map<string, { name: string; data: string }>();
+  const done = await eachChat(
+    m,
+    chats,
+    async (c) => {
+      const st = chatState(m, c);
+      const name = chatExportFileName(chatTitle(m, c), st?.kind, c, format);
+      const data =
+        format === 'md'
+          ? await chatApi.exportMarkdown(m, c, undefined, maxBytes)
+          : JSON.stringify(await chatApi.exportJson(m, c), null, 2) + '\n';
+      files.set(c, { name, data });
+    },
+    'chat.exportFailed',
+  );
+  if (!done.length) return [];
+  // In the list's order, whatever order the answers came in.
+  const entries = chats.flatMap((c) => files.get(c) ?? []);
+  const day = new Date().toISOString().slice(0, 10);
+  saveDownload(zip(entries), `chats-${day}-${format}.zip`, 'application/zip');
+  return done;
+}
+
+/** The entries of the Export action of several chats. */
+export function exportChatsMenu(m: string, chats: readonly string[]): MenuEntry[] {
+  return [
+    { label: t('chat.export.markdown'), icon: createElement(FileText), run: () => void exportChats(m, chats, 'md') },
+    { label: t('chat.export.json'), icon: createElement(FileCode2), run: () => void exportChats(m, chats, 'json') },
+  ];
 }
 
 /** Dropdown entries for the Export action (Markdown, Raw JSON, and Digest Budget). */

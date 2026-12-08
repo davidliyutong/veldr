@@ -309,6 +309,8 @@ export const en = {
   'ai.speech.habits.show': 'Show',
   'ai.speech.habits.hide': 'Hide',
   'ai.speech.habits.clear': 'Clear',
+  'ai.speech.habits.forget': 'Forget This Dictation',
+  'ai.speech.habits.forgotten': 'Dictation forgotten.',
   'ai.speech.habits.heard': 'Heard',
   'ai.speech.habits.kept': 'Kept',
   'ai.speech.plainPasteNote': 'Bracketed paste is off here: line breaks will be sent as spaces.',

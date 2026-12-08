@@ -284,6 +284,8 @@ export interface Session {
   updatedAt?: string;
   /** The chat that has it. */
   chat?: string;
+  /** The user hid it from their list (the hub's, per user). */
+  hidden?: boolean;
 }
 
 /** The settings the hub gives a machine's chat host (chatproto.

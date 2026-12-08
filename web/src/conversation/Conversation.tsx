@@ -90,6 +90,8 @@ export function Conversation({
   rewindRequest,
   base,
   branch,
+  onProjectMenu,
+  onBranchOpen,
   viewOnly: viewOnlyProp,
   hideComposer = false,
   imagePlaceholderOnly = false,
@@ -488,6 +490,8 @@ export function Conversation({
           agentIcon={agentIcon}
           base={stableBase}
           branch={branch}
+          onProjectMenu={onProjectMenu}
+          onBranchOpen={onBranchOpen}
           activity={conv.activity}
           modelPicker={modelPicker}
           compactOptions={compactOptions}

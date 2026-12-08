@@ -336,6 +336,10 @@ export class CollabStore {
     return configsStore.listConfigReleases(this.ctx);
   }
 
+  deleteConfigRelease(version: string): boolean {
+    return configsStore.deleteConfigRelease(this.ctx, version);
+  }
+
   recordNodeActivation(act: NodeConfigActivation): void {
     configsStore.recordNodeActivation(this.ctx, act);
   }

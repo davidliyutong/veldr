@@ -29,6 +29,8 @@ import { SdkProvision, type CachedSdkStatus, type SdkProvisionOptions } from './
 import { chatProtocol } from './protocol.ts';
 import { invalidateOverviews } from './overview.ts';
 import { routes, type CollabChats } from './routes.ts';
+import { MemoryHiddenSessions, SavedHiddenSessions, type HiddenSessions } from './hidden.ts';
+import { hubDBBeside } from '#shared/store/index.ts';
 import { settings } from './settings.ts';
 import { DEFAULT_LIMITS, DEFAULT_TIMING, type Limits, type Timing } from './timing.ts';
 
@@ -70,6 +72,8 @@ export interface ChatOptions {
   /** Whether chats collaborate, and their agent sessions (feature 47);
    * none collaborates when absent. */
   collabChats?: CollabChats;
+  /** Where each user's hidden sessions are kept (hidden.ts). */
+  hidden?: HiddenSessions;
 }
 
 export interface ChatFeature extends FeatureDef {
@@ -121,7 +125,11 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         limits: { ...DEFAULT_LIMITS, ...o.limits },
       });
       board = h;
-      routes(ctx, h, timing, o.workspaceEnv, o.collabEnv, o.collabChats);
+      // Each user's hidden sessions: in the hub's database, else in memory.
+      const hidden =
+        o.hidden ??
+        (ctx.settings.path ? new SavedHiddenSessions(hubDBBeside(ctx.settings.path, 'settings'), ctx.logger) : new MemoryHiddenSessions());
+      routes(ctx, h, timing, o.workspaceEnv, o.collabEnv, o.collabChats, hidden);
       const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('remote');
       const kinds = new Set(agentkinds.chatKinds().map((k) => k.id));
       o.registry?.().extend('agent', {
@@ -155,6 +163,7 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
       });
       ctx.service('watch', (signal) => h.run(signal));
       ctx.onForget((m) => {
+        hidden.removeMachine(m);
         h.forget(m);
         h.o.sdk.forget(m);
         invalidateOverviews(h);

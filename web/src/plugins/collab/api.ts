@@ -468,6 +468,14 @@ export async function setSessionWake(sessionId: string, enabled: boolean): Promi
   return res.session;
 }
 
+/** Takes back the user's stop of an agent: the messages for it go again,
+ * the first resuming it (hubs of earlier releases answer not found). */
+export async function resumeAgent(sessionId: string): Promise<CollabSession> {
+  const res = await req<{ session: CollabSession }>(`/sessions/${encodeURIComponent(sessionId)}/resume`, jsonInit('POST'));
+  upsertSession(res.session);
+  return res.session;
+}
+
 export async function setSessionPermissions(
   sessionId: string,
   patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode },
@@ -585,6 +593,15 @@ export async function activateManagedConfig(nodeIds: string[], version?: string)
     return { nodeActivations: [...map.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId)) };
   });
   return res.activations;
+}
+
+/** Takes a version off the list of versions (an administrator's; not the
+ * newest, nor one a machine runs or keeps): its commit stays in the
+ * repository. */
+export async function removeConfigRelease(version: string): Promise<boolean> {
+  const res = await req<{ removed: boolean }>(`${CONFIG}/releases/${encodeURIComponent(version)}`, { method: 'DELETE' });
+  useCollab.setState((s) => ({ configReleases: s.configReleases.filter((r) => r.version !== version) }));
+  return res.removed;
 }
 
 /** Stops nodes injecting their active managed config version (each keeps
@@ -880,6 +897,12 @@ export function collabMessage(_m: string, raw: unknown): void {
           configReleases: [rel, ...s.configReleases.filter((r) => r.version !== rel.version)],
         }));
       }
+      break;
+    }
+    case 'config_release_removed': {
+      const version = data.version;
+      if (typeof version === 'string')
+        useCollab.setState((s) => ({ configReleases: s.configReleases.filter((r) => r.version !== version) }));
       break;
     }
     case 'config_activated': {

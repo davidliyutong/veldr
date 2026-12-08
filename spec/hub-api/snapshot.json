@@ -387,6 +387,11 @@
     },
     {
       "method": "POST",
+      "path": "/api/m/:id/p/chat/sessions/hide",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
       "path": "/api/m/:id/p/chat/switch",
       "kind": "http"
     },
@@ -841,6 +846,11 @@
       "kind": "http"
     },
     {
+      "method": "DELETE",
+      "path": "/api/p/ai/dictation/habits/:id",
+      "kind": "http"
+    },
+    {
       "method": "POST",
       "path": "/api/p/ai/events",
       "kind": "http"
@@ -981,6 +991,11 @@
       "kind": "http"
     },
     {
+      "method": "DELETE",
+      "path": "/api/p/collab/config/releases/:version",
+      "kind": "http"
+    },
+    {
       "method": "POST",
       "path": "/api/p/collab/config/save",
       "kind": "http"
@@ -1038,6 +1053,11 @@
     {
       "method": "PUT",
       "path": "/api/p/collab/sessions/:sessionId/permissions",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/p/collab/sessions/:sessionId/resume",
       "kind": "http"
     },
     {
@@ -1946,6 +1966,7 @@
     "not_running",
     "not_sqlite",
     "not_ssh",
+    "not_stopped",
     "not_withdrawable",
     "nothing_staged",
     "notification_too_large",
@@ -1992,6 +2013,7 @@
     "recipient_not_found",
     "refused",
     "registry_fetch_failed",
+    "release_in_use",
     "remote_not_published",
     "reveal_failed",
     "reveal_unavailable",

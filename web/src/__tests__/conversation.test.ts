@@ -696,6 +696,29 @@ describe('diffs', () => {
     expect(ap.paths).toEqual(['n.txt', 'src/a.py']);
   });
 
+  it('numbers the lines of hunks whose headers say where they are, by the file after the change', () => {
+    const p = patchLines(
+      ['--- a/x.ts', '+++ b/x.ts', '@@ -10,3 +10,3 @@', ' keep', '-old', '+new', ' end', '+++ b/y.ts', '@@ -1 +5 @@', '-y', '+z'].join(
+        '\n',
+      ),
+    );
+    expect(p.lines.map((l) => (l.line ? `${l.kind} ${l.path}:${l.line}` : l.kind))).toEqual([
+      'meta',
+      'meta',
+      'hunk',
+      'ctx x.ts:10',
+      'del x.ts:11',
+      'add x.ts:11',
+      'ctx x.ts:12',
+      'meta',
+      'hunk',
+      'del y.ts:5',
+      'add y.ts:5',
+    ]);
+    // apply_patch's hunks name no lines.
+    expect(patchLines(['*** Update File: a.py', '@@ def f', '-a', '+b'].join('\n')).lines.some((l) => l.line)).toBe(false);
+  });
+
   it('marks the lines whose first character is a mark: in hunks, and apply_patch’s added lines', () => {
     const p = patchLines(
       ['free text', '*** Add File: n.txt', '+hi', '*** Update File: a.py', '@@ def f', ' keep', '', '-a', '+b'].join('\n'),

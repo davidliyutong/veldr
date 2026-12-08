@@ -103,6 +103,7 @@ class FakeChats {
       if (u.pathname === '/api/m/m/p/chat/new' && method === 'POST') return this.newAnswer();
       if (u.pathname === '/api/m/m/p/chat/chats' && method === 'GET') return ok({ chats: this.chats });
       if ((u.pathname === '/api/m/m/p/chat/archive' || u.pathname === '/api/m/m/p/chat/unarchive') && method === 'POST') return ok({});
+      if (u.pathname === '/api/m/m/p/chat/sessions/hide' && method === 'POST') return ok({ ok: true });
       return new Response('{"error":"unknown"}', { status: 404 });
     });
   }
@@ -370,6 +371,7 @@ describe('the chat panel’s earlier sessions', () => {
           void rowOf(S1).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
       );
       const entries = useMenu.getState().menu!.entries.filter(isItem);
+      // A hub of an earlier release keeps no hidden sessions: no Hide.
       expect(entries.map((e) => e.label)).toEqual([
         t('chat.sessions.open'),
         t('chat.sessions.resumeInTerminal'),
@@ -384,6 +386,50 @@ describe('the chat panel’s earlier sessions', () => {
       useMenu.setState({ menu: undefined });
       vi.unstubAllGlobals();
     }
+  });
+
+  it('hide a session from the user’s list with Undo, and show the hidden ones on demand, where the hub keeps them', async () => {
+    await setup();
+    script();
+    chats.pages.set(`claude ${DIR} `, {
+      sessions: [
+        { sessionId: S1, cwd: DIR, title: 'Fix the parser', updatedAt: '2026-11-20T10:00:00Z' },
+        { sessionId: S2, cwd: DIR, title: 'Older work', updatedAt: '2026-11-01T10:00:00Z', hidden: true },
+      ],
+      hides: true,
+    });
+    await render(createElement(PastSessions, { m: 'm' }));
+    const ids = () => rows().map((r) => r.getAttribute('data-session'));
+    expect(ids()).not.toContain(S2);
+    const toggle = () =>
+      [...host!.querySelectorAll<HTMLButtonElement>('.agent-sessions button')].find((b) => b.hasAttribute('aria-pressed'))!;
+    expect(toggle().textContent).toBe(t('chat.sessions.showHidden', { n: 1 }));
+    await act(async () => toggle().click());
+    expect(ids()).toContain(S2);
+    expect(rowOf(S2).hasAttribute('data-hidden')).toBe(true);
+    await act(async () => toggle().click());
+    // Hide one from its menu: at once, with Undo.
+    await act(
+      async () => void rowOf(S1).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    const hide = useMenu
+      .getState()
+      .menu!.entries.filter(isItem)
+      .find((e) => e.label === t('chat.sessions.hide'))!;
+    await act(async () => hide.run!());
+    for (let i = 0; i < 3; i++) await act(settle);
+    expect(chats.requests.at(-1)).toMatchObject({
+      path: '/api/m/m/p/chat/sessions/hide',
+      body: { kind: 'claude', sessionId: S1, hidden: true },
+    });
+    expect(ids()).not.toContain(S1);
+    expect(toggle().textContent).toBe(t('chat.sessions.showHidden', { n: 2 }));
+    const undo = useStore.getState().toasts.at(-1)!;
+    await act(async () => undo.action!.run());
+    for (let i = 0; i < 3; i++) await act(settle);
+    expect(chats.requests.at(-1)).toMatchObject({ body: { sessionId: S1, hidden: false } });
+    expect(ids()).toContain(S1);
+    useMenu.setState({ menu: undefined });
   });
 
   it('show the chat a session is already in, without a request', async () => {
@@ -501,7 +547,7 @@ describe('the chat panel’s earlier sessions', () => {
   it('take a page’s sessions only as far as they are sessions', async () => {
     await setup();
     chats.pages.set(`claude ${DIR} `, { sessions: 'nope', nextCursor: 7 });
-    expect(await chatSessions('m', 'claude', DIR)).toEqual({ sessions: [] });
+    expect(await chatSessions('m', 'claude', DIR)).toEqual({ sessions: [], hides: false });
     chats.pages.set(`claude ${DIR} `, { sessions: Array.from({ length: 500 }, (_, i) => ({ sessionId: `s${i}` })) });
     expect((await chatSessions('m', 'claude', DIR)).sessions).toHaveLength(200);
   });

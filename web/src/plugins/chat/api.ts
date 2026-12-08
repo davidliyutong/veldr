@@ -205,6 +205,7 @@ export function readSession(v: unknown): Session | undefined {
   if (title) out.title = title;
   if (typeof v.updatedAt === 'string' && v.updatedAt) out.updatedAt = v.updatedAt.slice(0, 64);
   if (isChatId(v.chat)) out.chat = v.chat;
+  if (v.hidden === true) out.hidden = true;
   return out;
 }
 
@@ -326,11 +327,11 @@ export const chatApi = {
     cwd: string,
     cursor = '',
     o?: { refresh?: boolean; signal?: AbortSignal },
-  ): Promise<{ sessions: Session[]; nextCursor: string }> {
+  ): Promise<{ sessions: Session[]; nextCursor: string; hides: boolean }> {
     const q: Record<string, string> = { kind, cwd };
     if (cursor) q.cursor = cursor;
     if (o?.refresh) q.refresh = '1';
-    const r = await send<{ sessions?: unknown; nextCursor?: unknown }>(`${base(m)}/sessions?${query(q)}`, {
+    const r = await send<{ sessions?: unknown; nextCursor?: unknown; hides?: unknown }>(`${base(m)}/sessions?${query(q)}`, {
       method: 'POST',
       ...(o?.signal ? { signal: o.signal } : {}),
     });
@@ -340,8 +341,16 @@ export const chatApi = {
       seen.add(s.sessionId);
       return true;
     });
-    return { sessions, nextCursor: plain(r.nextCursor, 4096) ?? '' };
+    return { sessions, nextCursor: plain(r.nextCursor, 4096) ?? '', hides: r.hides === true };
   },
+  /** Hides one of the agent's sessions from this user's list, or shows it
+   * again (hubs whose list says hides). */
+  hideSession: (m: string, kind: string, sessionId: string, hidden: boolean) =>
+    send<unknown>(`${base(m)}/sessions/hide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, sessionId, hidden }),
+    }).then(() => {}),
   /** Makes a chat; resolves to its state and optional vault injection summary. */
   async createChat(m: string, body: NewChat): Promise<{ chat: ChatState; vault?: NewChatVault }> {
     const r = await send<{ chat?: unknown; vault?: unknown }>(`${base(m)}/new`, jsonInit('POST', body));

@@ -329,10 +329,22 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
         habits = [];
         return new Response(JSON.stringify({ removed: 1 }), { status: 200 });
       }
+      if (url.startsWith('/api/p/ai/dictation/habits/') && init?.method === 'DELETE') {
+        const id = Number(url.split('/').pop());
+        habits = habits.filter((h) => h.id !== id);
+        return new Response(JSON.stringify({ removed: true }), { status: 200 });
+      }
+      if (url === '/api/p/ai/dictation/habits' && init?.method === 'POST') {
+        habits = [{ ...JSON.parse(String(init.body)), at: 3, id: 9 }, ...habits];
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
       if (url === '/api/p/ai/dictation/habits') return new Response(JSON.stringify({ habits, limit: 20, days: 30 }), { status: 200 });
       return new Response('{}', { status: 200 });
     });
-    let habits = [{ surface: 'chat', raw: 'use bun not node', final: 'Use Bun, not Node.', at: 1 }];
+    let habits = [
+      { surface: 'chat', raw: 'say hi', final: 'Say hi.', at: 2, id: 2 },
+      { surface: 'chat', raw: 'use bun not node', final: 'Use Bun, not Node.', at: 1, id: 1 },
+    ];
 
     await act(async () => {
       root.render(createElement(AiSettingsPage, { defs: [], rows: () => null, viewOnly: false, visit: 0 }));
@@ -348,11 +360,25 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
     expect(host.textContent).not.toContain('Median latency');
     // Dictation habits: how many, each shown on demand, cleared.
     const habitsRow = host.querySelector('.ai-habits')!;
-    expect(habitsRow.textContent).toContain('1 kept');
+    expect(habitsRow.textContent).toContain('2 kept');
     expect(habitsRow.textContent).toContain('last 20 dictations');
     const show = [...habitsRow.querySelectorAll('button')].find((b) => b.textContent?.includes('Show'))!;
     await act(async () => show.click());
     expect(habitsRow.textContent).toContain('Use Bun, not Node.');
+    // One is forgotten at once, and Undo keeps it again.
+    const forget = habitsRow.querySelector<HTMLButtonElement>(
+      `.ai-habits-list li:first-child button[aria-label="${t('ai.speech.habits.forget')}"]`,
+    )!;
+    await act(async () => forget.click());
+    await flush();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(habitsRow.textContent).not.toContain('Say hi.');
+    const undo = useStore.getState().toasts.at(-1)!;
+    expect(undo.msg).toBe(t('ai.speech.habits.forgotten'));
+    await act(async () => undo.action!.run());
+    await flush();
+    await flush();
+    expect(habitsRow.textContent).toContain('Say hi.');
     const clearHabits = [...habitsRow.querySelectorAll('button')].find((b) => b.textContent?.includes('Clear'))!;
     // Clearing asks first.
     await act(async () => clearHabits.click());

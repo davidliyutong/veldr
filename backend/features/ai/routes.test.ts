@@ -291,6 +291,7 @@ describe('AI feature routes & security guardrails', () => {
         ['DELETE', '/api/p/ai/runtime', undefined],
         ['DELETE', '/api/p/ai/cache', JSON.stringify({ scope: 'all' })],
         ['DELETE', '/api/p/ai/dictation/habits', undefined],
+        ['DELETE', '/api/p/ai/dictation/habits/1', undefined],
         ['GET', '/api/p/ai/dictation/habits', undefined],
         ['GET', '/api/p/ai/stats', undefined],
         ['GET', '/api/p/ai/speech/ws', undefined],
@@ -346,7 +347,7 @@ describe('AI feature routes & security guardrails', () => {
       settings: { 'ai.polish.provider': 'openai' },
     });
     const as = (user: string) => ({ user, headers: { 'Content-Type': 'application/json' } });
-    type Habits = { habits: { surface: string; raw: string; final: string; at: number }[]; limit: number; days: number };
+    type Habits = { habits: { id: number; surface: string; raw: string; final: string; at: number }[]; limit: number; days: number };
     try {
       const add = await h.request('POST', '/api/p/ai/dictation/habits', {
         ...as('ann'),
@@ -380,6 +381,20 @@ describe('AI feature routes & security guardrails', () => {
       expect(prompt).toContain('Use Bun, not Node.');
       expect(prompt).toContain('Build it first.');
       expect(prompt).not.toContain('Bob said.');
+
+      // One is forgotten alone, by its id; another user's id is not there.
+      await h.request('POST', '/api/p/ai/dictation/habits', {
+        ...as('ann'),
+        body: JSON.stringify({ surface: 'chat', raw: 'second one', final: 'Second one.' }),
+      });
+      const listed = ((await (await h.request('GET', '/api/p/ai/dictation/habits', as('ann'))).json()) as Habits).habits;
+      expect(listed.map((x) => x.final)).toEqual(['Second one.', 'Use Bun, not Node.']);
+      const bobs = ((await (await h.request('GET', '/api/p/ai/dictation/habits', as('bob'))).json()) as Habits).habits;
+      const del = (id: number | string, who = 'ann') => h.request('DELETE', `/api/p/ai/dictation/habits/${id}`, as(who));
+      expect(await (await del(bobs[0].id)).json()).toEqual({ removed: false });
+      expect((await del('x')).status).toBe(400);
+      expect(await (await del(listed[0].id)).json()).toEqual({ removed: true });
+      expect(h.audit.records().some((r) => r.event === 'ai.habits_delete' && r.removed === 1)).toBe(true);
 
       const cleared = await h.request('DELETE', '/api/p/ai/dictation/habits', as('ann'));
       expect(await cleared.json()).toEqual({ removed: 1 });
@@ -1516,6 +1531,7 @@ describe('AI feature routes & security guardrails', () => {
       clearHabits: () => {
         throw new Fail('io', 500, 'AI database write failed');
       },
+      deleteHabit: (u, id) => backing.deleteHabit(u, id),
     };
     const hFail = makeAiHub({ ai: { store: failingStore, now: () => 2000 } });
 

@@ -607,6 +607,13 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         return c.json({ session });
       });
 
+      // Takes back the user's stop of an agent (resumeSession).
+      api.post('/sessions/:sessionId/resume', ctx.mutating('session_resume'), (c) => {
+        const sessionId = c.req.param('sessionId');
+        c.var.audit.session = sessionId;
+        return c.json({ session: service.resumeSession(sessionId) });
+      });
+
       const permBody = z.object({
         tier: z.enum(['restricted', 'standard', 'full_access']).optional(),
         crossWorkspace: z.enum(['always_ask', 'full_access']).optional(),
@@ -802,6 +809,31 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
         c.var.audit.nodes = b.nodeIds;
         c.var.audit.version = activations[0]?.activeVersion ?? '';
         return c.json({ activations });
+      });
+
+      // Takes a version off the list: the newest (the repository's HEAD)
+      // and any a machine runs or keeps stay. Its commit and tag stay in
+      // the repository, the record of what ran where.
+      api.delete('/config/releases/:version', ctx.mutating('config_release_remove'), async (c) => {
+        if (!atLeast(c.var.level, 'admin')) throw new Fail('forbidden', 403, 'the managed config is edited by administrators');
+        const version = c.req.param('version');
+        if (!version || version.length > 64) throw new Fail('bad_request', 400, 'version: a version of the managed config');
+        c.var.audit.version = version;
+        const releases = store.listConfigReleases();
+        const release = releases.find((r) => r.version === version);
+        if (!release) throw new Fail('not_found', 404, 'no such version');
+        const head = configRepo ? (await configRepo.getBundle('HEAD').catch(() => null))?.commitSha : undefined;
+        // The newest: the repository's HEAD, else the latest listed.
+        if (head ? release.commitSha === head : release === releases[0])
+          throw new Fail('release_in_use', 409, 'the newest version stays listed');
+        const used = store.listNodeActivations().filter((a) => a.activeVersion === version || a.retainedVersions.includes(version));
+        if (used.length) {
+          c.var.audit.nodes = used.map((a) => a.nodeId);
+          throw new Fail('release_in_use', 409, 'a machine runs or keeps the version');
+        }
+        const removed = store.deleteConfigRelease(version);
+        if (removed) ctx.broadcast({ kind: 'config_release_removed', version });
+        return c.json({ removed });
       });
 
       // Stops nodes injecting their active version.

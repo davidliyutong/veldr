@@ -209,6 +209,44 @@ test('truncation', async () => {
   expect([own(res).truncated, own(res).interrupted]).toEqual([true, true]);
 });
 
+// An edit's result numbers the file's lines by its structuredPatch: one
+// patch for a MultiEdit's edits together; a patch of another shape is left
+// out, and the edit's texts stay.
+test("an edit's hunks number the file's lines", async () => {
+  const result = (id: string, r: Obj) =>
+    JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+      toolUseResult: r,
+    });
+  const hunk = { oldStart: 10, oldLines: 2, newStart: 10, newLines: 2, lines: [' keep', '-old', '+new'] };
+  const data = content([
+    result('t1', { filePath: '/p', oldString: 'old', newString: 'new', structuredPatch: [hunk] }),
+    result('t2', {
+      filePath: '/p',
+      edits: [{ old_string: 'a', new_string: 'b' }],
+      structuredPatch: [hunk, { ...hunk, oldStart: 40, newStart: 41 }],
+    }),
+    result('t3', { filePath: '/p', oldString: 'old', newString: 'new', structuredPatch: [{ ...hunk, lines: ['no mark'] }] }),
+    result('t4', { filePath: '/p', oldString: 'old', newString: 'new', structuredPatch: [{ ...hunk, newStart: 'x' }] }),
+  ]);
+  const p = await readAll(data);
+  const diffs = p.events.map((e) => (obj(e.update).content as Obj[])[0]);
+  expect(diffs[0]).toEqual({
+    type: 'diff',
+    path: '/p',
+    oldText: 'old',
+    newText: 'new',
+    patch: { format: 'unified', text: '@@ -10,2 +10,2 @@\n keep\n-old\n+new' },
+  });
+  expect(diffs[1]).toEqual({
+    type: 'diff',
+    path: '/p',
+    patch: { format: 'unified', text: '@@ -10,2 +10,2 @@\n keep\n-old\n+new\n@@ -40,2 +41,2 @@\n keep\n-old\n+new' },
+  });
+  for (const d of diffs.slice(2)) expect([d.patch, d.oldText]).toEqual([undefined, 'old']);
+});
+
 // A line makes at most maxLineEvents events; the line counts as unknown
 // once when it would make more.
 test('the events of a line are bounded', async () => {

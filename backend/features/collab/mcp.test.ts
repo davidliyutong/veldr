@@ -1579,6 +1579,16 @@ describe('agents made, shown, ended and watched', () => {
     expect(r.service.store.agentStopped('chat_1')).toBe(false);
     tell('closed');
     expect((await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'later' })).body.delivery).toBe('stopped_by_user');
+    expect(status('later')).toBe('queued');
+    // The user takes the stop back: what waits goes, and the next resumes it.
+    r.service.resumeSession('chat_1');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(status('later')).toBe('delivered');
+    expect((await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'and now' })).body.delivery).toBe('queued');
+    // Only a stopped agent's stop is taken back.
+    tell('working');
+    expect(() => r.service.resumeSession('chat_1')).toThrow('the agent is not stopped');
+    expect(() => r.service.resumeSession('nope')).toThrow('session not found');
   });
 
   test('what agents do is recorded: tool, subject and outcome, not what they said', async () => {

@@ -185,6 +185,11 @@
   color: var(--fg-dim);
   font-size: var(--fs-sm);
 }
+/* A hidden session, while the hidden ones are shown. */
+.agent-sessions [data-hidden] .ui-row-title {
+  opacity: 0.6;
+}
+
 .agent-sessions-more {
   margin: 2px 12px 4px;
 }

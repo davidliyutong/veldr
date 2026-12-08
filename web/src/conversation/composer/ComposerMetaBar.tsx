@@ -1,4 +1,5 @@
 // Bottom meta bar below the composer input box (project, branch, Model+Effort, permission mode, context ring).
+import type { MouseEvent } from 'react';
 import { Folder, GitBranch } from 'lucide-react';
 import { t } from '../../i18n';
 import type { ConfigOption } from '../../plugins/chat/protocol';
@@ -24,6 +25,8 @@ export function ComposerMetaBar({
   compactOptions,
   onSetConfig,
   onCompact,
+  onProjectMenu,
+  onBranchOpen,
 }: {
   projectName?: string;
   projectDir?: string;
@@ -41,23 +44,53 @@ export function ComposerMetaBar({
   compactOptions?: boolean;
   onSetConfig: (id: string, value: string) => Promise<void>;
   onCompact: (instructions?: string) => void;
+  onProjectMenu?: (e: MouseEvent) => void;
+  onBranchOpen?: () => void;
 }) {
   if (!(projectName || branch || model || effort || mode || usage)) return null;
   return (
     <div className="conv-meta-bar">
       <div className="conv-meta-left">
-        {projectName && projectDir && (
-          <span className="conv-meta-item" data-meta="project" title={t('conversation.project.label', { path: projectDir })}>
-            <Folder aria-hidden />
-            <span className="ellipsis">{projectName}</span>
-          </span>
-        )}
-        {branch && (
-          <span className="conv-meta-item conv-branch" title={t('conversation.branch.label', { branch })}>
-            <GitBranch aria-hidden />
-            <span className="ellipsis">{branch}</span>
-          </span>
-        )}
+        {projectName &&
+          projectDir &&
+          (onProjectMenu ? (
+            // The folder's menu, on a click as on a right click.
+            <button
+              type="button"
+              className="conv-meta-item"
+              data-meta="project"
+              aria-haspopup="menu"
+              title={t('conversation.project.label', { path: projectDir })}
+              onClick={onProjectMenu}
+              onContextMenu={onProjectMenu}
+            >
+              <Folder aria-hidden />
+              <span className="ellipsis">{projectName}</span>
+            </button>
+          ) : (
+            <span className="conv-meta-item" data-meta="project" title={t('conversation.project.label', { path: projectDir })}>
+              <Folder aria-hidden />
+              <span className="ellipsis">{projectName}</span>
+            </span>
+          ))}
+        {branch &&
+          (onBranchOpen ? (
+            <button
+              type="button"
+              className="conv-meta-item conv-branch"
+              data-meta="branch"
+              title={t('conversation.branch.open', { branch })}
+              onClick={onBranchOpen}
+            >
+              <GitBranch aria-hidden />
+              <span className="ellipsis">{branch}</span>
+            </button>
+          ) : (
+            <span className="conv-meta-item conv-branch" data-meta="branch" title={t('conversation.branch.label', { branch })}>
+              <GitBranch aria-hidden />
+              <span className="ellipsis">{branch}</span>
+            </span>
+          ))}
       </div>
       <div className="conv-meta-right">
         {(model || effort) && (

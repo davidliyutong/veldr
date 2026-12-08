@@ -50,6 +50,9 @@ Constraints: an agent runs where its files are, as the user, with the user's sig
 - **Chats are agents to the attention inbox**: they count in the badge and notifications as terminal agents do, also without an open pane ([27](27-plugins.md), [53](53-mobile-pwa.md#notifications)).
 - **The conversation view takes its chat through a source interface** (`ChatSourceCore`, `web/src/plugins/chat/chatSource.ts`): the desktop app's source is the page's WebSocket and routes, the Mobile PWA's its session's operations ([53](53-mobile-pwa.md)), so both draw one view.
 - **An unsent draft is kept in the browser's storage**, bounded, without images (`conversation/composer/drafts.ts`): unlike sent prompts, which the journal brings back, it exists nowhere else.
+- **Hiding an earlier session is the user's own list only**: the hub keeps per user which sessions they hid and marks them in the listing, never touching the agent's files, which other tools and users still read; a hub of an earlier release lists no such mark and the page offers no Hide.
+- **Several chats export as one zip** of the files each would download alone, stored without compression and made in the page, so no dependency and no new route; a read-only page selects chats for this alone.
+- **A diff line opens its file at that line only where the line's place is known**: a patch's hunks number their lines, and a new file's text is the whole file; an edit's old and new texts are fragments whose place only the agent knows. Claude Code reports its edit's hunks (`structuredPatch`), which the transcript mapping turns into a patch (`backend/shared/agents/transcript/claude.ts`), so its edits can be followed from the chats of nodes of this build on.
 - **The same object has the same menu wherever it shows** (a file link in a transcript has the File Explorer's menu of a path; `conversation/transcriptMenu.tsx`), so menus are shared, not written per surface.
 
 ## Invariants

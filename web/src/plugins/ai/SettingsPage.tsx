@@ -35,13 +35,14 @@ import {
   type AiTaskKind,
   type AiUsageResponse,
   type CompleteTotals,
+  type DictationHabit,
   type DictationHabitsResponse,
   type UsageRange,
 } from './api';
 import { PushToTalkSetting } from './PushToTalkSetting';
 import { useAi } from './state';
 import { confirmDialog } from '../../dialog';
-import { copyWithFeedback, Segmented, TabPanel, Tabs } from '../../ui';
+import { copyWithFeedback, Segmented, TabPanel, Tabs, undoToast } from '../../ui';
 import { AGENT_KINDS, oneShotIsolation } from '../../conversation/kinds';
 
 type Tab = 'settings' | 'stats' | 'cache';
@@ -367,7 +368,7 @@ function SpeechStats({ range }: { range: UsageRange }) {
 }
 
 /** The user's last dictations polishing learns from: how many, each
- * (heard, kept) when shown, and Clear. */
+ * (heard, kept) when shown, each forgotten alone, and Clear. */
 function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
   const habitsRev = useAi((s) => s.habitsRev);
   const [data, setData] = useState<DictationHabitsResponse>();
@@ -386,6 +387,18 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
   }, [load, habitsRev]);
   if (!Array.isArray(data?.habits)) return null;
   const n = data.habits.length;
+  // One goes at once; Undo keeps it again, as just kept.
+  const forget = (h: DictationHabit) => {
+    if (h.id === undefined) return;
+    setError(undefined);
+    void aiApi.deleteHabit(h.id).then(
+      () => {
+        setData((d) => d && { ...d, habits: d.habits.filter((x) => x.id !== h.id) });
+        undoToast(t('ai.speech.habits.forgotten'), () => aiApi.addHabit({ surface: h.surface, raw: h.raw, final: h.final }).then(load));
+      },
+      (e) => setError(aiErrorText(e)),
+    );
+  };
   return (
     <div className="setting ai-habits">
       <div className="setting-head">
@@ -434,13 +447,26 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
       {shown && n > 0 && (
         <ol className="ai-habits-list small">
           {data.habits.map((h, i) => (
-            <li key={i}>
-              <div className="muted">
-                {t('ai.speech.habits.heard')}: {h.raw}
+            <li key={h.id ?? i}>
+              <div className="ai-habit-text">
+                <div className="muted">
+                  {t('ai.speech.habits.heard')}: {h.raw}
+                </div>
+                <div>
+                  {t('ai.speech.habits.kept')}: {h.final}
+                </div>
               </div>
-              <div>
-                {t('ai.speech.habits.kept')}: {h.final}
-              </div>
+              {!viewOnly && h.id !== undefined && (
+                <button
+                  type="button"
+                  className="icon ghost sm"
+                  aria-label={t('ai.speech.habits.forget')}
+                  title={t('ai.speech.habits.forget')}
+                  onClick={() => forget(h)}
+                >
+                  <Trash2 />
+                </button>
+              )}
             </li>
           ))}
         </ol>

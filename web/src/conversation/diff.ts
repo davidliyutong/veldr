@@ -165,6 +165,11 @@ export interface PatchLine {
   /** The line's first character marks it (+, - or a space) rather than
    * being its text: a line of a hunk, or one apply_patch adds outside one. */
   marked: boolean;
+  /** Where in the file after the change it is (from 1), for a line of a
+   * hunk whose header numbers it: a removed line, where it was. */
+  line?: number;
+  /** The file of the header before it, when the patch names one. */
+  path?: string;
 }
 
 export interface Patch {
@@ -182,7 +187,7 @@ const HEADER =
   /^(?:diff |index |--- |\+\+\+ |\*\*\* |new file|deleted file|old mode|new mode|similarity|dissimilarity|rename |copy |Binary files)/;
 const FILE = /^(?:\+\+\+ (?:b\/)?|\*\*\* (?:Update|Add|Delete) File: |\*\*\* Move to: )(.+)$/;
 
-const HUNK = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+const HUNK = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 /** A patch's lines by what they are. In a hunk (after "@@", for as many
  * lines as its header counts, or up to a header when it counts none) a line
@@ -198,18 +203,25 @@ export function patchLines(text: string): Patch {
   // The lines of each side the hunk has still; -1 when it does not say.
   let oldLeft = -1;
   let newLeft = -1;
+  // The next line's number in the file after the change; 0 when unknown.
+  let at = 0;
+  let file: string | undefined;
   for (const line of splitLines(text)) {
     let kind: PatchKind;
     let marked = false;
+    let num = 0;
     if (line.startsWith('@@')) {
       kind = 'hunk';
       inHunk = true;
       const m = HUNK.exec(line);
       oldLeft = m ? Number(m[1] ?? 1) : -1;
-      newLeft = m ? Number(m[2] ?? 1) : -1;
+      newLeft = m ? Number(m[3] ?? 1) : -1;
+      at = m ? Math.max(1, Number(m[2])) : 0;
     } else if (inHunk && (line[0] === '+' || line[0] === '-' || line[0] === ' ' || line === '')) {
       kind = line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : 'ctx';
       marked = true;
+      num = at;
+      if (at && kind !== 'del') at++;
       if (oldLeft >= 0) {
         if (kind !== 'add') oldLeft--;
         if (kind !== 'del') newLeft--;
@@ -220,15 +232,19 @@ export function patchLines(text: string): Patch {
     } else if (HEADER.test(line)) {
       kind = 'meta';
       inHunk = false;
-      const file = FILE.exec(line)?.[1]?.trim();
-      if (file && file !== '/dev/null' && !paths.includes(file)) paths.push(file);
+      at = 0;
+      const named = FILE.exec(line)?.[1]?.trim();
+      if (named && named !== '/dev/null') {
+        file = named;
+        if (!paths.includes(named)) paths.push(named);
+      }
     } else if (line[0] === '+' || line[0] === '-') {
       kind = line[0] === '+' ? 'add' : 'del';
       marked = true;
     } else kind = 'ctx';
     if (kind === 'add') added++;
     else if (kind === 'del') removed++;
-    lines.push({ kind, text: line, marked });
+    lines.push(num ? { kind, text: line, marked, line: num, ...(file ? { path: file } : {}) } : { kind, text: line, marked });
   }
   return { lines, added, removed, paths };
 }

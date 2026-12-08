@@ -9,8 +9,12 @@
 //   - GET    /api/m/{id}/p/chat/chats: its chats, closed ones included
 //     ({chats}), from a chat host that serves (not_running otherwise);
 //   - POST   /api/m/{id}/p/chat/sessions?kind=&cwd=&cursor=: the sessions
-//     an agent kept for a directory ({sessions, nextCursor}); a change, as
-//     listing them may run the agent; audited as chat.sessions;
+//     an agent kept for a directory ({sessions, nextCursor, hides}, those
+//     the caller hid marked hidden); a change, as listing them may run the
+//     agent; audited as chat.sessions;
+//   - POST   /api/m/{id}/p/chat/sessions/hide: hides one of them from the
+//     caller's list, or shows it again (the body {kind, sessionId, hidden};
+//     hidden.ts); audited as chat.sessions_hide;
 //   - POST   /api/m/{id}/p/chat/new: a new chat from the body {kind, cwd,
 //     resume?, import?, workspace?, options?{model, effort, mode, models}}
 //     ({chat}), audited as chat.new; in a workspace whose Collaboration MCP
@@ -60,6 +64,7 @@ import type { Client, Ctx } from '#kernel/http/env.ts';
 import { auditText } from './audit.ts';
 import { badRequest, failOf, protocolError } from './errors.ts';
 import type { ChatSwitchboard } from './switchboard.ts';
+import type { HiddenSessions } from './hidden.ts';
 import { invalidateOverviews, overviews } from './overview.ts';
 import type { Timing } from './timing.ts';
 import { HubCode } from './wire.ts';
@@ -205,8 +210,12 @@ export function routes(
   workspaceEnv?: WorkspaceEnvLookup,
   collabEnv?: CollabEnvLookup,
   collabChats?: CollabChats,
+  hidden?: HiddenSessions,
 ): void {
   const api = ctx.machineApi;
+  /** Whose hidden sessions a request reads: the paired device's user, ""
+   * for the desktop app's own windows. */
+  const hiddenKey = (c: Ctx, kind: string) => ({ user: c.var.who?.user ?? '', machine: c.var.machine.id, kind });
   /** Whether the chat a route makes in workspace collaborates: the
    * workspace's collaboration is on and the caller may collaborate there
    * (operate on the machine for the collab plugin, which a mobile device
@@ -352,10 +361,35 @@ export function routes(
         refresh,
         signal: bounded(c, timing.sessionsMs),
       });
-      return c.json({ sessions: res.sessions, nextCursor: res.nextCursor });
+      if (!hidden) return c.json({ sessions: res.sessions, nextCursor: res.nextCursor });
+      const mine = hidden.list(hiddenKey(c, kind));
+      const sessions = mine.size
+        ? res.sessions.map((s) => (mine.has(String((s as { sessionId?: unknown }).sessionId)) ? { ...s, hidden: true } : s))
+        : res.sessions;
+      return c.json({ sessions, nextCursor: res.nextCursor, hides: true });
     } catch (e) {
       throw failOf(e);
     }
+  });
+
+  // Hides one of the agent's sessions from the caller's list, or shows it
+  // again: the hub's list alone, never the agent's files.
+  const hideBody = z.object({ kind: z.string(), sessionId: z.string(), hidden: z.boolean() }).strict();
+  api.post('/sessions/hide', ctx.mutating('sessions_hide'), async (c) => {
+    if (!hidden) throw new Fail('not_found', 404, 'hidden sessions are not kept here');
+    let b: z.output<typeof hideBody>;
+    try {
+      const r = hideBody.safeParse(JSON.parse(Buffer.from(await readBody(c.req.raw, 4 << 10)).toString('utf8')));
+      if (!r.success) throw r.error;
+      b = r.data;
+    } catch {
+      throw badRequest('the body: {kind, sessionId, hidden}');
+    }
+    if (!chatKinds().includes(b.kind)) throw badRequest('kind: an agent kind with a chat');
+    if (!SESSION_ID.test(b.sessionId)) throw badRequest('sessionId: a session id');
+    Object.assign(c.var.audit, { kind: b.kind, session: b.sessionId, hidden: b.hidden });
+    hidden.set(hiddenKey(c, b.kind), b.sessionId, b.hidden);
+    return c.json({ ok: true });
   });
 
   api.post('/new', ctx.mutating('new'), async (c) => {

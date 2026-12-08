@@ -205,6 +205,45 @@ describe('a permission', () => {
     expect(onOpenFile).toHaveBeenCalledWith('/p/a.txt', undefined);
   });
 
+  it('to change files opens the file at a line its hunks number, and a new file’s at any line', async () => {
+    const s = new FakeSource();
+    s.emit(
+      working(),
+      permission('f2', {
+        kind: 'file',
+        toolCall: {
+          toolCallId: 'e2',
+          title: 'Edit a.txt',
+          kind: 'edit',
+          content: [
+            {
+              type: 'diff',
+              path: '/p/a.txt',
+              oldText: 'two',
+              newText: '2',
+              patch: { format: 'unified', text: '@@ -7,2 +7,2 @@\n one\n-two\n+2' },
+            },
+            { type: 'diff', path: '/p/new.txt', oldText: null, newText: 'x\ny\n' },
+            { type: 'diff', path: '/p/b.txt', oldText: 'a', newText: 'b' },
+          ],
+        },
+      }),
+    );
+    const onOpenFile = vi.fn();
+    await show(s, { onOpenFile });
+    const c = card('f2');
+    const lines = qa('.conv-dl', c);
+    expect(lines.map((l) => l.dataset.line ?? '')).toEqual(['', '7', '8', '8', '1', '2', '', '']);
+    await click(lines[2]);
+    expect(onOpenFile).toHaveBeenLastCalledWith('/p/a.txt', 8);
+    await click(lines[5]);
+    expect(onOpenFile).toHaveBeenLastCalledWith('/p/new.txt', 2);
+    // A fragment's lines are not where they are in the file: no jump.
+    onOpenFile.mockClear();
+    await click(lines[7]);
+    expect(onOpenFile).not.toHaveBeenCalled();
+  });
+
   it('to use a tool shows its input in a few lines, the whole on request; an agent’s own options by their names', async () => {
     const s = new FakeSource();
     s.emit(

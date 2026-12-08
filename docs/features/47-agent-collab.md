@@ -73,7 +73,8 @@ No agent reads a mailbox: the hub delivers each message into its receiver's chat
 - The hub keeps a private Git repository of `skills/`, `agents/`, `rules/` and `mcp/*.json`, which administrators edit as files in the app's editor. The managed config is edited as files rather than in a form, and the hub follows the folders on its disk itself, so a save makes a version whether or not a page is open; where the platform refuses the watch, a page that shows the tab makes the version instead. A version is what is on disk, validated and committed unchanged; a file with a problem makes no version.
 - Credentials are refused anywhere in it.
 - An executable MCP server added or changed needs an administrator's confirmation bound to the bundle's digest. A version the hub makes on a save is never confirmed by the hub itself: it waits for an administrator.
-- Versions are never pruned from the repository: each is a commit, the record of what ran where.
+- Versions are never pruned from the repository: each is a commit, the record of what ran where. An administrator may take a version off the list of versions, never the newest nor one a machine runs or keeps; its commit and tag stay.
+- The user's stop of an agent holds the messages for it until the user resumes it; Resume after stopping several idle agents only lets those messages go again, the first starting the agent, since a stopped turn cannot be given back.
 - A node verifies each file's and the bundle's digest before an atomic switch to the new version, and keeps the last few. The active version reaches only the chats of a workspace whose Managed Config is on, through the session's environment, never `$HOME`. Rejected: writing into `~/.claude` or `~/.codex`, which would leak across workspaces, break the user's own configuration and could not follow a workspace's switch.
 
 ## Invariants

@@ -905,6 +905,49 @@ function resultText(raw: Value | undefined): [string, number] {
   return [texts.join('\n'), images];
 }
 
+/** The most lines of an edit's hunks taken from its structuredPatch. */
+const MAX_PATCH_LINES = 20_000;
+
+/** An edit's structuredPatch (Claude Code's toolUseResult: hunks of
+ * {oldStart, oldLines, newStart, newLines, lines}) as a unified patch,
+ * whose hunk headers number the lines of the file; '' when there is none
+ * or any of it is not that shape. */
+function structuredPatch(v: Value | undefined): string {
+  if (!present(v)) return '';
+  const out: string[] = [];
+  let lines = 0;
+  let bad = false;
+  const r = array(v!, MAX_ITEMS, (h) => {
+    const m = obj(h, 'oldStart', 'oldLines', 'newStart', 'newLines', 'lines');
+    if (!m || m === WRONG) return !(bad = true);
+    const s = new Strict(m);
+    const nums = [s.int('oldStart'), s.int('oldLines'), s.int('newStart'), s.int('newLines')];
+    const body = s.raw('lines');
+    if (s.failed || nums.some((n) => n === null || n < 0) || !present(body)) return !(bad = true);
+    const hunk: string[] = [`@@ -${nums[0]},${nums[1]} +${nums[2]},${nums[3]} @@`];
+    const ok = array(body!, MAX_PATCH_LINES - lines, (l) => {
+      const t = str(l);
+      if (t === WRONG || !/^[ +\-\\]/.test(t) || t.includes('\n')) return !(bad = true);
+      hunk.push(t);
+      return true;
+    });
+    if (!ok.ok || bad) return !(bad = true);
+    lines += hunk.length - 1;
+    out.push(...hunk);
+    return lines < MAX_PATCH_LINES;
+  });
+  return bad || !r.ok ? '' : out.join('\n');
+}
+
+/** A diff with its patch: the lines of the file it numbers. */
+function withPatch(d: Obj, u: Obj, patch: string, o: LineOut): Obj {
+  if (patch === '') return d;
+  const [text, cut] = o.text(patch);
+  d.patch = { format: 'unified', text };
+  if (cut) setMeta(u, 'truncated', true);
+  return d;
+}
+
 /** An error result's text without Claude Code's tags. */
 const toolError = (s: string): string => tagged(s, 'tool_use_error') ?? s;
 
@@ -938,6 +981,7 @@ function claudeToolResult(b: Block, res: Value | undefined, o: LineOut): void {
     'interrupted',
     'isImage',
     'exitCode',
+    'structuredPatch',
   );
   const r = new Lenient(members === WRONG ? null : members);
   const textOf = (k: string): string | null => jsonString(r.raw(k));
@@ -951,9 +995,12 @@ function claudeToolResult(b: Block, res: Value | undefined, o: LineOut): void {
     const [report, n] = resultText(r.raw('content'));
     if (report !== '' || n > 0) [text, images] = [report, n];
   } else if (r.has('oldString') || r.has('newString')) {
-    content = [o.diff(u, textOf('filePath') ?? '', textOf('oldString') ?? '', textOf('newString') ?? '', true)];
+    // With the hunks Claude Code made of it, the file's lines are known.
+    const d = o.diff(u, textOf('filePath') ?? '', textOf('oldString') ?? '', textOf('newString') ?? '', true);
+    content = [withPatch(d, u, structuredPatch(r.raw('structuredPatch')), o)];
   } else if (r.has('edits')) {
     const path = textOf('filePath') ?? '';
+    const patch = structuredPatch(r.raw('structuredPatch'));
     const diffs: Obj[] = [];
     array(r.raw('edits')!, MAX_ITEMS, (v) => {
       const m = obj(v, 'old_string', 'new_string');
@@ -961,7 +1008,9 @@ function claudeToolResult(b: Block, res: Value | undefined, o: LineOut): void {
       diffs.push(o.diff(u, path, e.str('old_string'), e.str('new_string'), true));
       return true;
     });
-    if (diffs.length > 0) content = diffs;
+    // The edits' hunks together, numbered as in the file, else each edit.
+    if (patch !== '' && path !== '') content = [withPatch({ type: 'diff', path }, u, patch, o)];
+    else if (diffs.length > 0) content = diffs;
   } else if (r.has('file')) {
     const file = r.obj('file', 'filePath', 'numLines', 'startLine');
     if (r.str('type') === 'image') content = [{ type: 'content', content: imageBlock() }];

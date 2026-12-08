@@ -144,6 +144,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'collab.agents.stopHold': '将结束“{name}”正在进行的这一轮。',
   'collab.agents.stopHoldN': '将结束 {n} 个智能体及它们正在进行的工作。',
   'collab.agents.stopTree': '连同它启动的智能体一起停止（{n}）',
+  'collab.agents.resume': '恢复',
   'collab.agents.stoppedN': '已停止 {n} 个智能体。',
   'collab.agents.delete': '删除',
   'collab.agents.deleteTitle': '删除“{name}”？',
@@ -287,6 +288,10 @@ export const zhCN: Record<keyof typeof en, string> = {
   'collab.config.retained': '已保留：{versions}',
   'collab.config.activations': '节点激活状态',
   'collab.config.copyVersion': '复制版本',
+  'collab.config.remove': '从列表中移除…',
+  'collab.config.removeTitle': '从列表中移除 {version}？',
+  'collab.config.removeMessage':
+    '这个版本会从版本列表中移除，之后无法再从列表激活。它的提交和标签仍保留在 managed config 的仓库里，记录各处运行过什么。',
   'collab.config.copyCommit': '复制提交',
   'collab.config.activateTitle': '激活版本 {version}？',
   'collab.config.activateMessage': '它会成为此后启动的对话的托管配置（在开启了托管配置的工作区中），作用于 {n} 台已连接的机器：{names}。',

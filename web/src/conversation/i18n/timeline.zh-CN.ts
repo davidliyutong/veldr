@@ -140,6 +140,7 @@ export const timelineZhCN: Record<keyof typeof timelineEn, string> = {
   'conversation.tool.outputShortened': '已截短：只显示开头和结尾。',
   'conversation.tool.open': '打开 {path}',
   'conversation.diff.stat': '新增 {added} 行，删除 {removed} 行',
+  'conversation.diff.openLine': '在第 {line} 行打开',
   'conversation.diff.newFile': '新文件',
   'conversation.diff.noChanges': '没有改动',
   'conversation.diff.notCompared': '太长，无法逐行比较：先显示改动前的文本，再显示改动后的。',

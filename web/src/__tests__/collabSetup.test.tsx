@@ -634,6 +634,14 @@ describe('a workspace’s collaboration setup', () => {
     await act(flush);
     expect(calls.map((c) => c.url).sort()).toEqual(['/api/m/local/p/chat/close?chat=chat_a', '/api/m/local/p/chat/close?chat=chat_b']);
     expect(toasts()).toContain(t('collab.agents.stoppedN', { n: 2 }));
+    // Resume takes back the stop of the one that was idle only: its turn
+    // was not lost.
+    const stopped = useStore.getState().toasts.find((x) => x.msg === t('collab.agents.stoppedN', { n: 2 }))!;
+    expect(stopped.action?.label).toBe(t('collab.agents.resume'));
+    calls.length = 0;
+    await act(async () => stopped.action!.run());
+    await act(flush);
+    expect(calls.map((c) => [c.method, c.url])).toEqual([['POST', '/api/p/collab/sessions/chat_b/resume']]);
   });
 
   it('removing a session another client still has asks first', async () => {
@@ -886,6 +894,7 @@ describe('the managed config as files', () => {
             })),
           });
         if (url === '/api/p/collab/config/save') return jsonResponse({ ...saved, working });
+        if (url.startsWith('/api/p/collab/config/releases/') && init?.method === 'DELETE') return jsonResponse({ removed: true });
         if (url === '/api/p/collab/config/file') {
           if (body.path === 'rules/safety.md') return jsonResponse({ error: 'config_file_exists' }, 409);
           working = { ...working, files: [...working.files, { path: body.path, state: 'added' }], dirty: true };
@@ -979,6 +988,37 @@ describe('the managed config as files', () => {
     // A version the hub made is said as it arrives.
     act(() => collabMessage('', { kind: 'config_published', release: RELEASE }));
     expect(useStore.getState().toasts.map((x) => x.msg)).toContain(t('collab.config.saved', { version: 'v3-feedface' }));
+  });
+
+  it('takes a version off the list after a question, never the newest nor one a machine runs or keeps', async () => {
+    const at = (version: string, createdAt: number) => ({ ...RELEASE, version, commitSha: version, createdAt });
+    releases = [at('v3-feedface', 3), at('v2-running', 2), at('v1-old', 1)];
+    activations = [{ nodeId: 'gpu', activeVersion: 'v2-running', activePath: '/d', retainedVersions: ['v2-running'], updatedAt: 1 }];
+    stub();
+    await openTab();
+    const menuOf = async (version: string) => {
+      const row = host.querySelector(`[data-release="${version}"]`)!;
+      await act(async () => row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+      const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      useMenu.setState({ menu: undefined });
+      return items;
+    };
+    expect((await menuOf('v3-feedface')).map((e) => e.label)).not.toContain(t('collab.config.remove'));
+    expect((await menuOf('v2-running')).map((e) => e.label)).not.toContain(t('collab.config.remove'));
+    const remove = (await menuOf('v1-old')).find((e) => e.label === t('collab.config.remove'))!;
+    confirmDialog.mockResolvedValueOnce(true);
+    await act(async () => remove.run!());
+    await act(flush);
+    expect(confirmDialog.mock.calls.at(-1)![0]).toMatchObject({
+      title: t('collab.config.removeTitle', { version: 'v1-old' }),
+      danger: true,
+    });
+    expect(calls.at(-1)).toMatchObject({ url: '/api/p/collab/config/releases/v1-old', method: 'DELETE' });
+    expect(host.querySelector('[data-release="v1-old"]')).toBeNull();
+    // Another page's removal reaches this one.
+    act(() => collabMessage('', { kind: 'config_release_removed', version: 'v2-running' }));
+    expect(host.querySelector('[data-release="v2-running"]')).toBeNull();
+    activations = [];
   });
 
   it('activates a version on the connected machines after a question that names them and the version', async () => {

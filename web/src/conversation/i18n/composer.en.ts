@@ -154,6 +154,7 @@ export const composerEn = {
   'conversation.config.fullOffHint': 'Full access is turned off for this machine’s chats: the setting “Allow full access” turns it on.',
   'conversation.config.fullViewOnly': '{name} (not from a view-only window)',
   'conversation.project.label': 'Project: {path}',
+  'conversation.branch.open': 'Git branch: {branch}. Show the Git panel',
   'conversation.branch.label': 'Git branch: {branch}',
   // The usage line & manual compaction.
   'conversation.usage.label': 'Usage',

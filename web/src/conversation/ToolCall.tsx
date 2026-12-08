@@ -263,18 +263,43 @@ export function PathButton({ path, line, ctx }: { path: string; line?: number | 
   );
 }
 
-function DiffRows({ rows }: { rows: readonly DiffRow[] }) {
+/** The click on a diff's line that opens its file at that line: a line
+ * that knows where it is (data-line, and data-path when not the change's
+ * file), never while text of the diff is selected. */
+function lineOpener(path: string | undefined, ctx: ItemContext) {
+  const open = ctx.openFile;
+  if (!open) return undefined;
+  return (e: React.MouseEvent) => {
+    const el = (e.target as Element).closest<HTMLElement>('[data-line]');
+    const p = el?.dataset.path || path;
+    if (!el || !p || window.getSelection()?.toString()) return;
+    open(p, Number(el.dataset.line));
+  };
+}
+
+/** A line's place in its file, as the line's attributes. */
+const placed = (line: number | undefined, path?: string) =>
+  line ? { 'data-line': line, ...(path ? { 'data-path': path } : {}), title: t('conversation.diff.openLine', { line }) } : {};
+
+/** numbered: the rows are a whole file's (a new one), numbered from 1. */
+function DiffRows({ rows, path, ctx, numbered }: { rows: readonly DiffRow[]; path?: string; ctx: ItemContext; numbered?: boolean }) {
   const shown = rows.length > MAX_DIFF_ROWS ? rows.slice(0, MAX_DIFF_ROWS) : rows;
+  const onClick = numbered ? lineOpener(path, ctx) : undefined;
   return (
     <div className="conv-diff">
-      <div className="conv-diff-lines">
+      <div className={onClick ? 'conv-diff-lines linked' : 'conv-diff-lines'} onClick={onClick}>
         {shown.map((r, i) =>
           r.op === 'skip' ? (
             <div key={i} className="conv-dl skip">
               {t('conversation.diff.unchanged', { n: r.count })}
             </div>
           ) : (
-            <div key={i} className={`conv-dl ${r.op === '+' ? 'add' : r.op === '-' ? 'del' : 'ctx'}`} data-op={r.op}>
+            <div
+              key={i}
+              className={`conv-dl ${r.op === '+' ? 'add' : r.op === '-' ? 'del' : 'ctx'}`}
+              data-op={r.op}
+              {...(onClick ? placed(i + 1) : {})}
+            >
               {r.text || ' '}
             </div>
           ),
@@ -287,13 +312,15 @@ function DiffRows({ rows }: { rows: readonly DiffRow[] }) {
 
 const PATCH_OPS = { add: '+', del: '-', ctx: ' ', hunk: '', meta: '' } as const;
 
-function PatchRows({ patch }: { patch: Patch }) {
+function PatchRows({ patch, path, ctx }: { patch: Patch; path?: string; ctx: ItemContext }) {
   const shown = patch.lines.length > MAX_DIFF_ROWS ? patch.lines.slice(0, MAX_DIFF_ROWS) : patch.lines;
+  // Lines its hunks number open their file there.
+  const onClick = patch.lines.some((l) => l.line) ? lineOpener(path, ctx) : undefined;
   return (
     <div className="conv-diff">
-      <div className="conv-diff-lines">
+      <div className={onClick ? 'conv-diff-lines linked' : 'conv-diff-lines'} onClick={onClick}>
         {shown.map((l, i) => (
-          <div key={i} className={`conv-dl ${l.kind}`} data-op={PATCH_OPS[l.kind]}>
+          <div key={i} className={`conv-dl ${l.kind}`} data-op={PATCH_OPS[l.kind]} {...(onClick ? placed(l.line, l.path) : {})}>
             {(l.marked ? l.text.slice(1) : l.text) || ' '}
           </div>
         ))}
@@ -321,14 +348,14 @@ export function ChangeView({ change, header, ctx }: { change: Change; header: bo
   return (
     <div className="conv-change">
       {head}
-      {change.type === 'patch' ? <PatchRows patch={change.patch} /> : <TextChange change={change} />}
+      {change.type === 'patch' ? <PatchRows patch={change.patch} path={change.path} ctx={ctx} /> : <TextChange change={change} ctx={ctx} />}
     </div>
   );
 }
 
 /** A text diff: a new file whole, else its changes with the lines around
  * them. */
-function TextChange({ change }: { change: TextDiff }) {
+function TextChange({ change, ctx }: { change: TextDiff; ctx: ItemContext }) {
   const created = change.oldText === null;
   const diff = useMemo(() => textDiff(change), [change]);
   const rows = useMemo(() => (created ? diff.lines : hunks(diff.lines)), [diff, created]);
@@ -336,7 +363,11 @@ function TextChange({ change }: { change: TextDiff }) {
     <>
       {created && <div className="conv-note">{t('conversation.diff.newFile')}</div>}
       {!diff.exact && <div className="conv-note">{t('conversation.diff.notCompared')}</div>}
-      {rows.length ? <DiffRows rows={rows} /> : <div className="conv-note">{t('conversation.diff.noChanges')}</div>}
+      {rows.length ? (
+        <DiffRows rows={rows} path={change.path} ctx={ctx} numbered={created} />
+      ) : (
+        <div className="conv-note">{t('conversation.diff.noChanges')}</div>
+      )}
     </>
   );
 }

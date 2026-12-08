@@ -148,6 +148,7 @@ export const timelineEn = {
   'conversation.tool.outputShortened': 'Shortened: its start and its end are shown.',
   'conversation.tool.open': 'Open {path}',
   'conversation.diff.stat': '{added} lines added, {removed} removed',
+  'conversation.diff.openLine': 'Open at line {line}',
   'conversation.diff.newFile': 'New file',
   'conversation.diff.noChanges': 'No changes',
   'conversation.diff.notCompared': 'Too long to compare line by line: the text before, then after.',

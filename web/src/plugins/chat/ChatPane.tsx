@@ -8,6 +8,8 @@ import { useProviders } from '../../ai/providers';
 import { createElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { TriangleAlert, WifiOff } from 'lucide-react';
 import { actions } from '../../actions';
+import { openMenu } from '../../contextMenu';
+import { showPanel } from '../../panelPanes';
 import { paneFindKey } from '../../findTarget';
 import { Conversation, type ConversationHandle } from '../../conversation/Conversation';
 import type { ModelPickerConfig } from '../../conversation/source';
@@ -23,7 +25,7 @@ import type { PaneViewProps } from '../api';
 import { GitRepoService, serviceRegistry } from '../platform';
 import { pluginOn, usePluginList } from '../registry';
 import { compactOptionsEnabled, failureText, fullAccessAllowed, minimapEnabled, rememberModel } from './api';
-import { stateLabel, useChatKind } from './ChatHeader';
+import { folderMenu, stateLabel, useChatKind } from './ChatHeader';
 import { agentName, brandKindIcon, chatPaneClosed, forkChat, openChat, openSideChat, useChatUi } from './ops';
 import { FINAL } from './chatSource';
 import { useChatSource } from './source';
@@ -249,6 +251,8 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             rewindRequest={rewindRequest}
             base={mdBase}
             branch={branch}
+            onProjectMenu={cwd ? (e) => openMenu(e, folderMenu(m, cwd)) : undefined}
+            onBranchOpen={gitEnabled ? () => showPanel('git') : undefined}
             viewOnly={viewOnly}
             allowFull={allowFull}
             compactOptions={compactOptions}

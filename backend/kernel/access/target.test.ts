@@ -62,6 +62,7 @@ describe('request categories', () => {
         'POST /api/m/:id/p/chat/agents',
         'GET /api/m/:id/p/chat/chats',
         'POST /api/m/:id/p/chat/sessions',
+        'POST /api/m/:id/p/chat/sessions/hide',
         'POST /api/m/:id/p/chat/new',
         'POST /api/m/:id/p/chat/close',
         'DELETE /api/m/:id/p/chat/chat',

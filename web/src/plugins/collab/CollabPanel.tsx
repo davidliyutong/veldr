@@ -113,6 +113,8 @@ import {
   collabErrorText,
   createConfigFile,
   deactivateManagedConfig,
+  removeConfigRelease,
+  resumeAgent,
   deleteAgent,
   endSession,
   ensureConfigFolders,
@@ -1098,8 +1100,9 @@ function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces
       danger: true,
     });
   /** Stops agents: one at work asks first (its turn stops and does not
-   * resume), unless held; what came of it is said once. No Undo: a stopped
-   * agent starts again with the next message the user gives it. */
+   * resume), unless held; what came of it is said once. Several stopped
+   * while idle can be resumed from the toast: their messages go again,
+   * the first starting the agent; a stopped turn has no Undo. */
   const stopMany = async (list: CollabSession[], held = false) => {
     if (list.length === 0) return;
     if (!held && list.some(atWork)) {
@@ -1116,7 +1119,17 @@ function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces
     }
     await run(async () => {
       const r = await runBatch(list, (s) => stopAgent(s.nodeId, s.sessionId));
-      if (list.length > 1 && r.done.length) showToast(t('collab.agents.stoppedN', { n: r.done.length }));
+      const idle = r.done.filter((s) => !atWork(s));
+      if (list.length > 1 && idle.length)
+        undoToast(
+          t('collab.agents.stoppedN', { n: r.done.length }),
+          async () => {
+            const back = await runBatch(idle, (s) => resumeAgent(s.sessionId));
+            if (back.failed.length) throw back.failed[0]!.error;
+          },
+          { label: t('collab.agents.resume') },
+        );
+      else if (list.length > 1 && r.done.length) showToast(t('collab.agents.stoppedN', { n: r.done.length }));
       failed(r, list.length);
     });
   };
@@ -2195,6 +2208,20 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
   /** Activates a version on the machines connected now, which the question
    * names (and those it leaves out, not connected); each machine on its
    * own, so that one that fails stops none of the others. */
+  // A version an administrator may take off the list: not the newest, nor
+  // one a machine runs or keeps.
+  const removable = (r: CollabConfigRelease) =>
+    !!repository && r !== releases[0] && !activations.some((a) => a.activeVersion === r.version || a.retainedVersions.includes(r.version));
+  const doRemove = async (r: CollabConfigRelease) => {
+    const ok = await confirmDialog({
+      title: t('collab.config.removeTitle', { version: r.version }),
+      message: t('collab.config.removeMessage'),
+      confirm: t('collab.config.remove'),
+      danger: true,
+    });
+    if (ok) await run(() => removeConfigRelease(r.version));
+  };
+
   const doActivate = async (r: CollabConfigRelease) => {
     const ready = order.filter((id) => machines[id]?.status === 'ready');
     const away = order.filter((id) => machines[id] && machines[id]!.status !== 'ready');
@@ -2311,6 +2338,12 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
                       ] as MenuEntry[])),
                   { label: t('collab.config.copyVersion'), icon: <Copy />, run: () => copyText(r.version) },
                   { label: t('collab.config.copyCommit'), icon: <Copy />, run: () => copyText(r.commitSha) },
+                  ...(!viewOnly && removable(r)
+                    ? ([
+                        'sep',
+                        { label: t('collab.config.remove'), icon: <Trash2 />, danger: true, disabled: busy, run: () => void doRemove(r) },
+                      ] as MenuEntry[])
+                    : []),
                 ])
               }
             >

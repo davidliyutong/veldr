@@ -54,7 +54,7 @@ The hub reaches remote machines over ssh, and its users work in the desktop app 
 - **A terminal never gets a dictated newline as Enter**: without bracketed paste, line breaks become spaces, so dictation cannot run a command (`normalizeTerminalDictationText`).
 - **Switching the target pauses without inserting** into the old one; the user decides where the pending text goes.
 - **Push-to-talk is a command with keybindings**, which may also be modifier gestures (Option held, tapped twice). Rejected: a setting of fixed choices, beside the one place where keys are recorded, shown and checked for conflicts.
-- **Habits teach polish**: while polishing is set up, what the user kept of a dictation is stored on the hub with what was heard, per user and bounded, and sent with polish prompts as fenced data.
+- **Habits teach polish**: while polishing is set up, what the user kept of a dictation is stored on the hub with what was heard, per user and bounded, and sent with polish prompts as fenced data. One is forgotten alone at once, and Undo keeps it again as just kept: its age is not worth an endpoint that takes a time from the page.
 - **The desktop app grants the microphone only for audio, only to its own top-level frame** (`desktop/src/policy.ts`): never video, subframes, VS Code or program window views, or browser pages.
 
 ## Invariants

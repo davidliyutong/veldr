@@ -406,6 +406,10 @@ export const aiApi = {
 
   clearHabits: async (signal?: AbortSignal): Promise<{ removed: number }> =>
     answer<{ removed: number }>(await request(HABITS_URL, { method: 'DELETE', signal }), fail),
+
+  /** Forgets one, by the id the list gave. */
+  deleteHabit: async (id: number, signal?: AbortSignal): Promise<{ removed: boolean }> =>
+    answer<{ removed: boolean }>(await request(`${HABITS_URL}/${id}`, { method: 'DELETE', signal }), fail),
 };
 
 /** A dictation the user kept: what was heard and what they kept of it. */
@@ -414,6 +418,8 @@ export interface DictationHabit {
   raw: string;
   final: string;
   at: number;
+  /** Its row, to forget it alone; hubs of earlier releases give none. */
+  id?: number;
 }
 
 export interface DictationHabitsResponse {

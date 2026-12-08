@@ -323,6 +323,21 @@
   font-size: var(--fs-sm);
   user-select: none;
 }
+/* A project or branch that opens something: plain as the text it was. */
+button.conv-meta-item {
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  button.conv-meta-item:hover {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
+}
 .conv-meta-item > .lucide {
   flex: none;
   width: 13px;

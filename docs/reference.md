@@ -475,6 +475,7 @@ A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([2
 | `GET /api/p/ai/speech/ws` | Dictation audio to local speech recognition (WebSocket). |
 | `POST /api/p/ai/events` | What the client did with answers, as counts. |
 | `GET /api/p/ai/dictation/habits`, `POST /api/p/ai/dictation/habits`, `DELETE /api/p/ai/dictation/habits` | The user's last dictations, which polishing learns from. |
+| `DELETE /api/p/ai/dictation/habits/{id}` | Forgets one of them. |
 | `GET /api/p/ai/stats`, `GET /api/p/ai/usage` | Completion and dictation statistics; long-term usage. |
 | `GET /api/p/ai/cache`, `DELETE /api/p/ai/cache` | The review cache. |
 | `GET /api/p/ai/models`, `POST /api/p/ai/models/{id}/install`, `DELETE /api/p/ai/models/{id}/install`, `DELETE /api/p/ai/models/{id}` | Local models: list, download, cancel, remove. |
@@ -494,7 +495,8 @@ The chat plugin ([37](features/37-agent-chats.md)).
 | `GET /api/m/{id}/p/chat/agents`, `POST /api/m/{id}/p/chat/agents` | The agents the chat host can start; the `POST` starts the host. |
 | `GET /api/m/{id}/p/chat/models`, `POST /api/m/{id}/p/chat/models` | An agent's models as cached; fetched again. |
 | `GET /api/m/{id}/p/chat/chats` | The machine's chats. |
-| `POST /api/m/{id}/p/chat/sessions` | An agent's sessions in a directory. |
+| `POST /api/m/{id}/p/chat/sessions` | An agent's sessions in a directory, those the caller hid marked. |
+| `POST /api/m/{id}/p/chat/sessions/hide` | Hides one of them from the caller's list, or shows it again. |
 | `POST /api/m/{id}/p/chat/new` | A new chat. |
 | `POST /api/m/{id}/p/chat/fork`, `POST /api/m/{id}/p/chat/switch` | Forks a chat, also as a side chat (`/btw`); a chat of another agent seeded with one's conversation. |
 | `GET /api/m/{id}/p/chat/export`, `GET /api/m/{id}/p/chat/events` | A chat's conversation as Markdown or JSON; a page of its stored events. |
@@ -553,12 +555,14 @@ The collaboration plugin ([47](features/47-agent-collab.md)).
 | `POST /api/p/collab/workspaces/{node}/{workspace}/stop`, `DELETE /api/p/collab/workspaces/{node}/{workspace}` | Stops collaboration in a workspace; removes its setup. |
 | `GET /api/p/collab/sessions`, `POST /api/p/collab/sessions`, `DELETE /api/p/collab/sessions/{sessionId}` | Agent sessions. |
 | `PUT /api/p/collab/sessions/{sessionId}/wake`, `PUT /api/p/collab/sessions/{sessionId}/permissions` | Whether messages wake an agent; its permissions. |
+| `POST /api/p/collab/sessions/{sessionId}/resume` | Takes back the user's stop of an agent: messages resume it again. |
 | `POST /api/p/collab/openings/{id}/done` | A page put what an agent opened in a tab. |
 | `GET /api/p/collab/approvals`, `POST /api/p/collab/approvals/{id}` | Approvals. |
 | `GET /api/p/collab/questions`, `POST /api/p/collab/questions/{id}` | Agents' questions to the user. |
 | `GET /api/p/collab/messages/{sessionId}`, `POST /api/p/collab/messages/{id}/withdraw` | An agent's messages; withdraws a queued one. |
 | `GET /api/p/collab/config`, `POST /api/p/collab/config/save`, `POST /api/p/collab/config/file`, `POST /api/p/collab/config/folders`, `POST /api/p/collab/config/publish` | The managed config: its versions and folders; makes a version of the folders, a file, the folders; publishes a bundle given whole. |
 | `POST /api/p/collab/config/activate`, `POST /api/p/collab/config/deactivate` | Activates a version on nodes; stops their config. |
+| `DELETE /api/p/collab/config/releases/{version}` | Takes a version no machine runs or keeps off the list (administrators). |
 | `GET /api/p/collab/browser/{viewId}/status`, `POST /api/p/collab/browser/{viewId}/takeover`, `POST /api/p/collab/browser/{viewId}/reauthorize` | A browser view agents control ([48](features/48-agent-browser-cdp.md)): its state; the user takes it over; gives it back. |
 | `GET /api/p/collab/desktop` | A paired desktop app's browser control channel (WebSocket). |
 

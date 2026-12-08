@@ -182,6 +182,12 @@ export class WorkerAiStore implements AiPersistence {
     return this.useStrict((w, signal) => w.request('clearHabits', signal, user));
   }
 
+  async deleteHabit(user: string, id: number): Promise<boolean> {
+    if (this.readOnly) throw new Fail('read_only', 403, 'AI store is read-only');
+    if (this.fallback) return this.fallback.deleteHabit(user, id);
+    return this.useStrict((w, signal) => w.request('deleteHabit', signal, user, id));
+  }
+
   async close(): Promise<void> {
     await this.worker?.close();
   }

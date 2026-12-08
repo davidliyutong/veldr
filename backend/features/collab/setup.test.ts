@@ -519,6 +519,51 @@ describe('a version activated, then deactivated', () => {
   });
 });
 
+describe('a version taken off the list', () => {
+  test('only one no machine runs or keeps and not the newest; its commit stays', async () => {
+    const h = await makeHub({
+      feature: {
+        pushConfigToNode: async (_nodeId, bundle) => ({
+          activeVersion: bundle.version,
+          activePath: `/n/${bundle.version}`,
+          retainedVersions: [],
+        }),
+      },
+    });
+    const rule = (text: string) => {
+      fs.mkdirSync(join(h.dir, 'collab-config', 'rules'), { recursive: true });
+      fs.writeFileSync(join(h.dir, 'collab-config', 'rules', 'a.md'), text);
+    };
+    const save = async (text: string) => {
+      rule(text);
+      return ((await (await h.req('POST', '/api/p/collab/config/save', {})).json()) as { release: { version: string; commitSha: string } })
+        .release;
+    };
+    const v1 = await save('One.\n');
+    const v2 = await save('Two.\n');
+    expect((await h.req('POST', '/api/p/collab/config/activate', { nodeIds: ['gpu'], version: v2.version })).status).toBe(200);
+    const v3 = await save('Three.\n');
+    const del = (v: string) => h.req('DELETE', `/api/p/collab/config/releases/${encodeURIComponent(v)}`);
+    // The newest, and the one gpu runs, stay.
+    for (const v of [v3.version, v2.version]) {
+      const r = await del(v);
+      expect([r.status, ((await r.json()) as { error: string }).error]).toEqual([409, 'release_in_use']);
+    }
+    expect((await del('v404')).status).toBe(404);
+    const r = await del(v1.version);
+    expect([r.status, await r.json()]).toEqual([200, { removed: true }]);
+    expect(
+      h.service.store
+        .listConfigReleases()
+        .map((x) => x.version)
+        .sort(),
+    ).toEqual([v2.version, v3.version]);
+    // Its commit is still in the repository.
+    const git = Bun.spawnSync(['git', '-C', join(h.dir, 'collab-config'), 'cat-file', '-t', v1.commitSha]);
+    expect(git.stdout.toString().trim()).toBe('commit');
+  });
+});
+
 describe('a message the user withdraws', () => {
   test('one still queued is withdrawn, its sender told; one delivered is not', async () => {
     const h = await makeHub();

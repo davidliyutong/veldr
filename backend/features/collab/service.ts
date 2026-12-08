@@ -635,6 +635,20 @@ export class CollabService {
     return session;
   }
 
+  /** The user takes back stopping an agent: messages may resume it again,
+   * as they resume one an agent stopped, and those waiting go; the agent
+   * starts only with the first of them, its stopped turn not again. */
+  resumeSession(sessionId: string): CollabSession {
+    const session = this.store.getSession(sessionId);
+    if (!session || session.status === 'closed') throw new Fail('session_not_found', 404, 'session not found');
+    if (!isChatSession(this.ctx, session) || agentView(this.ctx, session).state !== 'closed')
+      throw new Fail('not_stopped', 409, 'the agent is not stopped');
+    this.store.setAgentStopped(sessionId, true);
+    this.delivery.pump(sessionId);
+    this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId);
+    return session;
+  }
+
   setSessionPermissions(sessionId: string, patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode }): CollabSession {
     const session = this.store.setSessionPermissions(sessionId, patch);
     this.emit({ kind: 'session_updated', session: agentView(this.ctx, session) }, session.nodeId);

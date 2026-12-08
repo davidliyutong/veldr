@@ -497,6 +497,17 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     return c.json({ removed });
   });
 
+  // One of them, by the id the list gave; another user's is not there.
+  ctx.api.delete('/dictation/habits/:id', ctx.mutating('habits_delete'), async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isSafeInteger(id) || id < 1) throw new Fail('bad_request', 400, 'id: a dictation habit');
+    const removed = await deps.store.deleteHabit(habitsUser(c.var.who), id);
+    c.var.audit.removed = removed ? 1 : 0;
+    if (removed) ctx.broadcast({ type: 'habits_changed' });
+    c.header('Cache-Control', 'no-store');
+    return c.json({ removed });
+  });
+
   ctx.api.get('/stats', async (c) => {
     const parsed = usageRangeSchema.safeParse(c.req.query('range') ?? '30d');
     if (!parsed.success) throw new Fail('bad_request', 400, 'range must be one of 7d, 30d, 90d, 365d, all');

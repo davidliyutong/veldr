@@ -772,6 +772,17 @@
   gap: 6px;
 }
 
+.ai-habits-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.ai-habit-text {
+  flex: 1;
+  min-width: 0;
+}
+
 .ai-habits-list {
   flex-basis: 100%;
   display: flex;

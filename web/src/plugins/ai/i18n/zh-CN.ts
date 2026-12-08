@@ -304,6 +304,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'ai.speech.habits.show': '查看',
   'ai.speech.habits.hide': '收起',
   'ai.speech.habits.clear': '清除',
+  'ai.speech.habits.forget': '忘掉这条听写',
+  'ai.speech.habits.forgotten': '已忘掉这条听写。',
   'ai.speech.habits.heard': '识别',
   'ai.speech.habits.kept': '保留',
   'ai.speech.plainPasteNote': '当前终端未开启括号粘贴：换行会以空格发送。',

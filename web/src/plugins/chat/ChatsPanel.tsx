@@ -10,7 +10,7 @@
 // it in place. A new chat starts from the panel's header (ChatsActions). Below the chats, the agents'
 // earlier sessions of the focused pane's directory, which open as chats
 // (Sessions.tsx).
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -52,6 +52,7 @@ import {
   deleteChat,
   deleteChats,
   exportChatMenu,
+  exportChatsMenu,
   kindIcon,
   openChat,
   renameChat,
@@ -219,11 +220,10 @@ function ChatList({
   // Delete on chats in use archives them (it can be taken back); on
   // archived chats it deletes them, after asking.
   const remove = (picked: string[]) => void (archived ? deleteChats(m, picked) : archiveChats(m, picked));
+  // A read-only page selects too, to export several.
   const sel = useSelection({
     ids,
-    enabled: !viewOnly,
-    onDelete: remove,
-    onRename: (id) => setRenaming(id),
+    ...(viewOnly ? {} : { onDelete: remove, onRename: (id: string) => setRenaming(id) }),
   });
   const open = (picked: string[]) => {
     for (const id of picked) {
@@ -238,7 +238,10 @@ function ChatList({
     const picked = sel.menu(st.id);
     const n = picked.length;
     if (n > 1) {
-      const out: MenuEntry[] = [{ label: t('chat.openN', { n }), icon: <ExternalLink />, run: () => open(picked) }];
+      const out: MenuEntry[] = [
+        { label: t('chat.openN', { n }), icon: <ExternalLink />, run: () => open(picked) },
+        { label: t('chat.exportN', { n }), icon: <Download />, submenu: exportChatsMenu(m, picked) },
+      ];
       if (viewOnly) return out;
       if (archived) out.push({ label: t('chat.restoreN', { n }), icon: <ArchiveRestore />, run: () => void restoreChats(m, picked) });
       else {
@@ -267,7 +270,7 @@ function ChatList({
 
   const n = sel.count;
   const running = closable(sel.selected);
-  const batch = (label: string, icon: ReactNode, run: () => void, danger = false) => (
+  const batch = (label: string, icon: ReactNode, run: (e: MouseEvent) => void, danger = false) => (
     <button type="button" className={danger ? 'sm danger' : 'sm'} onClick={run}>
       {icon}
       <span>{label}</span>
@@ -275,9 +278,10 @@ function ChatList({
   );
   return (
     <>
-      {!viewOnly && n > 1 && (
+      {n > 1 && (
         <SelectionBar count={n} onClear={sel.clear} className="chat-selection">
-          {archived ? (
+          {batch(t('chat.exportN', { n }), <Download />, (e) => openMenu(e, exportChatsMenu(m, sel.selected)))}
+          {viewOnly ? null : archived ? (
             <>
               {batch(t('chat.restoreN', { n }), <ArchiveRestore />, () => void restoreChats(m, sel.selected))}
               {batch(t('chat.deleteN', { n }), <Trash2 />, () => void deleteChats(m, sel.selected), true)}

@@ -3,7 +3,7 @@
 // (backend/shared/proto/chatproto), relayed by the chat plugin, whose ChatSource
 // implements this interface. The view (its reducer, model.ts, and its
 // components) knows only this interface.
-import type { ReactNode } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
 import type { MarkdownBase } from '../markdown/links';
 import type { BackgroundTask, Delivery } from '../plugins/chat/protocol';
 import type { ContentBlock, SourceEvent } from './model';
@@ -87,6 +87,12 @@ export interface ConversationExtras {
   onSideChat?(question: string): Promise<void>;
   /** Open a referenced chat (e.g. the source chat of a cross-agent handoff). */
   onOpenChat?(chatId: string, kind?: string): void;
+  /** The menu of the project folder named below the composer (a chat's
+   * folder menu); without it the name is text. */
+  onProjectMenu?(e: MouseEvent): void;
+  /** Shows the branch named below the composer (the Git panel); without it
+   * the name is text. */
+  onBranchOpen?(): void;
 }
 
 /** Shared optional props forwarded from Conversation.tsx into Composer.tsx. */
@@ -106,6 +112,12 @@ export interface ComposerExtras {
   /** Show focus-instructions input and confirmation before compacting from the
    * context ring popover (chat.compactOptions; off by default). */
   compactOptions?: boolean;
+  /** The menu of the project folder named below the composer (a chat's
+   * folder menu); without it the name is text. */
+  onProjectMenu?(e: MouseEvent): void;
+  /** Shows the branch named below the composer (the Git panel); without it
+   * the name is text. */
+  onBranchOpen?(): void;
 }
 
 /** Directory entry shape consumed by FilePicker (compatible with lib/files RemoteStat). */

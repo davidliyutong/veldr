@@ -139,6 +139,8 @@ export const errorsEn = {
   'error.config_file_exists': 'A file of that name is already there.',
   'error.host_key': 'The host key needs to be confirmed in the terminal.',
   'error.invalid_config_encoding': 'The file is not valid UTF-8 text.',
+  'error.not_stopped': 'The agent is not stopped.',
+  'error.release_in_use': 'That version is the newest, or a machine runs or keeps it.',
   'error.workspace_busy': 'Something in the workspace could not be stopped; nothing was removed.',
   'error.machine_exists': 'The machine is there already.',
   'error.machine_offline': 'The machine is not connected.',

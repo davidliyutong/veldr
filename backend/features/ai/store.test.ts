@@ -544,6 +544,7 @@ describe('AI stats counters', () => {
           const ann = await store.listHabits('ann', now + 100);
           expect(ann).toHaveLength(HABITS_PER_USER);
           expect(ann[0]).toEqual({
+            id: expect.any(Number),
             surface: 'chat',
             raw: `heard ${HABITS_PER_USER + 2}`,
             final: `Kept ${HABITS_PER_USER + 2}.`,
@@ -555,7 +556,12 @@ describe('AI stats counters', () => {
           expect([bob.length, bob[0]!.raw.length, bob[0]!.final]).toEqual([1, HABIT_MAX_CHARS, 'y']);
           // Past the retention they are not read.
           expect(await store.listHabits('', now + HABITS_TTL_MS)).toEqual([]);
-          expect(await store.clearHabits('ann')).toBe(HABITS_PER_USER);
+          // One is forgotten alone, and only by its user.
+          expect(await store.deleteHabit('bob', ann[0].id!)).toBe(false);
+          expect(await store.deleteHabit('ann', ann[0].id!)).toBe(true);
+          expect(await store.deleteHabit('ann', ann[0].id!)).toBe(false);
+          expect((await store.listHabits('ann', now + 100))[0].final).toBe(`Kept ${HABITS_PER_USER + 1}.`);
+          expect(await store.clearHabits('ann')).toBe(HABITS_PER_USER - 1);
           expect(await store.listHabits('ann', now)).toEqual([]);
           expect((await store.listHabits('bob', now)).length).toBe(1);
         }

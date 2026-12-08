@@ -37,6 +37,13 @@ export function listConfigReleases(ctx: StoreContext): ManagedConfigRelease[] {
   }));
 }
 
+/** Forgets a version from the list of versions; its commit and tag stay
+ * in the repository. Whether it was listed. */
+export function deleteConfigRelease(ctx: StoreContext, version: string): boolean {
+  const db = ctx.open();
+  return Number(db.run('DELETE FROM collab_config_releases WHERE version = ?', version).changes) > 0;
+}
+
 export function recordNodeActivation(ctx: StoreContext, act: NodeConfigActivation): void {
   const db = ctx.open();
   db.run(

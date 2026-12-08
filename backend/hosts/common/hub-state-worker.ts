@@ -36,6 +36,7 @@ export function aiOperations(path: string, readOnly = false) {
     addHabit: (_signal: AbortSignal, user: string, habit: Omit<DictationHabit, 'at'>, nowMs?: number) => store.addHabit(user, habit, nowMs),
     listHabits: (_signal: AbortSignal, user: string, nowMs?: number) => store.listHabits(user, nowMs),
     clearHabits: (_signal: AbortSignal, user: string) => store.clearHabits(user),
+    deleteHabit: (_signal: AbortSignal, user: string, id: number) => store.deleteHabit(user, id),
   };
 }
 
