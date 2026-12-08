@@ -19,7 +19,7 @@ import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
 import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 
-const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node serve|dial|stop [flags] | mcp [flags] | version`;
+const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | node [dial|stop] [flags] | mcp [flags] | version`;
 const MCP_LINK_NAME = `${SLUG}-mcp`;
 
 function isMcpLink(argv0: string): boolean {
