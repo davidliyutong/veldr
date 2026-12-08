@@ -5,7 +5,7 @@
 // a persistent SQLite WAL database (`<base>/termcore-<hostid>.db`), enabling
 // hitless node restarts/upgrades with hot-adoption and ring-buffer replay.
 import { existsSync, rmSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import type { Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import type { Dirs } from '#shared/host/hostdirs.ts';
@@ -22,6 +22,9 @@ import {
   discoverAndAttachHolders,
   execInHolder,
   PTY_ALLOWED_SIGNALS,
+  exitRecordPath,
+  readExitRecord,
+  removeExitRecords,
   spawnPtyHolder,
   stopHoldersAndOrphans,
   type PtyExit,
@@ -108,6 +111,12 @@ const toRecord = (t: ManagedTerminal): Terminal => {
 };
 
 /** In-node `hc` Generation 1 terminal core backed by native `pty-holder`s and SQLite. */
+/** An exit's code and signal as a terminal's record has them: a code only
+ * without a signal, a signal only when one ended it. */
+function exitFields(exit: PtyExit): { exit_code: number | null; signal: number | null } {
+  return { exit_code: exit.signal > 0 ? null : exit.exit_code >= 0 ? exit.exit_code : null, signal: exit.signal > 0 ? exit.signal : null };
+}
+
 export class InternalCoreServer {
   readonly socketPath: string;
   readonly ptyDir: string;
@@ -294,6 +303,18 @@ export class InternalCoreServer {
     const now = Date.now();
     for (const [addr, row] of persisted) {
       if (adopted.has(addr)) continue;
+      // A program that ended while no node was there (its holder has gone
+      // since) left its exit, tied to it by its pid. One that exited with a
+      // code ended as it would have with a node attached, and a kept one
+      // gets no new shell; one a signal ended (a shutdown, a logout) is a
+      // loss as herdr-core counts it: a kept one comes back below.
+      const left = row.state === 'live' && row.sock_path ? await readExitRecord(row.sock_path) : undefined;
+      if (left && left.pid === row.pid && !(row.keep && left.signal > 0)) {
+        const rec = { ...row, state: 'finished', finished_ms: now, reason: 'exited', ...exitFields(left) };
+        store.upsertTerminal(rec);
+        this.terminals.set(addr, makeManaged(rec, false));
+        continue;
+      }
       // A kept terminal whose program ended with the core (stopped, the
       // holder gone, the machine rebooted) gets a new shell at the same
       // address, in its directory, as herdr-core does when it runs again.
@@ -312,6 +333,9 @@ export class InternalCoreServer {
       if (row.state === 'live') store.upsertTerminal(rec);
       this.terminals.set(addr, makeManaged(rec, false));
     }
+    // Every exit left is known now (read above, or heard from a holder
+    // adopted): none is kept.
+    await removeExitRecords(this.ptyDir);
   }
 
   /** A new shell for a kept terminal at its address: its name, labels,
@@ -402,6 +426,11 @@ export class InternalCoreServer {
       return;
     }
     if (!current()) return;
+    // A holder that left in its grace while this node could not reach it
+    // left its program's exit.
+    const left = term.meta.sock_path ? await readExitRecord(term.meta.sock_path) : undefined;
+    if (!current()) return;
+    if (left && left.pid === term.meta.pid) return this.handleHolderExit(term, left);
     this.logger(`termcore: lost the holder of ${term.meta.address}: ${why}`);
     this.finishTerminal(term, { reason: term.killRequested ? 'killed' : 'holder_lost', exit_code: null, signal: null });
   }
@@ -446,11 +475,7 @@ export class InternalCoreServer {
   }
 
   private handleHolderExit(term: ManagedTerminal, exit: PtyExit): void {
-    this.finishTerminal(term, {
-      reason: term.killRequested ? 'killed' : 'exited',
-      exit_code: exit.signal > 0 ? null : exit.exit_code >= 0 ? exit.exit_code : null,
-      signal: exit.signal > 0 ? exit.signal : null,
-    });
+    this.finishTerminal(term, { reason: term.killRequested ? 'killed' : 'exited', ...exitFields(exit) });
   }
 
   private finishTerminal(term: ManagedTerminal, exit: Exit): void {
@@ -488,6 +513,9 @@ export class InternalCoreServer {
         record: rec,
       });
     }
+    // The holder left its program's exit for a node that would come back
+    // without it (written before it told this one): known, and saved, now.
+    if (term.meta.sock_path) void rm(exitRecordPath(term.meta.sock_path), { force: true }).catch(() => {});
     this.syncFgPoller();
   }
 

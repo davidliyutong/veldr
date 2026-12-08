@@ -12,5 +12,6 @@ One small C11 process per terminal of the node's own terminal core ([21](../../d
 - Only the same user reaches it: its directory is 0700, its socket 0600, every connection's peer user id is checked, and `SIGNAL` forwards only an allowlist of job-control and termination signals.
 - On macOS a detached holder starts itself again disclaimed (`responsibility_spawnattrs_setdisclaim`), so macOS holds the holder, not the node, responsible for the terminal's programs, and their Full Disk Access is what the holder's file was granted; the node installs it at a fixed path per host for that reason.
 - After its program exits, a holder keeps its socket open for a grace period (`--exit-grace-ms`), so a node that reconnects late still reads the exit status and the last output.
+- An exit no stop asked for is also left in `<addr>.exit` beside the socket (`"<exit_code> <signal> <pid>\n"`, 0600, renamed into place; `protocol.h`) before any node is told, so a node that comes back after the holder is gone knows how the program ended; the pid ties the record to that program, and none is written once the socket is no longer the holder's. The node removes the file once it knows. A holder of an earlier release leaves none.
 
 Built and tested by [`native/build.sh`](../README.md).

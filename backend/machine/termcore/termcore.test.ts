@@ -1,6 +1,17 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { connect } from 'node:net';
 import { posix } from 'node:path';
 import { duplexPair } from 'node:stream';
@@ -645,6 +656,54 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
     }
   });
 
+  // A kept terminal whose program ended while no node was there, its holder
+  // gone since (past its grace): the node coming back finishes it with the
+  // exit its holder left when the program exited with a code, and starts no
+  // new shell for it; one a signal ended (a shutdown) gets its new shell as
+  // before. The program ends only once the node has gone (a marker).
+  extended('9b. a kept program that ended while the node was away: an exit stays, a signal comes back', async () => {
+    for (const how of ['exit', 'signal'] as const) {
+      const dirs = nextDirs('ex');
+      const go = posix.join(dirs.home, 'go');
+      const argv = ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.05; done; ${how === 'exit' ? 'exit 3' : 'kill -TERM $$'}`];
+      const core1 = new InternalCoreServer({ dirs, session: 'sess-exit', ptyHolderBin: holderBin, heartbeatMs: 0, exitGraceMs: 200 });
+      cleanupCores.push(core1);
+      await core1.start();
+      let kept: Terminal;
+      {
+        const { conn } = await dialCore(core1.socketPath);
+        try {
+          kept = await conn.call<Terminal>('terminal.run', { argv, cwd: dirs.home, keep: true });
+        } finally {
+          conn.close();
+        }
+      }
+      // The node goes (an upgrade), leaving the terminal to its holder.
+      await core1.stop({ killTerminals: false });
+      cleanupCores.pop();
+      // The program ends and its holder after it, while no node is there.
+      writeFileSync(go, '');
+      const sock = posix.join(dirs.run, 'pty', `${kept.address}.sock`);
+      await waitFor(() => !existsSync(sock), 10_000, 'the holder to go');
+      const record = posix.join(dirs.run, 'pty', `${kept.address}.exit`);
+      expect(readFileSync(record, 'utf8')).toBe(how === 'exit' ? `3 0 ${kept.pid}\n` : `-1 15 ${kept.pid}\n`);
+
+      const core2 = new InternalCoreServer({ dirs, session: 'sess-exit', ptyHolderBin: holderBin, heartbeatMs: 0 });
+      cleanupCores.push(core2);
+      await core2.start();
+      const { conn } = await dialCore(core2.socketPath);
+      try {
+        const again = (await conn.call<{ terminals: Terminal[] }>('terminal.list')).terminals.find((t) => t.address === kept.address)!;
+        if (how === 'exit') expect([again.state, again.reason, again.exit_code, again.pid]).toEqual(['finished', 'exited', 3, kept.pid]);
+        else expect([again.state, again.pid === kept.pid]).toEqual(['live', false]);
+      } finally {
+        conn.close();
+      }
+      // Known now: what it left is gone.
+      expect(existsSync(record)).toBe(false);
+    }
+  });
+
   test("7. a run directory that is a link or not the user's: no core starts or stops in it", async () => {
     const dirs = nextDirs('ln');
     const real = posix.join(tmpRoot, `elsewhere${caseSeq}`);
@@ -686,9 +745,33 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
         'the program to end',
       );
       expect(readdirSync(execDir)).toEqual([]);
+      // One that ends on its own leaves nothing either: not its program's exit.
+      expect(await execInHolder(holderBin, ['/bin/sh', '-c', 'exit 3'], { cwd: dirs.home, execDir, timeoutSec: 5 })).toMatchObject({
+        code: 3,
+        timed_out: false,
+      });
+      expect(readdirSync(execDir)).toEqual([]);
     },
     20_000,
   );
+
+  // The node tracks every terminal's screen on its one thread: feeding is
+  // what a flood of output costs it. Measured about 70 MiB/s of coloured
+  // build output on an Apple M-series machine (December 2026); the floor
+  // here only catches a fall by an order of magnitude.
+  extended('VtTracker.feed keeps up with a flood of output', () => {
+    const enc = new TextEncoder();
+    const line = (i: number) => `\x1b[32m${String(i).padStart(6)}\x1b[0m built \x1b[1m/usr/lib/x${i}.so\x1b[0m\r\n`;
+    let text = '';
+    for (let i = 0; text.length < 64 << 10; i++) text += line(i);
+    const chunk = enc.encode(text);
+    const vt = new VtTracker(200, 50);
+    const rounds = 128; // 8 MiB
+    const t0 = performance.now();
+    for (let r = 0; r < rounds; r++) vt.feed(chunk);
+    const mibPerSec = (chunk.byteLength * rounds) / 1048576 / ((performance.now() - t0) / 1000);
+    expect(mibPerSec).toBeGreaterThan(8);
+  });
 
   test('unit: VtTracker OSC 7/7501 & EventBus missed-snapshot overflow recovery', () => {
     const vt = new VtTracker(40, 5);

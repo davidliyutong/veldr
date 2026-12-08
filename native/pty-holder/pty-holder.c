@@ -705,6 +705,39 @@ static void begin_stop(HolderState *st) {
     }
 }
 
+static bool socket_lost(const HolderState *st);
+
+/* Leaves the program's exit, when no stop asked for it, in the exit record
+ * beside the socket (protocol.h PTY_HOLDER_EXIT_SUFFIX: "<exit_code>
+ * <signal> <pid>\n", 0600, written under a temporary name and renamed into
+ * place): a node that comes back after this holder is gone learns how the
+ * program ended (docs/features/21-terminal-core.md). The pid ties it to that
+ * program. Not when the socket is no longer this holder's (its directory
+ * removed and made again): the path may be another terminal's by then. The
+ * node removes it once it knows. Best effort: without it the node does as
+ * with a holder of an earlier release. */
+static void write_exit_record(const HolderState *st) {
+    if (!st->sock_bound || !st->sock_path || socket_lost(st)) return;
+    static const char suffix[] = ".sock";
+    size_t len = strlen(st->sock_path);
+    size_t slen = sizeof(suffix) - 1;
+    size_t base = (len > slen && strcmp(st->sock_path + len - slen, suffix) == 0) ? len - slen : len;
+    if (base > INT_MAX) return;
+    char path[PATH_MAX];
+    char tmp[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%.*s%s", (int)base, st->sock_path, PTY_HOLDER_EXIT_SUFFIX);
+    if (n < 0 || (size_t)n >= sizeof(path)) return;
+    n = snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    char line[64];
+    int w = snprintf(line, sizeof(line), "%d %d %ld\n", st->exit_code, st->exit_signal, (long)st->child_pid);
+    bool ok = w > 0 && (size_t)w < sizeof(line) && write(fd, line, (size_t)w) == (ssize_t)w;
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) (void)unlink(tmp);
+}
+
 static void reap_child(HolderState *st) {
     if (st->child_exited || st->child_pid <= 0) return;
     int wstatus = 0;
@@ -744,6 +777,10 @@ static void reap_child(HolderState *st) {
             st->exit_signal = WTERMSIG(wstatus);
         }
     }
+
+    /* Written before a node is told, so the node that hears of the exit
+     * finds the record to remove. */
+    if (!st->stopping) write_exit_record(st);
 
     if (st->client.fd >= 0 && !st->client.replay_active && !st->client.exited_queued) {
         if (!client_queue_exited(st)) {

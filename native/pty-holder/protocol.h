@@ -56,6 +56,13 @@
 #define PTY_HOLDER_DEFAULT_EXIT_GRACE  5000u
 #define PTY_HOLDER_MAX_EXIT_GRACE      300000u
 
+/* The exit record: a program's exit no stop asked for, left beside the
+ * socket (its path with ".sock" replaced by this suffix) as
+ * "<exit_code> <signal> <pid>\n" before any client is told, for a node that
+ * comes back after the holder is gone. A contract across releases, as the
+ * frames are; a holder of an earlier release leaves none. */
+#define PTY_HOLDER_EXIT_SUFFIX         ".exit"
+
 /* Client -> Holder message kinds */
 #define PTY_MSG_INPUT                  0x01u
 #define PTY_MSG_RESIZE                 0x02u

@@ -4,7 +4,8 @@
 // same-UID peer-checked) so a node restart or upgrade can hot-reattach to live
 // terminals with ring-buffer replay without killing user shells.
 import { spawn } from 'node:child_process';
-import { lstat, mkdir, readdir, rm } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, mkdir, open, readdir, rm } from 'node:fs/promises';
 import { connect, type Socket } from 'node:net';
 import { constants as osConstants } from 'node:os';
 import { posix } from 'node:path';
@@ -822,6 +823,60 @@ async function launchAndAttach(
   });
 }
 
+/** Where a holder leaves the exit of its program when no stop asked for it
+ * (native/pty-holder/protocol.h PTY_HOLDER_EXIT_SUFFIX: `<addr>.exit`
+ * beside `<addr>.sock`), for a node that comes back after the holder is gone. */
+export function exitRecordPath(sockPath: string): string {
+  return `${sockPath.endsWith('.sock') ? sockPath.slice(0, -'.sock'.length) : sockPath}.exit`;
+}
+
+/** A program's exit as its holder left it: how it ended, and its pid,
+ * which ties the record to that program. */
+export interface ExitRecord extends PtyExit {
+  pid: number;
+}
+
+/** The exit a holder left for sockPath's terminal, when it left one that
+ * reads as one ("<exit_code> <signal> <pid>"): a regular file, opened
+ * without following a link or waiting on a FIFO. */
+export async function readExitRecord(sockPath: string): Promise<ExitRecord | undefined> {
+  let text: string;
+  try {
+    const fh = await open(exitRecordPath(sockPath), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    try {
+      const st = await fh.stat();
+      if (!st.isFile() || st.size > 64) return undefined;
+      text = await fh.readFile({ encoding: 'utf8' });
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return undefined;
+  }
+  const m = /^(-?\d{1,10}) (\d{1,3}) (\d{1,10})\n?$/.exec(text);
+  return m ? { exit_code: Number(m[1]), signal: Number(m[2]), pid: Number(m[3]) } : undefined;
+}
+
+/** Removes what holders left in dir of exits: `*.exit` and their temporary
+ * files (those older than olderThanMs only, when given). */
+export async function removeExitRecords(dir: string, olderThanMs = 0): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!/\.exit(?:\.\d+\.tmp)?$/.test(name)) continue;
+    const p = posix.join(dir, name);
+    if (olderThanMs > 0) {
+      const st = await lstat(p).catch(() => null);
+      if (!st || Date.now() - st.mtimeMs <= olderThanMs) continue;
+    }
+    await rm(p, { force: true }).catch(() => {});
+  }
+}
+
 /** Scans `<run>/pty/*.sock` for live adoptable `pty-holder` sockets.
  * Each candidate socket is probed via HELLO and immediately disconnected
  * without terminating the holder or its PTY child. */
@@ -996,6 +1051,8 @@ export async function execInHolder(
   });
   await client.stop().catch(() => {});
   await rm(sockPath, { force: true }).catch(() => {});
+  // Its program's exit, which the holder also left beside the socket.
+  await rm(exitRecordPath(sockPath), { force: true }).catch(() => {});
   const stdout = Buffer.concat(out).toString('utf8');
   if (!exit) return { code: null, stdout, stderr: '', timed_out: true };
   return { code: exit.signal > 0 ? null : exit.exit_code, stdout, stderr: '', timed_out: false };

@@ -16,7 +16,7 @@ import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import { HCCode } from '#shared/proto/agentproto/index.ts';
 import { carriedFile, ExecutableFile, type Carried } from '../exefile.ts';
 import { tryLock, unlock } from '../sys/fs.ts';
-import { stopHolderAt } from './holder.ts';
+import { removeExitRecords, stopHolderAt } from './holder.ts';
 import { InternalCoreServer } from './server.ts';
 
 export const PTY_HOLDER_BIN = 'pty-holder';
@@ -160,6 +160,8 @@ export class InternalCore {
       await stopHolderAt(p);
       await rm(p, { force: true });
     }
+    // The exits of execs a node did not see to the end.
+    await removeExitRecords(dir, STALE_EXEC_MS);
   }
 
   /** Restarts the server; the terminals keep running and are adopted again. */
