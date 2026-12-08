@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { Dialog } from '../../../web/src/ui/Dialog.tsx';
+import { useClosable } from '../../../web/src/dialogClose.ts';
 import { paneHandle } from '../../../web/src/state/panes.ts';
 import { ListRow } from '../../../web/src/ui/ListRow.tsx';
 import { Segmented } from '../../../web/src/ui/Segmented.tsx';
@@ -61,6 +62,8 @@ export function SessionSheet({
   readonly actions: readonly SessionAction[];
   readonly children?: ReactNode;
 }) {
+  // A dialog to Close, and one the status bar dims under.
+  useClosable(navigateBack);
   return (
     <div className="m-sheet-backdrop" onClick={(e) => e.target === e.currentTarget && navigateBack()}>
       <div className="m-sheet" role="menu" aria-label={title}>

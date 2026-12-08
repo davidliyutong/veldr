@@ -66,6 +66,10 @@ export interface HubPairingRecord {
   readonly hubName: string;
   /** The name the user gave the Hub on this phone, shown instead of its own. */
   readonly customName?: string;
+  /** The name of the Hub's host as its machines tell it, for a Hub of an
+   * earlier release that tells no name of its own: shown only while
+   * hubName is none, never kept as it. */
+  readonly hostName?: string;
   /** Pinned 32-byte Hub static X25519 public key (base64url) captured from QR pairing. */
   readonly hubPubkey: string;
   /** The Hub's id of this device; '' when a direct pairing found the device
@@ -480,15 +484,16 @@ export class MobileNamespaceStore {
   async renamePairing(
     accountId: string,
     hubId: string,
-    names: { readonly hubName?: string; readonly customName?: string | null },
+    names: { readonly hubName?: string; readonly customName?: string | null; readonly hostName?: string },
   ): Promise<HubPairingRecord | undefined> {
     const rec = await this.getPairing(accountId, hubId);
     if (!rec) return undefined;
     const hubName = names.hubName ?? rec.hubName;
     const customName = names.customName === undefined ? rec.customName : (names.customName ?? undefined);
-    if (hubName === rec.hubName && customName === rec.customName) return rec;
-    const { nsKey: _nsKey, customName: _custom, ...rest } = rec;
-    return this.savePairing({ ...rest, hubName, ...(customName ? { customName } : {}) });
+    const hostName = names.hostName ?? rec.hostName;
+    if (hubName === rec.hubName && customName === rec.customName && hostName === rec.hostName) return rec;
+    const { nsKey: _nsKey, customName: _custom, hostName: _host, ...rest } = rec;
+    return this.savePairing({ ...rest, hubName, ...(customName ? { customName } : {}), ...(hostName ? { hostName } : {}) });
   }
 
   async listPairingsForAccount(accountId: string): Promise<HubPairingRecord[]> {

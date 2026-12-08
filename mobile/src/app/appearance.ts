@@ -4,13 +4,15 @@
 // changed). The design tokens draw everything else
 // (docs/features/24-design-tokens.md): <html data-theme data-accent> select
 // them, and the status bar and the browser's bar (`theme-color`) take the
-// theme's bars' grey, the page's top bar's (app/manifest.ts).
+// theme's bars' grey, the page's top bar's (app/manifest.ts), dimmed as
+// the backdrop dims the page while a dialog or a sheet is open.
 //
 // The desktop app's appearance settings (`appearance.theme`,
 // `appearance.colorTheme`) are kept on each desktop's own host and reach the
 // phone through no operation of its set, so the phone follows the system's
 // light or dark and the default color theme until the user chooses.
 import { create } from 'zustand';
+import { openDialogs, watchDialogs } from '../../../web/src/dialogClose.ts';
 import { accentAttribute, colorThemes } from '../../../web/src/themes.ts';
 import { APP_SLUG } from '../brand.ts';
 import { barColor } from './manifest.ts';
@@ -85,8 +87,27 @@ export function themeColor(kind: ThemeKind): string {
   return barColor(kind);
 }
 
-/** Sets <html data-theme data-accent> and the browser's bar for what is chosen. */
-export function applyAppearance(appearance: Appearance, systemDark: boolean, doc: Document = document): ThemeKind {
+/** The backdrop under dialogs and sheets in a theme, as web/src/styles/vars.css
+ * sets --backdrop: [r, g, b, alpha]. */
+export const BACKDROP: Record<ThemeKind, readonly [number, number, number, number]> = {
+  dark: [0, 0, 0, 0.4],
+  light: [10, 10, 10, 0.38],
+};
+
+/** A #rrggbb color under a translucent one, as the page shows it. */
+export function under(hex: string, [r, g, b, a]: readonly [number, number, number, number]): string {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
+  if (!m) return hex;
+  const mix = (base: string, top: number) =>
+    Math.round(parseInt(base, 16) * (1 - a) + top * a)
+      .toString(16)
+      .padStart(2, '0');
+  return `#${mix(m[1]!, r)}${mix(m[2]!, g)}${mix(m[3]!, b)}`;
+}
+
+/** Sets <html data-theme data-accent> and the browser's bar for what is
+ * chosen; dimmed: a dialog or a sheet is open, whose backdrop the bar takes. */
+export function applyAppearance(appearance: Appearance, systemDark: boolean, doc: Document = document, dimmed = false): ThemeKind {
   const kind = resolveTheme(appearance.theme, systemDark);
   const root = doc.documentElement;
   root.dataset.theme = kind;
@@ -102,7 +123,8 @@ export function applyAppearance(appearance: Appearance, systemDark: boolean, doc
     doc.head.appendChild(meta);
     metas.push(meta);
   }
-  for (const meta of metas) meta.content = themeColor(kind);
+  const color = dimmed ? under(themeColor(kind), BACKDROP[kind]) : themeColor(kind);
+  for (const meta of metas) meta.content = color;
   return kind;
 }
 
@@ -124,15 +146,17 @@ export function startAppearance(doc: Document = document): () => void {
   const query = darkQuery();
   const apply = () => {
     const s = useAppearance.getState();
-    applyAppearance(s.appearance, s.systemDark, doc);
+    applyAppearance(s.appearance, s.systemDark, doc, openDialogs() > 0);
   };
   const onSystem = (e: MediaQueryListEvent) => useAppearance.setState({ systemDark: e.matches });
   if (query) useAppearance.setState({ systemDark: query.matches });
   apply();
   const off = useAppearance.subscribe(apply);
+  const offDialogs = watchDialogs(apply);
   query?.addEventListener?.('change', onSystem);
   return () => {
     off();
+    offDialogs();
     query?.removeEventListener?.('change', onSystem);
   };
 }

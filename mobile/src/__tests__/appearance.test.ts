@@ -7,8 +7,11 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import tokens from '../../../spec/tokens.json';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   APPEARANCE_KEY,
+  BACKDROP,
   applyAppearance,
   DEFAULT_APPEARANCE,
   readAppearance,
@@ -16,8 +19,10 @@ import {
   setAppearance,
   startAppearance,
   themeColor,
+  under,
   useAppearance,
 } from '../app/appearance.ts';
+import { useClosable } from '../../../web/src/dialogClose.ts';
 import { applyLanguage } from '../app/language.ts';
 import { KEYBOARD_MIN_PX, trackViewport, useViewport } from '../app/viewport.ts';
 import { getLocale } from '../i18n/index.ts';
@@ -126,6 +131,41 @@ describe('the theme on the page', () => {
       expect(listeners.size).toBe(0);
     } finally {
       window.matchMedia = original;
+    }
+  });
+});
+
+describe('the status bar under a dialog', () => {
+  it('dims as the stylesheet’s backdrop does in each theme', () => {
+    const css = readFileSync(resolve(process.cwd(), '../web/src/styles/vars.css'), 'utf8');
+    const backdrops = [...css.matchAll(/--backdrop: rgba\(([^)]+)\)/g)].map((m) => m[1]!.split(',').map(Number));
+    expect(backdrops).toEqual([[...BACKDROP.dark], [...BACKDROP.light]]);
+  });
+
+  it('takes the backdrop over the bar while a dialog or a sheet is open, and its own grey again after', async () => {
+    expect(under('#202020', [0, 0, 0, 0.5])).toBe('#101010');
+    expect(under('#ffffff', [10, 10, 10, 0.38])).toBe('#a2a2a2');
+    expect(under('not a color', [0, 0, 0, 0.5])).toBe('not a color');
+    useAppearance.setState({ appearance: { ...DEFAULT_APPEARANCE, theme: 'dark' } });
+    const stop = startAppearance();
+    const meta = () => document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content;
+    const bar = themeColor('dark');
+    expect(meta()).toBe(bar);
+    function Open() {
+      useClosable(() => {});
+      return null;
+    }
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(createElement(Open)));
+      expect(meta()).toBe(under(bar, [0, 0, 0, 0.4]));
+      expect(meta()).not.toBe(bar);
+      await act(async () => root.render(null));
+      expect(meta()).toBe(bar);
+    } finally {
+      act(() => root.unmount());
+      stop();
     }
   });
 });

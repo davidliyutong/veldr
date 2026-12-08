@@ -4,10 +4,10 @@
 // in its place (a cloud pairing of an earlier release), is named once the
 // Hub is reached, with no migration of what is stored; a Hub of an earlier
 // release tells none, and a Hub published in the Cloud directory is named
-// by the directory meanwhile. The name the user gave a Hub on this phone
-// is never touched here.
+// by the directory meanwhile, else by its host's name, which its machines
+// tell. The name the user gave a Hub on this phone is never touched here.
 import type { CloudDirectoryHub } from '../auth/index.ts';
-import { hubNameOfConfig, ownHubName } from '../model/hubName.ts';
+import { hostNameOfMachines, hubNameOfConfig, ownHubName } from '../model/hubName.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
 import { levelsOfConfig, useMobileStore } from '../state/mobileStore.ts';
 import type { HubPairingRecord, MobileNamespaceStore } from '../storage/index.ts';
@@ -28,7 +28,17 @@ export async function learnHubName(storage: MobileNamespaceStore, ops: MobileOps
   if (reply?.ok && useMobileStore.getState().activeHubId === pairing.hubId)
     useMobileStore.getState().setLevels(levelsOfConfig(reply.result));
   const name = reply?.ok ? hubNameOfConfig(reply.result) : undefined;
-  if (!name) return;
+  if (!name) {
+    // A Hub of an earlier release, still nameless: its host's name, kept
+    // apart from its own, which replaces it once the Hub tells one.
+    if (!reply?.ok || ownHubName(pairing)) return;
+    const machines = await ops.listMachines().promise.catch(() => null);
+    const hostName = machines?.ok ? hostNameOfMachines(machines.result) : undefined;
+    if (!hostName || hostName === pairing.hostName) return;
+    const named = await storage.renamePairing(pairing.accountId, pairing.hubId, { hostName }).catch(() => undefined);
+    if (named) showPairing(named);
+    return;
+  }
   const updated = await storage.renamePairing(pairing.accountId, pairing.hubId, { hubName: name }).catch(() => undefined);
   if (updated) showPairing(updated);
 }

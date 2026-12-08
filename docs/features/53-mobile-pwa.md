@@ -31,7 +31,7 @@ Where the user is is a stack (`mobile/src/app/nav.ts`), and every place entered 
 
 ### The menu
 
-- **A hub's name** (`model/hubName.ts`) is the one the user gave it on this phone, else the hub's own, else "Hub" and the short fingerprint of its pinned key; never its id or its key. Every list of hubs shows the short fingerprint, which tells two hubs of the same name apart and is the start of the one the hub's own screen shows. The hub tells its name on every connection (`hub_name` of `GET /api/backend/config`): putting it in hublink's hello reply was rejected, since a released version's hello codecs are frozen and the reply is sent before the hub knows the device is paired. A Cloud pairing stored with the hub's id as its name is shown as unnamed until the hub tells its name; nothing stored is migrated.
+- **A hub's name** (`model/hubName.ts`) is the one the user gave it on this phone, else the hub's own, else, for a hub of an earlier release that tells none, its host's name as its machines list tells it (kept apart from the hub's own, which replaces it once told), else "Hub" and the short fingerprint of its pinned key; never its id or its key. Every list of hubs shows the short fingerprint, which tells two hubs of the same name apart and is the start of the one the hub's own screen shows. The hub tells its name on every connection (`hub_name` of `GET /api/backend/config`): putting it in hublink's hello reply was rejected, since a released version's hello codecs are frozen and the reply is sent before the hub knows the device is paired. A Cloud pairing stored with the hub's id as its name is shown as unnamed until the hub tells its name; nothing stored is migrated.
 - **Appearance is the phone's own**, kept on the phone: the desktop's appearance settings belong to its own host (`owner: 'ui'`), which no operation of the phone's set reads. The language is kept in IndexedDB too, where the Service Worker, which cannot read the page's `localStorage`, finds it to word notifications.
 
 ### Selecting rows
@@ -52,7 +52,7 @@ The app defines no color of its own: it draws with the web UI's tokens, controls
 
 ### The whole screen and the keyboard
 
-- **The status bar**: `apple-mobile-web-app-status-bar-style` is `default`, and every screen's top bar (`ui/AppBar.tsx`) is sticky, opaque and in the bars' grey, never translucent or filtered, so iOS 26 continues it under the status bar; elsewhere `theme-color` gives the same grey. `black-translucent` was rejected for iOS 26.1's blur. An app added to the Home Screen while it said `black-translucent` keeps it until it is added again (and paired again, its storage being apart).
+- **The status bar**: `apple-mobile-web-app-status-bar-style` is `default`, and every screen's top bar (`ui/AppBar.tsx`) is sticky, opaque and in the bars' grey, never translucent or filtered, so iOS 26 continues it under the status bar; elsewhere `theme-color` gives the same grey, and while a dialog or a sheet is open the grey under its backdrop, so the bar dims with the page (iOS 26 takes the top bar's color, which the backdrop covers already). `black-translucent` was rejected for iOS 26.1's blur. An app added to the Home Screen while it said `black-translucent` keeps it until it is added again (and paired again, its storage being apart).
 - **The keyboard** (`app/viewport.ts`): the shell and a dialog's backdrop follow the visual viewport (`--vv-height`, `--vv-top`), so inputs, keys and dialogs sit right above the keyboard and the page itself never scrolls; without `visualViewport` they are `100dvh`. Window `resize` was rejected (iOS does not resize the layout viewport for its keyboard), and no stylesheet sizes by `vh`.
 - Bars, lists, sheets, dialogs and a terminal's view keep clear of the safe areas, also in landscape; nothing bounces the page (`overscroll-behavior: none`).
 
@@ -108,7 +108,7 @@ Phones paired through the Cloud get lock-screen notifications of their hub's age
 
 hublink connects clients and hubs across releases (AGENTS.md rule 7), so the phone and the hub each tolerate the other's missing parts:
 
-- A hub that tells no `hub_name` leaves the pairing's name as it is, else "Hub" and the fingerprint.
+- A hub that tells no `hub_name` leaves the pairing's name as it is, else its host's name from its machines, else "Hub" and the fingerprint.
 - A hub that ignores `passive` brings a machine's terminal core up when its layout is read.
 - A hub that tells a terminal agent gone without `agent_left` also says so when it only stopped observing: the phone keeps the agent and reads the machine again when the app returns to the front or reconnects. Such a hub sends no lock-screen notification of a terminal agent no client follows.
 - A hub that refuses the push target sends no notifications, and the phone says so on that hub's switch; one that refuses the presence is not asked again on that session and holds what it does not tell until the session ends.

@@ -68,6 +68,8 @@ export function hubRig(
     /** The Hub's name, which its offers carry and it tells the phone
      * (`hub_name`); null: it has none to tell (`hub_name` null). */
     readonly hubName?: string | null;
+    /** The label of the Hub's own machine, which it lists when given. */
+    readonly localLabel?: string;
   } = {},
 ) {
   const audit: Array<Record<string, unknown>> = [];
@@ -86,7 +88,10 @@ export function hubRig(
     access,
     logger: discard,
     machines: new Machines({
-      specs: [{ id: 'm1', label: 'GPU Box', kind: 'ssh', target: 'gpu.example', enabled: true }],
+      specs: [
+        ...(opts.localLabel ? [{ id: 'local', label: opts.localLabel, kind: 'local' as const, enabled: true }] : []),
+        { id: 'm1', label: 'GPU Box', kind: 'ssh', target: 'gpu.example', enabled: true },
+      ],
       registry: Registry.memory(),
       logger: discard,
       dial: () => Promise.reject(new Error('offline')),

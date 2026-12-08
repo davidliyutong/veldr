@@ -1,6 +1,8 @@
 // How a paired Hub is named on the phone: the name the user gave it here,
 // else the Hub's own (its pairing offer's, the Cloud directory's, what it
-// tells on each connection), else "Hub" with the short fingerprint of the
+// tells on each connection), else, for a Hub of an earlier release that
+// tells none, its host's name as its machines tell it (the local machine's
+// host name), else "Hub" with the short fingerprint of the
 // key this phone pinned for it. Never the Hub's id or its key as they are
 // (a cloud pairing of an earlier release kept the Hub's 32 hex digits as
 // its name). The fingerprint is the one the Hub's own screen shows.
@@ -10,7 +12,7 @@ import { base64UrlDecode } from '../../../backend/shared/push/hpke.ts';
 import { t } from '../i18n/index.ts';
 import { formatKeyFingerprint, type HubPairingRecord } from '../storage/index.ts';
 
-type Named = Pick<HubPairingRecord, 'hubId' | 'hubName' | 'hubPubkey' | 'customName'>;
+type Named = Pick<HubPairingRecord, 'hubId' | 'hubName' | 'hubPubkey' | 'customName' | 'hostName'>;
 
 /** A pinned Hub key as the Hub's own screen shows it (`7K3M 9QX2 …`). */
 export function hubKeyFingerprint(pubkey: string): string {
@@ -36,7 +38,22 @@ export function ownHubName(p: Pick<HubPairingRecord, 'hubId' | 'hubName'>): stri
 
 /** The name a paired Hub is shown by. */
 export function hubLabel(p: Named): string {
-  return p.customName?.trim() || ownHubName(p) || t('hubs.unnamed', { fingerprint: shortHubFingerprint(p.hubPubkey) });
+  return (
+    p.customName?.trim() || ownHubName(p) || p.hostName?.trim() || t('hubs.unnamed', { fingerprint: shortHubFingerprint(p.hubPubkey) })
+  );
+}
+
+/** The Hub's host's name from its machines (`GET /api/machines`): the local
+ * machine's host name, else its label without " (local)", cleaned as Hub
+ * names are; undefined when the list has none. */
+export function hostNameOfMachines(list: unknown): string | undefined {
+  if (!Array.isArray(list)) return undefined;
+  const local = list.find((m): m is Record<string, unknown> => !!m && typeof m === 'object' && (m as { kind?: unknown }).kind === 'local');
+  if (!local) return undefined;
+  const info = local.info && typeof local.info === 'object' ? (local.info as { hostname?: unknown }) : {};
+  const host = typeof info.hostname === 'string' ? info.hostname.replace(/\.local$/i, '') : '';
+  const label = typeof local.label === 'string' ? local.label.replace(/\s*\(local\)$/i, '') : '';
+  return cleanHubName(host) ?? cleanHubName(label);
 }
 
 /** What the Hub tells of itself (`GET /api/backend/config`): its name,

@@ -13,7 +13,7 @@ import { adoptDirectoryNames } from '../app/hubNames.ts';
 import { navigate } from '../app/navigation.ts';
 import { finalizeConfirmedPairing, pairWithOffer, type CloudDirectoryHub, type QrPairingPayload } from '../auth/index.ts';
 import { t } from '../i18n/index.ts';
-import { customHubName, hubLabel, hubNameOfConfig, shortHubFingerprint } from '../model/hubName.ts';
+import { customHubName, hostNameOfMachines, hubLabel, hubNameOfConfig, shortHubFingerprint } from '../model/hubName.ts';
 import { MobileOpsClient } from '../ops/index.ts';
 import { levelsOfConfig, observesOnly, useMobileStore } from '../state/mobileStore.ts';
 import {
@@ -118,6 +118,21 @@ const stored = async (store: MobileNamespaceStore, rig: HubRig) => (await store.
 const shownName = (root: ParentNode) => root.querySelector('.m-hub-button .ellipsis')?.textContent;
 
 describe('how a paired Hub is named', () => {
+  it('takes the host’s name from the Hub’s machines: its own machine’s host name, else its label', () => {
+    const local = (o: Record<string, unknown>) => [
+      { id: 'm1', kind: 'ssh', label: 'GPU' },
+      { id: 'local', kind: 'local', ...o },
+    ];
+    expect(hostNameOfMachines(local({ label: 'Studio (local)', info: { hostname: 'studio.local' } }))).toBe('studio');
+    expect(hostNameOfMachines(local({ label: 'Studio (local)' }))).toBe('Studio');
+    expect(hostNameOfMachines([{ id: 'm1', kind: 'ssh', label: 'GPU' }])).toBeUndefined();
+    expect(hostNameOfMachines('no list')).toBeUndefined();
+    const p = { hubId: 'h', hubName: '', hubPubkey: KEY, hostName: 'Studio' };
+    expect(hubLabel(p)).toBe('Studio');
+    expect(hubLabel({ ...p, hubName: 'Lab Hub' })).toBe('Lab Hub');
+    expect(hubLabel({ ...p, customName: 'Mine' })).toBe('Mine');
+  });
+
   it('by the user’s name, else the Hub’s own, else “Hub” and its key’s short fingerprint, never its id', () => {
     const fp = keyFingerprint(base64UrlDecode(KEY));
     expect(shortHubFingerprint(KEY)).toBe(fp.split(' ').slice(0, 2).join(' '));
@@ -192,6 +207,19 @@ describe('the Hub’s own name', () => {
     await until(() => shownName(c) === unnamed);
     expect(c.textContent).not.toContain(rig.identity.hubId);
     expect((await stored(store, rig)).hubName).toBe(rig.identity.hubId);
+  });
+
+  it('names a Hub of an earlier release that tells none by its host, until it tells its own', async () => {
+    const rig = hubRig(cleanups, { hubName: null, localLabel: 'Studio (local)' });
+    const { store, container: c } = await phoneOf(rig, rig.identity.hubId);
+    await until(() => useMobileStore.getState().connectionStatus === 'connected');
+    await until(() => shownName(c) === 'Studio');
+    // Kept apart from the Hub's own name.
+    expect((await stored(store, rig)).hostName).toBe('Studio');
+    expect((await stored(store, rig)).hubName).toBe(rig.identity.hubId);
+    rig.rename('Lab Hub');
+    await act(async () => rig.drop());
+    await until(() => shownName(c) === 'Lab Hub', 10_000);
   });
 
   it('pairing by an offer that names no Hub keeps no id as its name', async () => {
