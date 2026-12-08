@@ -115,6 +115,15 @@ async function startFixtureHub(o: {
       return reply({ ok: true, plugin: { paths: [path], entry: { path, exists: true, size: body.length, mtime: 1 } } });
     }
     writes.push({ action, path });
+    if (action === 'find') {
+      // What a search of names below dir finds of the fixture's files.
+      const base = path.startsWith('~') ? o.home + path.slice(1) : path;
+      const matches = ['.hubstate/ai-credentials.json', '.hubstate/vault.json', 'proj/hello.txt']
+        .map((n) => join(o.home, n))
+        .filter((p) => p.startsWith(`${base}/`))
+        .map((p) => ({ path: p, rel: p.slice(base.length + 1), name: basename(p) }));
+      return reply({ ok: true, plugin: { matches } });
+    }
     return reply({ ok: true, plugin: { paths: [path] } });
   };
   const dial = agentDialer({
@@ -343,6 +352,23 @@ describe('hub state file API permission boundary', () => {
       }
     },
   );
+
+  // A search of names below home reaches the state directory below it: its
+  // entries leave the answer as its own reads are refused, and an
+  // administrator's still lacks the secret files.
+  test.skipIf(process.platform === 'win32')('a search of names below home leaves out what its reads would refuse', async () => {
+    const fx = makeLocalFixture();
+    for (const level of ['view', 'operate', 'admin'] as const) {
+      const h = await startFixtureHub({ level, home: fx.home, dataDir: fx.dataDir, uploads: fx.uploads, settingsPath: fx.settingsPath });
+      const res = await h.req('GET', `/api/m/local/p/files/find?dir=${enc('~')}&match=name&hidden=1`);
+      const found = ((await res.json()) as { matches: Array<{ rel: string }> }).matches.map((m) => m.rel);
+      expect([level, res.status, found]).toEqual([
+        level,
+        200,
+        level === 'admin' ? ['.hubstate/vault.json', 'proj/hello.txt'] : ['proj/hello.txt'],
+      ]);
+    }
+  });
 
   test.skipIf(process.platform === 'win32')(
     'operate user is blocked from writing or uploading ai-providers.json (direct, relative, symlink, dangling symlink, generic upload)',

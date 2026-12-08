@@ -34,7 +34,7 @@ import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { agentBody, sendChunks, type Transfer } from './body.ts';
 import { Downloads, DownloadCode, type Download } from './downloads.ts';
-import { assertLocalHubPathAllowed, HubFileAction, isLocalHubPathDenied } from './guard.ts';
+import { assertLocalHubPathAllowed, HubFileAction, isLocalHubPathDenied, localHubReadDenier } from './guard.ts';
 import { archiveName, downloadPaths, uploadTarget } from './names.ts';
 import {
   CHANGES,
@@ -631,8 +631,11 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
           },
           { signal: c.req.raw.signal },
         );
+        // A search of home (or /) reaches the hub's state directory below
+        // it: its entries leave the answer as its own reads are refused.
+        const denied = localHubReadDenier({ machine: c.var.machine, level: c.var.level, settingsPath: ctx.settings.path });
         noStore(c);
-        return c.json(res);
+        return c.json(denied ? { ...res, matches: res.matches.filter((m) => !denied(m.path)) } : res);
       });
 
       // Properties: what paths hold (how many files and folders, their

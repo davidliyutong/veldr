@@ -2,11 +2,14 @@
 // checked before the machine is asked; what reaches a machine (a fake of
 // the node's plugin op) and passes back; its time limit.
 import { afterEach, expect, test } from 'bun:test';
+import { linkSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Level } from '#kernel/access/index.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { agentDialer, checkGuarded, running, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
-import { MAX_BODY, problem, searchFeature, type SearchOptions } from './hub.ts';
+import { agentDialer, checkGuarded, localSpec, running, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
+import { MAX_BODY, problem, searchFeature, withExcludes, type SearchOptions } from './hub.ts';
 import { MAX_GLOBS, MAX_QUERY, searchProtocol } from './protocol.ts';
 
 const ON = { 'plugins.search.enabled': true };
@@ -149,6 +152,79 @@ test('settings: search.respectIgnoreFiles is UI-owned and defaults to true', () 
   expect(def?.owner).toBe('ui');
   expect(def?.scope).toBe('app');
   expect(def?.default).toBe(true);
+});
+
+// On the hub's own machine a search stays out of the hub's state
+// directory: a directory there is refused below admin; a search above it
+// excludes it (an administrator's, its secret files only); and the answer
+// is filtered again, also of a hard link to a secret file elsewhere, even
+// when the machine ignored the excludes (as the fake here does).
+test.skipIf(process.platform === 'win32')('the hub state directory', async () => {
+  const home = tempDir('search-guard-');
+  const state = join(home, '.hubstate');
+  mkdirSync(state);
+  mkdirSync(join(home, 'proj'));
+  writeFileSync(join(state, 'ai-credentials.json'), '{"keys":{"x":{"apiKey":"sk-secret"}}}');
+  writeFileSync(join(state, 'vault.json'), '{}');
+  writeFileSync(join(home, 'proj', 'notes.txt'), 'sk-secret is not here');
+  linkSync(join(state, 'ai-credentials.json'), join(home, 'proj', 'creds.json'));
+  const hit = (path: string) => ({ path, matches: [{ line: 1, col: 1, preview: 'sk', ranges: [[0, 2]] }] });
+  const found = ['.hubstate/ai-credentials.json', '.hubstate/vault.json', 'proj/notes.txt', 'proj/creds.json'];
+  const answer = (p: Record<string, unknown>) => {
+    const rel = String(p.dir).replace(/^~\/?/, '');
+    const files = found.filter((f) => !rel || f.startsWith(`${rel}/`)).map((f) => hit(rel ? f.slice(rel.length + 1) : f));
+    return { engine: 'rg', dir: join(home, rel), files, matchCount: files.length };
+  };
+
+  for (const level of ['view', 'operate', 'admin'] as const) {
+    const calls: Array<Record<string, unknown>> = [];
+    const serve = async (h: Header, conn: AgentStream) => {
+      try {
+        const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
+        calls.push(params);
+        await writeLine(conn.stream, { ok: true, plugin: answer(params) });
+      } finally {
+        conn.reader.release();
+        closeStream(conn.stream);
+      }
+    };
+    const machines = testMachines([localSpec()], { dial: agentDialer({ serve, info: { ...TEST_INFO, home, data_dir: state } }) });
+    const tc = testHub({ features: [searchFeature()], machines, level, settings: { ...ON } });
+    stops.push(running(tc.hub));
+    await waitFor('local ready', () => machines.get('local')!.ready);
+    const search = (dir: string, exclude?: string) =>
+      tc.request('POST', '/api/m/local/p/search/search', { body: JSON.stringify({ dir, query: 'sk', exclude }) });
+
+    let res = await search('~/.hubstate');
+    if (level === 'admin') {
+      expect(res.status).toBe(200);
+      expect(calls.at(-1)?.exclude).toContain('/ai-credentials.json');
+      expect(((await res.json()) as { files: Array<{ path: string }> }).files.map((f) => f.path)).toEqual(['vault.json']);
+    } else {
+      expect([level, res.status]).toEqual([level, 403]);
+      expect(tc.audit.records().filter((r) => r.event === 'denied.hub_file')).toHaveLength(1);
+    }
+
+    res = await search('~', '*.log');
+    const r = (await res.json()) as { files: Array<{ path: string }>; matchCount: number };
+    const excludes = String(calls.at(-1)?.exclude).split(',');
+    expect(excludes.at(-1)).toBe('*.log');
+    if (level === 'admin') {
+      expect(excludes).toContain('/.hubstate/hub-identity.json');
+      expect(excludes).not.toContain('/.hubstate');
+      expect([r.files.map((f) => f.path), r.matchCount]).toEqual([['.hubstate/vault.json', 'proj/notes.txt'], 2]);
+    } else {
+      expect(excludes).toContain('/.hubstate');
+      expect([level, r.files.map((f) => f.path), r.matchCount]).toEqual([level, ['proj/notes.txt'], 1]);
+    }
+  }
+});
+
+test('excludes the hub adds come first, and only while they fit', () => {
+  expect(withExcludes('*.log', [])).toBeUndefined();
+  expect(withExcludes(undefined, ['/.s'])).toBe('/.s');
+  expect(withExcludes('*.log,tmp', ['/.s', '/.t'])).toBe('/.s,/.t,*.log,tmp');
+  expect(withExcludes('x'.repeat(MAX_GLOBS), ['/.s'])).toBeUndefined();
 });
 
 // A search the machine does not answer in time is a 504; the machine's

@@ -30,5 +30,6 @@ Replacing across files, searching file names, indexing, several machines at once
 
 ## Invariants
 
-- A search reads what the agent's user can read and writes nothing; the route is not mutating, so viewers search and nothing is audited.
+- A search reads what the agent's user can read and writes nothing; the route is not mutating, so nothing is audited but a refusal of the hub's state directory.
+- On the hub's own machine a search stays out of the hub's state directory as the file routes do: a folder there is refused below `admin`; a search above it excludes the state directory (an administrator's, its secret files), and the hub filters the answer again, because a hard link or a case variant elsewhere is beyond any exclude pattern.
 - Match ranges are in UTF-16 code units, as Monaco counts them (`machine/excerpt.ts`).

@@ -6,14 +6,21 @@
 //     whether the search stopped early, as the machine's agent answered.
 //
 // A POST for the length of its query and patterns; it only reads, so it is
-// not mutating and a viewer searches too. A search the machine
-// does not answer in time is a 504 timeout; the machine stops it when the
-// request ends.
+// not mutating. A search the machine does not answer in time is a 504
+// timeout; the machine stops it when the request ends.
+//
+// On the hub's own machine a search stays out of the hub's state directory
+// as the file routes do (files/guard.ts): a directory there is refused below
+// admin, the protected directories below the one searched are excluded from
+// the search, and the files of the answer are filtered again, which also
+// catches hard links and case variants the excludes cannot name.
+import { posix } from 'node:path';
 import { z } from 'zod';
 import { defineFeature } from '#kernel/feature.ts';
-import { Fail } from '#kernel/fail.ts';
+import { Fail, forbidden } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
-import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, SEARCH_MS, searchProtocol, type SearchParams } from './protocol.ts';
+import { HubFileAction, hubStateExcludes, isLocalHubPathDenied, localHubReadDenier, type HubReadScope } from '#features/files/guard.ts';
+import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, SEARCH_MS, searchProtocol, type searchResult, type SearchParams } from './protocol.ts';
 import { settings } from './settings.ts';
 
 /** Bounds a search's JSON. */
@@ -79,6 +86,32 @@ export async function searchOf(req: Request): Promise<SearchParams> {
   return r.data;
 }
 
+/** The exclude patterns with extra ones first (so the machine's bound on
+ * the number of patterns never drops them), or undefined to keep them as
+ * they are: no extra ones, or too long together, which the answer's filter
+ * then covers alone. */
+export function withExcludes(exclude: string | undefined, extra: readonly string[]): string | undefined {
+  if (extra.length === 0) return undefined;
+  const all = [...extra, ...(exclude ? [exclude] : [])].join(',');
+  return Buffer.byteLength(all) <= MAX_GLOBS ? all : undefined;
+}
+
+type SearchAnswer = z.infer<typeof searchResult>;
+
+/** The answer without the files denied names (paths relative to its dir),
+ * its match count lowered by theirs. */
+export function withoutDenied(r: SearchAnswer, denied: ((abs: string) => boolean) | undefined): SearchAnswer {
+  if (!denied) return r;
+  let dropped = 0;
+  const files = r.files.filter((f) => {
+    if (!denied(posix.join(r.dir, f.path))) return true;
+    for (const m of f.matches) dropped += m.ranges.length || 1;
+    return false;
+  });
+  if (files.length === r.files.length) return r;
+  return { ...r, files, matchCount: Math.max(0, r.matchCount - dropped) };
+}
+
 export const searchFeature = (o: SearchOptions = {}) =>
   defineFeature({
     id: 'search',
@@ -87,6 +120,13 @@ export const searchFeature = (o: SearchOptions = {}) =>
       const limit = o.timeoutMs ?? SEARCH_MS;
       ctx.machineApi.post('/search', async (c) => {
         const p = await searchOf(c.req.raw);
+        const scope: HubReadScope = { machine: c.var.machine, level: c.var.level, settingsPath: ctx.settings.path };
+        if (isLocalHubPathDenied({ ...scope, action: HubFileAction.Read, paths: [p.dir] })) {
+          ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path: p.dir });
+          throw forbidden();
+        }
+        const excluded = withExcludes(p.exclude, hubStateExcludes({ ...scope, dir: p.dir }));
+        if (excluded !== undefined) p.exclude = excluded;
         const deadline = AbortSignal.timeout(limit);
         try {
           // The session's own limit comes after the deadline: the deadline
@@ -96,7 +136,7 @@ export const searchFeature = (o: SearchOptions = {}) =>
             timeoutMs: limit + 5_000,
           });
           c.header('Cache-Control', 'no-store');
-          return c.json(r);
+          return c.json(withoutDenied(r, localHubReadDenier(scope)));
         } catch (e) {
           if (deadline.aborted) throw new Fail('timeout', 504, 'the machine did not answer in time');
           throw e;
