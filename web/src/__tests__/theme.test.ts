@@ -277,6 +277,18 @@ describe('window materials', () => {
     expect(bad).toEqual([]);
   });
 
+  // On macOS the window's top strip drags the window: a float over it must
+  // say no-drag, or its buttons move the window instead (an AI result card
+  // grown over the tab bar). The result card keeps its own height bound.
+  it('stay clickable over the window drag strip', () => {
+    const app = fs.readFileSync('src/styles/app.css', 'utf8');
+    const rule = /:root\[data-titlebar='mac'\] :is\(([^)]*)\)\s*\{\s*-webkit-app-region:\s*no-drag;/.exec(app);
+    expect(rule?.[1].split(/,\s*/)).toEqual(expect.arrayContaining(['[data-float]', '.modal-backdrop', '.context-menu', '.picker']));
+    const ai = fs.readFileSync('src/plugins/ai/ai.css', 'utf8');
+    expect(/\.ai-result > \.ai-overlay\s*\{[^}]*max-height\s*:/.test(ai)).toBe(false);
+    expect(/\.ai-overlay\s*\{[^}]*max-height:\s*min\(65vh, 520px\)/.test(ai)).toBe(true);
+  });
+
   it('mark the page and its terminals where the shell draws them', async () => {
     fakeSettingsApi();
     initAppearance();

@@ -99,7 +99,8 @@
 }
 
 .ai-result > .ai-overlay {
-  max-height: inherit;
+  /* Its own bound (min(65vh, 520px)) stays: the card shrinks to the room
+     its placement gives (.ai-result's max-height) and never grows past it. */
   flex: 0 1 auto;
 }
 

@@ -56,6 +56,14 @@
   -webkit-app-region: no-drag;
 }
 
+/* Electron takes a click inside the drag strip for a drag of the window
+   whatever is drawn over it, unless that element is no-drag itself: every
+   float (menus, lists, cards, dialogs and their backdrops, banners) may lie
+   over the strip, and stays clickable there. */
+:root[data-titlebar='mac'] :is([data-float], .modal-backdrop, .context-menu, .picker) {
+  -webkit-app-region: no-drag;
+}
+
 /* Windowed macOS: traffic lights sit in the top-left of the sidebar header
    (replacing the redundant brand text), or in the tab bar when the sidebar
    is collapsed. Extra top breathing space keeps controls comfortably below
