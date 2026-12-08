@@ -115,6 +115,10 @@ export interface ProcessInfo {
   state: string;
   elapsed: string;
   gpuMemBytes?: number;
+  /** Its terminal (pts/3, ttys003); nodes of earlier releases leave it out. */
+  tty?: string;
+  /** Its working directory: the user's own processes with a terminal. */
+  cwd?: string;
 }
 
 export interface ProcessesReply {

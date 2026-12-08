@@ -301,9 +301,12 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
       // one now.
       one.get('/auth/secret', ctx.writable, (c) => c.json(logins.status(c.var.machine.id)));
 
-      // Forgets the machine's saved sign-in secret.
+      // Forgets the machine's saved sign-in secrets, or the one of ?kind=.
       one.delete('/auth/secret', ctx.mutating('ssh.forget'), async (c) => {
-        const removed = await saving(() => logins.forget(c.var.machine.id));
+        const k = c.req.query('kind');
+        if (k !== undefined && k !== 'password' && k !== 'passphrase') throw new Fail('invalid', 400, 'kind is password or passphrase');
+        if (k) c.var.audit.kind = k;
+        const removed = await saving(() => logins.forget(c.var.machine.id, k as 'password' | 'passphrase' | undefined));
         if (!removed) c.set('unchanged', true);
         return c.json({ removed });
       });

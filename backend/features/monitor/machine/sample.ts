@@ -5,6 +5,7 @@ import { availableParallelism, cpus, hostname, loadavg, totalmem, uptime, type C
 import type { Bounded } from './io.ts';
 import type { Rates, Ticks } from './rates.ts';
 import { emptyMemory, type Metrics } from './types.ts';
+import { cwdOf } from '../../../machine/sys/proc.ts';
 
 /** Bounds a process's command line in the answers, in bytes. */
 export const MAX_COMMAND = 512;
@@ -35,6 +36,9 @@ export interface MonitorOptions {
   loadavg: () => number[];
   totalmem: () => number;
   uptime: () => number;
+  /** macOS: a process's working directory (libproc, the user's own); null
+   * when it cannot be read. */
+  cwdOf: (pid: number) => string | null;
 }
 
 export const MONITOR_DEFAULTS: MonitorOptions = {
@@ -52,6 +56,8 @@ export const MONITOR_DEFAULTS: MonitorOptions = {
   loadavg,
   totalmem,
   uptime,
+  // Loaded on the Mac alone: libproc is no other system's.
+  cwdOf: (pid) => (process.platform === 'darwin' ? cwdOf(pid) : null),
 };
 
 export interface Sampling {

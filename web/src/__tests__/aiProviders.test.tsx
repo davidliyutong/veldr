@@ -19,6 +19,8 @@ import { registerProviderPanel } from '../ai/panels';
 import { StatusBadge } from '../ui';
 import type { ProviderView, ProvidersResponse } from '../ai/types';
 import { useSettings } from '../settings';
+import { isItem, useMenu } from '../contextMenu';
+import { useDialog } from '../dialog';
 import { useStore } from '../state/store';
 import { settle } from './fakeTerms';
 
@@ -293,6 +295,36 @@ describe('AiPage', () => {
       });
       expect(host.textContent).not.toContain('secret-key-value');
     }
+  });
+
+  it("offers a row's actions in its menu: open, turn off, and remove for an administrator", async () => {
+    useSettings.setState({ level: 'admin' });
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+    const row = host.querySelector<HTMLElement>('.provider-row[data-provider=work]')!;
+    await act(async () => void row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual([t('ui.row.open'), t('ui.row.turnOff'), t('aiProviders.remove')]);
+    await act(async () => items[1].run!());
+    expect(calls.find((c) => c.method === 'PATCH')).toMatchObject({ url: '/api/p/providers/work', body: { enabled: false } });
+    void items[2].run!();
+    await flush();
+    const req = useDialog.getState().current as { kind: string; resolve(ok: boolean): void };
+    expect(req.kind).toBe('confirm');
+    useDialog.setState({ current: undefined });
+    await act(async () => req.resolve(true));
+    await flush();
+    expect(calls.find((c) => c.method === 'DELETE')).toMatchObject({ url: '/api/p/providers/work' });
+    // An operator's menu has no Remove.
+    useSettings.setState({ level: 'operate' });
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 1, section: () => null })));
+    await act(
+      async () =>
+        void host
+          .querySelector<HTMLElement>('.provider-row')!
+          .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
+    );
+    expect((useMenu.getState().menu?.entries ?? []).filter(isItem).map((i) => i.label)).not.toContain(t('aiProviders.remove'));
   });
 
   it("opens at a purpose's row on the purposes tab, and an operator is told who adds providers", async () => {

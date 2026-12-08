@@ -188,10 +188,41 @@ function ProvidersTab({ viewOnly, onOpen, onAddApi }: { viewOnly: boolean; onOpe
         toggleLabel={(r) => t('aiProviders.toggle', { provider: r.name })}
         onAdd={admin ? add : undefined}
         addLabel={t('aiProviders.add')}
+        // Removing is the administrators', as adding is.
+        menu={(r) => {
+          const p = providers.find((x) => x.id === r.id);
+          return admin && p ? [{ label: t('aiProviders.remove'), danger: true, run: () => void removeProvider(p) }] : [];
+        }}
       />
       {!admin && !viewOnly && <p className="muted small">{t('aiProviders.adminOnly')}</p>}
     </>
   );
+}
+
+/** Removes a provider after asking, naming the purposes that use it;
+ * then done (its page goes back to the list). */
+async function removeProvider(p: ProviderView, done: () => void = () => {}) {
+  const values = useSettings.getState().values;
+  const used = useProviders
+    .getState()
+    .purposes.filter((pp) => parsePurpose(String(values[pp.key]?.value ?? pp.value))?.provider === p.id)
+    .map(purposeTitle);
+  if (
+    !(await confirmDialog({
+      title: t('aiProviders.remove.title', { provider: nameOf(p) }),
+      message: used.length ? t('aiProviders.remove.messageUsed', { purposes: used.join(', ') }) : t('aiProviders.remove.message'),
+      confirm: t('aiProviders.remove'),
+      danger: true,
+    }))
+  )
+    return;
+  try {
+    await providersApi.remove(p.id);
+    useProviders.setState((s) => ({ providers: s.providers.filter((x) => x.id !== p.id) }));
+    done();
+  } catch (e) {
+    useProviders.setState({ error: providerErrorText(e) });
+  }
 }
 
 async function toggle(id: string, enabled: boolean) {
@@ -382,29 +413,7 @@ function ProviderPage({
     );
   }
   const own = panels.filter((x) => x.type === p.type);
-  const remove = async () => {
-    const values = useSettings.getState().values;
-    const used = useProviders
-      .getState()
-      .purposes.filter((pp) => parsePurpose(String(values[pp.key]?.value ?? pp.value))?.provider === p.id)
-      .map(purposeTitle);
-    if (
-      !(await confirmDialog({
-        title: t('aiProviders.remove.title', { provider: nameOf(p) }),
-        message: used.length ? t('aiProviders.remove.messageUsed', { purposes: used.join(', ') }) : t('aiProviders.remove.message'),
-        confirm: t('aiProviders.remove'),
-        danger: true,
-      }))
-    )
-      return;
-    try {
-      await providersApi.remove(p.id);
-      useProviders.setState((s) => ({ providers: s.providers.filter((x) => x.id !== p.id) }));
-      onBack();
-    } catch (e) {
-      useProviders.setState({ error: providerErrorText(e) });
-    }
-  };
+  const remove = () => removeProvider(p, onBack);
   return (
     <div data-provider-page={p.id}>
       <ProviderPageHead

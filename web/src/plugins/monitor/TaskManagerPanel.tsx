@@ -21,6 +21,9 @@ import {
   X,
 } from 'lucide-react';
 import { useStore } from '../../state/store';
+import { useTerms } from '../../state/terms';
+import { actions } from '../../actions';
+import { terminalFinder } from './terminals';
 import { setSetting, useSettings } from '../../settings';
 import { t, type MessageKey } from '../../i18n';
 import { selectScope } from '../../selectionScope';
@@ -181,6 +184,9 @@ export function TaskManagerPanel() {
   }, [m, machine?.status, paused, intervalMs]);
 
   const processes = useMemo(() => procReply?.processes ?? [], [procReply]);
+  // The machine's terminals: which a process runs in (terminals.ts).
+  const records = useTerms((s) => (m ? s.machines[m]?.terminals : undefined));
+  const terminalOf = useMemo(() => terminalFinder(processes, records), [processes, records]);
 
   const treeRoots = useMemo(
     () => (viewMode === 'tree' ? buildProcessTree(processes, sortKey, sortDir) : []),
@@ -401,10 +407,14 @@ export function TaskManagerPanel() {
     const proc = row.proc;
     const several = sel.menu(String(proc.pid));
     if (several.length > 1) return openMenu(e, manyMenu(procsOf(several)));
+    // The pane of the terminal it runs in.
+    const terminal = m ? terminalOf(proc) : undefined;
     const entries: MenuEntry[] = [
+      ...(terminal ? [{ label: t('monitor.tm.showTerminal'), run: () => void actions.showTerminal(m!, terminal) }, 'sep' as const] : []),
       { label: t('monitor.tm.copyPid'), run: () => copyValue(String(proc.pid), `PID ${proc.pid}`) },
       { label: t('monitor.tm.copyName'), run: () => copyValue(proc.name, proc.name) },
       { label: t('monitor.tm.copyCommand'), run: () => copyValue(proc.command || proc.name, proc.name) },
+      ...(proc.cwd ? [{ label: t('monitor.tm.copyCwd'), run: () => copyValue(proc.cwd!, proc.cwd!) }] : []),
     ];
     if (proc.user) {
       entries.push({ label: t('monitor.tm.filterUser', { user: proc.user }), run: () => setQuery(proc.user) });
@@ -736,7 +746,9 @@ export function TaskManagerPanel() {
                       data-sel-id={id}
                       className={`monitor-proc-row ${selected ? 'selected' : ''} ${row.ancestorOnly ? 'ancestor' : ''}`}
                       style={{ top: index * ROW_HEIGHT, height: ROW_HEIGHT }}
-                      title={proc.command || proc.name}
+                      title={[proc.command || proc.name, proc.tty && t('monitor.tm.tty', { tty: proc.tty }), proc.cwd]
+                        .filter(Boolean)
+                        .join('\n')}
                       // Shift selects rows, not the text between.
                       onMouseDown={(e) => e.shiftKey && e.preventDefault()}
                       onClick={(e) => sel.click(e, id)}

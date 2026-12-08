@@ -508,6 +508,15 @@
   background: var(--bg-2);
   color: var(--fg);
 }
+/* Apps selected together, as the kit's rows show it. */
+.webapps-item.picked {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* An app's name edited in place. */
+.webapps-item-rename {
+  margin: 2px 12px 2px 20px;
+}
 .webapps-item-icon {
   width: var(--ic-sm);
   height: var(--ic-sm);

@@ -15,6 +15,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { t } from '../i18n';
 import { useDialog } from '../dialog';
+import { isItem, useMenu } from '../contextMenu';
 import { resetWebApps, useWebApps, type WebApp, type WebProfile } from '../plugins/browser/webApps';
 import { WebAppsSettings } from '../plugins/browser/WebAppsSettings';
 import { click, createFakeDesktopHost, fakeBrowserApi, flush, json, type FakeDesktopHost } from './browserHarness';
@@ -209,6 +210,32 @@ describe('Web Apps settings: a master–detail list', () => {
     );
     await click(app);
     expect(q('[data-testid="webapps-app-detail"]')?.getAttribute('data-app')).toBe('console');
+  });
+
+  it("offers each row's actions in its menu: an app's, a profile's, the Default profile's", async () => {
+    fakeBrowserApi();
+    seed();
+    await mount();
+    const menuOf = async (sel: string) => {
+      await act(async () => void q(sel)!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+      return (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    };
+    const app = await menuOf('[data-testid="webapps-app-row-console"]');
+    expect(app.map((i) => i.label)).toEqual([
+      t('browser.webApps.openApp'),
+      t('browser.webApps.openWithProfile'),
+      t('browser.openOutside'),
+      t('browser.copyAddress'),
+      t('browser.webApps.edit'),
+      t('browser.webApps.remove'),
+    ]);
+    // Edit chooses it on the page.
+    await act(async () => app[4].run!());
+    expect(q('[data-testid="webapps-app-detail"]')?.getAttribute('data-app')).toBe('console');
+    const profile = await menuOf('[data-testid="webapps-profile-row-work"]');
+    expect(profile.map((i) => i.label)).toContain(t('browser.webApps.deleteProfile'));
+    await act(async () => profile[0].run!());
+    expect(q('[data-testid="webapps-profile-detail"]')).not.toBeNull();
   });
 
   it('adds an app from its form and chooses it', async () => {

@@ -22,6 +22,7 @@ import { SetupGuide } from './SetupGuide';
 
 export { passStrength } from './fields';
 import './vault.css';
+import { useVaultFocus } from './focus';
 
 type Tab = 'variables' | 'presets' | 'log' | 'connect';
 
@@ -53,6 +54,11 @@ export function VaultPanel() {
   // The tab shown last is shown again (the panel unmounts when another is shown).
   const [saved, setTab] = usePersistentState<Tab>('vault.tab', 'variables');
   const tab: Tab = TABS.some(([id]) => id === saved) ? saved : 'variables';
+  // A variable pointed at (a name in the access log) is on the Variables tab.
+  const focus = useVaultFocus((s) => s.seq);
+  useEffect(() => {
+    if (focus) setTab('variables');
+  }, [focus, setTab]);
   const idBase = useId();
   useEffect(() => {
     void loadVault();

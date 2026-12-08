@@ -30,10 +30,10 @@ ssh runs with `BatchMode=yes` and a ControlMaster in a private per-instance dire
 
 ### Saved sign-in secrets
 
-A password or passphrase is kept only when the user asks and only once ssh has authenticated with it, sealed in the [variable vault](30-variable-vault.md) with the exact prompt it answered, bound to the machine's id and target. Answers to other prompts (one-time codes) are never kept.
+A password or passphrase is kept only when the user asks and only once ssh has authenticated with it, sealed in the [variable vault](30-variable-vault.md) with the exact prompt it answered, bound to the machine's id and target. A machine keeps one of each kind, a key's passphrase and the account's password both, for a server that wants a key and a password; one kept per machine made such a machine ask every time. Answers to other prompts (one-time codes) are never kept, and an answer ssh asked for again ("Bad passphrase, try again") is replaced by the next one.
 
-- The hub uses it only while the vault is unlocked and no page is signing that machine in, answers only that same prompt and only once per attempt (`NumberOfPasswordPrompts=1`), and refuses every other prompt.
-- An attempt the secret was given to that fails forgets it, so a changed password is offered once and the automatic retries cannot lock an account. An attempt that never reached the prompt keeps it and holds off ssh for that machine for a while.
+- The hub uses them only while the vault is unlocked and no page is signing that machine in, answers each only at the prompt it was saved for and only once per attempt (`NumberOfPasswordPrompts=1`), and refuses every other prompt.
+- An attempt secrets were given to that fails forgets the last one given (a passphrase ssh went past was right), so a changed password is offered once and the automatic retries cannot lock an account; a passphrase ssh asks for again is forgotten whatever the end. An attempt that never reached their prompts keeps them and holds off ssh for that machine for a while.
 
 ### The machines file
 

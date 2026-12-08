@@ -184,6 +184,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'browser.webApps.editApp': '编辑 Web App…',
   'browser.webApps.removed': '已移除 {name}',
   'browser.webApps.remove': '移除',
+  'browser.webApps.removeN': '移除 {n} 个应用',
+  'browser.webApps.removedN': '已移除 {n} 个应用',
   'browser.webApps.removeConfirmTitle': '移除 Web App',
   'browser.webApps.removeConfirm': '确定从 Web Apps 中移除“{name}”吗？已打开的标签页将保留直到关闭。',
   'browser.webApps.unknownApp': '本机未找到 Web App“{id}”。',

@@ -12,6 +12,9 @@ import { sysfsSensors } from './sensors.ts';
 import { MAX_COMMAND, baseMetrics, normalizeState, type Sampling } from './sample.ts';
 import type { Disk, GPU, Memory, Metrics, NetCounter, Process, Processes } from './types.ts';
 
+/** The node's user, whose processes' directories can be read. */
+const ownUid = () => process.getuid?.() ?? -1;
+
 /** The clock ticks of /proc's times per second (USER_HZ, 100 on every
  * Linux the agent meets). */
 const CLK_TCK = 100;
@@ -179,6 +182,8 @@ export interface PidStat {
   comm: string;
   state: string;
   ppid: number;
+  /** Its controlling terminal's device number (0: none). */
+  ttyNr: number;
   utime: number;
   stime: number;
   start: number;
@@ -190,18 +195,29 @@ export function parsePidStat(raw: string): PidStat | null {
   const close = raw.lastIndexOf(')');
   if (open < 0 || close <= open || close + 2 >= raw.length) return null;
   const f = fields(raw.slice(close + 2));
-  // [0] state, [1] ppid, [11] utime, [12] stime, [19] starttime, [21] rss
+  // [0] state, [1] ppid, [4] tty_nr, [11] utime, [12] stime, [19] starttime, [21] rss
   if (f.length < 22) return null;
   const n = (s: string) => parseUint(s) ?? 0;
   return {
     comm: raw.slice(open + 1, close),
     state: f[0],
     ppid: parseInt10(f[1]) ?? 0,
+    ttyNr: n(f[4]),
     utime: n(f[11]),
     stime: n(f[12]),
     start: n(f[19]),
     rssPages: Math.max(0, parseInt10(f[21]) ?? 0),
   };
+}
+
+/** A tty_nr's terminal as ps names it: pts/N (Unix 98 pseudo-terminals,
+ * majors 136-143), ttyN and ttySN (major 4); undefined for none or others. */
+export function ttyName(nr: number): string | undefined {
+  const major = (nr >> 8) & 0xfff;
+  const minor = (nr & 0xff) | ((nr >> 12) & 0xfff00);
+  if (major >= 136 && major <= 143) return `pts/${(major - 136) * 256 + minor}`;
+  if (major === 4) return minor < 64 ? `tty${minor}` : `ttyS${minor - 64}`;
+  return undefined;
 }
 
 /** /proc/<pid>/cmdline's arguments joined by spaces. */
@@ -426,7 +442,13 @@ export async function linuxProcesses(s: Sampling): Promise<Processes> {
     }
     const rss = st.rssPages * pageSize;
     const [cmd, uid] = await Promise.all([io.bytes(join(dir, 'cmdline'), o.readMs), io.uid(dir, o.readMs)]);
+    // A terminal's processes say where they run (only the user's own can be
+    // read), which maps them to panes; others cost no read.
+    const tty = ttyName(st.ttyNr);
+    const cwd = tty && uid === ownUid() ? await io.link(join(dir, 'cwd'), o.readMs) : null;
     return {
+      ...(tty ? { tty } : {}),
+      ...(cwd?.startsWith('/') ? { cwd } : {}),
       pid,
       ppid: st.ppid,
       name: st.comm,

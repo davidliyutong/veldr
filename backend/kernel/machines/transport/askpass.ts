@@ -34,7 +34,8 @@ export interface Prompt {
 export function classifyPrompt(text: string, hint = ''): PromptKind {
   const s = text.trim();
   if (hint === 'confirm' || /\(yes\/no(\/\[fingerprint\])?\)\??$/i.test(s) || /continue connecting/i.test(s)) return 'hostkey';
-  if (/^enter passphrase for /i.test(s)) return 'passphrase';
+  // A key's passphrase, and ssh asking again after a wrong one.
+  if (/^(enter passphrase|bad passphrase, try again) for /i.test(s)) return 'passphrase';
   if (/'s password:$/i.test(s) || /^(\([^)]*\)\s*)?password( for \S+)?:$/i.test(s)) return 'password';
   return 'other';
 }

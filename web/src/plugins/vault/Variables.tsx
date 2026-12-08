@@ -39,6 +39,7 @@ import { ways, widens, withFresh } from './proof';
 import { machineItems } from './shared';
 import { Badge, CopyButton, Dialog, EmptyState, InlineRename, Switch, renameClick, useSelection } from '../../ui';
 import { clickSelection, rangeOf } from '../../ui/selection';
+import { takeFocusedVariable, useVaultFocus } from './focus';
 
 const FILTER_ALL = '__all__';
 const FILTER_UNGROUPED = '__ungrouped__';
@@ -48,6 +49,12 @@ export function Variables({ session }: { session: boolean }) {
   const groups = useVault((s) => s.groups);
   const viewOnly = useStore((s) => s.viewOnly);
   const [query, setQuery] = useState('');
+  // A variable pointed at (focus.ts) is found by its name.
+  const focus = useVaultFocus((s) => s.seq);
+  useEffect(() => {
+    const name = takeFocusedVariable();
+    if (name !== undefined) setQuery(name);
+  }, [focus]);
   const [groupFilter, setGroupFilter] = useState<string>(FILTER_ALL);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<VaultVariable | 'new' | undefined>();

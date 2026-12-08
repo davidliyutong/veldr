@@ -15,8 +15,13 @@ export type LoginStep =
 /** Whether the vault can keep or give a secret now. */
 export type VaultState = 'unlocked' | 'locked' | 'setup' | 'off' | 'unavailable';
 
+export type SecretKind = 'password' | 'passphrase';
+
+/** A machine's saved secrets, one per kind (a hub of an earlier release
+ * keeps one: saved alone), and the vault's state. */
 export interface SecretStatus {
-  saved: { kind: 'password' | 'passphrase'; updated: string } | null;
+  saved: { kind: SecretKind; updated: string } | null;
+  secrets?: Array<{ kind: SecretKind; updated: string }>;
   vault: VaultState;
 }
 
@@ -24,8 +29,9 @@ const base = (m: string) => `/api/m/${encodeURIComponent(m)}/auth`;
 
 export const secretStatus = async (m: string): Promise<SecretStatus> => answer<SecretStatus>(await request(`${base(m)}/secret`));
 
-export const forgetSecret = async (m: string): Promise<{ removed: boolean }> =>
-  answer<{ removed: boolean }>(await request(`${base(m)}/secret`, { method: 'DELETE' }));
+/** Forgets a machine's saved secrets, or the one of kind. */
+export const forgetSecret = async (m: string, kind?: SecretKind): Promise<{ removed: boolean }> =>
+  answer<{ removed: boolean }>(await request(`${base(m)}/secret${kind ? `?kind=${kind}` : ''}`, { method: 'DELETE' }));
 
 /** Starts a sign-in (no login) or answers the prompt it waits on. */
 export const loginStep = async (m: string, body: { login?: string; value?: string; remember?: boolean } = {}): Promise<LoginStep> =>

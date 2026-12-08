@@ -4,6 +4,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Folder, Layers, Link2, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import { useStore } from '../../state/store';
+import { actions } from '../../actions';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { resolvePresetSummary, workspaceKey } from '../../state/workspacePresets';
@@ -84,6 +86,18 @@ export function Presets({ session }: { session: boolean }) {
     }
   };
 
+  /** A preset's menu: what its buttons do, and Rename (F2 on its name). */
+  const presetMenu = (preset: VaultPreset): MenuEntry[] => {
+    const locked = !session;
+    return [
+      { label: t('vault.preset.link'), icon: <Link2 />, disabled: locked, run: () => setLinking(preset) },
+      { label: t('vault.edit'), icon: <Pencil />, disabled: locked, run: () => setEditing(preset) },
+      { label: t('vault.rename'), disabled: locked || viewOnly, run: () => setRenamingPreset(preset.id) },
+      'sep',
+      { label: t('vault.delete'), icon: <Trash2 />, danger: true, disabled: locked || !!removing, run: () => void removePreset(preset) },
+    ];
+  };
+
   return (
     <>
       <div className="vault-toolbar">
@@ -119,7 +133,12 @@ export function Presets({ session }: { session: boolean }) {
             const missingSet = new Set(summary.missing);
             const linked = linksByPreset.get(preset.id) ?? [];
             return (
-              <li key={preset.id} className="vault-preset-row" data-preset={preset.id}>
+              <li
+                key={preset.id}
+                className="vault-preset-row"
+                data-preset={preset.id}
+                onContextMenu={(e) => openMenu(e, presetMenu(preset))}
+              >
                 <div className="vault-preset-main">
                   <div className="vault-row-head">
                     {renamingPreset === preset.id && session && !viewOnly ? (
@@ -179,9 +198,16 @@ export function Presets({ session }: { session: boolean }) {
                   <div className="vault-preset-links">
                     {linked.length > 0 ? (
                       linked.map((l) => (
-                        <span key={workspaceKey(l.machine, l.workspace)} className="vault-link-chip">
+                        // A workspace it is linked to shows it.
+                        <button
+                          type="button"
+                          key={workspaceKey(l.machine, l.workspace)}
+                          className="vault-link-chip link"
+                          title={t('vault.preset.showWorkspace')}
+                          onClick={() => actions.selectWorkspace(l.machine, l.workspace)}
+                        >
                           <Link2 /> {workspaceLabel(l.machine, l.workspace)}
-                        </span>
+                        </button>
                       ))
                     ) : (
                       <span className="muted small">{t('vault.preset.notLinked')}</span>

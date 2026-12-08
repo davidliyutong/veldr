@@ -11,7 +11,8 @@
 // 'webApps', row: webAppRow('app', id)}) (webApps.ts) opens one.
 
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { ExternalLink, Plus, Search, Trash2, X } from 'lucide-react';
+import { ExternalLink, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { anyString, useSettingsMemory } from '../../components/settings/memory';
 import type { CorePageProps } from '../../components/settings/pages';
 import { useStore } from '../../state/store';
@@ -46,6 +47,7 @@ import {
   type WebAppUserAgent,
   type WebProfile,
 } from './webApps';
+import { appMenuEntries } from './appMenu';
 import './browser.css';
 
 interface ProfileDraft {
@@ -639,6 +641,17 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
     await confirmAndClearProfileData(profileId, name, { onFailed: setError });
   };
 
+  /** A profile's menu: edit it, clear its sites' data, delete it (the
+   * Default profile: clear its data alone). */
+  const profileMenu = (id: string, name: string): MenuEntry[] => {
+    const out: MenuEntry[] = [];
+    if (id) out.push({ label: t('browser.webApps.edit'), icon: <Pencil />, run: () => select({ kind: 'profile', id }) });
+    if (canClear) out.push({ label: t('browser.webApps.clearData'), run: () => void clearSiteData(id, name) });
+    if (id && !viewOnly)
+      out.push('sep', { label: t('browser.webApps.deleteProfile'), icon: <Trash2 />, danger: true, run: () => void removeProfile(id) });
+    return out;
+  };
+
   const startApp = () => {
     setError('');
     setAppDraft(NEW_APP);
@@ -732,6 +745,9 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
                   selected={on}
                   onOpen={() => select({ kind: 'app', id: app.id })}
                   openProps={{ 'aria-pressed': on }}
+                  onContextMenu={(e) =>
+                    openMenu(e, appMenuEntries(app, profiles, { viewOnly, edit: () => select({ kind: 'app', id: app.id }) }))
+                  }
                   icon={<AppMark app={app} profile={resolveProfile(app.profile, profiles)} />}
                   title={<span data-testid={`webapps-select-app-${app.id}`}>{app.name}</span>}
                   meta={`${app.url} · ${profileName(app.profile)}`}
@@ -780,6 +796,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
             {defaultShown && (
               <ListRow
                 data-testid="webapps-profile-row-default"
+                onContextMenu={(e) => canClear && openMenu(e, profileMenu('', t('browser.profile.default')))}
                 icon={<ProfileDot />}
                 title={t('browser.profile.default')}
                 meta={t('browser.webApps.defaultProfileDesc')}
@@ -809,6 +826,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
                   selected={on}
                   onOpen={() => select({ kind: 'profile', id: p.id })}
                   openProps={{ 'aria-pressed': on }}
+                  onContextMenu={(e) => openMenu(e, profileMenu(p.id, p.name))}
                   icon={<ProfileDot profile={p} />}
                   title={<span data-testid={`webapps-select-profile-${p.id}`}>{p.name}</span>}
                   meta={users.length ? users.map((a) => a.name).join(', ') : t('browser.webApps.profileUnused')}

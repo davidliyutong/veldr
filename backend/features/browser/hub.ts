@@ -200,6 +200,13 @@ export function browserFeature(o: BrowserOptions = {}): BrowserFeature {
           const mc = ctx.machines.get(m);
           return !mc || mc.local ? undefined : (mc.spec().target ?? '');
         },
+        // The host keys its node tells (Info.host_keys), fingerprints only.
+        hostKeys: (m) => {
+          const keys = ctx.machines.get(m)?.state().info?.host_keys;
+          if (!Array.isArray(keys)) return undefined;
+          const ok = keys.filter((k): k is string => typeof k === 'string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(k)).slice(0, 8);
+          return ok.length ? ok : undefined;
+        },
         onRestored: (f) => ctx.audit.log(null, 'browser.forward_restore', { m: f.m, port: f.port, local: f.local }),
         logger: ctx.logger,
         onChange: (rev, stopped) => {

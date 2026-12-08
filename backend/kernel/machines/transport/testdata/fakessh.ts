@@ -9,10 +9,12 @@ import { join } from 'node:path';
  * the password when the key was skipped; the password, then a one-time
  * code; whether to trust its key, then the password; nothing; or nothing
  * for a long time. */
-export type FakeMode = 'password' | 'key-then-password' | 'password-then-otp' | 'hostkey' | 'none' | 'hang';
+export type FakeMode = 'password' | 'key-then-password' | 'key-and-password' | 'password-then-otp' | 'hostkey' | 'none' | 'hang';
 
 export const PASSWORD_PROMPT = "u@gpu's password:";
 export const PASSPHRASE_PROMPT = "Enter passphrase for key '/home/u/.ssh/id_ed25519':";
+/** What ssh asks after a wrong passphrase. */
+export const BAD_PASSPHRASE_PROMPT = 'Bad passphrase, try again for /home/u/.ssh/id_ed25519:';
 export const OTP_PROMPT = '(u@gpu) Verification code:';
 
 const SCRIPT = `#!/bin/sh
@@ -32,7 +34,13 @@ none) exit 0;;
 hang) exec sleep 60;;
 password) password;;
 key-then-password)
-  a=$("$SSH_ASKPASS" "${PASSPHRASE_PROMPT} ") && [ "$a" = "$(cat "$d/passphrase")" ] && exit 0
+  if a=$("$SSH_ASKPASS" "${PASSPHRASE_PROMPT} "); then
+    [ "$a" = "$(cat "$d/passphrase")" ] && exit 0
+    b=$("$SSH_ASKPASS" "${BAD_PASSPHRASE_PROMPT} ") && [ "$b" = "$(cat "$d/passphrase")" ] && exit 0
+  fi
+  password;;
+key-and-password)
+  a=$("$SSH_ASKPASS" "${PASSPHRASE_PROMPT} ") && [ "$a" = "$(cat "$d/passphrase")" ] || denied
   password;;
 password-then-otp)
   password

@@ -215,6 +215,30 @@ test('only for the machine it was kept for', async () => {
   expect([f.list().length, f.unrestored().length, store.recs.size]).toEqual([0, 0, 0]);
 });
 
+test('only for the machine of the host keys it had, when both sides know them', async () => {
+  const A = 'SHA256:' + 'a'.repeat(43);
+  const B = 'SHA256:' + 'b'.repeat(43);
+  const C = 'SHA256:' + 'c'.repeat(43);
+  const store = memoryStore([rec(4000, { hostKeys: [A, B] }), rec(5000, { m: 'old' }), rec(6000, { m: 'new', hostKeys: [A] })]);
+  const lo = loopback();
+  const keys: Record<string, string[] | undefined> = { x: [C], old: [C], new: undefined };
+  const { f } = forwards({ store, listen: lo.listen, identity: () => 'u@x', hostKeys: (m) => keys[m], retryDelaysMs: [5] });
+  f.restore();
+  await waitFor('the tries to end', () => f.unrestored().every((u) => u.error && !u.retrying) && f.list().length === 2);
+  // x has none of its keys: another machine behind the target. A record
+  // kept without keys, or a node that tells none, goes by the target.
+  expect(f.unrestored().map((u) => [u.m, u.error])).toEqual([['x', 'machine_changed']]);
+  expect(
+    f
+      .list()
+      .map((l) => l.m)
+      .sort(),
+  ).toEqual(['new', 'old']);
+  // Made again for the machine as it is now, its keys are kept.
+  await f.set('x', 4000, {});
+  expect(store.list().find((r) => r.m === 'x')!.hostKeys).toEqual([C]);
+});
+
 // Stopping a kept forward that is not made forgets it, and ends its tries.
 test('stopping one that is not made', async () => {
   const store = memoryStore([rec(4000)]);
@@ -314,6 +338,20 @@ test('the table of the hub’s database', () => {
     [5000, 'ab'],
   ]);
   expect(logs).toEqual([]);
+
+  // Host keys kept with a forward, and read back only as fingerprints.
+  const key = 'SHA256:' + 'k'.repeat(43);
+  s.put(rec(7000, { hostKeys: [key] }));
+  expect(s.list().find((r) => r.port === 7000)!.hostKeys).toEqual([key]);
+  const db2 = openShared(file);
+  try {
+    db2.run('UPDATE browser_forwards SET host_keys = ? WHERE port = 7000', JSON.stringify(['nope', key, 7]));
+    db2.run('UPDATE browser_forwards SET host_keys = ? WHERE port = 4000', 'not json');
+  } finally {
+    db2.close();
+  }
+  expect(s.list().find((r) => r.port === 7000)!.hostKeys).toEqual([key]);
+  expect(s.list().find((r) => r.port === 4000)!.hostKeys).toBeUndefined();
 
   // A hub without a settings file keeps nothing.
   const none = new SavedForwards('', () => {});

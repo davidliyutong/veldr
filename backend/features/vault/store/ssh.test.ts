@@ -1,6 +1,7 @@
-// Saved ssh sign-in secrets in the vault's store: sealed under the key with
-// the machine, its target and the kind, listed but never given while
-// locked, gone with their machine, and following a new passphrase.
+// Saved ssh sign-in secrets in the vault's store: one per machine and kind,
+// sealed under the key with the machine, its target and the kind, listed
+// but never given while locked, gone with their machine, and following a
+// new passphrase.
 import { describe, expect, test } from 'bun:test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -37,15 +38,30 @@ describe('saved ssh secrets', () => {
     expect(JSON.parse(text).ssh.map((e: { machine: string; target: string; kind: string }) => [e.machine, e.target, e.kind])).toEqual([
       ['gpu', 'u@gpu', 'password'],
     ]);
-    expect(await s.sshSecret('gpu', 'u@gpu')).toEqual({ kind: 'password', prompt: PROMPT, secret: SECRET });
+    expect(await s.sshSecrets('gpu', 'u@gpu')).toEqual([{ kind: 'password', prompt: PROMPT, secret: SECRET }]);
     // Another target under the id, another machine: nothing.
-    expect(await s.sshSecret('gpu', 'u@other')).toBeUndefined();
-    expect(await s.sshSecret('cpu', 'u@gpu')).toBeUndefined();
+    expect(await s.sshSecrets('gpu', 'u@other')).toEqual([]);
+    expect(await s.sshSecrets('cpu', 'u@gpu')).toEqual([]);
 
-    // Saving again replaces it: one per machine.
-    await s.setSSH('gpu', 'u@gpu', { kind: 'passphrase', prompt: "Enter passphrase for key '/k':", secret: 'pp' });
-    expect(s.listSSH().map((e) => [e.machine, e.kind])).toEqual([['gpu', 'passphrase']]);
-    expect((await s.sshSecret('gpu', 'u@gpu'))?.secret).toBe('pp');
+    // Another kind is kept beside it: one per machine and kind.
+    const KEY = "Enter passphrase for key '/k':";
+    await s.setSSH('gpu', 'u@gpu', { kind: 'passphrase', prompt: KEY, secret: 'pp' });
+    expect(s.listSSH().map((e) => [e.machine, e.kind])).toEqual([
+      ['gpu', 'password'],
+      ['gpu', 'passphrase'],
+    ]);
+    expect((await s.sshSecrets('gpu', 'u@gpu')).map((x) => x.secret)).toEqual([SECRET, 'pp']);
+    // The same kind again replaces it; one of them is forgotten alone.
+    await s.setSSH('gpu', 'u@gpu', { kind: 'password', prompt: PROMPT, secret: 'new' });
+    expect((await s.sshSecrets('gpu', 'u@gpu')).map((x) => [x.kind, x.secret])).toEqual([
+      ['passphrase', 'pp'],
+      ['password', 'new'],
+    ]);
+    expect(await s.deleteSSH('gpu', 'password')).toBe(true);
+    expect(s.listSSH().map((e) => e.kind)).toEqual(['passphrase']);
+    // A new target drops what was kept for the old one.
+    await s.setSSH('gpu', 'u@gpu2', { kind: 'password', prompt: PROMPT, secret: 'x' });
+    expect(s.listSSH().map((e) => [e.kind, e.machine])).toEqual([['password', 'gpu']]);
   });
 
   test('a locked vault lists and forgets but neither gives nor keeps', async () => {
@@ -53,14 +69,14 @@ describe('saved ssh secrets', () => {
     await s.setSSH('gpu', 'u@gpu', { kind: 'password', prompt: PROMPT, secret: SECRET });
     await s.lock();
     expect(s.listSSH().map((e) => e.machine)).toEqual(['gpu']);
-    expect(await code(s.sshSecret('gpu', 'u@gpu'))).toBe('vault_locked');
+    expect(await code(s.sshSecrets('gpu', 'u@gpu'))).toBe('vault_locked');
     expect(await code(s.setSSH('cpu', 'u@cpu', { kind: 'password', prompt: PROMPT, secret: 'x' }))).toBe('vault_locked');
     // Read from the file again (a restart): still there, still locked.
     const again = Store.open(path, { kdf: FAST });
     expect(again.listSSH().map((e) => e.machine)).toEqual(['gpu']);
-    expect(await code(again.sshSecret('gpu', 'u@gpu'))).toBe('vault_locked');
+    expect(await code(again.sshSecrets('gpu', 'u@gpu'))).toBe('vault_locked');
     await again.unlock(PASS, WINDOW);
-    expect((await again.sshSecret('gpu', 'u@gpu'))?.secret).toBe(SECRET);
+    expect((await again.sshSecrets('gpu', 'u@gpu'))[0]?.secret).toBe(SECRET);
     await again.lock();
     expect(await again.deleteSSH('gpu')).toBe(true);
     expect(await again.deleteSSH('gpu')).toBe(false);
@@ -93,7 +109,7 @@ describe('saved ssh secrets', () => {
       const t = Store.open(p, { kdf: FAST });
       await t.unlock(PASS, WINDOW);
       const e = t.listSSH()[0];
-      expect(await code(t.sshSecret(e.machine, f.ssh[0].target))).toBe('corrupt');
+      expect(await code(t.sshSecrets(e.machine, f.ssh[0].target))).toBe('corrupt');
     }
   });
 
@@ -117,6 +133,6 @@ describe('saved ssh secrets', () => {
     const again = Store.open(path, { kdf: FAST });
     expect(await code(again.unlock(PASS, WINDOW))).toBe('wrong_passphrase');
     await again.unlock('another passphrase', WINDOW);
-    expect((await again.sshSecret('gpu', 'u@gpu'))?.secret).toBe(SECRET);
+    expect((await again.sshSecrets('gpu', 'u@gpu'))[0]?.secret).toBe(SECRET);
   });
 });

@@ -8,7 +8,8 @@ import { actions } from '../../actions';
 import { t } from '../../i18n';
 import { errorText } from '../../lib/api';
 import { conn } from '../../lib/conn';
-import { forgetSecret, secretStatus, type SecretStatus } from '../../lib/sshLogin';
+import { forgetSecret, secretStatus, type SecretKind, type SecretStatus } from '../../lib/sshLogin';
+
 import { confirmDialog } from '../../dialog';
 import {
   coreVersion,
@@ -26,6 +27,9 @@ import { DeployProgress } from '../DeployProgress';
 import { effectiveValue, stopEscape } from './helpers';
 import { Badge, since, StatusBadge } from '../../ui';
 import { MachinesLinks } from './MachinesArea';
+
+/** The secrets a status lists: a hub of an earlier release tells one. */
+const savedSecrets = (st: SecretStatus): Array<{ kind: SecretKind; updated: string }> => st.secrets ?? (st.saved ? [st.saved] : []);
 
 export interface MachineSettingsOverviewProps {
   m: MachineState;
@@ -335,7 +339,9 @@ function SecretRow({ m }: { m: MachineState }) {
     };
   }, [m.id, m.status]);
   if (!st) return null;
-  const forget = async () => {
+  const list = savedSecrets(st);
+  // One of several kept (hubs of this release keep one per kind), else all.
+  const forget = async (kind?: SecretKind) => {
     const machine = m.label;
     const ok = await confirmDialog({
       title: t('settings.machine.secret.forgetTitle', { machine }),
@@ -346,8 +352,12 @@ function SecretRow({ m }: { m: MachineState }) {
     if (!ok) return;
     setBusy(true);
     try {
-      await forgetSecret(m.id);
-      setSt((cur) => cur && { ...cur, saved: null });
+      await (kind ? forgetSecret(m.id, kind) : forgetSecret(m.id));
+      setSt((cur) => {
+        if (!cur) return cur;
+        const secrets = kind ? savedSecrets(cur).filter((x) => x.kind !== kind) : [];
+        return { ...cur, secrets, saved: secrets[0] ?? null };
+      });
       useStore.getState().toast(t('settings.machine.secret.forgotten', { machine }));
     } catch (e) {
       useStore.getState().toast(errorText(e), undefined, undefined, 'error');
@@ -355,21 +365,25 @@ function SecretRow({ m }: { m: MachineState }) {
       setBusy(false);
     }
   };
-  const at = st.saved ? Date.parse(st.saved.updated) : NaN;
   return (
-    <div className="setting" data-row="ssh-secret" data-saved={st.saved ? st.saved.kind : ''}>
+    <div className="setting" data-row="ssh-secret" data-saved={list.map((x) => x.kind).join(' ')}>
       <div className="setting-head">
         <span className="setting-title">{t('settings.machine.secret')}</span>
       </div>
-      {st.saved ? (
+      {list.length ? (
         <>
-          <div className="setting-control row-gap">
-            <Badge tone="neutral">{t(`settings.machine.secret.${st.saved.kind}`)}</Badge>
-            {Number.isFinite(at) && <span className="muted small">{since(at)}</span>}
-            <button className="danger-text" disabled={busy} onClick={() => void forget()}>
-              {t('settings.machine.secret.forget')}
-            </button>
-          </div>
+          {list.map((x) => {
+            const at = Date.parse(x.updated);
+            return (
+              <div key={x.kind} className="setting-control row-gap" data-secret={x.kind}>
+                <Badge tone="neutral">{t(`settings.machine.secret.${x.kind}`)}</Badge>
+                {Number.isFinite(at) && <span className="muted small">{since(at)}</span>}
+                <button className="danger-text" disabled={busy} onClick={() => void forget(st.secrets ? x.kind : undefined)}>
+                  {t('settings.machine.secret.forget')}
+                </button>
+              </div>
+            );
+          })}
           {st.vault === 'locked' && <div className="setting-desc">{t('settings.machine.secret.locked')}</div>}
           {(st.vault === 'off' || st.vault === 'unavailable') && <div className="setting-desc">{t('settings.machine.secret.off')}</div>}
         </>

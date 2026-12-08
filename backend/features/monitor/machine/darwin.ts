@@ -2,7 +2,7 @@
 // ioreg, df, ps), run side by side for one sample. Memory used is Activity
 // Monitor's (app memory, wired and compressed), the disk is the APFS data
 // volume's container, and the GPUs are the IOAccelerator registry's.
-import { availableParallelism } from 'node:os';
+import { availableParallelism, userInfo } from 'node:os';
 import { posix } from 'node:path';
 import { clampPct, fields, parseInt10, parseNum, parseUint, round1, truncateBytes } from './num.ts';
 import { cpuDeltaPct } from './rates.ts';
@@ -268,8 +268,8 @@ export function splitN(s: string, n: number): string[] {
   return out;
 }
 
-/** `ps -axww -o pid=,ppid=,user=,%cpu=,%mem=,rss=,state=,etime=,comm=` and
- * `ps -axww -o pid=,args=`: one process a line. */
+/** `ps -axww -o pid=,ppid=,user=,%cpu=,%mem=,rss=,state=,etime=,tty=,comm=`
+ * and `ps -axww -o pid=,args=`: one process a line. */
 export function parsePS(metaRaw: string, argsRaw: string): Process[] {
   const args = new Map<number, string>();
   for (const line of argsRaw.split('\n')) {
@@ -283,12 +283,14 @@ export function parsePS(metaRaw: string, argsRaw: string): Process[] {
   for (const line of metaRaw.split('\n')) {
     const t = line.trim();
     if (t === '') continue;
-    const f = splitN(t, 9);
-    if (f.length < 9) continue;
+    const f = splitN(t, 10);
+    if (f.length < 10) continue;
     const pid = parseInt10(f[0]);
     const ppid = parseInt10(f[1]);
     if (pid === null || ppid === null) continue;
-    const comm = f[8].trim();
+    // A comm with spaces is the last field whole; ps says ?? for no terminal.
+    const comm = f[9].trim();
+    const tty = f[8] !== '??' && f[8] !== '-' ? f[8] : undefined;
     let name = posix.basename(comm);
     if (name === '.' || name === '/' || name === '') name = comm;
     out.push({
@@ -302,6 +304,7 @@ export function parsePS(metaRaw: string, argsRaw: string): Process[] {
       rssBytes: (parseUint(f[5]) ?? 0) * 1024,
       state: normalizeState(f[6]),
       elapsed: f[7],
+      ...(tty ? { tty } : {}),
     });
   }
   return out;
@@ -425,11 +428,19 @@ export async function darwinProcesses(s: Sampling): Promise<Processes> {
   const now = Date.now();
   const run = (file: string, ...args: string[]) => s.io.cmd(file, args, { env: s.env, ms: s.o.cmdTimeoutMs, signal: s.signal });
   const [meta, args] = await Promise.all([
-    run('ps', '-axww', '-o', 'pid=,ppid=,user=,%cpu=,%mem=,rss=,state=,etime=,comm='),
+    run('ps', '-axww', '-o', 'pid=,ppid=,user=,%cpu=,%mem=,rss=,state=,etime=,tty=,comm='),
     run('ps', '-axww', '-o', 'pid=,args='),
   ]);
   if (meta === null) throw new Error('ps did not answer');
   const procs = parsePS(meta, args ?? '');
+  // A terminal's processes of the user say where they run (libproc reads
+  // only the user's own), which maps them to panes.
+  const me = userInfo().username;
+  for (const p of procs) {
+    if (!p.tty || p.user !== me) continue;
+    const cwd = s.o.cwdOf(p.pid);
+    if (cwd) p.cwd = cwd;
+  }
   return {
     processes: procs,
     total: procs.length,

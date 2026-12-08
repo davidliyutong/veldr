@@ -42,6 +42,7 @@ import { defaultShell } from './shell.ts';
 import { linkMCP, serveVault } from './vault.ts';
 import type { Conn } from './stream.ts';
 import { onMusl } from './sys/libc.ts';
+import { hostKeyFingerprints } from './hostkeys.ts';
 
 /** How long a stream's header may take. */
 const HEADER_MS = 30_000;
@@ -359,6 +360,10 @@ export class Agent {
       upload_dir: posix.join(this.dirs.base, 'uploads'),
       shell: defaultShell(),
       ...(this.binDir ? { cli_dir: this.binDir } : {}),
+      ...(() => {
+        const keys = hostKeyFingerprints();
+        return keys.length ? { host_keys: keys } : {};
+      })(),
     };
   }
 

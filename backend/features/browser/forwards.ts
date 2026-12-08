@@ -60,6 +60,11 @@ export interface SavedForward {
   /** The machine's target when the forward was kept: a machine of the
    * same id with another target is another machine. */
   target: string;
+  /** The machine's ssh host keys' fingerprints when it was kept (its
+   * node's Info.host_keys): a machine none of whose keys is among them is
+   * another machine behind the same target. Absent when they were not
+   * known (a node of an earlier release, a forward kept before). */
+  hostKeys?: string[];
 }
 
 /** Where the manual forwards are kept (saved.ts: the hub's database). */
@@ -155,6 +160,9 @@ export interface ForwardsOptions {
    * is not there or needs no forward. A kept forward is made again only
    * while it is the target kept with it. */
   identity?: (m: string) => string | undefined;
+  /** The fingerprints of machine m's ssh host keys as its node tells them
+   * now; undefined while unknown. */
+  hostKeys?: (m: string) => string[] | undefined;
   /** RETRY_DELAYS_MS. */
   retryDelaysMs?: readonly number[];
   /** A kept forward was made again. */
@@ -430,8 +438,15 @@ export class Forwards {
         ...(f.label ? { label: f.label } : {}),
         created: formatRFC3339(f.created),
         target: this.o.identity?.(f.m) ?? '',
+        ...this.keysOf(f.m),
       });
     });
+  }
+
+  /** The host keys a record keeps of machine m, while they are known. */
+  private keysOf(m: string): { hostKeys?: string[] } {
+    const keys = this.o.hostKeys?.(m);
+    return keys?.length ? { hostKeys: keys } : {};
   }
 
   private dropWaiting(k: string): boolean {
@@ -491,6 +506,12 @@ export class Forwards {
     const now = this.o.identity(rec.m);
     if (now === undefined) return new Fail('unknown_machine', 404, 'the machine of the forward is not there');
     if (now !== rec.target) return new Fail('machine_changed', 409, 'the machine has another target than when the forward was kept');
+    // The same target may lead elsewhere (another address behind a name,
+    // an alias changed): with both sides' keys known, none in common is
+    // another machine. Unknown on either side, the target decides.
+    const keys = this.o.hostKeys?.(rec.m);
+    if (rec.hostKeys?.length && keys?.length && !keys.some((k) => rec.hostKeys!.includes(k)))
+      return new Fail('machine_changed', 409, "the machine's host keys are not those it had when the forward was kept");
     return undefined;
   }
 
@@ -605,6 +626,7 @@ export class Forwards {
             ...(f.label ? { label: f.label } : {}),
             created: formatRFC3339(f.created),
             target: this.o.identity?.(f.m) ?? '',
+            ...this.keysOf(f.m),
           },
           error: '',
           attempts: 0,

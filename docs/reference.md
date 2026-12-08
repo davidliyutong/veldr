@@ -410,7 +410,7 @@ Authorization ([08](features/08-web-access-and-security.md)) and remote publishi
 | `DELETE /api/m/{id}`, `PUT /api/m/{id}/label`, `PUT /api/m/{id}/target`, `PUT /api/m/{id}/enabled` | Removes, renames, retargets, enables or disables a machine. |
 | `GET /api/m/{id}/auth` | Interactive ssh login in a terminal (WebSocket). |
 | `POST /api/m/{id}/auth/login`, `DELETE /api/m/{id}/auth/login` | An ssh sign-in whose prompts the page answers ([02](features/02-multi-machine-transport.md)); ends it. |
-| `GET /api/m/{id}/auth/secret`, `DELETE /api/m/{id}/auth/secret` | Whether a sign-in secret is saved in the vault; forgets it. |
+| `GET /api/m/{id}/auth/secret`, `DELETE /api/m/{id}/auth/secret` | Which sign-in secrets are saved in the vault (one per kind); forgets them, or the one of `?kind=password\|passphrase`. |
 | `GET /api/m/{id}/hc`, `POST /api/m/{id}/hc/{action}` | The terminal core's state; `start`, `stop` or `restart` it. |
 | `GET /api/m/{id}/privacy` | macOS Full Disk Access of the node and the terminal core. |
 

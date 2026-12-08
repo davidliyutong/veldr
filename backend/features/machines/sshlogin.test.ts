@@ -115,7 +115,7 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
   test('kept once ssh authenticated, used once, and forgotten when refused', async () => {
     const f = await fixture();
     f.ssh.server('password', { password: SECRET });
-    expect((await f.call('GET', '/api/m/gpu/auth/secret')).json).toEqual({ saved: null, vault: 'unlocked' });
+    expect((await f.call('GET', '/api/m/gpu/auth/secret')).json).toEqual({ saved: null, secrets: [], vault: 'unlocked' });
 
     // Without "remember" nothing is kept.
     let r = await signIn(f, [{ value: SECRET }]);
@@ -191,6 +191,55 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
     expect(await f.auto()).toBe(true);
   });
 
+  test("a key's passphrase and the password are kept together, each forgotten alone when wrong", async () => {
+    const f = await fixture();
+    // A wrong passphrase ssh asked for again is not kept: the answer after it is.
+    f.ssh.server('key-then-password', { password: SECRET, passphrase: 'pp' });
+    let r = await signIn(f, [
+      { value: 'wrong', remember: true },
+      { value: 'pp', remember: true },
+    ]);
+    expect(r.prompts.map((p) => [p.kind, p.remember])).toEqual([
+      ['passphrase', true],
+      ['passphrase', true],
+    ]);
+    expect(r.done).toEqual({ done: true, ok: true, saved: true });
+    expect(f.stored().map((e) => e.kind)).toEqual(['passphrase']);
+    // A server that wants both: both are kept, one of each kind.
+    f.ssh.server('key-and-password', { password: SECRET, passphrase: 'pp' });
+    r = await signIn(f, [
+      { value: 'pp', remember: true },
+      { value: SECRET, remember: true },
+    ]);
+    expect(r.done.saved).toBe(true);
+    expect(
+      f
+        .stored()
+        .map((e) => e.kind)
+        .sort(),
+    ).toEqual(['passphrase', 'password']);
+    const st = (await f.call('GET', '/api/m/gpu/auth/secret')).json;
+    expect(st.secrets.map((x: { kind: string }) => x.kind).sort()).toEqual(['passphrase', 'password']);
+    expect(await f.auto()).toBe(true);
+    // The password changed: the last one given goes, the passphrase stays.
+    f.ssh.server('key-and-password', { password: 'changed', passphrase: 'pp' });
+    expect(await f.auto()).toBe(false);
+    expect(f.stored().map((e) => e.kind)).toEqual(['passphrase']);
+    // The key's passphrase changed: ssh asks again, and it goes too.
+    f.ssh.server('key-then-password', { password: SECRET, passphrase: 'new' });
+    expect(await f.auto()).toBe(false);
+    expect(f.stored()).toEqual([]);
+    // One kind is forgotten from the page alone.
+    f.ssh.server('key-and-password', { password: SECRET, passphrase: 'pp' });
+    await signIn(f, [
+      { value: 'pp', remember: true },
+      { value: SECRET, remember: true },
+    ]);
+    expect((await f.call('DELETE', '/api/m/gpu/auth/secret?kind=password')).json).toEqual({ removed: true });
+    expect(f.stored().map((e) => e.kind)).toEqual(['passphrase']);
+    expect((await f.call('DELETE', '/api/m/gpu/auth/secret?kind=otp')).status).toBe(400);
+  });
+
   test('one-time codes are never kept', async () => {
     const f = await fixture();
     f.ssh.server('password-then-otp', { password: SECRET, otp: '123456' });
@@ -235,10 +284,10 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
   test('a vault without a passphrase or switched off', async () => {
     const f = await fixture({ passphrase: false });
     f.ssh.server('password', { password: SECRET });
-    expect((await f.call('GET', '/api/m/gpu/auth/secret')).json).toEqual({ saved: null, vault: 'setup' });
+    expect((await f.call('GET', '/api/m/gpu/auth/secret')).json).toEqual({ saved: null, secrets: [], vault: 'setup' });
     expect((await signIn(f, [{ value: SECRET, remember: true }])).done).toEqual({ done: true, ok: true, save_error: 'no_passphrase' });
     f.hub.setSetting('plugins.vault.enabled', false);
-    expect((await f.call('GET', '/api/m/gpu/auth/secret')).json).toEqual({ saved: null, vault: 'off' });
+    expect((await f.call('GET', '/api/m/gpu/auth/secret')).json).toEqual({ saved: null, secrets: [], vault: 'off' });
     expect((await signIn(f, [{ value: SECRET, remember: true }])).done).toEqual({ done: true, ok: true, save_error: 'plugin_disabled' });
     expect(await f.auto()).toBe(false);
   });

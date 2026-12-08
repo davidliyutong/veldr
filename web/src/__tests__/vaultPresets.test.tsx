@@ -32,6 +32,8 @@ import { t } from '../i18n';
 import * as L from '../term/layout';
 import { TermConnection } from '../term/connection';
 import { inPanel } from './inPanel';
+import { actions } from '../actions';
+import { isItem, useMenu } from '../contextMenu';
 import { VaultPanel } from '../plugins/vault/VaultPanel';
 import {
   endSession,
@@ -401,6 +403,20 @@ describe('vault groups, presets and workspace linking UI', () => {
     await flush();
     expect(workspacePresetIds('m1', 'ws-1')).toEqual(['p1']);
     expect(host.querySelector('[data-preset="p1"] .vault-link-chip')?.textContent).toContain('gpu-box · Backend');
+    // A linked workspace's chip shows it; the preset's menu has its buttons' actions and Rename.
+    const select = vi.spyOn(actions, 'selectWorkspace').mockImplementation(() => {});
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] .vault-link-chip')!.click());
+    expect(select).toHaveBeenCalledWith('m1', 'ws-1');
+    select.mockRestore();
+    await act(
+      async () =>
+        void host.querySelector('[data-preset="p1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
+    );
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual([t('vault.preset.link'), t('vault.edit'), t('vault.rename'), t('vault.delete')]);
+    await act(async () => items[2].run!());
+    expect(host.querySelector('[data-preset="p1"] .vault-name-edit')).not.toBeNull();
+    useMenu.setState({ menu: undefined });
 
     // Delete preset unlinks it from workspaces.
     await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="delete-preset"]')!.click());

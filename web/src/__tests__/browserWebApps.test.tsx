@@ -274,6 +274,59 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
     expect(useStore.getState().settingsTab?.view).toMatchObject({ page: WEBAPPS_PAGE, row: webAppRow('app', 'console') });
     await act(async () => useStore.getState().openSettings(false));
   });
+
+  it('selects apps with Ctrl and Shift without opening them, removes them with one Undo, and renames one in place', async () => {
+    const calls = fakeBrowserApi();
+    const three = {
+      ...CATALOG,
+      apps: [
+        CONSOLE_APP,
+        { id: 'mail', name: 'Mail', url: 'https://mail.example.com/' },
+        { id: 'docs', name: 'Docs', url: 'https://docs.example.com/' },
+      ],
+    };
+    h = await mountPane({ url: '' }, { webApps: three });
+    await flush();
+    extraHost = document.createElement('div');
+    document.body.append(extraHost);
+    extraRoot = createRoot(extraHost);
+    await act(async () => extraRoot!.render(createElement(WebAppsSidebar)));
+    const items = () => [...extraHost!.querySelectorAll<HTMLButtonElement>('.webapps-item[data-sel-id]')];
+    const tabs = h.layout().workspaces[0].tabs.length;
+    const ids = items().map((b) => b.dataset.selId);
+    await act(async () => void items()[0].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })));
+    await act(async () => void items()[1].dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })));
+    expect(h.layout().workspaces[0].tabs.length).toBe(tabs);
+    expect(items().filter((b) => b.classList.contains('picked'))).toHaveLength(2);
+    await act(async () => void items()[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    const menu = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(menu.map((e) => e.label)).toEqual([t('browser.webApps.removeN', { n: 2 })]);
+    await act(async () => menu[0].run!());
+    await flush();
+    const put = () => calls.filter((c) => c.method === 'PUT').at(-1)?.body as { apps: { id: string }[] };
+    expect(put().apps.map((a) => a.id)).toEqual(ids.slice(2));
+    const undo = useStore.getState().toasts.at(-1)!;
+    expect(undo.msg).toBe(t('browser.webApps.removedN', { n: 2 }));
+    await act(async () => undo.action!.run());
+    await flush();
+    expect(put().apps.map((a) => a.id)).toEqual(ids);
+    // A double click on the name renames it in place.
+    await act(
+      async () =>
+        void items()[0]
+          .querySelector('.ellipsis')!
+          .dispatchEvent(new MouseEvent('dblclick', { bubbles: true })),
+    );
+    const input = extraHost!.querySelector<HTMLInputElement>('.webapps-item-rename input, input.webapps-item-rename')!;
+    expect(input).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'Cloud Console');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => void input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    await flush();
+    expect(put().apps.find((a) => a.id === ids[0]) as { name?: string }).toMatchObject({ name: 'Cloud Console' });
+  });
 });
 
 describe('WebAppsSettings & 4-step delete-profile flow', () => {

@@ -191,6 +191,8 @@ export const en = {
   'browser.webApps.editApp': 'Edit Web App…',
   'browser.webApps.removed': 'Removed {name}',
   'browser.webApps.remove': 'Remove',
+  'browser.webApps.removeN': 'Remove {n} Apps',
+  'browser.webApps.removedN': 'Removed {n} apps',
   'browser.webApps.removeConfirmTitle': 'Remove Web App',
   'browser.webApps.removeConfirm': 'Remove “{name}” from your Web Apps? Open tabs will remain until closed.',
   'browser.webApps.unknownApp': 'Web App “{id}” was not found on this computer.',

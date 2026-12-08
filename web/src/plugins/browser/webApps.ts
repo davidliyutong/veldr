@@ -241,6 +241,30 @@ export async function removeWebApp(app: WebApp): Promise<void> {
   });
 }
 
+/** Removes several launchers in one save, with one Undo that puts each
+ * back where it was. */
+export async function removeWebApps(list: readonly WebApp[]): Promise<void> {
+  if (list.length === 1) return removeWebApp(list[0]!);
+  const before = useWebApps.getState();
+  const gone = new Set(list.map((a) => a.id));
+  // Each one's place, to put it back there.
+  const places = before.apps.flatMap((a, i) => (gone.has(a.id) ? [[i, a] as const] : []));
+  if (!places.length) return;
+  await saveWebApps({ version: WEBAPPS_VERSION, apps: before.apps.filter((a) => !gone.has(a.id)), profiles: before.profiles });
+  undoToast(t('browser.webApps.removedN', { n: places.length }), async () => {
+    const now = useWebApps.getState();
+    const apps = [...now.apps];
+    for (const [at, app] of places) if (!apps.some((a) => a.id === app.id)) apps.splice(Math.min(at, apps.length), 0, app);
+    await saveWebApps({ version: WEBAPPS_VERSION, apps, profiles: now.profiles });
+  });
+}
+
+/** Renames an app (a name validateWebAppName takes). */
+export async function renameWebApp(app: WebApp, name: string): Promise<void> {
+  const now = useWebApps.getState();
+  await saveWebApps({ version: WEBAPPS_VERSION, apps: withAppSaved(now.apps, { ...app, name }), profiles: now.profiles });
+}
+
 /** Records that a profile ID was deleted so open tabs using it display
  * "This profile was deleted." immediately. */
 export function markProfileDeleted(profileId: string): void {

@@ -4,7 +4,7 @@
 // and the checks of a signal.
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { call } from '#kernel/agent.ts';
@@ -237,6 +237,28 @@ describe('Linux', () => {
     } finally {
       process.env.PATH = path;
     }
+  });
+});
+
+describe('a terminal’s processes', () => {
+  test('say their terminal and, the user’s own, their directory, which maps them to panes', async () => {
+    const pts3 = (136 << 8) | 3;
+    const root = tree({
+      'proc/uptime': '1000.50 900.00\n',
+      'proc/meminfo': 'MemTotal: 1000000 kB\n',
+      'proc/4242/stat': `4242 (zsh) S 1 4242 4242 ${pts3} -1 0 0 0 0 0 250 50 0 0 20 0 1 0 50000 0 256 0`,
+      'proc/4242/cmdline': 'zsh\0',
+      'proc/4343/stat': '4343 (sshd) S 1 4343 4343 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 50000 0 256 0',
+      passwd: `me:x:${process.getuid!()}:0::/:/bin/sh\n`,
+    });
+    symlinkSync('/srv/app', join(root, 'proc', '4242', 'cwd'));
+    symlinkSync('/root', join(root, 'proc', '4343', 'cwd'));
+    const a = await start({ platform: 'linux', procRoot: join(root, 'proc'), passwd: join(root, 'passwd'), sampleTtlMs: 0 });
+    const byPid = new Map(((await a.processes()).processes ?? []).map((p) => [p.pid, p]));
+    expect(byPid.get(4242)).toMatchObject({ tty: 'pts/3', cwd: '/srv/app' });
+    // No terminal: neither, and its directory is not read.
+    expect(byPid.get(4343)?.tty).toBeUndefined();
+    expect(byPid.get(4343)?.cwd).toBeUndefined();
   });
 });
 

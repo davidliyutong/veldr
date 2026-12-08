@@ -92,6 +92,11 @@ const processInfo = z.looseObject({
   state: z.string(),
   elapsed: z.string(),
   gpuMemBytes: opt,
+  /** Its controlling terminal (pts/3, ttys003); nodes of earlier releases
+   * leave it out. */
+  tty: z.string().optional(),
+  /** Its working directory, for the user's own processes with a terminal. */
+  cwd: z.string().optional(),
 });
 
 export const processes = z.looseObject({

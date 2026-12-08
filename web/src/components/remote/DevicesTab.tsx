@@ -14,6 +14,7 @@ import { t } from '../../i18n';
 import { copyWithFeedback, useSelection } from '../../ui';
 import { revokePairedDevice, type PairedDeviceInfo, type PairedDevicesSnapshot } from '../hubs/devicesApi';
 import { CopyValue } from './CopyButton';
+import { showUser } from './UsersAccess';
 import { deviceClassLabel, formatTime, shortKey, userName } from './labels';
 import { eachAccess, namesOf, NoMatch, SelectableTable, selectableRow, SortHeader, TableFilter, useTableView } from './table';
 
@@ -217,7 +218,10 @@ export function DevicesTab({
                         </td>
                         <td>
                           <div className="access-who">
-                            <span className="access-who-name">{userName(d.user, users)}</span>
+                            {/* Its user, on the Users tab. */}
+                            <button type="button" className="link access-who-name" onClick={() => showUser(d.user)}>
+                              {userName(d.user, users)}
+                            </button>
                             {userName(d.user, users) !== d.user && <span className="muted small remote-mono">{d.user}</span>}
                           </div>
                         </td>

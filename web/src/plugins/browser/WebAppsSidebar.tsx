@@ -6,18 +6,33 @@
 // - Context menu offers Open, "Open with profile…", Open in the system
 //   browser, Copy Address, Edit (Settings at that app) and Remove (at once,
 //   with Undo: only the launcher goes).
+// - Apps are selected together as in every list (⌘/Ctrl- and Shift-click,
+//   which open none) and removed together with one Undo; F2 or a double
+//   click on the name renames in place.
 
-import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, Copy, ExternalLink, Pencil, Settings, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, Settings, Trash2 } from 'lucide-react';
+import { InlineRename, renameClick, SelectionBar, useSelection } from '../../ui';
 import { storage } from '../../brand';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import { openMenu } from '../../contextMenu';
 import { hostCaps } from '../../host';
-import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
-import { copyWithFeedback } from '../../ui/toast';
-import { loadWebApps, openWebApp, removeWebApp, resolveProfile, useWebApps, webAppRow, WEBAPPS_PAGE, type WebApp } from './webApps';
+import {
+  loadWebApps,
+  openWebApp,
+  removeWebApps,
+  renameWebApp,
+  resolveProfile,
+  useWebApps,
+  validateWebAppName,
+  webAppRow,
+  WEBAPPS_PAGE,
+  type WebApp,
+} from './webApps';
+import { errorText } from '../../lib/api';
 import { AppIcon } from './appIcons';
+import { appMenuEntries } from './appMenu';
 import './browser.css';
 
 const COLLAPSED_KEY = 'webAppsSidebarCollapsed';
@@ -36,6 +51,22 @@ export function WebAppsSidebar() {
   const profiles = useWebApps((s) => s.profiles);
   const loaded = useWebApps((s) => s.loaded);
   const [collapsed, setCollapsed] = useState(readCollapsed);
+  const viewOnly = useStore((s) => s.viewOnly);
+  const [renaming, setRenaming] = useState<string>();
+  const ids = useMemo(() => apps.map((a) => a.id), [apps]);
+  const appsOf = (picked: readonly string[]) => apps.filter((a) => picked.includes(a.id));
+  const removeMany = (list: WebApp[]) =>
+    void removeWebApps(list).catch((e: unknown) =>
+      useStore.getState().toast(t('browser.webApps.saveFailed', { error: errorText(e) }), undefined, undefined, 'error'),
+    );
+  const sel = useSelection({
+    ids,
+    enabled: !viewOnly,
+    onDelete: viewOnly ? undefined : (picked) => removeMany(appsOf(picked)),
+    onRename: viewOnly ? undefined : (id) => setRenaming(id),
+  });
+  // How the rename field closed: Enter and Escape give the row the keyboard back.
+  const closedBy = useRef<'key' | 'blur'>('blur');
 
   useEffect(() => {
     if (available && !loaded) void loadWebApps();
@@ -57,40 +88,25 @@ export function WebAppsSidebar() {
 
   const openManage = () => useStore.getState().openSettings({ page: WEBAPPS_PAGE });
 
-  const removeApp = async (app: WebApp) => {
-    try {
-      await removeWebApp(app);
-    } catch (e) {
-      useStore.getState().toast(t('browser.webApps.saveFailed', { error: errorText(e) }), undefined, undefined, 'error');
-    }
-  };
-
   const openAppContextMenu = (ev: React.MouseEvent, app: WebApp) => {
-    const profileItems: MenuEntry[] = [
-      {
-        label: t('browser.profile.default'),
-        icon: <span className="browser-profile-dot is-default" aria-hidden />,
-        run: () => void openWebApp(app, null),
-      },
-      ...profiles.map((p) => ({
-        label: p.name,
-        icon: <span className="browser-profile-dot" style={{ backgroundColor: p.color }} aria-hidden />,
-        run: () => void openWebApp(app, p.id),
-      })),
-    ];
-    openMenu(ev, [
-      { label: t('browser.webApps.openApp'), run: () => void openWebApp(app) },
-      { label: t('browser.webApps.openWithProfile'), submenu: profileItems },
-      { label: t('browser.openOutside'), icon: <ExternalLink />, run: () => void window.open(app.url, '_blank', 'noopener,noreferrer') },
-      { label: t('browser.copyAddress'), icon: <Copy />, run: () => void copyWithFeedback(app.url) },
-      'sep',
-      {
-        label: t('browser.webApps.edit'),
-        icon: <Pencil />,
-        run: () => useStore.getState().openSettings({ page: WEBAPPS_PAGE, row: webAppRow('app', app.id) }),
-      },
-      { label: t('browser.webApps.remove'), icon: <Trash2 />, danger: true, run: () => void removeApp(app) },
-    ]);
+    // On one of several selected: the menu of them all.
+    const picked = sel.targets(app.id);
+    if (picked.length > 1 && !viewOnly)
+      return openMenu(ev, [
+        {
+          label: t('browser.webApps.removeN', { n: picked.length }),
+          icon: <Trash2 />,
+          danger: true,
+          run: () => removeMany(appsOf(picked)),
+        },
+      ]);
+    openMenu(
+      ev,
+      appMenuEntries(app, profiles, {
+        viewOnly,
+        edit: () => useStore.getState().openSettings({ page: WEBAPPS_PAGE, row: webAppRow('app', app.id) }),
+      }),
+    );
   };
 
   return (
@@ -117,7 +133,15 @@ export function WebAppsSidebar() {
         </button>
       </div>
       {!collapsed && (
-        <div className="webapps-sidebar-list">
+        <div className="webapps-sidebar-list" {...sel.listProps}>
+          {sel.count > 1 && !viewOnly && (
+            <SelectionBar count={sel.count} onClear={sel.clear}>
+              <button type="button" className="sm danger" onClick={() => removeMany(appsOf(sel.selected))}>
+                <Trash2 />
+                <span>{t('browser.webApps.removeN', { n: sel.count })}</span>
+              </button>
+            </SelectionBar>
+          )}
           {apps.length === 0 ? (
             <button type="button" className="webapps-empty muted" onClick={openManage}>
               {t('browser.webApps.empty')}
@@ -125,14 +149,46 @@ export function WebAppsSidebar() {
           ) : (
             apps.map((app) => {
               const profile = resolveProfile(app.profile, profiles);
+              if (renaming === app.id)
+                return (
+                  <InlineRename
+                    key={app.id}
+                    value={app.name}
+                    className="webapps-item-rename"
+                    label={t('browser.webApps.appName')}
+                    empty="cancel"
+                    unchanged="cancel"
+                    validate={(v) => (validateWebAppName(v) ? undefined : t('browser.webApps.invalidName'))}
+                    commit={(v) => renameWebApp(app, validateWebAppName(v)!).catch((e: unknown) => Promise.reject(new Error(errorText(e))))}
+                    onClose={(by) => (closedBy.current = by)}
+                    onDone={() => {
+                      setRenaming(undefined);
+                      if (closedBy.current === 'key')
+                        requestAnimationFrame(() =>
+                          sel.listProps.ref.current?.querySelector<HTMLElement>(`[data-sel-id="${CSS.escape(app.id)}"]`)?.focus(),
+                        );
+                    }}
+                  />
+                );
+              const { onPick, picked, ...rowSel } = sel.rowProps(app.id);
               return (
                 <button
                   key={app.id}
                   type="button"
-                  className="webapps-item"
+                  className={picked ? 'webapps-item picked' : 'webapps-item'}
+                  aria-selected={picked || undefined}
+                  {...rowSel}
                   data-testid={`webapp-launch-${app.id}`}
                   title={profile ? `${app.name} (${profile.name})` : app.name}
-                  onClick={() => void openWebApp(app)}
+                  // With ⌘/Ctrl or Shift it selects; else it opens.
+                  onClick={(e) => {
+                    if (onPick(e)) return;
+                    void openWebApp(app);
+                  }}
+                  onDoubleClick={(e) => {
+                    if (viewOnly || !(e.target as HTMLElement).closest('.ellipsis') || !renameClick(e)) return;
+                    setRenaming(app.id);
+                  }}
                   onContextMenu={(e) => openAppContextMenu(e, app)}
                 >
                   <span className="webapps-item-mark">

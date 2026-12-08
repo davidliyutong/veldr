@@ -21,6 +21,8 @@ const MIGRATIONS = [
 		created TEXT NOT NULL,
 		PRIMARY KEY (machine, port)
 	);`,
+  // The machine's host keys when it was kept (a JSON list of fingerprints).
+  `ALTER TABLE browser_forwards ADD COLUMN host_keys TEXT;`,
 ];
 
 /** The hub's database beside settingsFile; "" for "". */
@@ -35,6 +37,23 @@ interface Row {
   label: unknown;
   target: unknown;
   created: unknown;
+  host_keys: unknown;
+}
+
+/** A fingerprint as ssh-keygen gives it. */
+const FINGERPRINT = /^SHA256:[A-Za-z0-9+/]{43}$/;
+
+/** The host keys a row keeps: its fingerprints, at most 8; none for
+ * anything else. */
+function keysOf(v: unknown): string[] | undefined {
+  if (typeof v !== 'string') return undefined;
+  try {
+    const list: unknown = JSON.parse(v);
+    const keys = Array.isArray(list) ? list.filter((k): k is string => typeof k === 'string' && FINGERPRINT.test(k)).slice(0, 8) : [];
+    return keys.length ? keys : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const portIn = (v: unknown, min: number): v is number => typeof v === 'number' && Number.isInteger(v) && v >= min && v <= 65535;
@@ -76,11 +95,22 @@ export class SavedForwards implements ForwardStore {
     if (!this.#file) return [];
     return this.#use((db) => {
       const out: SavedForward[] = [];
-      for (const r of db.all<Row>('SELECT machine, port, local, label, target, created FROM browser_forwards ORDER BY machine, port')) {
+      for (const r of db.all<Row>(
+        'SELECT machine, port, local, label, target, created, host_keys FROM browser_forwards ORDER BY machine, port',
+      )) {
         if (typeof r.machine !== 'string' || !r.machine || !portIn(r.port, 1) || !portIn(r.local, 1024)) continue;
         if (typeof r.target !== 'string' || typeof r.created !== 'string') continue;
         const label = sanitizeLabel(typeof r.label === 'string' ? r.label : undefined);
-        out.push({ m: r.machine, port: r.port, local: r.local, ...(label ? { label } : {}), created: r.created, target: r.target });
+        const hostKeys = keysOf(r.host_keys);
+        out.push({
+          m: r.machine,
+          port: r.port,
+          local: r.local,
+          ...(label ? { label } : {}),
+          created: r.created,
+          target: r.target,
+          ...(hostKeys ? { hostKeys } : {}),
+        });
         if (out.length >= MAX_FORWARDS) break;
       }
       return out;
@@ -92,14 +122,16 @@ export class SavedForwards implements ForwardStore {
     this.#use((db, writable) => {
       if (!writable) return;
       db.run(
-        `INSERT INTO browser_forwards (machine, port, local, label, target, created) VALUES (?, ?, ?, ?, ?, ?)
-				 ON CONFLICT (machine, port) DO UPDATE SET local = excluded.local, label = excluded.label, target = excluded.target, created = excluded.created`,
+        `INSERT INTO browser_forwards (machine, port, local, label, target, created, host_keys) VALUES (?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT (machine, port) DO UPDATE SET local = excluded.local, label = excluded.label, target = excluded.target,
+				 created = excluded.created, host_keys = excluded.host_keys`,
         f.m,
         f.port,
         f.local,
         f.label ?? null,
         f.target,
         f.created,
+        f.hostKeys?.length ? JSON.stringify(f.hostKeys) : null,
       );
     });
   }

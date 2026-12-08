@@ -15,6 +15,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { useStore } from '../state/store';
 import { useDialog } from '../dialog';
+import { isItem, useMenu } from '../contextMenu';
 import { t } from '../i18n';
 import { inPanel } from './inPanel';
 import { VaultPanel, passStrength } from '../plugins/vault/VaultPanel';
@@ -483,6 +484,17 @@ describe('vault', () => {
     expect(entries[1].textContent).toContain(t('vault.log.count', { count: 3 }));
     expect(entries[2].textContent).toContain('/srv/app');
     expect(entries[2].querySelector('[data-process]')?.textContent).toBe('veldr-mcp (4242) ← claude (4200)');
+    // The machine opens its settings; a name shows its variable on the
+    // Variables tab, found by its name; an entry's menu filters by its machine.
+    await act(async () => [...entries[2].querySelectorAll<HTMLButtonElement>('.vault-entry-who button.link')][0]!.click());
+    expect(useStore.getState().settingsTab?.view).toEqual({ machine: 'm1' });
+    await act(async () => void entries[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual([t('vault.log.copyNames'), t('vault.log.copyEntry'), t('vault.log.onlyMachine')]);
+    await act(async () => entries[2].querySelector<HTMLButtonElement>('.vault-entry-names button.link')!.click());
+    expect(host.querySelector('[role="tab"][data-value="variables"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(host.querySelector<HTMLInputElement>('.vault-search input')?.value).toBe('A');
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="log"]')!.click());
     // Pages are a choice of the machine filter.
     const filter = host.querySelector<HTMLButtonElement>(`.picker-button[aria-label="${t('vault.log.machine')}"]`)!;
     expect(filter.textContent).toBe(t('vault.log.allMachines'));

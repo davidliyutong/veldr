@@ -4,8 +4,9 @@
 // of one under a Back button and its name. Adding (a menu of kinds) and
 // removing (the page's own action) are for the lists that have them.
 
-import type { MouseEvent, ReactNode } from 'react';
-import { ArrowLeft, ChevronRight, Plus } from 'lucide-react';
+import { createElement, type MouseEvent, type ReactNode } from 'react';
+import { ArrowLeft, ChevronRight, ExternalLink, Plus, Power, PowerOff } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../contextMenu';
 import { t } from '../i18n';
 import { ProviderLogo } from '../plugins/usage/logos';
 import { Switch } from '../ui';
@@ -38,17 +39,33 @@ export function ProviderRows({
   toggleLabel,
   onAdd,
   addLabel,
+  menu,
   className = '',
 }: {
   rows: readonly ProviderRow[];
   onOpen(id: string): void;
   onToggle?(id: string, on: boolean): void;
   toggleLabel(row: ProviderRow): string;
+  /** What a row's menu offers beyond opening and turning it on or off
+   * (removing it). */
+  menu?(row: ProviderRow): MenuEntry[];
   /** Opens the menu of what can be added (at the button). */
   onAdd?(e: MouseEvent<HTMLButtonElement>): void;
   addLabel?: string;
   className?: string;
 }) {
+  // A row's menu: what its click and its switch do, then the list's own.
+  const rowMenu = (r: ProviderRow): MenuEntry[] => {
+    const out: MenuEntry[] = [{ label: t('ui.row.open'), icon: createElement(ExternalLink), run: () => onOpen(r.id) }];
+    if (!r.noSwitch && !r.locked && onToggle)
+      out.push({
+        label: t(r.on ? 'ui.row.turnOff' : 'ui.row.turnOn'),
+        icon: createElement(r.on ? PowerOff : Power),
+        run: () => onToggle(r.id, !r.on),
+      });
+    const more = menu?.(r) ?? [];
+    return more.length ? [...out, 'sep', ...more] : out;
+  };
   return (
     <div className={`provider-rows ${className}`}>
       {rows.map((r, i) => [
@@ -62,6 +79,7 @@ export function ProviderRows({
           className={['setting provider-row', !r.on && 'off', r.modified && 'modified'].filter(Boolean).join(' ')}
           data-provider={r.id}
           onClick={() => onOpen(r.id)}
+          onContextMenu={(e) => openMenu(e, rowMenu(r))}
         >
           <button
             type="button"

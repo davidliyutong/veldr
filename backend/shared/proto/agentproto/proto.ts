@@ -314,6 +314,10 @@ export interface Info {
    * for the terminals it starts. Nodes of earlier releases, and nodes run
    * from the sources, which link no command, leave it out. */
   cli_dir?: string;
+  /** The fingerprints (SHA256:…) of the machine's ssh host keys, which the
+   * hub knows the machine by when its target may lead elsewhere; machines
+   * without sshd keys, and nodes of earlier releases, leave it out. */
+  host_keys?: string[];
 }
 
 export interface Stat {

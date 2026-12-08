@@ -130,6 +130,14 @@ describe('Users & Access: names', () => {
     };
     await act(async () => root.render(createElement(DevicesTab, { devices, users: snapshot().users, onChanged: () => {} })));
     expect(q('[data-device-id="d1"] .access-who-name')?.textContent).toBe('Alice Chen');
+    // Its user shows on the Users tab, found and selected.
+    await act(async () => q<HTMLButtonElement>('[data-device-id="d1"] button.access-who-name')!.click());
+    expect(useStore.getState().settingsTab?.view).toEqual({ page: 'remote', row: 'access/users' });
+    await renderAccess(AccessTab.Users);
+    expect(q<HTMLInputElement>('[data-table="users"] input, .access-filter input')?.value ?? '').toBe('alice');
+    expect(q('[data-user-row="alice"]')?.getAttribute('aria-selected')).toBe('true');
+    // The filter is the page's (session storage): the next tests start without it.
+    sessionStorage.clear();
   });
 });
 

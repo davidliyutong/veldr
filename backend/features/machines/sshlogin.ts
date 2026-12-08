@@ -9,17 +9,21 @@
 // (#features/vault/ops/ssh.ts), never anywhere else. Answers to other
 // prompts (one-time codes) are never kept.
 //
-// When ssh later cannot authenticate without the user, the hub answers that
-// same prompt with the saved secret, once per connection attempt: an
-// attempt it was given to and that still failed removes it, so a changed
-// password is never offered twice and no account is locked out by retries.
+// A machine keeps one secret of each kind: a key's passphrase and the
+// account's password both, for an ssh that asks for one after the other.
+// When ssh later cannot authenticate without the user, the hub answers
+// each prompt a secret was saved for with it, once per connection attempt:
+// an attempt they were given to and that still failed removes the last one
+// given (the passphrase that unlocked a key was right if ssh went on to the
+// password), so a changed password is never offered twice and no account
+// is locked out by retries.
 import { randomBytes } from 'node:crypto';
 import type { Audit } from '#kernel/audit.ts';
 import { Fail, failOf } from '#kernel/fail.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
 import type { Askpass, LoginResult, Prompt } from '#kernel/machines/transport/askpass.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import type { SSHSecrets, SSHVaultState } from '#features/vault/ops/ssh.ts';
+import type { SSHSecrets, SSHUse, SSHVaultState } from '#features/vault/ops/ssh.ts';
 import type { SSHSecret, SSHSecretKind } from '#features/vault/store.ts';
 
 /** What a page is asked or told next: ssh's prompt to answer (remember:
@@ -29,10 +33,12 @@ export type LoginStep =
   | { login: string; prompt: { kind: 'password' | 'passphrase' | 'other'; text: string; remember: boolean } }
   | { done: true; ok: boolean; code?: string; detail?: string; saved?: boolean; save_error?: string };
 
-/** A machine's saved secret as pages see it, and whether the vault can
- * keep or give one now. */
+/** A machine's saved secrets as pages see them (one per kind; saved: the
+ * newest, for pages of earlier releases), and whether the vault can keep
+ * or give one now. */
 export interface SecretStatus {
   saved: { kind: SSHSecretKind; updated: string } | null;
+  secrets: Array<{ kind: SSHSecretKind; updated: string }>;
   vault: SSHVaultState;
 }
 
@@ -58,7 +64,8 @@ interface Login {
   target: string;
   stop: AbortController;
   pending?: { prompt: Prompt; resolve: (v: string | null) => void; timer: ReturnType<typeof setTimeout> };
-  remember?: SSHSecret;
+  /** The answers to keep once ssh has authenticated, one per prompt. */
+  remember: SSHSecret[];
   done?: Extract<LoginStep, { done: true }>;
   wake?: () => void;
 }
@@ -84,15 +91,18 @@ export class SSHLogins {
 
   status(machine: string): SecretStatus {
     const secrets = this.o.secrets();
-    if (!secrets) return { saved: null, vault: 'unavailable' };
-    const info = secrets.info(machine);
-    return { saved: info ? { kind: info.kind, updated: info.updated } : null, vault: secrets.state() };
+    if (!secrets) return { saved: null, secrets: [], vault: 'unavailable' };
+    const list = secrets
+      .infos(machine)
+      .map((i) => ({ kind: i.kind, updated: i.updated }))
+      .sort((a, b) => b.updated.localeCompare(a.updated));
+    return { saved: list[0] ?? null, secrets: list, vault: secrets.state() };
   }
 
-  /** Removes a machine's saved secret; whether it had one. */
-  async forget(machine: string): Promise<boolean> {
+  /** Removes a machine's saved secrets, or the one of kind; whether it had any. */
+  async forget(machine: string, kind?: SSHSecretKind): Promise<boolean> {
     this.quiet.delete(machine);
-    return (await this.o.secrets()?.forget(machine)) ?? false;
+    return (await this.o.secrets()?.forget(machine, kind)) ?? false;
   }
 
   /** Clears in-memory login and quiet state for a forgotten machine without
@@ -106,7 +116,13 @@ export class SSHLogins {
    * it; resolves with ssh's first prompt, or how it ended without one. */
   start(m: { id: string; target: string }): Promise<LoginStep> {
     this.cancel(m.id);
-    const login: Login = { id: randomBytes(12).toString('hex'), machine: m.id, target: m.target, stop: new AbortController() };
+    const login: Login = {
+      id: randomBytes(12).toString('hex'),
+      machine: m.id,
+      target: m.target,
+      stop: new AbortController(),
+      remember: [],
+    };
     this.logins.set(m.id, login);
     void this.o.askpass
       .login({
@@ -142,9 +158,11 @@ export class SSHLogins {
     if (!login || !p) throw new Fail('login_gone', 409, 'the sign-in ended or waits for no answer');
     login.pending = undefined;
     clearTimeout(p.timer);
-    // An answer to the prompt asked again replaces the one before (it was wrong).
-    if (login.remember?.prompt === p.prompt.text) login.remember = undefined;
-    if (remember && savable(p.prompt.kind) && value !== '') login.remember = { kind: p.prompt.kind, prompt: p.prompt.text, secret: value };
+    // An answer to the prompt asked again replaces the one before (it was
+    // wrong); a kind answered at another prompt keeps the newest.
+    const kind = p.prompt.kind;
+    login.remember = login.remember.filter((r) => r.prompt !== p.prompt.text && r.kind !== kind);
+    if (remember && savable(kind) && value !== '') login.remember.push({ kind, prompt: p.prompt.text, secret: value });
     p.resolve(value);
     return this.step(login);
   }
@@ -185,31 +203,34 @@ export class SSHLogins {
     if (r.code) done.code = r.code;
     if (r.detail) done.detail = r.detail;
     const keep = login.remember;
-    login.remember = undefined;
-    if (r.ok && keep) {
+    login.remember = [];
+    if (r.ok && keep.length) {
       try {
         const secrets = this.o.secrets();
         if (!secrets) throw new Fail('unavailable', 503);
-        await secrets.save(login.machine, login.target, keep);
+        for (const k of keep) {
+          await secrets.save(login.machine, login.target, k);
+          this.o.audit.log(null, 'machine.ssh.secret_saved', { machine: login.machine, kind: k.kind });
+        }
         done.saved = true;
-        this.o.audit.log(null, 'machine.ssh.secret_saved', { machine: login.machine, kind: keep.kind });
       } catch (e) {
         done.save_error = failOf(e).code;
       }
     }
-    if (keep) keep.secret = '';
+    for (const k of keep) k.secret = '';
     if (r.ok) this.quiet.delete(login.machine);
     if (this.logins.get(login.machine) === login) this.logins.delete(login.machine);
     login.done = done;
     login.wake?.();
   }
 
-  /** One attempt to sign spec's machine in with its saved secret: ssh's
-   * prompt the secret was saved for is answered with it, once, and every
-   * other prompt refused. Whether ssh authenticated. An attempt the secret
-   * was given to and that failed removes it; one that never came to that
-   * prompt (a host key question, a network failure) leaves it, and the
-   * machine's next attempts wait a while before ssh is run for it again. */
+  /** One attempt to sign spec's machine in with its saved secrets: each
+   * prompt a secret was saved for is answered with it, once, and every
+   * other prompt refused. Whether ssh authenticated. An attempt secrets
+   * were given to and that failed removes the last one given; one that
+   * never came to their prompts (a host key question, a network failure)
+   * leaves them, and the machine's next attempts wait a while before ssh
+   * is run for it again. */
   async auto(spec: Spec, signal: AbortSignal): Promise<boolean> {
     const secrets = this.o.secrets();
     const target = spec.target ?? '';
@@ -217,10 +238,12 @@ export class SSHLogins {
     // The user is signing in themselves.
     if (this.logins.has(spec.id)) return false;
     if ((this.quiet.get(spec.id) ?? 0) > Date.now()) return false;
-    const s = await secrets.use(spec.id, target).catch(() => undefined);
-    if (!s) return false;
-    let asked = false;
-    let given = false;
+    const uses = await secrets.use(spec.id, target).catch(() => []);
+    if (!uses.length) return false;
+    const asked = new Set<SSHUse>();
+    const given: SSHUse[] = [];
+    /** Kinds given that ssh showed were wrong, forgotten whatever the end. */
+    const wrong = new Set<SSHSecretKind>();
     let r: LoginResult;
     try {
       r = await this.o.askpass.login({
@@ -229,28 +252,35 @@ export class SSHLogins {
         tries: 1,
         timeoutMs: this.o.autoTimeoutMs ?? 30_000,
         ask: async (p) => {
-          if (asked || p.text !== s.prompt) return null;
-          asked = true;
+          const s = uses.find((u) => u.prompt === p.text && !asked.has(u));
+          // ssh asks for a key's passphrase again after a wrong one.
+          if (!s && /^bad passphrase/i.test(p.text) && given.some((g) => g.kind === 'passphrase')) wrong.add('passphrase');
+          if (!s) return null;
+          asked.add(s);
           const secret = await s.take();
-          given = secret !== null;
+          if (secret !== null) given.push(s);
           return secret;
         },
       });
     } catch (e) {
       r = { ok: false, code: 'failed', detail: (e as Error).message };
     }
+    const forget = async (kind: SSHSecretKind, reason: string) => {
+      await secrets.forget(spec.id, kind).catch(() => false);
+      this.o.audit.log(null, 'machine.ssh.secret_forgotten', { machine: spec.id, kind, reason });
+      this.o.logger(`machine ${spec.label}: its saved ssh ${kind} was not accepted (${reason}); it is forgotten`);
+    };
+    for (const kind of wrong) await forget(kind, 'wrong');
     if (r.ok) {
       this.quiet.delete(spec.id);
-      if (given) this.o.audit.log(null, 'machine.ssh.secret_used', { machine: spec.id, kind: s.kind });
+      for (const s of given) if (!wrong.has(s.kind)) this.o.audit.log(null, 'machine.ssh.secret_used', { machine: spec.id, kind: s.kind });
       return true;
     }
-    if (given && r.code !== 'cancelled') {
-      await secrets.forget(spec.id).catch(() => false);
-      this.o.audit.log(null, 'machine.ssh.secret_forgotten', { machine: spec.id, reason: r.code ?? 'failed' });
-      this.o.logger(`machine ${spec.label}: its saved ssh ${s.kind} was not accepted (${r.code ?? 'failed'}); it is forgotten`);
-    } else if (r.code !== 'cancelled') {
-      this.quiet.set(spec.id, Date.now() + (this.o.autoRetryMs ?? 5 * 60_000));
-    }
+    if (r.code === 'cancelled') return false;
+    const last = given.filter((g) => !wrong.has(g.kind)).at(-1);
+    if (last) await forget(last.kind, r.code ?? 'failed');
+    // Nothing that may be right was given: the machine waits a while.
+    else this.quiet.set(spec.id, Date.now() + (this.o.autoRetryMs ?? 5 * 60_000));
     return false;
   }
 }

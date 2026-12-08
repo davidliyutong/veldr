@@ -8,7 +8,7 @@ import { Fail } from '#kernel/fail.ts';
 import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Result } from '../accesslog.ts';
 import { isCode } from '../crypto.ts';
-import type { SSHInfo, SSHSecret, Store } from '../store.ts';
+import type { SSHInfo, SSHSecret, SSHSecretKind, Store } from '../store.ts';
 import type { VaultHost } from './types.ts';
 
 /** Whether the vault can keep and give a secret now: unlocked; locked;
@@ -32,17 +32,19 @@ export interface SSHUse {
 
 export interface SSHSecrets {
   state(): SSHVaultState;
-  /** A machine's saved secret, without the secret; while locked too. */
-  info(machine: string): SSHInfo | undefined;
-  /** Saves a machine's secret for its target; a Fail with the state's code
-   * (vault_locked, no_passphrase, plugin_disabled, …) when it cannot. */
+  /** A machine's saved secrets (one per kind), without the secrets; while
+   * locked too. */
+  infos(machine: string): SSHInfo[];
+  /** Saves a machine's secret of its kind for its target; a Fail with the
+   * state's code (vault_locked, no_passphrase, plugin_disabled, …) when it
+   * cannot. */
   save(machine: string, target: string, s: SSHSecret): Promise<void>;
-  /** A machine's saved secret for the hub to answer ssh with: undefined
-   * when there is none or the vault does not give it now. One that no
-   * longer opens is removed. */
-  use(machine: string, target: string): Promise<SSHUse | undefined>;
-  /** Removes a machine's saved secret; whether it had one. */
-  forget(machine: string): Promise<boolean>;
+  /** A machine's saved secrets for the hub to answer ssh with: none when
+   * it has none or the vault does not give them now. Ones that no longer
+   * open are removed. */
+  use(machine: string, target: string): Promise<SSHUse[]>;
+  /** Removes a machine's saved secrets, or the one of kind; whether it had any. */
+  forget(machine: string, kind?: SSHSecretKind): Promise<boolean>;
 }
 
 const stateOf = (host: VaultHost): { state: SSHVaultState; store?: Store } => {
@@ -60,15 +62,15 @@ const stateOf = (host: VaultHost): { state: SSHVaultState; store?: Store } => {
 export function sshSecrets(host: VaultHost): SSHSecrets {
   return {
     state: () => stateOf(host).state,
-    info: (machine) => {
+    infos: (machine) => {
       // Also while the plugin is off: the page says it is kept and unused.
       try {
         return host
           .open()
           .listSSH()
-          .find((e) => e.machine === machine);
+          .filter((e) => e.machine === machine);
       } catch {
-        return undefined;
+        return [];
       }
     },
     save: async (machine, target, s) => {
@@ -81,42 +83,43 @@ export function sshSecrets(host: VaultHost): SSHSecrets {
     },
     use: async (machine, target) => {
       const { state, store } = stateOf(host);
-      if (state !== 'unlocked' || !store) return undefined;
-      let v: SSHSecret | undefined;
+      if (state !== 'unlocked' || !store) return [];
+      let vs: SSHSecret[];
       try {
-        v = await store.sshSecret(machine, target);
+        vs = await store.sshSecrets(machine, target);
       } catch (e) {
         if (isCode(e, 'corrupt')) {
           await store.deleteSSH(machine).catch(() => {});
           host.audit(null, 'vault.ssh_forgotten', { machine, reason: 'corrupt' });
           host.changed();
         }
-        return undefined;
+        return [];
       }
-      if (!v) return undefined;
-      let secret: string | null = v.secret;
-      return {
-        kind: v.kind,
-        prompt: v.prompt,
-        take: async () => {
-          const out = secret;
-          secret = null;
-          if (out === null) return null;
-          const rec = { time: formatRFC3339(new Date()), m: machine, tool: SSH_TOOL, result: Result.Allowed };
-          if (!(await host.record(null, 'vault.access', rec).catch(() => false))) return null;
-          host.touch();
-          return out;
-        },
-      };
+      return vs.map((v) => {
+        let secret: string | null = v.secret;
+        return {
+          kind: v.kind,
+          prompt: v.prompt,
+          take: async () => {
+            const out = secret;
+            secret = null;
+            if (out === null) return null;
+            const rec = { time: formatRFC3339(new Date()), m: machine, tool: SSH_TOOL, result: Result.Allowed };
+            if (!(await host.record(null, 'vault.access', rec).catch(() => false))) return null;
+            host.touch();
+            return out;
+          },
+        };
+      });
     },
-    forget: async (machine) => {
+    forget: async (machine, kind) => {
       let s: Store;
       try {
         s = host.open();
       } catch {
         return false;
       }
-      const removed = await s.deleteSSH(machine);
+      const removed = await s.deleteSSH(machine, kind);
       if (removed) host.changed();
       return removed;
     },

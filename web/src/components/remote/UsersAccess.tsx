@@ -5,6 +5,7 @@
 // beside), each table filters and sorts by its columns, and tags are typed
 // as chips.
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { create } from 'zustand';
 import { Copy, Pencil, Trash2, UserCheck, UserX } from 'lucide-react';
 import type { Level, ResourceKind } from '../../access';
 import {
@@ -46,6 +47,16 @@ import { TagChips, useChips } from './TagChips';
 
 /** The sub-tabs of Users & Access. */
 export const AccessTab = { Users: 'users', Grants: 'grants', Tags: 'tags' } as const;
+
+/** A user another tab points at (a device's user): the Users tab finds
+ * and selects it. */
+export const useUserShown = create<{ id?: string }>(() => ({}));
+
+/** Shows user id on Settings › Remote Access › Access › Users. */
+export function showUser(id: string) {
+  useUserShown.setState({ id });
+  useStore.getState().openSettings({ page: 'remote', row: `access/${AccessTab.Users}` });
+}
 export type AccessTab = (typeof AccessTab)[keyof typeof AccessTab];
 export const ACCESS_TABS: readonly AccessTab[] = [AccessTab.Users, AccessTab.Grants, AccessTab.Tags];
 
@@ -186,6 +197,16 @@ function UsersTab({
     onRename: readOnly ? undefined : (id) => setRenaming(id),
   });
   const named = (list: readonly AccessUser[]) => namesOf(list.map((u) => u.name || u.id));
+  // A user pointed at (showUser): found by its id, and selected.
+  const shownUser = useUserShown((s) => s.id);
+  const { setQuery } = view;
+  const { set: setSel } = sel;
+  useEffect(() => {
+    if (!shownUser) return;
+    useUserShown.setState({ id: undefined });
+    setQuery(shownUser);
+    setSel({ selection: [shownUser], cursor: shownUser, anchor: shownUser });
+  }, [shownUser, setQuery, setSel]);
 
   const disableMany = async (list: AccessUser[]) => {
     const targets = list.filter((u) => !u.disabled);

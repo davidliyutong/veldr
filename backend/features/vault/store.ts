@@ -82,6 +82,7 @@ import {
   type ResolvedWorkspaceEnv,
   type SSHInfo,
   type SSHSecret,
+  type SSHSecretKind,
   type Status,
   type StoreInternal,
   type StoreOptions,
@@ -330,7 +331,8 @@ export class Store {
 
   // ---- saved ssh sign-in secrets (store/ssh.ts)
 
-  /** The machines with a saved ssh sign-in secret; never the secrets. */
+  /** The machines' saved ssh sign-in secrets, one per machine and kind;
+   * never the secrets. */
   listSSH(): SSHInfo[] {
     return listSSH(this.#f);
   }
@@ -339,12 +341,12 @@ export class Store {
     return setSSHOp(this.#ctx, machine, target, s);
   }
 
-  sshSecret(machine: string, target: string): Promise<SSHSecret | undefined> {
+  sshSecrets(machine: string, target: string): Promise<SSHSecret[]> {
     return getSSHOp(this.#ctx, machine, target);
   }
 
-  deleteSSH(machine: string): Promise<boolean> {
-    return deleteSSHOp(this.#ctx, machine);
+  deleteSSH(machine: string, kind?: SSHSecretKind): Promise<boolean> {
+    return deleteSSHOp(this.#ctx, machine, kind);
   }
 
   // ---- guard, passphrases and unlock entries

@@ -212,6 +212,26 @@ describe('saved sign-in in a machine’s settings', () => {
     expect(toasts()).toEqual([t('settings.machine.secret.forgotten', { machine: 'gpu-box' })]);
   });
 
+  it('lists a passphrase and a password kept together, each forgotten on its own', async () => {
+    const now = new Date().toISOString();
+    api.secretStatus.mockResolvedValue({
+      saved: { kind: 'password', updated: now },
+      secrets: [
+        { kind: 'password', updated: now },
+        { kind: 'passphrase', updated: now },
+      ],
+      vault: 'unlocked',
+    });
+    api.forgetSecret.mockResolvedValue({ removed: true });
+    await render(machine());
+    expect(row()?.getAttribute('data-saved')).toBe('password passphrase');
+    await click(row()!.querySelector<HTMLButtonElement>('[data-secret="password"] button')!);
+    await act(async () => (useDialog.getState().current as { resolve(ok: boolean): void }).resolve(true));
+    await flush();
+    expect(api.forgetSecret).toHaveBeenCalledWith('gpu', 'password');
+    expect(row()?.getAttribute('data-saved')).toBe('passphrase');
+  });
+
   it('says a saved sign-in waits for the locked vault', async () => {
     api.secretStatus.mockResolvedValue({ saved: { kind: 'passphrase', updated: '2026-01-01T00:00:00Z' }, vault: 'locked' });
     await render(machine({ status: 'auth_required' }));

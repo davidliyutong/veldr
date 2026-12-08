@@ -32,6 +32,7 @@ import type { Metrics, ProcessInfo, ProcessesReply } from '../plugins/monitor/ap
 import { fetchMetrics, fetchProcesses, useMonitor } from '../plugins/monitor/state';
 import { MachineHoverMonitor, MonitorStatusItem } from '../plugins/monitor/StatusItem';
 import { processNames, TaskManagerPanel } from '../plugins/monitor/TaskManagerPanel';
+import { terminalFinder } from '../plugins/monitor/terminals';
 import { APP_NAME } from '../brand';
 import { isItem, useMenu } from '../contextMenu';
 import { t } from '../i18n';
@@ -192,6 +193,30 @@ const sampleProcReply: ProcessesReply = {
   memTotalBytes: 64 * 1024 ** 3,
   timestampMs: Date.now(),
 };
+
+describe('the terminal a process runs in', () => {
+  const proc = (pid: number, ppid: number, tty?: string): ProcessInfo => ({
+    pid,
+    ppid,
+    name: `p${pid}`,
+    command: '',
+    user: 'u',
+    cpuPct: 0,
+    memPct: 0,
+    rssBytes: 0,
+    state: 'S',
+    elapsed: '',
+    ...(tty ? { tty } : {}),
+  });
+  it("is the one whose program owns its tty, else a parent's, else none", () => {
+    const procs = [proc(100, 1, 'pts/3'), proc(110, 100, 'pts/3'), proc(120, 110), proc(200, 1, 'pts/4'), proc(300, 1)];
+    const of = terminalFinder(procs, { t1: { address: 't1', pid: 100 }, t2: { address: 't2' } });
+    expect(procs.map((p) => of(p))).toEqual(['t1', 't1', 't1', undefined, undefined]);
+    // A node of an earlier release tells no tty: parents alone.
+    const old = procs.map(({ tty: _t, ...p }) => p);
+    expect(old.map((p) => terminalFinder(old, { t1: { address: 't1', pid: 100 } })(p))).toEqual(['t1', 't1', 't1', undefined, undefined]);
+  });
+});
 
 describe('monitor model', () => {
   it('formats sizes, rates, uptimes and peak GPU usage', () => {
