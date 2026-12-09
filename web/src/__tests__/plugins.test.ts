@@ -1083,7 +1083,6 @@ describe('plugins', () => {
         onBridgeDownload: () => {},
         onBridgeFocus: () => {},
         onDownload: () => {},
-        onGui: () => {},
         onUnhandledEvent: (type, msg) => unhandled.push({ type, msg }),
       });
       expect(sockets.length).toBeGreaterThan(beforeCount);

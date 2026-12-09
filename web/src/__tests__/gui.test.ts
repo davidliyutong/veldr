@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { xKeycode } from '../gui/keycodes';
-import { guiKey, parseGuiPath, terminalWindows, useGui, type GuiState } from '../gui/state';
-import { FrameStats, type MachineStats } from '../gui/stats';
+import { xKeycode } from '../plugins/gui/keycodes';
+import { guiKey, parseGuiPath, terminalWindows, useGui, type GuiState } from '../plugins/gui/state';
+import { FrameStats, type MachineStats } from '../plugins/gui/stats';
 
 describe('xKeycode', () => {
   it('maps physical keys to evdev keycodes plus 8', () => {

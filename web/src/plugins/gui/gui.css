@@ -1,50 +1,19 @@
-/* ---------- program windows (gui/) ---------- */
-.toast {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+/* ---------- program windows (plugins/gui/) ---------- */
+/* Nothing is clipped, so the program windows' menu hangs below the header,
+ * over the panes under it. */
+.pane-header:has(.gui-menu) {
+  z-index: 5;
 }
-.toast button {
-  flex: none;
-}
-.gui-menu-anchor {
-  position: relative;
-  display: inline-flex;
-}
-.pane-actions .gui-menu-anchor button {
+.pane-plugin-actions .gui-menu-anchor button {
   width: auto;
   min-width: 1.95rem;
   gap: 2px;
   padding: 0 4px;
 }
-.gui-count {
-  font-size: var(--fs-sm);
-  font-variant-numeric: tabular-nums;
-}
-.pane-actions button.attention,
-.gui-tray.attention {
+.pane-plugin-actions button.attention {
   color: var(--accent);
   background: var(--accent-soft);
 }
-.gui-tray {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: var(--ctl-sm);
-  min-height: 0;
-  padding: 0 6px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--fg-dim);
-  font: inherit;
-  cursor: pointer;
-}
-.gui-tray:hover {
-  color: var(--fg);
-  background: var(--bg-3);
-}
-.gui-tray .lucide,
 .gui-note .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
@@ -103,63 +72,6 @@ button.gui-note:hover {
   display: flex;
   justify-content: flex-end;
   gap: 6px;
-}
-.gui-menu {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  z-index: 40;
-  min-width: 240px;
-  max-width: 420px;
-  max-height: 50vh;
-  overflow: auto;
-  padding: 4px;
-  background: var(--bg-2);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  box-shadow: 0 12px 32px var(--shadow);
-}
-.statusbar .gui-menu {
-  top: auto;
-  bottom: calc(100% + 6px);
-}
-
-/* A progress bar: an upload's or download's (plugins/transfers), a
-   machine's deploy (DeployProgress.tsx). */
-.transfer-bar {
-  height: 4px;
-  margin: 2px 0;
-  border-radius: var(--radius-xs);
-  background: var(--bg-3);
-  overflow: hidden;
-}
-.transfer-bar > div {
-  height: 100%;
-  background: var(--accent);
-  transition: width 0.25s linear;
-}
-/* A download whose size is not known (an archive, or before it starts). */
-.transfer-bar.indeterminate > div {
-  width: 30%;
-  animation: transfer-slide 1.4s ease-in-out infinite;
-}
-@keyframes transfer-slide {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(340%);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .transfer-bar > div {
-    transition: none;
-  }
-  .transfer-bar.indeterminate > div {
-    width: 100%;
-    opacity: 0.5;
-    animation: none;
-  }
 }
 /* The page of a browser window showing one program window, the virtual
    keyboard below it while shown. */
@@ -255,7 +167,7 @@ button.gui-note:hover {
   resize: none;
   pointer-events: none;
 }
-/* The toolbar (gui/GuiToolbar.tsx): at the top edge, behind a handle
+/* The toolbar (plugins/gui/GuiToolbar.tsx): at the top edge, behind a handle
    until the pointer comes to it. */
 .gui-toolbar {
   position: absolute;
@@ -334,7 +246,7 @@ button.gui-note:hover {
 .gui-toolbar[data-shown] .gui-toolbar-handle {
   visibility: hidden;
 }
-/* The virtual keyboard (gui/GuiKeyboard.tsx): 15 key units for the main
+/* The virtual keyboard (plugins/gui/GuiKeyboard.tsx): 15 key units for the main
    block, 3 for the navigation keys, as wide as the window allows. */
 .gui-kbd {
   --u: min(40px, calc((100vw - 28px) / 18.5));
@@ -405,31 +317,6 @@ button.gui-note:hover {
 .gui-ime-toggle.active {
   border-color: var(--accent);
 }
-
-/* Per-machine values in the settings tab. */
-.settings-machines {
-  padding: 10px 0 4px;
-}
-.settings-machines-head {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-bottom: 8px;
-}
-.settings-machines-grid {
-  display: grid;
-  align-items: center;
-  gap: 6px 10px;
-}
-.settings-machines-row {
-  display: contents;
-}
-.settings-machine {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
 .gui-state {
   flex: none;
   font-size: var(--fs-sm);
@@ -445,9 +332,8 @@ button.gui-note:hover {
 .gui-state.starting {
   color: var(--working);
 }
-
 /* A machine's GPUs and what overrides its program windows for now
-   (gui/GuiGpus.tsx). */
+   (plugins/gui/GuiGpus.tsx). */
 .gui-note.temporary,
 .gui-state.paused {
   color: var(--warning);

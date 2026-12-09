@@ -8,7 +8,7 @@
 // state. Close Window in the app's lists asks the browser window showing a
 // program window to close (announceClose), through the same channel.
 
-import { APP_SLUG } from '../brand';
+import { APP_SLUG } from '../../brand';
 
 const CHANNEL = `${APP_SLUG}-gui`;
 

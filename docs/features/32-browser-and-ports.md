@@ -50,7 +50,7 @@ A forwarded service is another site than the UI and stays one: the UI is `https:
 
 ### Links
 
-`browser.openLinks` defaults to opening loopback addresses in a pane and others in the user's browser, where their sign-ins and proxy are.
+`browser.openLinks` defaults to opening loopback addresses in a pane and others in the user's browser, where their sign-ins and proxy are. The browser plugin registers its synchronous `openWebLink` check on its lazy stub so external fallback stays inside the click gesture from startup without pulling the full browser chunk into the entry bundle, while `BrowserLayer` (via `overlays`), Web Apps sync (via `uiChannel` and `onReconnect`), and detached-window view reparenting (via `beforeDock`) stay inside `web/src/plugins/browser/`.
 
 ## Invariants
 

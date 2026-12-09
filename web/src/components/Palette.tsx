@@ -9,7 +9,7 @@ import { locales, t, type MessageKey } from '../i18n';
 import { usePrefs } from '../prefs';
 import { useTerms } from '../state/terms';
 import { StatusDot } from './StatusDot';
-import { pluginPaletteItems } from '../plugins/registry';
+import { isDetachedCommandAllowed, pluginPaletteItems } from '../plugins/registry';
 import { match, matchScore } from '../lib/match';
 import { Highlight } from './Highlight';
 import { titleIfCut } from './ContextMenu';
@@ -18,7 +18,7 @@ import { useClosable } from '../dialogClose';
 import { revealTop, visibleRange } from '../lib/windowed';
 import { useSize } from '../lib/sizes';
 import { AGENT_KINDS, startArgv } from '../conversation/kinds';
-import { DETACHED_ALLOWED_COMMANDS, dockCurrentTab, isDetachedWindow } from '../detachedWindow';
+import { dockCurrentTab, isDetachedWindow } from '../detachedWindow';
 
 // The matcher is shared with the pickers (lib/match.ts).
 export { matchScore };
@@ -87,9 +87,7 @@ export function Palette() {
     const hidden = /^(app\.commandPalette|workspace\.switch|tab\.select\d)$/;
     const cmds: Item[] = useKeys
       .getState()
-      .commands.filter(
-        (c) => !hidden.test(c.id) && !c.gestures && (!detached || DETACHED_ALLOWED_COMMANDS.has(c.id)) && commandEnabled(c.id),
-      )
+      .commands.filter((c) => !hidden.test(c.id) && !c.gestures && (!detached || isDetachedCommandAllowed(c.id)) && commandEnabled(c.id))
       .map((c) => ({ id: `cmd:${c.id}`, label: commandLabel(c.id), hint: keyHint(c.id) || undefined, run: () => runCommand(c.id) }));
     if (detached) {
       cmds.unshift({

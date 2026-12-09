@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DECODE_TIMEOUT, HOLD_MS, MAX_FAILURES, VideoStream } from '../gui/video';
+import { DECODE_TIMEOUT, HOLD_MS, MAX_FAILURES, VideoStream } from '../plugins/gui/video';
 
 // A decoder that outputs each chunk at once, fails on chunks starting with
 // 0xff and holds chunks starting with 0xee until the next one.
@@ -51,10 +51,10 @@ describe('video codecs', () => {
       isConfigSupported: async (c: { codec: string }) => (asked.push(c.codec), { supported: c.codec === 'vp8' }),
     });
     vi.stubGlobal('isSecureContext', false);
-    expect(await (await import('../gui/video')).videoCodecs()).toEqual([]);
+    expect(await (await import('../plugins/gui/video')).videoCodecs()).toEqual([]);
     vi.resetModules();
     vi.stubGlobal('isSecureContext', true);
-    expect(await (await import('../gui/video')).videoCodecs()).toEqual(['vp8']);
+    expect(await (await import('../plugins/gui/video')).videoCodecs()).toEqual(['vp8']);
     // H.264 of the machine is High profile: probed at a level a 1080p
     // decoder takes.
     expect(asked).toEqual(['avc1.640028', 'vp8']);

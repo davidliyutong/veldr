@@ -6,14 +6,14 @@
 // collapsed window opens as any new window does (its parent's browser
 // window, which would open it, is gone).
 
-import { useStore } from '../state/store';
-import { t } from '../i18n';
-import { terminalOnScreen } from '../seen';
+import { useStore } from '../../state/store';
+import { t } from '../../i18n';
+import { terminalOnScreen } from '../../seen';
 import { onCollapsed } from './collapsed';
 import { guiKey, openGuiWindow, useGui } from './state';
 
-export function initGuiAuto() {
-  onCollapsed(({ m, id, title, collapsed }) => {
+export function initGuiAuto(): () => void {
+  const offCollapsed = onCollapsed(({ m, id, title, collapsed }) => {
     if (!collapsed) return void useGui.getState().markSeen(m, id);
     useGui.getState().markCollapsed(m, id);
     useStore.getState().toast(t('gui.collapsed', { title: title || t('gui.untitled') }), {
@@ -25,7 +25,7 @@ export function initGuiAuto() {
     });
   });
   const tried = new Set<string>();
-  useGui.subscribe((g) => {
+  const offGui = useGui.subscribe((g) => {
     for (const st of Object.values(g.machines)) {
       for (const w of st.windows) {
         const k = guiKey(st.m, w.id);
@@ -43,4 +43,8 @@ export function initGuiAuto() {
       }
     }
   });
+  return () => {
+    offCollapsed();
+    offGui();
+  };
 }

@@ -16,8 +16,7 @@ import { gestureOf, keyLabel, strokeOf } from './keys';
 import { useKeys, type Binding, type When } from './keybindings';
 import { fullDiskAccessAvailable } from './fullDiskAccess';
 import type { CommandDef } from './plugins/api';
-import { commandOfOffPlugin, pluginCommand } from './plugins/registry';
-import { BrowserCommand } from './plugins/browser/view';
+import { commandOfOffPlugin, isCommandCapturedInEditor, pluginCommand } from './plugins/registry';
 import { setNativeFocused, useFrames, windowFocused } from './codeFrames';
 import { terms } from './state/terms';
 import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
@@ -312,17 +311,17 @@ export function handleForwardedShortcut(stroke: string, ctx: KeyContext = keyCon
   return step.result.kind === 'pending' || step.result.kind === 'swallow';
 }
 
-/** The commands whose keys the app takes before Monaco editors and pane
+/** The core commands whose keys the app takes before Monaco editors and pane
  * inputs see them (handleEditorKey): leaving the pane (Ctrl+B), Go Back and
  * Go Forward (Cmd+[ and Cmd+] on macOS, since editors indent with Tab and
- * Shift+Tab), browser address bar focus (Cmd/Ctrl+L when a browser pane is
- * focused), and switching tabs by position (Cmd+1…9 on macOS, Alt+1…9 on
- * Windows and Linux, which are not registered in the application menu). */
+ * Shift+Tab), and switching tabs by position (Cmd+1…9 on macOS, Alt+1…9 on
+ * Windows and Linux, which are not registered in the application menu). Active
+ * plugin commands with `captureInEditor: true` (e.g. browser address bar focus)
+ * are matched alongside these. */
 const EDITOR_COMMANDS: ReadonlySet<string> = new Set([
   'pane.leave',
   'pane.back',
   'pane.forward',
-  BrowserCommand.FocusAddress,
   'tab.select1',
   'tab.select2',
   'tab.select3',
@@ -339,26 +338,29 @@ const EDITOR_COMMANDS: ReadonlySet<string> = new Set([
  * Forward, so the settings tab is a place they leave and come back to, and
  * Go to Tab 1…9. Ctrl+B leaves a pane, and there is none: the fields keep
  * it (a caret moved back on macOS). */
-const SETTINGS_FIELD_COMMANDS: ReadonlySet<string> = new Set(
-  [...EDITOR_COMMANDS].filter((c) => c !== 'pane.leave' && c !== BrowserCommand.FocusAddress),
-);
+const SETTINGS_FIELD_COMMANDS: ReadonlySet<string> = new Set([...EDITOR_COMMANDS].filter((c) => c !== 'pane.leave'));
 
 /** Find commands routed from non-Monaco pane/panel/settings inputs when a
  * FindTarget is active (Monaco and iframes keep their own native Find). */
 const FIND_COMMANDS: ReadonlySet<string> = new Set(['find.open', 'find.next', 'find.previous']);
 
-/** Runs one of EDITOR_COMMANDS when `ev` matches a single-stroke binding for
- * it in the terminal context (used in capture phase inside Monaco editors
- * and pane inputs, so the key reaches the app before the editor consumes
- * it); `only` narrows the commands (the settings tab's fields). */
+/** Runs one of EDITOR_COMMANDS (or an active plugin command with
+ * `captureInEditor: true`) when `ev` matches a single-stroke binding for it in
+ * the terminal context (used in capture phase inside Monaco editors and pane
+ * inputs, so the key reaches the app before the editor consumes it); `only`
+ * narrows the commands (the settings tab's fields). */
 export function handleEditorKey(ev: KeyboardEvent, only: ReadonlySet<string> = EDITOR_COMMANDS): boolean {
   if (ev.type !== 'keydown' || modifierKeys.has(ev.key)) return false;
   if (keyContext() === 'dialog') return false;
   const stroke = strokeOf(ev);
   if (!stroke) return false;
-  const match = bindings().find((b) => applies(b.when, 'terminal') && b.key === stroke && only.has(b.command));
+  const includePlugin = only === EDITOR_COMMANDS;
+  const match = bindings().find(
+    (b) =>
+      applies(b.when, 'terminal') && b.key === stroke && (only.has(b.command) || (includePlugin && isCommandCapturedInEditor(b.command))),
+  );
   if (!match) return false;
-  if ((match.command === BrowserCommand.FocusAddress || FIND_COMMANDS.has(match.command)) && !commandEnabled(match.command)) return false;
+  if ((isCommandCapturedInEditor(match.command) || FIND_COMMANDS.has(match.command)) && !commandEnabled(match.command)) return false;
   ev.preventDefault();
   ev.stopPropagation();
   if (!ev.repeat || REPEATING_COMMANDS.has(match.command)) runCommand(match.command);

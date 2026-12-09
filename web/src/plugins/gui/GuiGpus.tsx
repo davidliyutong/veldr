@@ -6,14 +6,15 @@
 // hub restarts.
 
 import { useCallback, useRef, useState } from 'react';
-import { Badge, Select, Switch, type SelectItem } from '../ui';
-import { t } from '../i18n';
-import { useStore } from '../state/store';
-import { setSetting, useSettings } from '../settings';
-import { confirmDialog } from '../dialog';
-import { codeText, errorText, failureCode, jsonBody, jsonInit, request } from '../lib/api';
-import { useDismiss } from '../components/useDismiss';
+import { Badge, Select, Switch, type SelectItem } from '../../ui';
+import { t } from '../../i18n';
+import { useStore } from '../../state/store';
+import { setSetting, useSettings } from '../../settings';
+import { confirmDialog } from '../../dialog';
+import { codeText, errorText, failureCode, jsonBody, jsonInit, request } from '../../lib/api';
+import { useDismiss } from '../../components/useDismiss';
 import { useGui, type GuiGpu, type GuiOverrides as Overrides, type GuiState } from './state';
+import './gui.css';
 
 /** The setting of the GPU a machine's windows draw with. */
 export const GPU_CHOICE = 'gui.gpuChoice';

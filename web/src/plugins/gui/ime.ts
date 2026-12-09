@@ -6,8 +6,8 @@
 // dynamic Unicode KeySym injection ('keysym', default) and clipboard-paste
 // fallback ('paste') for applications incompatible with synthetic KeySyms.
 
-import { storage } from '../brand';
-import { imeKey } from '../ime';
+import { storage } from '../../brand';
+import { imeKey } from '../../ime';
 import { MAX_GUI_IME_TEXT_BYTES, utf8TrimToBytes } from './clipboard';
 
 export type GuiImeMode = 'keysym' | 'paste';

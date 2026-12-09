@@ -7,8 +7,8 @@
 // then its key, and released in reverse. A combination typed in the menu
 // ("ctrl+shift+p") is parsed by parseCombo and kept among the recent ones.
 
-import { storage } from '../brand';
-import { t, type MessageKey } from '../i18n';
+import { storage } from '../../brand';
+import { t, type MessageKey } from '../../i18n';
 import { xKeycode } from './keycodes';
 
 export interface Combo {

@@ -119,6 +119,9 @@
   max-width: 420px;
   box-shadow: 0 8px 24px var(--shadow);
 }
+.toast button {
+  flex: none;
+}
 .toast-msg {
   flex: 1;
   min-width: 0;

@@ -91,3 +91,60 @@
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
 }
+
+/* Shared tray buttons and anchored status-bar popovers (used by transfers,
+   monitor, usage, and gui status widgets). */
+.gui-menu-anchor {
+  position: relative;
+  display: inline-flex;
+}
+.gui-count {
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.gui-tray {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  cursor: pointer;
+}
+.gui-tray:hover {
+  color: var(--fg);
+  background: var(--bg-3);
+}
+.gui-tray.attention {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.gui-tray .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.gui-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 40;
+  min-width: 240px;
+  max-width: 420px;
+  max-height: 50vh;
+  overflow: auto;
+  padding: 4px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 32px var(--shadow);
+}
+.statusbar .gui-menu {
+  top: auto;
+  bottom: calc(100% + 6px);
+}

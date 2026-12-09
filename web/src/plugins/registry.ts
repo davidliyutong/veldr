@@ -4,7 +4,7 @@ import { create } from 'zustand';
 import { canUsePlugin, useAccess } from '../access';
 import { PluginBoundary, type PluginBoundaryProps } from '../components/PluginBoundary';
 import type { MenuEntry } from '../contextMenu';
-import { DETACHED_ALLOWED_COMMANDS } from '../detachedWindow';
+import { DETACHED_CORE_COMMANDS } from '../detachedWindow';
 import { t } from '../i18n';
 import { statusRank, type AgentStatus } from '../lib/machine';
 import { builtinDefaults, setSetting, useSettings, type Section } from '../settings';
@@ -472,7 +472,7 @@ export function commandOfOffPlugin(id: string): boolean {
 /** Whether command `id` is allowed inside a detached standalone tab window
  * (either a core detached command or a plugin command with `detached: true`). */
 export function isDetachedCommandAllowed(id: string): boolean {
-  if (DETACHED_ALLOWED_COMMANDS.has(id)) return true;
+  if (DETACHED_CORE_COMMANDS.has(id)) return true;
   return plugins.some((p) => p.commands?.[id]?.detached === true);
 }
 

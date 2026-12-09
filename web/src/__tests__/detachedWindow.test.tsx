@@ -59,7 +59,6 @@ vi.mock('../components/TerminalView', () => ({
 
 import {
   confirmDetachedTabs,
-  DETACHED_ALLOWED_COMMANDS,
   detachedRecordForTab,
   detachedTabUrl,
   dockCurrentTab,
@@ -97,7 +96,9 @@ import { resetVaultState, useVault } from '../plugins/vault/api';
 import { updateBadge } from '../notify';
 import { noteViewSeen } from '../seen';
 import { t } from '../i18n';
-import { definePlugins } from '../plugins/registry';
+import { definePlugins, isDetachedCommandAllowed } from '../plugins/registry';
+import { parseGuiPath } from '../plugins/gui/route';
+import { registerStandaloneRoute } from '../windowMode';
 import { flushMicrotasks, stubPlugin } from './fixtures';
 import { APP_NAME } from '../brand';
 import type * as L from '../term/layout';
@@ -555,7 +556,7 @@ describe('detached tab windows', () => {
     expect(actions.focusedContext()?.pane).toBe('t1');
 
     // 2. Main-only commands are disabled and pruned from effective keybindings.
-    expect(useKeys.getState().effective.every((b) => DETACHED_ALLOWED_COMMANDS.has(b.command))).toBe(true);
+    expect(useKeys.getState().effective.every((b) => isDetachedCommandAllowed(b.command))).toBe(true);
     expect(commandEnabled('tab.new')).toBe(false);
     expect(commandEnabled('workspace.close')).toBe(false);
     expect(commandEnabled('app.settings')).toBe(false);
@@ -914,21 +915,33 @@ describe('detached tab windows', () => {
   });
 
   it('guards notify.ts updateBadge and seen.ts noteViewSeen in detached and GUI windows (P1-18)', () => {
-    document.title = 'Custom Detached Title';
-    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
-    updateBadge(true);
-    expect(document.title).toBe('Custom Detached Title');
+    const offGuiRoute = registerStandaloneRoute({
+      id: 'gui',
+      match: (p) => {
+        const hit = parseGuiPath(p);
+        return hit ? { m: hit.m, id: String(hit.id) } : undefined;
+      },
+      load: async () => () => null,
+    });
+    try {
+      document.title = 'Custom Detached Title';
+      window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+      updateBadge(true);
+      expect(document.title).toBe('Custom Detached Title');
 
-    document.title = 'Program Window';
-    window.history.replaceState({}, '', '/m/local/gui/42');
-    updateBadge(true);
-    expect(document.title).toBe('Program Window');
-    // noteViewSeen safely no-ops on secondary pages.
-    expect(() => noteViewSeen()).not.toThrow();
+      document.title = 'Program Window';
+      window.history.replaceState({}, '', '/m/local/gui/42');
+      updateBadge(true);
+      expect(document.title).toBe('Program Window');
+      // noteViewSeen safely no-ops on secondary pages.
+      expect(() => noteViewSeen()).not.toThrow();
 
-    window.history.replaceState({}, '', '/');
-    updateBadge(true);
-    expect(document.title).toBe(APP_NAME);
+      window.history.replaceState({}, '', '/');
+      updateBadge(true);
+      expect(document.title).toBe(APP_NAME);
+    } finally {
+      offGuiRoute();
+    }
   });
 
   it('preserves late-loading vault preset links on Edit Workspace Save and submits passphrase on Enter (P1-19 + Nit #1)', async () => {

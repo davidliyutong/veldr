@@ -10,7 +10,7 @@ import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import { allUnsaved, onUnsavedChange, withPane } from '../state/panes';
 import { conn } from '../lib/conn';
-import { openChannel } from '../lib/transport';
+import { onUiEvent, startUiChannel } from '../lib/uiChannel';
 import { TabView } from './Workspace';
 import { CodeLayer } from './CodeLayer';
 import { ContextMenu } from './ContextMenu';
@@ -21,33 +21,22 @@ import { closeWindowPane, installPageKeys, leaveWindowPane } from '../keymap';
 import { runMenuCommand } from '../desktop';
 import { host, hostCaps } from '../host';
 import { frameKey as codeFrameKey, windowFocused } from '../codeFrames';
-import { frameKey as browserFrameKey, nativeViewId as browserNativeViewId } from '../plugins/browser/frames';
-import { loadWebApps } from '../plugins/browser/webApps';
-import { BROWSER_PLUGIN, isBrowserView } from '../plugins/browser/view';
 import { applySettings, loadSettings, useSettings } from '../settings';
 import { canOperate, loadCapabilities, notifyAccessChanged } from '../access';
 import { applyKeybindings, loadKeybindings, useKeys, type Binding } from '../keybindings';
 import { t } from '../i18n';
 import * as L from '../term/layout';
-import { useGui } from '../gui/state';
 import { bridgeDownload, downloadEvent, resyncDownloads } from '../download';
 import { sendTarget } from '../lib/bridge';
 import { activateByEvent } from '../plugins/platform';
-import { pluginMessage, PluginOverlays, usePluginOn, useViewsOf } from '../plugins/registry';
+import { isDetachedCommandAllowed, pluginHubEvent, pluginMessage, PluginOverlays, runBeforeDock, useViewsOf } from '../plugins/registry';
 import { actions, closeCount, lostText, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from '../bootstrap';
-import {
-  DETACHED_ALLOWED_COMMANDS,
-  initDetachedWindowSync,
-  setDetachedCloseHandler,
-  setDetachedCurrentGetter,
-  setDockHandler,
-} from '../detachedWindow';
+import { initDetachedWindowSync, setDetachedCloseHandler, setDetachedCurrentGetter, setDockHandler } from '../detachedWindow';
 import { APP_NAME } from '../brand';
 import '../plugins';
 import '../commands';
 
-const BrowserLayer = lazy(() => import('../plugins/browser/BrowserLayer').then((m) => ({ default: m.BrowserLayer })));
 const Palette = lazy(() => import('./Palette').then((m) => ({ default: m.Palette })));
 const AuthDialog = lazy(() => import('./AuthDialog').then((m) => ({ default: m.AuthDialog })));
 const Dialogs = lazy(() => import('./Dialogs').then((m) => ({ default: m.Dialogs })));
@@ -94,7 +83,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
   const machine = useStore((s) => s.machines[m]);
   const mt = useTerms((s) => s.machines[m]);
   const toasts = useStore((s) => s.toasts);
-  const browserOn = usePluginOn(BROWSER_PLUGIN);
   const paletteOpen = useStore((s) => !!s.palette);
   const authOpen = useStore((s) => !!s.auth);
   const dialogOpen = useDialog((s) => !!s.current);
@@ -160,23 +148,24 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       dockingRef.current = true;
       const live = locateTabByPanes(terms.layout(m), knownPanesRef.current);
       const targetPane = live?.tab.focused || knownPanesRef.current[0] || pane;
-      // Reparent live native browser and VS Code views back to the main window
+      // Reparent live native plugin and VS Code views back to the main window
       // BEFORE closing this detached window so main-process close teardown does
       // not destroy them.
       if (live) {
+        const leaves = L.leavesOf(live.tab.root);
+        await runBeforeDock(m, leaves);
         const caps = hostCaps();
-        const h = host();
-        const tasks: Promise<unknown>[] = [];
-        for (const leaf of L.leavesOf(live.tab.root)) {
-          if (caps.nativeBrowser && L.isPluginLeaf(leaf) && isBrowserView(leaf.view)) {
-            const viewId = browserNativeViewId(browserFrameKey(m, leaf.view.id));
-            tasks.push(h.browser.reparent({ viewId, target: { window: 'main' } }));
-          } else if (caps.isolatedVscode && L.isCodeLeaf(leaf)) {
-            const viewId = codeFrameKey(m, leaf.code.id);
-            tasks.push(h.vscode.reparent({ viewId, target: { window: 'main' } }));
+        if (caps.isolatedVscode) {
+          const h = host();
+          const tasks: Promise<unknown>[] = [];
+          for (const leaf of leaves) {
+            if (L.isCodeLeaf(leaf)) {
+              const viewId = codeFrameKey(m, leaf.code.id);
+              tasks.push(h.vscode.reparent({ viewId, target: { window: 'main' } }));
+            }
           }
+          if (tasks.length) await Promise.allSettled(tasks);
         }
-        if (tasks.length) await Promise.allSettled(tasks);
       }
       syncRef.current?.notifyDock(targetPane);
       host().window.focusMain();
@@ -255,7 +244,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     const s = useStore.getState();
     s.selectMachine(m);
     const boot = startBootstrap();
-    if (hostCaps().webApps) void loadWebApps();
     let hadConnection = false;
     const pendingPastes = new Set<() => void>();
     conn.start({
@@ -270,7 +258,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
             void loadSettings();
             void loadKeybindings();
             void loadConfig();
-            if (hostCaps().webApps) void loadWebApps({ fresh: true });
             notifyAccessChanged({});
             void loadCapabilities().then((caps) => {
               if (!caps) return;
@@ -297,7 +284,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       onBridgeClose: (bm, win, folders) => closeWindowPane(bm, win, folders),
       onBridgeLeave: (bm, win, folders) => leaveWindowPane(bm, win, folders),
       onDownload: (ev) => downloadEvent(ev),
-      onGui: (st) => useGui.getState().setState(st),
       onSettings: (msg) => applySettings(msg, 'backend'),
       onAccess: (msg) => {
         notifyAccessChanged(msg);
@@ -309,34 +295,11 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
         });
       },
       onPlugin: (plugin, pm, data) => pluginMessage(plugin, pm, data),
+      onUnhandledEvent: (type, msg) => pluginHubEvent(type, msg),
     });
-    let uiWs: WebSocket | undefined;
-    let uiReconnect: ReturnType<typeof setTimeout> | undefined;
-    let uiClosed = false;
-    const connectUiWs = () => {
-      if (uiClosed) return;
-      try {
-        const ws = openChannel('/api/ui/ws');
-        uiWs = ws;
-        ws.onmessage = (ev) => {
-          try {
-            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
-            if (msg.t === 'ui.settings') applySettings(msg, 'ui');
-            else if (msg.t === 'keybindings') applyKeybindings(msg);
-            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps({ fresh: true });
-          } catch {
-            // Ignore malformed UI channel frames.
-          }
-        };
-        ws.onclose = () => {
-          if (uiWs === ws) uiWs = undefined;
-          if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
-        };
-      } catch {
-        if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
-      }
-    };
-    connectUiWs();
+    const offUiSettings = onUiEvent('ui.settings', (msg) => applySettings(msg, 'ui'));
+    const offUiKeys = onUiEvent('keybindings', (msg) => applyKeybindings(msg));
+    const offUiChannel = startUiChannel();
     void activateByEvent('onStartupFinished');
     terms.start();
     terms.subscribe(m);
@@ -346,7 +309,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     let savedEffective: Binding[] | undefined;
     const pruneBindings = () => {
       const cur = useKeys.getState().effective;
-      const filtered = cur.filter((b) => DETACHED_ALLOWED_COMMANDS.has(b.command));
+      const filtered = cur.filter((b) => isDetachedCommandAllowed(b.command));
       if (filtered.length !== cur.length) {
         savedEffective = cur;
         useKeys.setState({ effective: filtered });
@@ -431,7 +394,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           window.close();
           return;
         }
-        if (!DETACHED_ALLOWED_COMMANDS.has(cmd)) return;
+        if (!isDetachedCommandAllowed(cmd)) return;
         runMenuCommand(cmd);
       });
     }
@@ -444,9 +407,9 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     const offPageKeys = installPageKeys(window);
 
     return () => {
-      uiClosed = true;
-      if (uiReconnect) clearTimeout(uiReconnect);
-      uiWs?.close();
+      offUiChannel();
+      offUiSettings();
+      offUiKeys();
       for (const cancel of pendingPastes) cancel();
       pendingPastes.clear();
       offKeys();
@@ -513,11 +476,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       </main>
       <CodeLayer />
       <PluginOverlays />
-      {browserOn && (
-        <Suspense fallback={null}>
-          <BrowserLayer />
-        </Suspense>
-      )}
       {paletteOpen && (
         <Suspense fallback={null}>
           <Palette />

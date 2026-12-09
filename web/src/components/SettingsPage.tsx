@@ -22,7 +22,6 @@ import { canOperateResource, useAccess } from '../access';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { confirmDialog } from '../dialog';
 import { SETTINGS_FIND_KEY, useFindTarget } from '../findTarget';
-import { hostCaps } from '../host';
 import { t } from '../i18n';
 import { useKeys } from '../keybindings';
 import { FileExplorerService, serviceRegistry } from '../plugins/platform';
@@ -79,7 +78,6 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const keysFile = useKeys((s) => s.file);
   const plugins = usePluginList((s) => s.list);
   const core = useCorePages((s) => s.list);
-  const webAppsAvailable = hostCaps().webApps;
   const rootRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -110,7 +108,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
     [st.defs, machine],
   );
   const sections = st.sections.filter((s) => defs.some((d) => d.section === s.id && shownInRows(d)));
-  const pages = settingsPages({ shown: sections, all: st.sections, plugins, core, machine: !!machine, webApps: webAppsAvailable });
+  const pages = settingsPages({ shown: sections, all: st.sections, plugins, core, machine: !!machine });
   const navGroups = useMemo(() => groupSettingsPages(machine ? pages.filter((p) => p.id !== MACHINE_PAGE) : pages), [pages, machine]);
   const current = pages.some((p) => p.id === page) ? page : pages[0]?.id;
   const currentPage = pages.find((x) => x.id === current);
@@ -274,7 +272,6 @@ function SettingsBody({ view }: { view: SettingsView }) {
                 machine={machine}
                 viewOnly={viewOnly}
                 effectiveViewOnly={effectiveViewOnly}
-                webAppsAvailable={webAppsAvailable}
                 labelCtx={labelCtx}
                 onNavigate={(id, row) => {
                   setBack(query);

@@ -125,7 +125,6 @@ describe('settings search', () => {
           machine: undefined,
           viewOnly: false,
           effectiveViewOnly: false,
-          webAppsAvailable: false,
           labelCtx: ctx,
           onNavigate: go,
           onOpenShortcuts: () => {},

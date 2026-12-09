@@ -5,18 +5,6 @@
   "owner": "backend/scripts/plugin-boundaries.ts",
   "entries": [
     {
-      "key": "web/src/App.tsx -> browser/BrowserLayer",
-      "reason": "App shell mounts BrowserLayer directly"
-    },
-    {
-      "key": "web/src/App.tsx -> browser/view",
-      "reason": "App shell reads browser view helpers directly"
-    },
-    {
-      "key": "web/src/App.tsx -> browser/webApps",
-      "reason": "App shell reads browser webApps metadata directly"
-    },
-    {
       "key": "web/src/App.tsx -> files/scratch",
       "reason": "App shell handles files scratchpad directly"
     },
@@ -27,38 +15,6 @@
     {
       "key": "web/src/components/CodeLayer.tsx -> vscode/native",
       "reason": "CodeLayer bridges VS Code native views directly"
-    },
-    {
-      "key": "web/src/components/DetachedTabApp.tsx -> browser/BrowserLayer",
-      "reason": "Detached window mounts BrowserLayer directly"
-    },
-    {
-      "key": "web/src/components/DetachedTabApp.tsx -> browser/frames",
-      "reason": "Detached window tracks browser frames directly"
-    },
-    {
-      "key": "web/src/components/DetachedTabApp.tsx -> browser/view",
-      "reason": "Detached window reads browser view helpers directly"
-    },
-    {
-      "key": "web/src/components/DetachedTabApp.tsx -> browser/webApps",
-      "reason": "Detached window reads browser webApps metadata directly"
-    },
-    {
-      "key": "web/src/detachedWindow.ts -> browser/view",
-      "reason": "Detached window command allowlist references browser view constants"
-    },
-    {
-      "key": "web/src/keymap.ts -> browser/view",
-      "reason": "Keymap references browser view command constants"
-    },
-    {
-      "key": "web/src/terminal/openLink.ts -> browser/api",
-      "reason": "Terminal link handler opens links via browser plugin API"
-    },
-    {
-      "key": "web/src/terminal/openLink.ts -> browser/view",
-      "reason": "Terminal link handler checks browser view constants"
     }
   ]
 }

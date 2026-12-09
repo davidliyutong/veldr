@@ -158,7 +158,6 @@ export interface SettingsSearchResultsProps {
   machine: MachineState | undefined;
   viewOnly: boolean;
   effectiveViewOnly: boolean;
-  webAppsAvailable: boolean;
   labelCtx: PageLabelContext;
   onNavigate: (id: string, row?: string) => void;
   onOpenShortcuts: (query: string) => void;
@@ -177,7 +176,6 @@ export function SettingsSearchResults({
   machine,
   viewOnly,
   effectiveViewOnly,
-  webAppsAvailable,
   labelCtx,
   onNavigate,
   onOpenShortcuts,
@@ -244,7 +242,7 @@ export function SettingsSearchResults({
           <div className="settings-search-plugins">
             {matchingPlugins.map((p) => {
               const Icon = p.icon;
-              const target = pluginSettingsPage(p, allSections, allDefs, webAppsAvailable);
+              const target = pluginSettingsPage(p, allSections, allDefs);
               return (
                 <div key={p.id} className="settings-search-plugin plugin-row" data-plugin={p.id}>
                   <Icon className="plugin-icon" />

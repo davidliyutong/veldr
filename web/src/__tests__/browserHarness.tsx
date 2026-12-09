@@ -414,6 +414,7 @@ export async function mountPane(
     });
   } else {
     resetWebApps();
+    useWebApps.setState({ loaded: true });
   }
   resetNativeViews();
   if (opts.asked && typeof fields.m === 'string' && typeof fields.port === 'number') grantForward(fields.m, fields.port);

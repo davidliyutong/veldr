@@ -8,7 +8,7 @@
 // physical keyboard (session.ts): each key press carries it.
 
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { t, type MessageKey } from '../i18n';
+import { t, type MessageKey } from '../../i18n';
 import type { GuiSession } from './session';
 
 interface Key {

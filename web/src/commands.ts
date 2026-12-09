@@ -6,14 +6,14 @@
 
 import { actions, attentionList, current, placeOpen } from './actions';
 import { hasClosed } from './closedPanes';
-import { closeDetachedWindow, DETACHED_ALLOWED_COMMANDS, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from './detachedWindow';
+import { closeDetachedWindow, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from './detachedWindow';
 import { activeFindMatch, type ActiveFindMatch, type FindTarget } from './findTarget';
 import { fullDiskAccessAvailable, openFullDiskAccess } from './fullDiskAccess';
 import { defineCommands } from './keymap';
 import { openPaneMenu } from './menus';
 import { canGo } from './paneHistory';
 import type { CommandDef } from './plugins/api';
-import { activePanels } from './plugins/registry';
+import { activePanels, isDetachedCommandAllowed } from './plugins/registry';
 import { railPool, sidebarPanel } from './railPool';
 import { singleLineSeedWithin } from './selectionActions';
 import { paneHandle } from './state/panes';
@@ -437,7 +437,7 @@ export const commands: Record<string, CommandDef> = {
 // Gate main-window-only commands so shortcuts, menu commands or palette calls
 // inside a detached window can never mutate the main window.
 for (const [id, def] of Object.entries(commands)) {
-  if (DETACHED_ALLOWED_COMMANDS.has(id)) continue;
+  if (isDetachedCommandAllowed(id)) continue;
   const prevEnabled = def.enabled;
   const prevRun = def.run;
   commands[id] = {

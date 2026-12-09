@@ -3,7 +3,6 @@
 // their own protocol (term/connection.ts).
 
 import type { AgentStatusEvent, MachineState } from './machine';
-import type { GuiState } from '../gui/state';
 import type { DownloadEvent } from '../download';
 import { RETRY_RESET_MS, retryDelay } from './retry';
 import { emitReconnect, onReconnect } from './reconnect';
@@ -29,14 +28,11 @@ type Listener = {
   onBridgeLeave?(machine: string, window: string, folders?: string[]): void;
   /** Progress or end of a download a page started (download.ts). */
   onDownload(ev: DownloadEvent): void;
-  onGui(st: GuiState): void;
   /** The settings or keybindings changed: their new state. */
   onSettings?(m: Record<string, unknown>): void;
   onKeybindings?(m: Record<string, unknown>): void;
   /** Authorization grants, users or tags changed live on the hub. */
   onAccess?(m: { rev?: number; kind?: string; level?: string | null }): void;
-  /** Desktop Web Apps & profile definitions changed on the UI side. */
-  onWebApps?(rev: number): void;
   /** A message of a plugin's hub side, for machine m ("" for the hub's). */
   onPlugin?(plugin: string, m: string, data: unknown): void;
   /** Any top-level /ws message type not handled by core cases (routed to pluginHubEvent). */
@@ -191,9 +187,6 @@ class Conn {
       case 'download':
         this.listener?.onDownload(m as unknown as DownloadEvent);
         break;
-      case 'gui':
-        this.listener?.onGui(m.state as GuiState);
-        break;
       case 'settings':
         this.listener?.onSettings?.(m);
         break;
@@ -202,9 +195,6 @@ class Conn {
         break;
       case 'access':
         this.listener?.onAccess?.(m);
-        break;
-      case 'webApps':
-        this.listener?.onWebApps?.(typeof m.rev === 'number' ? m.rev : 0);
         break;
       case 'plugin':
         if (text(m.plugin)) this.listener?.onPlugin?.(m.plugin as string, typeof m.m === 'string' ? m.m : '', m.data);

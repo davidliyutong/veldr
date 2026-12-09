@@ -3,9 +3,10 @@
 // lazy shells so rail icons, menus, settings navigation and pane titles render
 // synchronously without pulling Monaco, charts, syntax highlighters or feature
 // panels into the initial JS entry bundle.
-import { lazy } from 'react';
+import { createElement, lazy } from 'react';
 import {
   Activity,
+  AppWindow,
   BotMessageSquare,
   Database,
   FileDiff,
@@ -37,14 +38,14 @@ import { lazyPlugin } from './lazy';
 import { NewTabGroup, type PluginDef } from './api';
 import { togglePanel } from '../components/RightBar';
 import { transfersPlugin } from './transfers';
-import { guiPlugin } from './gui';
 import { vscodePlugin } from './vscode';
 import { agentsPlugin } from './agents';
 import { dictationAvailable } from './ai/available';
-import { browserMessage } from './browser/api';
+import { browserMessage, openBrowserWebLink } from './browser/api';
 import { appIconComponent } from './browser/appIcons';
 import { onWebAppsChange, resolveApp, useBrowserTabIndicator } from './browser/webApps';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './browser/view';
+import { parseGuiPath } from './gui/route';
 import { COMPARE_VIEW, compareTitle, EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './files/view';
 // The explorer's switches this browser sets over the settings, which their rows say before the panel loads.
 import './files/overrides';
@@ -103,15 +104,52 @@ function gitDiffTitle(v: L.PluginView): string {
   }
 }
 
+const guiPlugin = lazyPlugin(
+  {
+    id: 'gui',
+    title: 'plugins.gui.title',
+    description: 'plugins.gui.description',
+    icon: AppWindow,
+    enableSetting: 'gui.enabled',
+    activationEvents: ['onStartupFinished'],
+    statusWidgets: [{ id: 'gui', title: 'plugins.gui.title' }],
+    headerActions: [{ id: 'gui.pane', keepInNarrow: true }],
+    settings: { section: 'gui', hasExtra: true, extraScope: 'machine', hiddenKeys: ['gui.gpuChoice'] },
+    standaloneRoutes: [
+      {
+        id: 'gui',
+        match: (pathname) => {
+          const hit = parseGuiPath(pathname);
+          return hit ? { m: hit.m, id: String(hit.id) } : undefined;
+        },
+        preloadFont: false,
+        load: () =>
+          import('./gui/GuiWindowPage').then(
+            (mod) =>
+              ({ m, id }) =>
+                createElement(mod.GuiWindowPage, { m, id: Number(id) }),
+          ),
+      },
+    ],
+    hubEventTypes: ['gui'],
+  },
+  () => import('./gui').then((m) => m.guiPlugin),
+);
+
 const browserPlugin = lazyPlugin(
   {
     id: BROWSER_PLUGIN,
     title: 'browser.title',
     description: 'browser.description',
     icon: Globe,
+    activationEvents: ['onStartupFinished'],
+    liveViews: true,
+    overlays: [{ id: 'browser.layer' }],
     settings: {
       section: 'browser',
       hasLayout: true,
+      hasPage: () => hostCaps().webApps,
+      aliases: ['webapps', 'webApps'],
       items: [{ label: 'browser.webApps.settingsTitle', row: 'webApps', keywords: ['webapps', 'pwa'], visible: () => hostCaps().webApps }],
     },
     panels: [{ id: FORWARDS_PANEL, title: 'browser.forwardsPanel.title', icon: Network, command: BrowserCommand.Forwards }],
@@ -134,10 +172,11 @@ const browserPlugin = lazyPlugin(
     },
     commands: {
       [BrowserCommand.Open]: { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
-      [BrowserCommand.Reload]: { enabled: focusedBrowser },
-      [BrowserCommand.FocusAddress]: { enabled: focusedBrowser },
+      [BrowserCommand.Reload]: { detached: true, enabled: focusedBrowser },
+      [BrowserCommand.FocusAddress]: { detached: true, captureInEditor: true, enabled: focusedBrowser },
     },
     newTabItems: [{ id: BROWSER_PLUGIN, title: 'browser.title', icon: Globe }],
+    openWebLink: openBrowserWebLink,
     onMessage: browserMessage,
   },
   () => import('./browser').then((m) => m.browserPlugin),

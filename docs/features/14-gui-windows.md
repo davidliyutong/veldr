@@ -65,6 +65,7 @@ Closing the browser window closes the program window after a grace that a reload
 - The helper's wire protocol is `native/gui-helper/src/proto.zig` and `backend/features/gui/machine/helper.ts`, changed together; the node sends clipboard and KeySym messages only to a helper whose `Ready` advertises them.
 - The node knows the display's Lock only from its own presses: it assumes it off on a new window manager, and turns it off before typing text (KeySyms or ASCII keystrokes) and before an orderly end (hand-over, agent close), so the next window manager finds it as assumed (`backend/features/gui/machine/wm/input.ts`).
 - Pixels stay in the helper: the node's thread routes encoded frames only.
+- The web UI's program-window feature lives inside `web/src/plugins/gui/` as a lazy plugin (`gui.enabled`) with `hubEventTypes: ['gui']` buffering initial `/ws` snapshots; its standalone popup page (`GuiWindowPage`) is loaded only through the dynamic `standaloneRoutes` entry in `web/src/plugins/gui/route.ts`, keeping the popup streaming and input stack out of the main window bundle.
 - Processes and files the feature leaves on machines are bounded as [deployment](../deployment.md#remote-resources) describes.
 
 ## Security

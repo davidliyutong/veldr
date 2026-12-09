@@ -587,11 +587,6 @@
   z-index: 1;
   container-type: inline-size;
 }
-/* Nothing is clipped, so the program windows' menu hangs below the header,
- * over the panes under it. */
-.pane-header:has(.gui-menu) {
-  z-index: 5;
-}
 .pane-header .pane-title {
   min-width: 0;
 }

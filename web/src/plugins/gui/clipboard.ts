@@ -6,8 +6,8 @@
 // CLIPBOARD selection (falling back to Unicode text injection when connected
 // to an older GUI helper without clipboard support).
 
-import { getPrefs } from '../prefs';
-import { programClipboard, programClipboardCopied, programCopied, userInput, userRelease } from '../vt/clipboard';
+import { getPrefs } from '../../prefs';
+import { programClipboard, programClipboardCopied, programCopied, userInput, userRelease } from '../../vt/clipboard';
 import { xKeycode } from './keycodes';
 
 /** Max UTF-8 bytes of one clipboard transfer (matches agentproto MAX_GUI_CLIPBOARD_BYTES). */

@@ -23,15 +23,14 @@ import { isAttentionDismissed, subscribeDismissed } from './dismissedAttention';
 import { showPanel } from './panelPanes';
 import { host, hostCaps, type NotificationTarget } from './host';
 import { isDetachedWindow } from './detachedWindow';
-import { parseGuiPath } from './gui/state';
+import { isStandalonePage } from './windowMode';
 import * as L from './term/layout';
 
 /** True only in the main application window (false in detached tab windows and
- * standalone GUI program windows, which own their own titles and must not
+ * standalone secondary pages, which own their own titles and must not
  * update global badge counts or mark main-window panes seen). */
 function isMainWindowPage(): boolean {
-  if (isDetachedWindow()) return false;
-  return typeof location === 'undefined' || !parseGuiPath(location.pathname);
+  return !isDetachedWindow() && !isStandalonePage();
 }
 
 export type { NotificationTarget };
@@ -479,8 +478,8 @@ if (isMainWindowPage()) {
   onViewStatus(() => typeof document !== 'undefined' && updateBadge());
 }
 // Both main and detached tab windows mark their own visible done plugin views
-// seen (seen.ts skips standalone GUI program windows).
-if (typeof location === 'undefined' || !parseGuiPath(location.pathname)) {
+// seen (seen.ts skips standalone secondary pages).
+if (!isStandalonePage()) {
   followViewsSeen();
 }
 

@@ -30,15 +30,14 @@ import { canOperate, loadCapabilities, notifyAccessChanged } from './access';
 import './components/remote/remoteRegister';
 import './components/settings/MachineDiff';
 import { RemoteDisconnectBanner } from './components/hubs';
-import { hostCaps } from './host';
-import { openChannel } from './lib/transport';
+import { onUiEvent, startUiChannel } from './lib/uiChannel';
 import { followSettingsFile } from './settingsFile';
 import { applyKeybindings, loadKeybindings, useKeys } from './keybindings';
 import { t } from './i18n';
+import './plugins';
 import { initNotifications, notifyAgent } from './notify';
 import { shortPath, terminalTitle } from './lib/machine';
 import * as L from './term/layout';
-import { useGui } from './gui/state';
 import { bridgeDownload, downloadEvent, resyncDownloads } from './download';
 import { noteFocusedTerminal, sendTarget } from './lib/bridge';
 import { windowFocused } from './codeFrames';
@@ -47,31 +46,27 @@ import { activateByEvent } from './plugins/platform';
 import {
   describedView,
   describeView,
+  pluginHubEvent,
   pluginMessage,
   PluginOverlays,
   useActivePlugins,
   usePanels,
-  usePluginOn,
   useViewsOf,
 } from './plugins/registry';
 import { RightBar } from './components/RightBar';
 import { PanelSwitcher } from './components/PanelSwitcher';
 import { PluginBoundary } from './components/PluginBoundary';
 import { openMenu, type MenuEntry } from './contextMenu';
-import './plugins';
 import './commands';
 import { actions, followShown, workspaceTitle } from './actions';
 import { initMainWindowSync } from './detachedWindow';
 import { copyWithFeedback } from './ui/toast';
-import { loadWebApps } from './plugins/browser/webApps';
-import { BROWSER_PLUGIN } from './plugins/browser/view';
 import { SCRATCH_STORAGE } from './plugins/files/view';
 import { followSwipe } from './swipe';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from './bootstrap';
 
 // Lazy-loaded overlays and optional layers: none is visible on initial paint,
 // keeping them out of the startup JS parse/eval path until opened.
-const BrowserLayer = lazy(() => import('./plugins/browser/BrowserLayer').then((m) => ({ default: m.BrowserLayer })));
 const Palette = lazy(() => import('./components/Palette').then((m) => ({ default: m.Palette })));
 const AuthDialog = lazy(() => import('./components/AuthDialog').then((m) => ({ default: m.AuthDialog })));
 const AddMachineDialog = lazy(() => import('./components/AddMachineDialog').then((m) => ({ default: m.AddMachineDialog })));
@@ -142,7 +137,6 @@ export function App() {
   const connected = useStore((s) => s.connected);
   const toasts = useStore((s) => s.toasts);
   const panels = usePanels();
-  const browserOn = usePluginOn(BROWSER_PLUGIN);
   const panel = useStore((s) => s.panel);
   const panelWidth = useStore((s) => s.panelWidth);
   const panelShown = panels.some((p) => p.id === panel);
@@ -157,7 +151,6 @@ export function App() {
     // Ensure initial settings, keybindings and config fetches are in flight
     // (no-op when main.tsx already kicked them off in parallel).
     const boot = startBootstrap();
-    if (hostCaps().webApps) void loadWebApps();
     let hadConnection = false;
     const pendingPastes = new Set<() => void>();
     conn.start({
@@ -175,7 +168,6 @@ export function App() {
             void loadSettings();
             void loadKeybindings();
             void loadConfig();
-            if (hostCaps().webApps) void loadWebApps({ fresh: true });
             notifyAccessChanged({});
             void loadCapabilities().then((caps) => {
               if (!caps) return;
@@ -203,7 +195,6 @@ export function App() {
       onBridgeClose: (m, window, folders) => closeWindowPane(m, window, folders),
       onBridgeLeave: (m, window, folders) => leaveWindowPane(m, window, folders),
       onDownload: (ev) => downloadEvent(ev),
-      onGui: (st) => useGui.getState().setState(st),
       onSettings: (m) => applySettings(m, 'backend'),
       onAccess: (m) => {
         notifyAccessChanged(m);
@@ -215,37 +206,14 @@ export function App() {
         });
       },
       onPlugin: (plugin, m, data) => pluginMessage(plugin, m, data),
+      onUnhandledEvent: (type, msg) => pluginHubEvent(type, msg),
     });
     // Subscribe to /api/ui/ws in both local and remote mode so UI-owned events
     // (ui.settings, keybindings, webApps) always flow over one consistent
     // channel while backend-owned settings flow over /ws.
-    let uiWs: WebSocket | undefined;
-    let uiReconnect: ReturnType<typeof setTimeout> | undefined;
-    let uiClosed = false;
-    const connectUiWs = () => {
-      if (uiClosed) return;
-      try {
-        const ws = openChannel('/api/ui/ws');
-        uiWs = ws;
-        ws.onmessage = (ev) => {
-          try {
-            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
-            if (msg.t === 'ui.settings') applySettings(msg, 'ui');
-            else if (msg.t === 'keybindings') applyKeybindings(msg);
-            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps({ fresh: true });
-          } catch {
-            // Ignore malformed UI channel frames.
-          }
-        };
-        ws.onclose = () => {
-          if (uiWs === ws) uiWs = undefined;
-          if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
-        };
-      } catch {
-        if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
-      }
-    };
-    connectUiWs();
+    const offUiSettings = onUiEvent('ui.settings', (msg) => applySettings(msg, 'ui'));
+    const offUiKeys = onUiEvent('keybindings', (msg) => applyKeybindings(msg));
+    const offUiChannel = startUiChannel();
     const offTerms = followTerms();
     const offDesktop = initDesktop();
     const offNotify = initNotifications();
@@ -286,9 +254,9 @@ export function App() {
       offWindows();
       offSwipe();
       gone = true;
-      uiClosed = true;
-      if (uiReconnect) clearTimeout(uiReconnect);
-      uiWs?.close();
+      offUiChannel();
+      offUiSettings();
+      offUiKeys();
       for (const cancel of pendingPastes) cancel();
       pendingPastes.clear();
       offScratch?.();
@@ -313,11 +281,6 @@ export function App() {
       {sidebarOpen && <div className="sidebar-backdrop" data-float="" onClick={() => actions.toggleSidebar()} />}
       <Workspace />
       <CodeLayer />
-      {browserOn && (
-        <Suspense fallback={null}>
-          <BrowserLayer />
-        </Suspense>
-      )}
       <RightBar />
       <PanelSwitcher />
       <RemoteDisconnectBanner />

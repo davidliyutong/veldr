@@ -9,8 +9,8 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { api: () => Promise.resolve({}), setTheme: () => {} } }));
 
-import { describeGuiError, GuiMachineStatus, GuiTray } from '../gui/GuiMenus';
-import { useGui } from '../gui/state';
+import { describeGuiError, GuiMachineStatus, GuiTray } from '../plugins/gui/GuiMenus';
+import { useGui } from '../plugins/gui/state';
 import { setLocale } from '../i18n';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';

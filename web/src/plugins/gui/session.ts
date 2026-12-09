@@ -24,9 +24,9 @@ import { xKeycode } from './keycodes';
 import type { GuiWindow } from './state';
 import { FrameStats, type StatsView } from './stats';
 import { sameStream, videoCodecs, VideoStream, type VideoConfig } from './video';
-import { RETRY_RESET_MS, retryDelay } from '../lib/retry';
-import { isPageVisible } from '../lib/scheduler';
-import { openChannel } from '../lib/transport';
+import { RETRY_RESET_MS, retryDelay } from '../../lib/retry';
+import { isPageVisible } from '../../lib/scheduler';
+import { openChannel } from '../../lib/transport';
 
 interface Layer {
   id: number;

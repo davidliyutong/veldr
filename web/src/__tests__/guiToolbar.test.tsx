@@ -14,13 +14,13 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../components/Picker', () => ({ pick: vi.fn() }));
 
 import { pick } from '../components/Picker';
-import { comboCodes, formatCombo, parseCombo, PRESETS, recentCombos, rememberCombo } from '../gui/combos';
-import { announceCollapsed, announceShown, onCollapsed } from '../gui/collapsed';
-import { GuiKeyboard } from '../gui/GuiKeyboard';
-import { GuiToolbar } from '../gui/GuiToolbar';
-import type { GuiSession } from '../gui/session';
-import { guiKey, useGui, type GuiState } from '../gui/state';
-import { xKeycode } from '../gui/keycodes';
+import { comboCodes, formatCombo, parseCombo, PRESETS, recentCombos, rememberCombo } from '../plugins/gui/combos';
+import { announceCollapsed, announceShown, onCollapsed } from '../plugins/gui/collapsed';
+import { GuiKeyboard } from '../plugins/gui/GuiKeyboard';
+import { GuiToolbar } from '../plugins/gui/GuiToolbar';
+import type { GuiSession } from '../plugins/gui/session';
+import { guiKey, useGui, type GuiState } from '../plugins/gui/state';
+import { xKeycode } from '../plugins/gui/keycodes';
 import { setLocale } from '../i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

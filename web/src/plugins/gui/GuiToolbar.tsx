@@ -9,9 +9,9 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronsDownUp, Command, Keyboard, Pin, PinOff } from 'lucide-react';
-import { storage } from '../brand';
-import { t } from '../i18n';
-import { pick } from '../components/Picker';
+import { storage } from '../../brand';
+import { t } from '../../i18n';
+import { pick } from '../../components/Picker';
 import { comboCodes, comboLabel, parseCombo, PRESETS, recentCombos, rememberCombo, type ComboGroup } from './combos';
 import type { GuiSession } from './session';
 

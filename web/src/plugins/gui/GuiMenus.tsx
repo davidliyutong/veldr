@@ -1,20 +1,21 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { AppWindow, Cpu, ExternalLink, MonitorUp, MonitorX, SquareTerminal, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { useStore } from '../state/store';
-import { terms } from '../state/terms';
-import { isLive } from '../term/protocol';
-import { t } from '../i18n';
-import { selectScope } from '../selectionScope';
-import { openMenu, type MenuEntry } from '../contextMenu';
-import { showToast } from '../ui/toast';
+import { useStore } from '../../state/store';
+import { terms } from '../../state/terms';
+import { isLive } from '../../term/protocol';
+import { t } from '../../i18n';
+import { selectScope } from '../../selectionScope';
+import { openMenu, type MenuEntry } from '../../contextMenu';
+import { showToast } from '../../ui/toast';
 import { closeGuiWindow, guiKey, openGuiWindow, terminalWindows, useGui, type GuiErrorDetail, type GuiGpu, type GuiWindow } from './state';
 import { enableGui } from './enable';
 import { gpuLabel, GuiOverridesNote, overridden } from './GuiGpus';
-import { actions } from '../actions';
-import { Badge } from '../ui';
-import { useDismiss } from '../components/useDismiss';
-import { pick } from '../components/Picker';
+import { actions } from '../../actions';
+import { Badge } from '../../ui';
+import { useDismiss } from '../../components/useDismiss';
+import { pick } from '../../components/Picker';
+import './gui.css';
 
 interface Entry {
   m: string;

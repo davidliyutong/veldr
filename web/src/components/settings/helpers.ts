@@ -168,8 +168,6 @@ export function problemText(p: SettingProblem): string {
 export function shownInRows(d: SettingDef): boolean {
   if (d.key.startsWith('terminal.colors.')) return false;
   if (isSettingHiddenByPlugin(d.key)) return false;
-  // A machine's GPU: chosen among its own GPUs on its page (GuiGpuChoice).
-  if (d.key === 'gui.gpuChoice') return false;
   if (d.key.startsWith('chat.lastModel.')) return false;
   if (d.key === 'terminal.optionIsMeta' && !isMac) return false;
   if (d.key === ZOOM_KEY && !hostCaps().zoom) return false;

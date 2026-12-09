@@ -15,6 +15,10 @@ import * as L from '../../../term/layout';
 import { useSettings } from '../../../settings';
 import { browserPlugin } from '..';
 import { forwardGranted, resetGrants, useForwards } from '../api';
+import { BrowserCommand } from '../view';
+import { dispatchUiEvent } from '../../../lib/uiChannel';
+import { isCommandCapturedInEditor, isDetachedCommandAllowed, runBeforeDock } from '../../../plugins/registry';
+import { pluginHost } from '../../../plugins/platform';
 import { openLink } from '../../../terminal/openLink';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import { withPlugins } from '../../../__tests__/fixtures';
@@ -220,5 +224,32 @@ describe('the setting', () => {
     expect(open).toHaveBeenCalledTimes(3);
     await click('http://localhost:3000/');
     expect(views()).toMatchObject([{ url: 'http://localhost:3000/', m: 'a', port: 3000 }]);
+  });
+});
+
+describe('browser plugin boundary hooks', () => {
+  it('declares detached & editor-capture command flags and reparents live views in beforeDock', async () => {
+    expect(isDetachedCommandAllowed(BrowserCommand.Reload)).toBe(true);
+    expect(isDetachedCommandAllowed(BrowserCommand.FocusAddress)).toBe(true);
+    expect(isDetachedCommandAllowed(BrowserCommand.Open)).toBe(false);
+    expect(isCommandCapturedInEditor(BrowserCommand.FocusAddress)).toBe(true);
+    expect(isCommandCapturedInEditor(BrowserCommand.Reload)).toBe(false);
+
+    desktop = createFakeDesktopHost();
+    desktop.install();
+    await runBeforeDock('a', [{ terminal: 's1' }, { view: { id: 'p1', plugin: 'browser', kind: 'page', url: 'https://example.com/' } }]);
+    expect(desktop.browserReparents).toEqual([{ viewId: 'a|p1', target: { window: 'main' } }]);
+  });
+
+  it('refreshes Web Apps on uiChannel webApps events while activated', async () => {
+    desktop = createFakeDesktopHost();
+    desktop.install();
+    const calls = fakeBrowserApi();
+    pluginHost.deactivate('browser');
+    await pluginHost.activate('browser');
+    const before = calls.filter((c) => c.url.endsWith('/api/web-apps')).length;
+    dispatchUiEvent({ t: 'webApps', rev: 2 });
+    await settle();
+    expect(calls.filter((c) => c.url.endsWith('/api/web-apps')).length).toBeGreaterThan(before);
   });
 });

@@ -3,9 +3,9 @@
 // at their prompt; terminals running a program are left alone and reported,
 // with the command to enter once the program exits.
 
-import { useStore } from '../state/store';
-import { t } from '../i18n';
-import { codeText, errorText, failureCode, jsonBody, jsonInit, request } from '../lib/api';
+import { useStore } from '../../state/store';
+import { t } from '../../i18n';
+import { codeText, errorText, failureCode, jsonBody, jsonInit, request } from '../../lib/api';
 
 /** Where program windows' failure codes have texts of their own. */
 const GUI_ERRORS = 'gui.error';

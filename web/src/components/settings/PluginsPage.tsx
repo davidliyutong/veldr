@@ -9,7 +9,6 @@
 // so.
 import { useState } from 'react';
 import { Search, Settings as SettingsIcon } from 'lucide-react';
-import { hostCaps } from '../../host';
 import { useSettings } from '../../settings';
 import { enableSetting, openPanesForPlugin, pluginSwitch, setPluginSwitch, usePluginList } from '../../plugins/registry';
 import type { PluginDef } from '../../plugins/api';
@@ -51,7 +50,7 @@ export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly:
         if (!on) {
           const openCount = countOpenPanes(p);
           if (openCount > 0) {
-            const liveViews = p.liveViews ?? (p.id === 'browser' || p.id === 'vscode');
+            const liveViews = p.liveViews ?? p.id === 'vscode';
             const ok = await confirmDialog({
               title: t('plugins.page.disableTitle', { plugin: t(p.title) }),
               message: t(liveViews ? 'plugins.page.disableLiveBody' : 'plugins.page.disableBody', {
@@ -116,13 +115,12 @@ export function PluginsPage({ viewOnly, onOpen }: { viewOnly: boolean; onOpen?(p
   // The filter typed is kept for the next visit (memory.ts); it shows in its field.
   const [query, setQuery] = useSettingsMemory<string>('plugins.filter', '', anyString);
   const open = onOpen ?? ((page: string) => useStore.getState().openSettings({ page }));
-  const webApps = hostCaps().webApps;
   const shown = list.filter((p) => matchesText([t(p.title), p.description ? t(p.description) : undefined, p.id], query));
   // Under the part of the settings each plugin's page is in.
   const groups = SETTINGS_DOMAINS.map((domain) => ({
     domain,
     plugins: shown.filter((p) => {
-      const page = pluginSettingsPage(p, sections, defs, webApps);
+      const page = pluginSettingsPage(p, sections, defs);
       return (page ? sectionDomain(page, sections, p.id) : (p.domain ?? 'plugins')) === domain;
     }),
   })).filter((g) => g.plugins.length);
@@ -147,7 +145,7 @@ export function PluginsPage({ viewOnly, onOpen }: { viewOnly: boolean; onOpen?(p
           <h4 className="settings-group">{t(DOMAIN_LABEL_KEYS[g.domain])}</h4>
           {g.plugins.map((p) => {
             const Icon = p.icon;
-            const page = pluginSettingsPage(p, sections, defs, webApps);
+            const page = pluginSettingsPage(p, sections, defs);
             return (
               <div key={p.id} className="setting plugin-row" data-plugin={p.id}>
                 <Icon className="plugin-icon" />

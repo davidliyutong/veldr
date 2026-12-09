@@ -25,6 +25,8 @@ import { Sidebar } from '../components/Sidebar';
 import { Workspace } from '../components/Workspace';
 import { followViewsSeen, paneFocused, paneOnScreen } from '../seen';
 import { setDetachedCurrentGetter, useDetachedTabs } from '../detachedWindow';
+import { parseGuiPath } from '../plugins/gui/route';
+import { registerStandaloneRoute } from '../windowMode';
 import * as L from '../term/layout';
 import { DUMMY, dummyPlugin, resetViewStatuses, seenCalls, setViewStatus, subscriptions, thing } from './viewStatusPlugin';
 
@@ -310,12 +312,24 @@ describe('seen', () => {
       // Standalone GUI windows still skip seen tracking entirely.
       stop();
       setDetachedCurrentGetter(undefined);
-      window.history.replaceState({}, '', '/m/m/gui/7');
-      seenCalls.length = 0;
-      stop = followViewsSeen();
-      await act(async () => setViewStatus('v2', 'idle'));
-      await act(async () => setViewStatus('v2', 'done'));
-      expect(seenCalls).toEqual([]);
+      const offGuiRoute = registerStandaloneRoute({
+        id: 'gui',
+        match: (p) => {
+          const hit = parseGuiPath(p);
+          return hit ? { m: hit.m, id: String(hit.id) } : undefined;
+        },
+        load: async () => () => null,
+      });
+      try {
+        window.history.replaceState({}, '', '/m/m/gui/7');
+        seenCalls.length = 0;
+        stop = followViewsSeen();
+        await act(async () => setViewStatus('v2', 'idle'));
+        await act(async () => setViewStatus('v2', 'done'));
+        expect(seenCalls).toEqual([]);
+      } finally {
+        offGuiRoute();
+      }
 
       // In the main window, a tab hosted in a detached window is not considered on screen until docked back.
       stop();

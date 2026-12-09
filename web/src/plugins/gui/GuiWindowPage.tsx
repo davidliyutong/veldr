@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { canOperate } from '../access';
-import { t } from '../i18n';
-import { usePrefs } from '../prefs';
-import { useStore } from '../state/store';
+import { canOperate } from '../../access';
+import { t } from '../../i18n';
+import { usePrefs } from '../../prefs';
+import { useStore } from '../../state/store';
 import type { GuiCaps } from './clipboard';
 import { announceCollapsed, announceShown, onCloseAsked } from './collapsed';
 import { GuiKeyboard } from './GuiKeyboard';
@@ -11,6 +11,7 @@ import { loadGuiImeMode, type GuiImeMode } from './ime';
 import { GuiSession, type SessionStatus } from './session';
 import { openGuiWindow, type GuiWindow } from './state';
 import type { StatsView } from './stats';
+import './gui.css';
 
 const wantsStats = () => location.hash === '#stats';
 

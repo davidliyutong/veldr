@@ -4,7 +4,7 @@
 // windows (gui/session.ts): its input is not sent until it takes control.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GuiSession } from '../gui/session';
+import { GuiSession } from '../plugins/gui/session';
 
 // The shell's channel, here the stand-in WebSocket of each test.
 vi.mock('../lib/transport', () => ({ openChannel: (path: string) => new globalThis.WebSocket(path) }));
@@ -333,7 +333,7 @@ describe('a viewed program window', () => {
     try {
       // A module of its own: the browser's codecs are probed again.
       vi.resetModules();
-      const { GuiSession: Session } = await import('../gui/session');
+      const { GuiSession: Session } = await import('../plugins/gui/session');
       const host = document.createElement('div');
       document.body.appendChild(host);
       const s = new Session('m1', 7, host, { status: () => {}, window: () => {}, child: () => {} }, true);

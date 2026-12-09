@@ -12,9 +12,9 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { api: () => Promise.resolve({}), setTheme: () => {} } }));
 
-import { GuiMachineStatus, GuiTray, guiWindowMenu } from '../gui/GuiMenus';
-import { useGui, type GuiState } from '../gui/state';
-import { onCloseAsked } from '../gui/collapsed';
+import { GuiMachineStatus, GuiTray, guiWindowMenu } from '../plugins/gui/GuiMenus';
+import { useGui, type GuiState } from '../plugins/gui/state';
+import { onCloseAsked } from '../plugins/gui/collapsed';
 import { setLocale } from '../i18n';
 import { actions } from '../actions';
 import { isItem, useMenu, type MenuEntry } from '../contextMenu';

@@ -6,9 +6,11 @@
 // nothing of it is sent.
 
 import { create } from 'zustand';
-import { APP_SLUG } from '../brand';
-import { request } from '../lib/api';
+import { APP_SLUG } from '../../brand';
+import { request } from '../../lib/api';
 import { announceClose } from './collapsed';
+
+export { parseGuiPath } from './route';
 
 export interface GuiWindow {
   id: number;
@@ -187,10 +189,4 @@ export function openGuiWindow(m: string, w: GuiWindow): boolean {
   win.focus();
   useGui.getState().markSeen(m, w.id);
   return true;
-}
-
-/** Parses a GUI window page path: /m/{machine}/gui/{window}. */
-export function parseGuiPath(path: string): { m: string; id: number } | undefined {
-  const r = /^\/m\/([^/]+)\/gui\/(\d+)\/?$/.exec(path);
-  return r ? { m: decodeURIComponent(r[1]), id: Number(r[2]) } : undefined;
 }

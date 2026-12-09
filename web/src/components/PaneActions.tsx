@@ -5,7 +5,6 @@ import { terms } from '../state/terms';
 import * as L from '../term/layout';
 import { actions } from '../actions';
 import { withKey } from '../keymap';
-import { PaneGuiButton } from '../gui/GuiMenus';
 import { openMenu } from '../contextMenu';
 import { paneMenu } from '../menus';
 import { CodeIcon } from './icons';
@@ -31,7 +30,6 @@ export function PaneActions({ m, pane, leaf, zoomed }: { m: string; pane: string
           <CornerDownLeft />
         </button>
       )}
-      {terminal && <PaneGuiButton m={m} terminal={pane} />}
       {!viewOnly && (
         <>
           {terminal && code && (
