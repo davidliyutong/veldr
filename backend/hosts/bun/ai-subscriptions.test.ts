@@ -4,13 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
 import { extended } from '#shared/testdata/extended.ts';
-import {
-  compareVersions,
-  createBunSubscriptionRunner,
-  DEFAULT_SUBSCRIPTION_GATE,
-  parseCliVersion,
-  versionDetail,
-} from './ai-subscriptions.ts';
+import { compareVersions, DEFAULT_SUBSCRIPTION_GATE, parseCliVersion, versionDetail } from '#features/ai/providers/subscription-runner.ts';
+import { createBunSubscriptionRunner } from './ai-subscriptions.ts';
 
 function writeExec(path: string, body: string): void {
   writeFileSync(path, body, { mode: 0o700 });

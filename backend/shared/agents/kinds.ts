@@ -88,7 +88,7 @@ export interface Kind {
 }
 
 /** How isolated the hub's AI assistant runs an agent for one-shot text
- * (hosts/bun/ai-subscriptions.ts): strict, the program's own flags turn off
+ * (features/ai/providers/subscription-runner.ts): strict, the program's own flags turn off
  * its tools, MCP, hooks, project configuration and persistence; an
  * ephemeral home, it runs in a temporary 0700 home with a verified copy of
  * its credentials and empty MCP and hooks configurations (the ACP adapter's

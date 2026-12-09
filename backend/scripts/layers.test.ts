@@ -137,6 +137,57 @@ describe('checkLayers', () => {
     expect(report.stale).toEqual(['features/deps/doctor.ts -> features/ai/models/catalog.ts']);
   });
 
+  it('forbids hosts/common/ from importing hc and chatproto wire protocols', () => {
+    const root = makeBackend({
+      'hosts/common/bridge.ts': [
+        "import type { Conn } from '#shared/proto/hc/index.ts';",
+        "import * as chat from '#shared/proto/chatproto/index.ts';",
+        "import { codec } from '../../shared/proto/hc/codec.ts';",
+        "import { VERSION } from '#shared/proto/agentproto/index.ts';",
+        'export const x = [chat, codec, VERSION] as [unknown, unknown, unknown];',
+        'export type C = Conn;',
+      ].join('\n'),
+      'hosts/machine/termenv.ts': "import { CORE_VARS } from '#shared/proto/hc/index.ts';\nexport const v = CORE_VARS;\n",
+    });
+
+    const report = checkLayers(root, { allowed: {}, known: [] });
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.target}`)).toEqual([
+      'hosts/common/bridge.ts:1 -> shared/proto/hc/index.ts',
+      'hosts/common/bridge.ts:2 -> shared/proto/chatproto/index.ts',
+      'hosts/common/bridge.ts:3 -> shared/proto/hc/codec.ts',
+    ]);
+  });
+
+  it('forbids hosts/bun/ from importing chat machine internals except state-worker -> journal-worker', () => {
+    const root = makeBackend({
+      'hosts/bun/state-worker.ts': [
+        "import { serveJournal } from '#features/chat/machine/host/journal-worker.ts';",
+        "import { Environment } from '#features/chat/machine/host/env.ts';",
+        'export const s = [serveJournal, Environment];',
+      ].join('\n'),
+      'hosts/bun/ai-subscriptions.ts': [
+        "import { createChatOneshotRuntime } from '#features/chat/machine/oneshot-runtime.ts';",
+        "import { runClaudeOneshot } from '#features/chat/machine/claude/oneshot.ts';",
+        "import type { SdkSource } from '#features/chat/machine/claude/load.ts';",
+        "import { runCodexOneshot } from '../../features/chat/machine/codex/oneshot.ts';",
+        "import { AcpWarmPool } from '#features/chat/machine/acp/oneshot.ts';",
+        'export const r = [createChatOneshotRuntime, runClaudeOneshot, runCodexOneshot, AcpWarmPool];',
+        'export type S = SdkSource;',
+      ].join('\n'),
+      'hosts/machine/features.ts':
+        "import { claudeAdapter } from '#features/chat/machine/claude/adapter.ts';\nexport const a = claudeAdapter;\n",
+    });
+
+    const report = checkLayers(root, { allowed: {}, known: [] });
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.target}`)).toEqual([
+      'hosts/bun/ai-subscriptions.ts:2 -> features/chat/machine/claude/oneshot.ts',
+      'hosts/bun/ai-subscriptions.ts:3 -> features/chat/machine/claude/load.ts',
+      'hosts/bun/ai-subscriptions.ts:4 -> features/chat/machine/codex/oneshot.ts',
+      'hosts/bun/ai-subscriptions.ts:5 -> features/chat/machine/acp/oneshot.ts',
+      'hosts/bun/state-worker.ts:2 -> features/chat/machine/host/env.ts',
+    ]);
+  });
+
   it('passes on the live backend, every KNOWN entry still found', () => {
     const report = checkLayers(BACKEND);
     expect(report.violations).toEqual([]);

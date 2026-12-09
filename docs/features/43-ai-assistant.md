@@ -59,7 +59,7 @@ The hub reaches remote machines over ssh, and its users work in the desktop app 
 
 ## Invariants
 
-- Hub start, status and probes never start Antigravity or read the macOS keychain; it runs only for a task or a model-list refresh the user asked for (`backend/hosts/bun/ai-subscriptions.ts`, `backend/features/deps/hub.ts`).
+- Hub start, status and probes never start Antigravity or read the macOS keychain; it runs only for a task or a model-list refresh the user asked for (`backend/features/ai/providers/subscription-runner.ts`, `backend/features/deps/hub.ts`).
 - A task runs on the entry and model its purpose names or fails; nothing chooses another.
 - A viewer (below `operate`) reaches no AI Assistant route or task; every read, task, dictation, install and cache clear is refused (`routes.ts`'s header, `VIEW_OPERATIONS` in `backend/kernel/access/types.ts`).
 

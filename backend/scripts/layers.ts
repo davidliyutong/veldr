@@ -8,7 +8,14 @@
 //   - a feature, which can be switched off, imports another only through
 //     that feature's wire protocol (a protocol.ts) or for its types
 //     (import type, export type), but for the deliberate foundations of
-//     ALLOWED.
+//     ALLOWED;
+//   - hosts/common/ never imports feature-private wire protocols
+//     (#shared/proto/hc/*, #shared/proto/chatproto/*), reaching terminals
+//     and chats through their exported control APIs instead;
+//   - hosts/bun/ never imports chat's internal machine modules
+//     (#features/chat/machine/{claude,codex,acp,host}/*), except the single
+//     worker entrypoint hosts/bun/state-worker.ts ->
+//     features/chat/machine/host/journal-worker.ts.
 //
 // Pre-existing cross-boundary imports are tracked in
 // `spec/allowlists/backend-layers.json` under the shrink-only rule: an entry
@@ -51,6 +58,13 @@ export function loadKnownLayerImports(repoRoot: string = DEFAULT_REPO_ROOT): rea
 
 /** Pre-existing cross-boundary imports loaded from `spec/allowlists/backend-layers.json`. */
 export const KNOWN: readonly string[] = loadKnownLayerImports(DEFAULT_REPO_ROOT);
+
+/** Feature-private wire protocol prefixes forbidden from hosts/common/. */
+const HOST_COMMON_FORBIDDEN_PROTOS = ['shared/proto/hc', 'shared/proto/chatproto'] as const;
+/** Chat's internal machine subdirectories forbidden from hosts/bun/. */
+const CHAT_MACHINE_INTERNAL_RE = /^features\/chat\/machine\/(?:claude|codex|acp|host)\//;
+/** Single worker-entrypoint exception for hosts/bun/ -> chat host internals. */
+const HOST_BUN_CHAT_INTERNAL_EXCEPTIONS = new Set(['hosts/bun/state-worker.ts -> features/chat/machine/host/journal-worker.ts']);
 
 export interface ImportRef {
   specifier: string;
@@ -144,6 +158,14 @@ export function checkLayers(
         const other = target.split('/')[1];
         if (other !== feature && !ref.typeOnly && posix.basename(target) !== 'protocol.ts' && !allowed[`${feature} -> ${other}`])
           reason = `feature ${feature} imports feature ${other} outside its protocol.ts (only types, or ALLOWED)`;
+      } else if (file.startsWith('hosts/common/') && HOST_COMMON_FORBIDDEN_PROTOS.some((p) => target === p || target.startsWith(`${p}/`))) {
+        reason = 'hosts/common/ imports feature-private wire protocol (use the feature’s exported control API instead)';
+      } else if (
+        file.startsWith('hosts/bun/') &&
+        CHAT_MACHINE_INTERNAL_RE.test(target) &&
+        !HOST_BUN_CHAT_INTERNAL_EXCEPTIONS.has(`${file} -> ${target}`)
+      ) {
+        reason = 'hosts/bun/ imports chat machine internals (use features/chat/machine/oneshot-runtime.ts instead)';
       }
       if (!reason) continue;
       const key = `${file} -> ${target}`;

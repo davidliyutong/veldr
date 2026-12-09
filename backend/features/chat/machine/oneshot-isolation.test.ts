@@ -3,7 +3,7 @@
 //
 // Evaluates locally installed subscription CLIs (`claude`, `codex`, `agy`,
 // `kimi`, `grok`) against ALL 6 invariants before a kind may be flipped to
-// `verified: true` in DEFAULT_SUBSCRIPTION_GATE (hosts/bun/ai-subscriptions.ts):
+// `verified: true` in DEFAULT_SUBSCRIPTION_GATE (features/ai/providers/subscription-runner.ts):
 //   1. Existing login works & tools disabled / refused
 //   2. MCP servers disabled (ignores user & project MCP configs)
 //   3. Hooks disabled (ignores user & project hooks)
@@ -24,7 +24,8 @@ import { allowConsole } from '#shared/testdata/console-guard.ts';
 import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
 import { SUBSCRIPTION_KINDS, type SubscriptionKind } from '#features/ai/providers/subscription.ts';
-import { createBunSubscriptionRunner, DEFAULT_SUBSCRIPTION_GATE } from '#hosts/bun/ai-subscriptions.ts';
+import { DEFAULT_SUBSCRIPTION_GATE } from '#features/ai/providers/subscription-runner.ts';
+import { createBunSubscriptionRunner } from '#hosts/bun/ai-subscriptions.ts';
 import { lookPath, type Env } from './host/env.ts';
 
 const STATE_TARGETS: Readonly<Record<SubscriptionKind, readonly string[]>> = {

@@ -93,7 +93,7 @@ export interface DependencyDoctorReport {
 
 /** Compiled baseline minimum CLI versions for subscription isolation gates:
  * each kind's oneShot (shared/agents/kinds.ts), as DEFAULT_SUBSCRIPTION_GATE
- * in hosts/bun/ai-subscriptions.ts reads it; an opt_in tier is not verified. */
+ * in features/ai/providers/subscription-runner.ts reads it; an opt_in tier is not verified. */
 export const COMPILED_SUBSCRIPTION_GATES: Readonly<Record<string, { readonly minVersion?: string; readonly verified?: boolean }>> =
   Object.freeze(
     Object.fromEntries(

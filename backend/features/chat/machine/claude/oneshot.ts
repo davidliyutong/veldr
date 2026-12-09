@@ -17,7 +17,7 @@ import { httpStatusCode, OneshotCode, oneshotFail } from '../oneshotfail.ts';
 import { modelOptionsOf } from './config.ts';
 import type { SdkModule, SdkSource } from './load.ts';
 import { AgentSpawn, Prompts, spawner } from './sdk.ts';
-import { claudeEnv } from './session.ts';
+import { claudeEnv } from './run.ts';
 
 const CLAUDE_ONESHOT_TIMING: StopTiming = { grace: 2000, term: 3000, drain: 1000 };
 const SDK_VARIABLE = 'CLAUDE_AGENT_SDK_VERSION';
