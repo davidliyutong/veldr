@@ -27,10 +27,6 @@
     {
       "key": "features/deps/hub.ts -> features/vscode/artifacts.ts",
       "reason": "Dependency hub routes read VS Code artifact pins directly"
-    },
-    {
-      "key": "features/terminals/hub.ts -> features/machines/settings.ts",
-      "reason": "Terminals hub reads machine settings helper directly"
     }
   ]
 }

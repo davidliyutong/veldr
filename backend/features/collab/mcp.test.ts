@@ -16,6 +16,7 @@ import { discard } from '#shared/lib/log.ts';
 import { collabFeature } from './hub.ts';
 import { COLLAB_TOOLS, handleMcpJsonRpc } from './mcp.ts';
 import { buildCollabTerminalBridge } from '#hosts/common/collab-bridge.ts';
+import { createTerminalControl } from '#features/terminals/control.ts';
 import { CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue } from '#shared/proto/agentproto/index.ts';
 import {
   DESKTOP_PRINCIPAL,
@@ -888,8 +889,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       localTarget: (addr: string) => addr,
     };
     const bridge = buildCollabTerminalBridge({
-      existing: () => fakeBackend as never,
-      shells: () => undefined,
+      control: createTerminalControl((m) => (m === 'local' ? (fakeBackend as never) : undefined)),
     } as never);
 
     // Each terminal is in the workspace whose tab holds it (the layout), whatever

@@ -6,10 +6,6 @@ import * as agentkinds from '#shared/agents/kinds.ts';
 import { bool, color, colorList, defineModule, enumOf, int, number, stringList, text, type Setting } from '../settings/index.ts';
 import { TOKEN_COLORS, TOKEN_MATERIALS, TOKEN_THEMES } from './tokens.ts';
 
-/** Read by the hub: whether the new terminals of an ssh machine get the
- * variables of its ssh session (SSH_CONNECTION, SSH_CLIENT). */
-export const SSH_ENV = 'terminal.sshEnv';
-
 /** The most terminals a page keeps attached while they are not shown: each
  * holds a stream and an emulator with its scrollback. */
 export const MAX_KEPT_TERMINALS = 64;
@@ -216,7 +212,6 @@ export const UI = defineModule({
     'terminal.optionIsMeta': bool({ owner: 'ui', default: false, section: 'terminal', group: 'behavior', order: 90 }),
     // LaTeX formulas in panes shown rendered under the pointer.
     'terminal.mathHover': bool({ owner: 'ui', default: true, section: 'terminal', group: 'behavior', order: 100 }),
-    [SSH_ENV]: bool({ owner: 'backend', default: true, scope: 'remote-machine', section: 'terminal', group: 'behavior', order: 105 }),
     'terminal.copyOnSelect': bool({ owner: 'ui', default: false, section: 'terminal', group: 'clipboard', order: 110 }),
     // What a program's clipboard write (OSC 52) does.
     'terminal.programClipboard': enumOf(['auto', 'ask', 'off'], {

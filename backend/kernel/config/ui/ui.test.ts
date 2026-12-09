@@ -60,7 +60,7 @@ describe('ui settings', () => {
     const muted: string[] = s.get('notifications.mutedAgents');
     expect([size, theme, muted]).toEqual([13, 'system', ['droid']]);
     expect([s.get('appearance.uiFontFamily'), s.get('appearance.uiCjkFontFamily'), s.get('terminal.cjkFontFamily')]).toEqual(['', '', '']);
-    expect(s.bool('terminal.sshEnv', 'm')).toBe(true);
+    expect(Object.values(UI.settings).every((d) => d.owner === 'ui')).toBe(true);
   });
 
   // The tokens read from spec/tokens.json are the values backend/scripts/tokens.ts

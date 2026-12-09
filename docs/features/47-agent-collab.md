@@ -79,7 +79,7 @@ No agent reads a mailbox: the hub delivers each message into its receiver's chat
 
 ## Invariants
 
-- The tools' background reads of terminals (`read_terminal`, `wait_for`) pass `lines: 0` and skip hidden terminals with `hidden()` (`backend/hosts/common/collab-bridge.ts`; AGENTS.md).
+- The tools' background reads of terminals (`read_terminal`, `wait_for`) pass `lines: 0` and skip hidden terminals with `hidden()` (`backend/features/terminals/control.ts`, wired by `backend/hosts/common/collab-bridge.ts`; AGENTS.md).
 - A call acts as a session only from the session's principal (`backend/features/collab/service/approvals.ts`).
 - The node writes each whole JSON reply to `collab.sock` before closing the connection, also one larger than the socket's send buffer (`endSocket` in `backend/features/collab/machine/mcp.ts`).
 - Every collaboration route and setting is `owner: 'backend'` (`backend/kernel/ownership.ts`).

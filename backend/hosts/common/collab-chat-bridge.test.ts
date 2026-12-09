@@ -7,7 +7,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { waitFor } from '#kernel/testing.ts';
-import type { ChatFeature } from '#features/chat/hub.ts';
 import { rig, testChat, type Rig } from '#features/chat/testing.ts';
 import { buildCollabChatBridge } from './collab-bridge.ts';
 
@@ -20,7 +19,7 @@ const ID = chat.newChatID();
 const setup = async () => {
   const r = await rig({ host: (h) => h.chats.set(ID, testChat({ id: ID, kind: 'claude' })) });
   rigs.push(r);
-  const bridge = buildCollabChatBridge({ switchboard: () => r.board } as unknown as ChatFeature);
+  const bridge = buildCollabChatBridge(r.feature);
   return { r, bridge };
 };
 
