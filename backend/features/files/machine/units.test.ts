@@ -1,11 +1,23 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { tempHome } from '#machine/testing.ts';
 import { revealCommand, systemProgram } from './reveal.ts';
 import { escapePath, mountTop, mountTrash, trashFreedesktop, trashMac } from './trash.ts';
 import { copyFile, copyTree, removeTree } from './tree.ts';
 import { within } from './guard.ts';
+import { target } from './save.ts';
 
 const h = tempHome();
 afterAll(() => h.remove());
@@ -180,5 +192,32 @@ describe('the file manager', () => {
     writeFileSync(join(plain, 'xdg-open'), '#!/bin/sh\n', { mode: 0o644 });
     expect(systemProgram('xdg-open', [plain])).toBe('');
     expect(readdirSync(plain)).toEqual(['xdg-open']);
+  });
+});
+
+describe('target', () => {
+  test('keeps the name asked for of a hard-linked file, follows symbolic links, and says what is missing', async () => {
+    const dir = realpathSync(fresh());
+    const a = join(dir, 'a.txt');
+    writeFileSync(a, 'x');
+    // macOS's realpath(3) may name another hard link of the file.
+    linkSync(a, join(dir, 'b.txt'));
+    expect(await target(a)).toBe(a);
+    expect(await target(join(dir, 'b.txt'))).toBe(join(dir, 'b.txt'));
+    // A link to a link, and a link through a linked directory.
+    symlinkSync('a.txt', join(dir, 'l1'));
+    symlinkSync(join(dir, 'l1'), join(dir, 'l2'));
+    expect(await target(join(dir, 'l2'))).toBe(a);
+    symlinkSync(dir, join(dir, 'same'));
+    expect(await target(join(dir, 'same', 'l1'))).toBe(a);
+    // A new file, also in a directory not made yet.
+    expect(await target(join(dir, 'new.txt'))).toBe(join(dir, 'new.txt'));
+    expect(await target(join(dir, 'no', 'new.txt'))).toBe(join(dir, 'no', 'new.txt'));
+    // A link to nothing, and a loop.
+    symlinkSync('gone', join(dir, 'dangling'));
+    await expect(target(join(dir, 'dangling'))).rejects.toMatchObject({ code: 'not_found' });
+    symlinkSync('loop2', join(dir, 'loop1'));
+    symlinkSync('loop1', join(dir, 'loop2'));
+    await expect(target(join(dir, 'loop1'))).rejects.toBeDefined();
   });
 });

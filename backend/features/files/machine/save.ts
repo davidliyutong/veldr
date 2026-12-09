@@ -16,7 +16,19 @@
 // (the caller resolves it); the link stays.
 import { randomBytes } from 'node:crypto';
 import { close, constants, fchmod, fstat, fstatSync, fsync, ftruncate, lstatSync, read, unlinkSync, write, type Stats } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, realpath, rename as renameAsync, stat, unlink, type FileHandle } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readlink,
+  realpath,
+  rename as renameAsync,
+  stat,
+  unlink,
+  type FileHandle,
+} from 'node:fs/promises';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Fail } from '#shared/lib/fail.ts';
@@ -159,14 +171,27 @@ export async function precondition(p: string, w: Expect): Promise<void> {
 }
 
 /** The file a symbolic link at p names (which may not exist yet): p's real
- * path, or p itself when nothing is there. */
+ * path, or p itself when nothing is there. Only the directory goes through
+ * realpath: macOS's realpath(3) of a file with several hard links may give
+ * another link's name, so the last name stays the one asked for, followed
+ * here only when it is a symbolic link. */
 export async function target(p: string): Promise<string> {
+  let real: string;
   try {
-    return await realpath(p);
+    real = posix.join(await realpath(posix.dirname(p)), posix.basename(p));
   } catch (e) {
-    if (errCode(e) === 'ENOENT' && !(await lstatOrNull(p))) return p; // a new file
+    if (errCode(e) === 'ENOENT' && !(await lstatOrNull(p))) return p; // a new file in a new directory
     throw codeOf(e);
   }
+  const fi = await lstatOrNull(real);
+  if (!fi) return p; // a new file
+  if (!fi.isSymbolicLink()) return real;
+  try {
+    await stat(real); // a link to nothing, or a loop, as realpath would say; else the chain ends
+  } catch (e) {
+    throw codeOf(e);
+  }
+  return target(posix.resolve(posix.dirname(real), await readlink(real)));
 }
 
 /** Makes what src holds the content of the file p (its real path: the
