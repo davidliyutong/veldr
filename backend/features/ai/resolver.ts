@@ -1,0 +1,303 @@
+// Provider, subscription, local-model, and speech resolution for the Hub AI
+// Assistant. Separates purpose/engine readiness and pricing heuristics from
+// HTTP route registration so resolution rules can be unit-tested directly.
+import { ProviderFail, type ProviderInfo } from '#features/providers/errors.ts';
+import { parsePurpose } from '#features/providers/purpose.ts';
+import type { Registry } from '#features/providers/registry.ts';
+import { isApiEntry, type Entry } from '#features/providers/types.ts';
+import { Fail } from '#kernel/fail.ts';
+import type { ConcurrencyLane } from './limits.ts';
+import { modelById, type CatalogModel } from './models/catalog.ts';
+import type { ModelManager } from './models/manager.ts';
+import type { LlamaWorkerManager } from './native/llama.ts';
+import type { SpeechModels, SpeechWorkerManager } from './native/speech.ts';
+import type { TaskAvailability } from './protocol.ts';
+import {
+  DEFAULT_SUBSCRIPTION_ISOLATION,
+  SUBSCRIPTION_KINDS,
+  type SubscriptionIsolation,
+  type SubscriptionRunner,
+  type SubscriptionStatus,
+} from './providers/subscription.ts';
+import type { GenerateRequest, GenerateResult } from './providers/types.ts';
+import { taskPurpose, type AiTextTask } from './settings.ts';
+
+/** What a text task runs on: the entry and model its purpose names. */
+export interface TextExec {
+  provider: string;
+  providerType: Entry['type'];
+  isolation?: SubscriptionIsolation;
+  model: string;
+  /** What it sends leaves this computer. */
+  cloud: boolean;
+  /** The pricing table's provider (shared/pricing), '' when unknown. */
+  pricing: string;
+  invoke: (req: GenerateRequest) => Promise<GenerateResult>;
+  lane: ConcurrencyLane;
+}
+
+export type TextResolution =
+  | { ok: true; exec: TextExec }
+  | { ok: false; fail: Fail; provider: string; providerType?: Entry['type']; isolation?: SubscriptionIsolation; model: string };
+
+export type CompleteResolution =
+  | { ok: true; entry: Entry; model: string; local?: { spec: CatalogModel; path: string; version: string } }
+  | { ok: false; fail: Fail; entry?: Entry; model: string };
+
+export interface AiLanes {
+  readonly cloud: ConcurrencyLane;
+  readonly subscription: ConcurrencyLane;
+  readonly local: ConcurrencyLane;
+}
+
+export interface AiResolverDeps {
+  registry: Registry;
+  subscriptions?: SubscriptionRunner;
+  models: ModelManager;
+  llama: LlamaWorkerManager;
+  speech: SpeechWorkerManager;
+}
+
+export interface AiResolver {
+  subscriptionStatuses(signal: AbortSignal): Promise<Map<string, SubscriptionStatus>>;
+  resolveText(
+    task: AiTextTask,
+    signal: AbortSignal,
+    getSubs?: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>>,
+  ): Promise<TextResolution>;
+  taskStatus(
+    task: AiTextTask,
+    signal: AbortSignal,
+    getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>>,
+  ): Promise<TaskAvailability>;
+  resolveComplete(): Promise<CompleteResolution>;
+  speechReady(): { ok: true } | { ok: false; code: string };
+  resolveSpeechModels(): SpeechModels | undefined;
+}
+
+/** The pricing table's provider key (`shared/pricing`), or '' when unknown. */
+export function pricingOf(e: Entry): string {
+  if (e.type === 'openai') return 'openai';
+  if (e.type === 'anthropic') return 'anthropic';
+  if (e.type === 'gemini') return 'gemini';
+  if (e.type === 'agent') return `sub_${e.kind}`;
+  if (e.type === 'openai-compatible') {
+    const where = `${e.baseUrl} ${e.name}`.toLowerCase();
+    if (where.includes('generativelanguage.googleapis.com') || where.includes('gemini')) return 'gemini';
+    if (where.includes('moonshot') || where.includes('kimi')) return 'kimi';
+    if (where.includes('x.ai') || where.includes('grok')) return 'grok';
+    if (where.includes('api.openai.com')) return 'openai';
+    if (where.includes('api.anthropic.com')) return 'anthropic';
+  }
+  return '';
+}
+
+/** The entry and model a purpose's resolution names. */
+function infoOf(d: { provider?: string; model?: string }): ProviderInfo {
+  return {
+    ...(d.provider ? { id: d.provider } : {}),
+    ...(d.model ? { model: d.model } : {}),
+  };
+}
+
+/** A subscription's failure as a provider's, naming its entry and model
+ * (its code, message and what the agent said kept). */
+const ofEntry =
+  (info: ProviderInfo) =>
+  (e: unknown): never => {
+    if (e instanceof Fail && !(e instanceof ProviderFail)) {
+      throw new ProviderFail(e.code, e.status, info, { message: e.message, detail: e.detail });
+    }
+    throw e;
+  };
+
+function failed(
+  code: string,
+  status: number,
+  e: { id?: string; type?: Entry['type'] } | undefined,
+  model: string,
+  detail?: string,
+  isolation?: SubscriptionIsolation,
+): TextResolution {
+  return {
+    ok: false,
+    fail: new ProviderFail(code, status, { ...(e?.id ? { id: e.id } : {}), ...(model ? { model } : {}) }, detail ? { detail } : {}),
+    provider: e?.id ?? '',
+    providerType: e?.type,
+    ...(isolation ? { isolation } : {}),
+    model,
+  };
+}
+
+export function createAiResolver(deps: AiResolverDeps, lanes: AiLanes): AiResolver {
+  async function subscriptionStatuses(signal: AbortSignal): Promise<Map<string, SubscriptionStatus>> {
+    const map = new Map<string, SubscriptionStatus>();
+    if (!deps.subscriptions) {
+      const win = process.platform === 'win32';
+      for (const kind of SUBSCRIPTION_KINDS) {
+        map.set(kind, {
+          kind,
+          supportedPlatform: !win,
+          isolation: DEFAULT_SUBSCRIPTION_ISOLATION[kind],
+          verified: false,
+          available: false,
+          reason: win ? 'unsupported_os' : 'isolation_unverified',
+        });
+      }
+      return map;
+    }
+    const list = await deps.subscriptions.probe(signal);
+    for (const s of list) map.set(s.kind, s);
+    return map;
+  }
+
+  /** The local engine's model file of a role, or why not. */
+  function localModel(id: string, role: CatalogModel['role']): { spec: CatalogModel; path: string; version: string } | string {
+    if (!deps.llama.status().available) return 'engine_unavailable';
+    const spec = modelById(id);
+    if (!spec || spec.role !== role) return 'model_unavailable';
+    const file = deps.models.installedFile(spec.id);
+    if (!file) return 'model_not_installed';
+    return { spec, path: file.path, version: file.version };
+  }
+
+  async function resolveText(
+    task: AiTextTask,
+    signal: AbortSignal,
+    getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>> = subscriptionStatuses,
+  ): Promise<TextResolution> {
+    const r = await deps.registry.resolve(taskPurpose(task));
+    if (!r.ok) {
+      const e = r.detail.provider ? deps.registry.get(r.detail.provider) : undefined;
+      const isolation =
+        e?.type === 'agent' ? (deps.subscriptions?.isolation?.(e.kind) ?? DEFAULT_SUBSCRIPTION_ISOLATION[e.kind]) : undefined;
+      return {
+        ok: false,
+        fail: new ProviderFail(r.code, r.status, infoOf(r.detail)),
+        provider: r.detail.provider ?? '',
+        providerType: e?.type,
+        ...(isolation ? { isolation } : {}),
+        model: r.detail.model ?? '',
+      };
+    }
+    const e = r.entry;
+    const base = { provider: e.id, providerType: e.type, model: r.model, pricing: pricingOf(e) };
+    if (isApiEntry(e)) {
+      return { ok: true, exec: { ...base, cloud: true, lane: lanes.cloud, invoke: (req) => deps.registry.generate(e.id, req) } };
+    }
+    if (e.type === 'agent') {
+      const runner = deps.subscriptions;
+      const st = (await getSubs(signal)).get(e.kind);
+      const isolation = st?.isolation ?? runner?.isolation?.(e.kind) ?? DEFAULT_SUBSCRIPTION_ISOLATION[e.kind];
+      if (!runner || !st?.available) {
+        const detail =
+          st?.detail ??
+          (st?.reason === 'version_unsupported' && st.minVersion
+            ? `detected=${st.version ?? 'unknown'} required>=${st.minVersion}`
+            : undefined);
+        return failed(st?.reason ?? 'provider_unavailable', 503, e, r.model, detail, isolation);
+      }
+      const info: ProviderInfo = { id: e.id, ...(r.model ? { model: r.model } : {}) };
+      return {
+        ok: true,
+        exec: {
+          ...base,
+          isolation,
+          cloud: true,
+          lane: lanes.subscription,
+          invoke: (req) => runner.run({ ...req, kind: e.kind }).catch(ofEntry(info)),
+        },
+      };
+    }
+    const m = localModel(r.model, 'text');
+    if (typeof m === 'string') return failed(m, m === 'model_unavailable' ? 400 : 503, e, r.model);
+    return {
+      ok: true,
+      exec: { ...base, cloud: false, lane: lanes.local, invoke: (req) => deps.llama.generateText({ ...req, modelPath: m.path }) },
+    };
+  }
+
+  /** The readiness of a task as /status reports it. */
+  async function taskStatus(
+    task: AiTextTask,
+    signal: AbortSignal,
+    getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>>,
+  ): Promise<TaskAvailability> {
+    const r = await resolveText(task, signal, getSubs);
+    if (r.ok) {
+      return {
+        ready: true,
+        provider: r.exec.provider,
+        providerType: r.exec.providerType,
+        ...(r.exec.isolation ? { isolation: r.exec.isolation } : {}),
+        model: r.exec.model,
+        cloud: r.exec.cloud,
+      };
+    }
+    return {
+      ready: false,
+      provider: r.provider,
+      ...(r.providerType ? { providerType: r.providerType } : {}),
+      ...(r.isolation ? { isolation: r.isolation } : {}),
+      model: r.model,
+      reason: r.fail.code,
+      cloud: r.providerType !== undefined && r.providerType !== 'local',
+    };
+  }
+
+  /** What inline completion uses: an API entry's FIM endpoint or a local model. */
+  async function resolveComplete(): Promise<CompleteResolution> {
+    const r = await deps.registry.resolve(taskPurpose('complete'));
+    if (!r.ok) return { ok: false, fail: new ProviderFail(r.code, r.status, infoOf(r.detail)), model: r.detail.model ?? '' };
+    if (r.entry.type === 'local') {
+      const m = localModel(r.model, 'fim');
+      if (typeof m === 'string') {
+        return {
+          ok: false,
+          fail: new ProviderFail(m, m === 'model_unavailable' ? 400 : 503, { id: r.entry.id, model: r.model }),
+          entry: r.entry,
+          model: r.model,
+        };
+      }
+      return { ok: true, entry: r.entry, model: r.model, local: m };
+    }
+    if (!isApiEntry(r.entry)) {
+      return {
+        ok: false,
+        fail: new ProviderFail('model_unavailable', 400, { id: r.entry.id, model: r.model }),
+        entry: r.entry,
+        model: r.model,
+      };
+    }
+    return { ok: true, entry: r.entry, model: r.model };
+  }
+
+  function resolveSpeechModels(): SpeechModels | undefined {
+    const vad = deps.models.installedFile('silero-vad');
+    const asr = deps.models.installedFile('sensevoice-int8', 'main');
+    const tokens = deps.models.installedFile('sensevoice-int8', 'tokens');
+    if (!vad || !asr || !tokens) return undefined;
+    return { vadModel: vad.path, asrModel: asr.path, tokens: tokens.path };
+  }
+
+  /** Whether dictation is chosen and its models are there. */
+  function speechReady(): { ok: true } | { ok: false; code: string } {
+    const v = parsePurpose(deps.registry.purposeValue(taskPurpose('speech')));
+    if (!v) return { ok: false, code: 'not_configured' };
+    const e = deps.registry.get(v.provider);
+    if (!e || e.type !== 'local') return { ok: false, code: 'provider_missing' };
+    if (!e.enabled) return { ok: false, code: 'provider_disabled' };
+    if (!deps.speech.status().available) return { ok: false, code: 'engine_unavailable' };
+    if (!resolveSpeechModels()) return { ok: false, code: 'model_not_installed' };
+    return { ok: true };
+  }
+
+  return {
+    subscriptionStatuses,
+    resolveText,
+    taskStatus,
+    resolveComplete,
+    speechReady,
+    resolveSpeechModels,
+  };
+}

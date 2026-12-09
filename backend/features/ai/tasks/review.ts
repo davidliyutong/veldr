@@ -22,8 +22,16 @@ import {
   type ReviewRunResponse,
 } from '../protocol.ts';
 import { buildReviewPrompt, PROMPT_VERSION, stripThinkingBlocks } from '../prompts.ts';
-import type { ReviewExecContext } from '../routes.ts';
+import type { GenerateRequest, GenerateResult } from '../providers/types.ts';
 import type { AiPersistence, ReviewCacheEntry } from '../store.ts';
+
+export interface ReviewExecContext {
+  /** The registry entry's id. */
+  provider: string;
+  model: string;
+  signal: AbortSignal;
+  generate: (req: GenerateRequest) => Promise<GenerateResult>;
+}
 
 const REVIEW_JSON_SCHEMA = {
   name: 'git_hunk_review',
