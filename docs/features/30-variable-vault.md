@@ -64,7 +64,7 @@ An export file is sealed under Argon2id of a passphrase of its own, at least 12 
 
 ### The MCP server
 
-Agents' configurations name `<data dir>/bin/<slug>-mcp`, a script running the link of the host's platform, so the path survives updates and shared homes ([40](40-shared-homes.md); `backend/machine/vault.ts`). `run_with_env`'s command runs in a process group killed with the command or the server, SIGKILL included (`machine/run.ts`).
+Agents' configurations name `<data dir>/bin/<slug>-mcp`, a script running the link of the host's platform, so the path survives updates and shared homes ([40](40-shared-homes.md); `backend/features/vault/machine/link.ts`). `run_with_env`'s command runs in a process group killed with the command or the server, SIGKILL included (`machine/run.ts`).
 
 ## Invariants
 

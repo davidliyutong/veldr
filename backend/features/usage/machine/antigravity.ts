@@ -20,6 +20,7 @@
 // its own killed after agyMs and once it exited (run.ts).
 import { lstat, readdir, readFile, readlink, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
+import { lookPath as lookPathIn } from '#shared/host/path.ts';
 import {
   MODEL,
   MONTHLY,
@@ -529,20 +530,15 @@ export function parseAntigravity(a: Account, m: Record<string, unknown>, now = 0
 
 /** The PATH of the agent's environment, then where installers put
  * programs a login shell would add. */
-async function lookPath(e: UsageEnv, name: string): Promise<string | null> {
-  const dirs = (e.env.PATH ?? '').split(':');
-  dirs.push(posix.join(e.home, '.local/bin'), posix.join(e.home, 'bin'), posix.join(e.home, '.antigravity/bin'), ...e.programs.extraPath);
-  for (const d of dirs) {
-    if (!d || !posix.isAbsolute(d)) continue;
-    const p = posix.join(d, name);
-    try {
-      const st = await stat(p);
-      if (st.isFile() && st.mode & 0o111) return p;
-    } catch {
-      // not there
-    }
-  }
-  return null;
+function lookPath(e: UsageEnv, name: string): Promise<string | null> {
+  return lookPathIn(name, e.env.PATH ?? '', {
+    extraDirs: [
+      posix.join(e.home, '.local/bin'),
+      posix.join(e.home, 'bin'),
+      posix.join(e.home, '.antigravity/bin'),
+      ...e.programs.extraPath,
+    ],
+  });
 }
 
 /** agy's answer: a manual refresh (force) runs agy immediately; an active

@@ -9,6 +9,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, rename, rm, utimes, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readRegular } from '#shared/host/regular.ts';
 import { read as readUserFile, write as writeUserFile } from '#shared/host/userfile.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import {
@@ -105,35 +106,6 @@ export function verifyArtifactDigest(bytes: Uint8Array, expected: ExpectedDigest
   return { ok: true, sha256: gotSha256, integrity: gotIntegrity };
 }
 
-/** Opens a regular file without blocking on FIFOs/devices and reads up to max bytes; null if ENOENT. */
-async function readRegularFile(path: string, max: number): Promise<Buffer | null> {
-  let fh: FileHandle;
-  try {
-    fh = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw e;
-  }
-  try {
-    const st = await fh.stat();
-    if (!st.isFile()) throw new Error(`${path}: not a regular file`);
-    if (st.size > max) throw new Error(`${path}: exceeds ${max} bytes`);
-    const parts: Buffer[] = [];
-    let total = 0;
-    for (;;) {
-      const chunk = Buffer.allocUnsafe(256 << 10);
-      const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-      if (total > max) throw new Error(`${path}: exceeds ${max} bytes`);
-      parts.push(chunk.subarray(0, bytesRead));
-    }
-    return Buffer.concat(parts, total);
-  } finally {
-    await fh.close().catch(() => {});
-  }
-}
-
 async function ensurePrivateDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   if (process.platform === 'win32') return;
@@ -226,7 +198,7 @@ export class ArtifactStore {
     const dest = this.pathOf(namespace, filename);
     let buf: Buffer | null;
     try {
-      buf = await readRegularFile(dest, MAX_ARTIFACT_BYTES);
+      buf = await readRegular(dest, MAX_ARTIFACT_BYTES);
     } catch (e) {
       this.logger?.(`artifacts: refusing ${namespace}/${filename}: ${(e as Error).message}`);
       await rm(dest, { force: true }).catch(() => {});

@@ -16,7 +16,6 @@ import {
   chmodSync,
   closeSync,
   copyFileSync,
-  createReadStream,
   existsSync,
   linkSync,
   lstatSync,
@@ -35,6 +34,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import { detectHostAiRuntimePlatform } from '../shared/ai-runtime/manifest.ts';
+import { sha256File } from '../shared/host/checksum.ts';
 import { SLUG } from '../shared/lib/brand.ts';
 import {
   ALL_SUBMODULES,
@@ -60,14 +60,8 @@ type CoreSubmoduleKind = (typeof CORE_SUBMODULES)[number];
 
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
-/** Streams a file from disk into SHA-256 without buffering large archives in RAM. */
-export async function sha256File(path: string): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(path)) {
-    hash.update(chunk as Buffer);
-  }
-  return hash.digest('hex');
-}
+/** Streams a regular file from disk into SHA-256 without buffering large archives in RAM. */
+export { sha256File };
 
 function writeAtomic(path: string, data: Uint8Array, mode = 0o644): void {
   mkdirSync(dirname(path), { recursive: true });

@@ -3,7 +3,7 @@
 // starts on a machine and speaks to over stdio (JSON-RPC 2.0, one message
 // per line). It asks the hub for variables through the agent's
 // <run>/vault.sock, which relays each connection to the hub (op vault,
-// #machine/vault.ts); the hub decides what the machine may read
+// #features/vault/machine/socket.ts); the hub decides what the machine may read
 // (docs/features/30-variable-vault.md).
 //
 // The protocol is the official MCP TypeScript SDK's

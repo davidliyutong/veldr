@@ -1,30 +1,23 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
 import { existsSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Reader } from '#shared/lib/streamio.ts';
-import { Op, readLine, writeLine, type Header, type VaultResponse } from '#shared/proto/agentproto/index.ts';
-import type { Session } from '#kernel/machines/transport/session.ts';
-import { Agent } from './agent.ts';
-import { discard } from '#shared/lib/log.ts';
-import { activeDirWatcherCount, inode, serveSocket, socketWatchHooks } from './sockets.ts';
-import { rig, until, type Rig } from './testing.ts';
 import { runDir } from '#shared/host/hostdirs.ts';
 import { dataDir } from '#shared/lib/brand.ts';
-import {
-  MCP_LINK_NAME,
-  MCP_LINK_SCRIPT,
-  isMcpLink,
-  linkMCP,
-  mcpSocketPath,
-  mergeLists,
-  platformLink,
-  processChain,
-  vaultRefusal,
-} from './vault.ts';
+import { discard } from '#shared/lib/log.ts';
+import { Reader } from '#shared/lib/streamio.ts';
+import { Op, readLine, writeLine, type Header, type VaultResponse } from '#shared/proto/agentproto/index.ts';
+import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
+import type { Session } from '#kernel/machines/transport/session.ts';
+import { Agent } from '#machine/agent.ts';
+import { inode } from '#machine/sockets.ts';
+import { rig, until, type Rig } from '#machine/testing.ts';
+import { vaultMachine } from './machine.ts';
+import { MCP_LINK_NAME, MCP_LINK_SCRIPT, isMcpLink, linkMCP, mcpSocketPath, platformLink } from './machine/link.ts';
+import { mergeLists, processChain, vaultRefusal } from './machine/socket.ts';
+import { VAULT_SOCKET } from './protocol.ts';
 
 let r: Rig | undefined;
 afterEach(async () => {
@@ -66,11 +59,11 @@ async function ask(sock: string, req: unknown): Promise<VaultResponse> {
   return resp;
 }
 
-const sockOf = (rr: Rig) => join(rr.dirs.run, 'vault.sock');
+const sockOf = (rr: Rig) => join(rr.dirs.run, VAULT_SOCKET);
 
 describe('the vault socket', () => {
   test('relays a request to the hub with the process chain the kernel names', async () => {
-    r = await rig();
+    r = await rig({ features: [vaultMachine({ socketWatchMs: 50 })] });
     const seen = hub(r.session, () => ({ ok: true, values: { A: '1' } }));
     await until(() => existsSync(sockOf(r!)), 'the vault socket');
     const resp = await ask(sockOf(r), { tool: 'get', names: ['A'], client: 'claims-anything' });
@@ -82,7 +75,7 @@ describe('the vault socket', () => {
   });
 
   test('asks every hub: the first grant answers, lists merge, refusals rank', async () => {
-    r = await rig();
+    r = await rig({ features: [vaultMachine({ socketWatchMs: 50 })] });
     const second = r.connect('hub-2');
     hub(r.session, (req) =>
       req.tool === 'list' ? { ok: true, variables: [{ name: 'A' }, { name: 'B' }] } : { ok: false, code: 'vault_locked' },
@@ -108,7 +101,7 @@ describe('the vault socket', () => {
   });
 
   test('without a hub a request is unavailable', async () => {
-    r = await rig();
+    r = await rig({ features: [vaultMachine({ socketWatchMs: 50 })] });
     r.session.close();
     await until(() => r!.agent.liveSessions().length === 0, 'the session to end');
     await until(() => existsSync(sockOf(r!)), 'the vault socket');
@@ -116,55 +109,22 @@ describe('the vault socket', () => {
   });
 
   extended('the newest agent of the instance takes the socket over, and the other serves it again once it is free', async () => {
-    r = await rig();
+    r = await rig({ features: [vaultMachine({ socketWatchMs: 50 })] });
     await until(() => existsSync(sockOf(r!)), 'the vault socket');
     const first = inode(sockOf(r));
-    const other = new Agent({ instance: '', dirs: r.dirs, logger: discard, features: [], socketWatchMs: 50 });
+    const other = new Agent({
+      instance: '',
+      dirs: r.dirs,
+      logger: discard,
+      features: [vaultMachine({ socketWatchMs: 50 })],
+      socketWatchMs: 50,
+    });
     await until(() => inode(sockOf(r!)) !== first && inode(sockOf(r!)) !== null, 'the newer agent to take the socket');
     const taken = inode(sockOf(r));
     await new Promise((res) => setTimeout(res, 200));
     expect(inode(sockOf(r))).toBe(taken); // the first does not take it back while it is served
     await other.close();
     await until(() => inode(sockOf(r!)) !== null && inode(sockOf(r!)) !== taken, 'the first agent to serve it again');
-  });
-
-  test('serveSocket shares one directory watcher per run dir, closes on abort, and falls back when fs.watch throws', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'sock-watch-'));
-    try {
-      const baseline = activeDirWatcherCount();
-      const ac = new AbortController();
-      const s1 = join(dir, 'a.sock');
-      const s2 = join(dir, 'b.sock');
-      const p1 = serveSocket('a', s1, (c) => c.destroy(), { signal: ac.signal, logger: discard, everyMs: 60_000 });
-      const p2 = serveSocket('b', s2, (c) => c.destroy(), { signal: ac.signal, logger: discard, everyMs: 60_000 });
-      await until(() => existsSync(s1) && existsSync(s2), 'both sockets listening');
-      // Both sockets in the same directory share one FSWatcher.
-      expect(activeDirWatcherCount()).toBe(baseline + 1);
-      ac.abort();
-      await Promise.all([p1, p2]);
-      expect(activeDirWatcherCount()).toBe(baseline);
-
-      // Fallback to polling when fs.watch throws.
-      const origWatch = socketWatchHooks.watch;
-      socketWatchHooks.watch = () => {
-        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
-      };
-      try {
-        const ac2 = new AbortController();
-        const s3 = join(dir, 'c.sock');
-        const p3 = serveSocket('c', s3, (c) => c.destroy(), { signal: ac2.signal, logger: discard, everyMs: 25 });
-        await until(() => existsSync(s3), 'fallback socket listening');
-        expect(activeDirWatcherCount()).toBe(baseline);
-        rmSync(s3, { force: true });
-        await until(() => existsSync(s3), 'fallback poll re-binds after unlink');
-        ac2.abort();
-        await p3;
-      } finally {
-        socketWatchHooks.watch = origWatch;
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   test('a connection whose peer is another user, or whose credentials cannot be read, is refused', async () => {
@@ -175,7 +135,7 @@ describe('the vault socket', () => {
       },
     ]) {
       const logs: string[] = [];
-      r = await rig({ peerCred, logger: (l) => logs.push(l) });
+      r = await rig({ features: [vaultMachine({ socketWatchMs: 50, peerCred })], logger: (l) => logs.push(l) });
       const seen = hub(r.session, () => ({ ok: true, values: { A: '1' } }));
       await until(() => existsSync(sockOf(r!)), 'the vault socket');
       await expect(ask(sockOf(r), { tool: 'get', names: ['A'] })).rejects.toThrow();
@@ -198,7 +158,7 @@ describe("the MCP command's link", () => {
   // TestSocketPath: the data directory holding the command, or the
   // instance's: its runtime directory on this host.
   test('the socket of the data directory the link is in, else of the instance', () => {
-    const run = (base: string) => join(runDir(base), 'vault.sock');
+    const run = (base: string) => join(runDir(base), VAULT_SOCKET);
     expect(mcpSocketPath(`/home/u/.x-dev/bin/${MCP_LINK_NAME}`, '/home/u', '')).toBe(run('/home/u/.x-dev'));
     expect(mcpSocketPath(`/home/u/.x-dev/bin/${platformLink('Linux', 'x86_64')}`, '/home/u', '')).toBe(run('/home/u/.x-dev'));
     const byInstance = run(join('/home/u', dataDir('dev')));
@@ -251,7 +211,14 @@ extendedDescribe("the MCP command's link (process execution)", () => {
   test('the agent links its executable when it starts', async () => {
     const t = tmp();
     const dirs = { home: t, base: join(t, '.x'), host: join(t, '.x', 'hosts', 'h'), run: join(t, 'run') };
-    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, mcpExe: programAt(t, 'agent') });
+    const agent = new Agent({
+      instance: '',
+      dirs,
+      logger: discard,
+      features: [vaultMachine({ socketWatchMs: 50 })],
+      socketWatchMs: 50,
+      exe: programAt(t, 'agent'),
+    });
     try {
       await until(() => existsSync(join(dirs.base, 'bin', MCP_LINK_NAME)), 'the MCP command');
       await until(() => existsSync(hostLink(join(dirs.base, 'bin'))), 'its link');

@@ -6,10 +6,11 @@
 // of gigabytes of logs never holds the thread for more than a chunk's
 // lines (one line is at most MAX_LINE). Lines longer than MAX_LINE (a
 // tool's output) carry no usage and are skipped.
-import { constants, createReadStream } from 'node:fs';
-import { open, readdir, type FileHandle } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { readdir, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { createGunzip } from 'node:zlib';
+import { NotRegular, openRegular as openRegularStat } from '#shared/host/regular.ts';
 
 /** Bounds a log line. */
 export const MAX_LINE = 16 << 20;
@@ -17,28 +18,14 @@ export const MAX_LINE = 16 << 20;
 const CHUNK = 1 << 20;
 
 /** A file that is not a regular file. */
-export class NotRegular extends Error {
-  constructor() {
-    super('not a regular file');
-    this.name = 'NotRegular';
-  }
-}
+export { NotRegular };
 
 /** Opens a regular file for reading without blocking: a FIFO or a device
  * at the name, also one swapped in after it was looked at, is refused
  * (NotRegular) once open. With noFollow, refuses symlinks at the final
  * component; with uid >= 0, refuses files owned by another user. */
 export async function openRegular(p: string, o: { noFollow?: boolean; uid?: number } = {}): Promise<FileHandle> {
-  const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY | (o.noFollow ? (constants.O_NOFOLLOW ?? 0) : 0);
-  const fh = await open(p, flags);
-  try {
-    const st = await fh.stat();
-    if (st.isFile() && (o.uid === undefined || o.uid < 0 || st.uid === o.uid)) return fh;
-  } catch {
-    // refused below
-  }
-  await fh.close();
-  throw new NotRegular();
+  return (await openRegularStat(p, o)).fh;
 }
 
 /** The regular files below root whose path relative to it match, without

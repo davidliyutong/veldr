@@ -17,9 +17,9 @@
 // install is audited (chat.sdk_install): the machine, where its copy came
 // from, whether it was installed.
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { mkdir, open, rename, rm, utimes, writeFile, type FileHandle } from 'node:fs/promises';
+import { mkdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readRegular } from '#shared/host/regular.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { redactURLs, shownURL, downloadURLRefusal } from '#shared/lib/urls.ts';
@@ -104,36 +104,8 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 const isTimeout = (reason: unknown): boolean => (reason as { name?: unknown } | null)?.name === 'TimeoutError';
 
 /** The bytes of the regular file at p, at most max; null when there is none.
- * The file is opened without blocking (a FIFO or a device there answers at
- * once rather than waiting for a writer) and read only when it is a regular
- * file. */
-export async function readRegular(p: string, max: number): Promise<Buffer | null> {
-  let fh: FileHandle;
-  try {
-    fh = await open(p, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw e;
-  }
-  try {
-    const st = await fh.stat();
-    if (!st.isFile()) throw new Error('not a regular file');
-    if (st.size > max) throw new Error(`larger than ${max} bytes`);
-    const parts: Buffer[] = [];
-    let n = 0;
-    for (;;) {
-      const b = Buffer.allocUnsafe(256 << 10);
-      const { bytesRead } = await fh.read(b, 0, b.length, null);
-      if (bytesRead === 0) break;
-      n += bytesRead;
-      if (n > max) throw new Error(`larger than ${max} bytes`);
-      parts.push(b.subarray(0, bytesRead));
-    }
-    return Buffer.concat(parts, n);
-  } finally {
-    await fh.close().catch(() => {});
-  }
-}
+ * Re-exported from #shared/host/regular.ts. */
+export { readRegular };
 
 /** The hub's tarball and where it came from. */
 interface HubTarball {

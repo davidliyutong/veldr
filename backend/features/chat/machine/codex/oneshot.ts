@@ -8,21 +8,10 @@
 // request, empty 0700 scratch directory, and graceful shutdown so no rollouts,
 // config.toml mutations, or shell snapshots remain on disk. The models Codex
 // offers are read the same way (listCodexModels: model/list, no thread started).
-import {
-  chmodSync,
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { NotRegular, readRegularSync } from '#shared/host/regular.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -160,47 +149,30 @@ function prepareIsolatedCodexHome(userEnv: Env, scratchDir: string): string {
   const realCodexHome = userEnv.CODEX_HOME || join(userHome, '.codex');
   const realAuth = join(realCodexHome, 'auth.json');
 
-  let st;
+  let authBytes: Buffer | null;
   try {
-    st = lstatSync(realAuth);
+    authBytes = readRegularSync(realAuth, MAX_CODEX_AUTH_BYTES, { noFollow: true });
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
+    if (code === 'ENOTDIR') {
       throw new Fail('auth_required', 503, 'codex isolated auth.json is missing; file-backed login is required');
     }
-    throw new Fail('isolation_failed', 503, 'codex failed to inspect auth.json for isolated run');
-  }
-  if (st.isSymbolicLink()) {
-    throw new Fail('isolation_failed', 503, 'codex auth.json must be a regular file, not a symlink');
-  }
-  if (!st.isFile()) {
-    throw new Fail('isolation_failed', 503, 'codex auth.json must be a regular file');
-  }
-  if (st.size === 0 || st.size > MAX_CODEX_AUTH_BYTES) {
-    throw new Fail('isolation_failed', 503, 'codex auth.json is empty or exceeds size limit');
-  }
-
-  let authBytes: Buffer;
-  let fd: number | undefined;
-  try {
-    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
-    fd = openSync(realAuth, flags);
-    const fst = fstatSync(fd);
-    if (!fst.isFile() || fst.size === 0 || fst.size > MAX_CODEX_AUTH_BYTES) {
-      throw new Fail('isolation_failed', 503, 'codex auth.json must be a non-empty regular file');
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new Fail('isolation_failed', 503, 'codex auth.json must be a regular file, not a symlink');
     }
-    authBytes = readFileSync(fd);
-  } catch (e) {
-    if (e instanceof Fail) throw e;
+    if (e instanceof NotRegular) {
+      throw new Fail('isolation_failed', 503, 'codex auth.json must be a regular file');
+    }
+    if (e instanceof Error && e.message.startsWith('larger than ')) {
+      throw new Fail('isolation_failed', 503, 'codex auth.json is empty or exceeds size limit');
+    }
     throw new Fail('isolation_failed', 503, 'codex failed to read auth.json for isolated run');
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore
-      }
-    }
+  }
+  if (authBytes === null) {
+    throw new Fail('auth_required', 503, 'codex isolated auth.json is missing; file-backed login is required');
+  }
+  if (authBytes.length === 0) {
+    throw new Fail('isolation_failed', 503, 'codex auth.json is empty or exceeds size limit');
   }
 
   const codexHome = join(scratchDir, '.codex-home');

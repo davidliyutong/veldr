@@ -15,9 +15,9 @@
 // to close; here git's exit ends the run once the output closed or, at the
 // latest, WAIT_DELAY after it.
 import { spawn } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
-import { posix } from 'node:path';
+import { statSync } from 'node:fs';
 import type { Writable } from 'node:stream';
+import { lookPathSync } from '#shared/host/path.ts';
 import { Fail } from '#shared/lib/fail.ts';
 
 /** How long a run may take, and how long it waits for a free slot. */
@@ -138,18 +138,7 @@ export function gitEnv(base: Record<string, string>, read: boolean): Record<stri
 
 /** The git executable in PATH; null when there is none. */
 export function findGit(path = process.env.PATH ?? ''): string | null {
-  for (const dir of path.split(':')) {
-    if (!dir) continue;
-    const p = posix.join(dir, 'git');
-    try {
-      if (!statSync(p).isFile()) continue;
-      accessSync(p, constants.X_OK);
-      return p;
-    } catch {
-      // not here
-    }
-  }
-  return null;
+  return lookPathSync('git', path);
 }
 
 /** A semaphore of slots, each taken for one run. */

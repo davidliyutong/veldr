@@ -66,7 +66,7 @@ afterAll(async () => {
 
 const enabled = Boolean(process.env.INTEGRATION_TESTS || process.env.GUI_TEST_XCLIENT || process.env.GUI_TEST_HELPER);
 const linux = enabled && process.platform === 'linux';
-const haveXvfb = linux && ((await lookPath('Xvfb')) !== '' || existsSync('/usr/bin/Xvfb'));
+const haveXvfb = linux && ((await lookPath('Xvfb')) !== null || existsSync('/usr/bin/Xvfb'));
 const haveHelper = linux && existsSync(helperBin);
 const xprog = linux && haveXvfb && haveHelper ? xclient() : '';
 const why = !enabled

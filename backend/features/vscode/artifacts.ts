@@ -20,11 +20,13 @@
 // the cache's name answers at once instead of holding a thread of the
 // hub's file I/O until something writes to it.
 import { createHash, randomBytes } from 'node:crypto';
-import { constants, type ReadStream } from 'node:fs';
+import type { ReadStream } from 'node:fs';
 import { copyFile, mkdir, open, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { sha256File } from '#shared/host/checksum.ts';
+import { NotRegular, openRegular as openRegularStat, readRegularStream } from '#shared/host/regular.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { shownURL } from '#shared/lib/urls.ts';
@@ -99,32 +101,19 @@ const fill = (template: string, vars: Record<string, string>) =>
   Object.entries(vars).reduce((s, [k, v]) => s.replaceAll(`{${k}}`, v), template);
 
 /** A file of a seed directory or the cache: neither regular nor missing. */
-export class NotRegular extends Error {}
+export { NotRegular, sha256File };
 
 /** The regular file at path, opened for reading without blocking (a FIFO
  * or a device there answers at once rather than waiting for a writer) and
  * without taking a controlling terminal; NotRegular for anything else,
  * ENOENT when there is nothing. */
 export async function openRegular(path: string): Promise<FileHandle> {
-  const fh = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
-  try {
-    if (!(await fh.stat()).isFile()) throw new NotRegular(`${path} is not a regular file`);
-    return fh;
-  } catch (e) {
-    await fh.close().catch(() => {});
-    throw e;
-  }
+  return (await openRegularStat(path)).fh;
 }
 
 /** A stream of the regular file at path (openRegular), closed at its end. */
-export async function readRegular(path: string, highWaterMark = 256 << 10): Promise<ReadStream> {
-  return (await openRegular(path)).createReadStream({ highWaterMark });
-}
-
-export async function sha256File(path: string): Promise<string> {
-  const h = createHash('sha256');
-  for await (const chunk of await readRegular(path)) h.update(chunk as Buffer);
-  return h.digest('hex');
+export function readRegular(path: string, highWaterMark = 256 << 10): Promise<ReadStream> {
+  return readRegularStream(path, { highWaterMark });
 }
 
 /** A sidecar is one line of sha256sum's; anything longer is not one. */

@@ -176,7 +176,7 @@ extendedDescribe("the command's link", () => {
   test('the agent links it when it starts, and its hello names the directory', async () => {
     const t = tmp();
     const dirs = { home: t, base: join(t, '.x'), host: join(t, '.x', 'hosts', 'h'), run: join(t, 'run') };
-    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, mcpExe: programAt(t, 'agent') });
+    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, exe: programAt(t, 'agent') });
     try {
       await until(() => existsSync(join(dirs.base, 'bin', CLI_NAME)), 'the command');
       await until(() => existsSync(join(dirs.base, 'bin', platformName(CLI_NAME, uname('-s'), uname('-m')))), 'its link');

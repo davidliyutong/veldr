@@ -6,22 +6,10 @@
 // consecutive calls via a bounded per-kind 60s warm pool, and denies every
 // agent permission and unknown RPC request.
 import { createHash } from 'node:crypto';
-import {
-  chmodSync,
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { NotRegular, readRegularSync } from '#shared/host/regular.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -127,51 +115,36 @@ function makeScratchDir(prefix: string, root?: string): string {
   return dir;
 }
 
-/** Verifies src via lstat (rejecting symlinks and non-regular files) and reads
- * it with O_NOFOLLOW + fstat size bounds. Throws 503 auth_required when missing
+/** Opens src non-blocking with O_NOFOLLOW + fstat + bounded read (no symlinks,
+ * FIFOs, directories, or unbounded reads). Throws 503 auth_required when missing
  * or 503 isolation_failed on symlinks, directories, empty/oversized, or read errors. */
 export function readVerifiedCredentialFile(src: string, label: string): Buffer {
-  let st;
+  let bytes: Buffer | null;
   try {
-    st = lstatSync(src);
+    bytes = readRegularSync(src, MAX_CREDENTIAL_BYTES, { noFollow: true });
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
+    if (code === 'ENOTDIR') {
       throw new Fail('auth_required', 503, `${label} is missing; file-backed login is required`);
     }
-    throw new Fail('isolation_failed', 503, `failed to inspect ${label} for isolated run`);
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new Fail('isolation_failed', 503, `${label} must be a regular file, not a symlink`);
+    }
+    if (e instanceof NotRegular) {
+      throw new Fail('isolation_failed', 503, `${label} must be a regular file`);
+    }
+    if (e instanceof Error && e.message.startsWith('larger than ')) {
+      throw new Fail('isolation_failed', 503, `${label} is empty or exceeds size limit`);
+    }
+    throw new Fail('isolation_failed', 503, `failed to read ${label} for isolated run`);
   }
-  if (st.isSymbolicLink()) {
-    throw new Fail('isolation_failed', 503, `${label} must be a regular file, not a symlink`);
+  if (bytes === null) {
+    throw new Fail('auth_required', 503, `${label} is missing; file-backed login is required`);
   }
-  if (!st.isFile()) {
-    throw new Fail('isolation_failed', 503, `${label} must be a regular file`);
-  }
-  if (st.size === 0 || st.size > MAX_CREDENTIAL_BYTES) {
+  if (bytes.length === 0) {
     throw new Fail('isolation_failed', 503, `${label} is empty or exceeds size limit`);
   }
-
-  let fd: number | undefined;
-  try {
-    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
-    fd = openSync(src, flags);
-    const fst = fstatSync(fd);
-    if (!fst.isFile() || fst.size === 0 || fst.size > MAX_CREDENTIAL_BYTES) {
-      throw new Fail('isolation_failed', 503, `${label} must be a non-empty regular file`);
-    }
-    return readFileSync(fd);
-  } catch (e) {
-    if (e instanceof Fail) throw e;
-    throw new Fail('isolation_failed', 503, `failed to read ${label} for isolated run`);
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore
-      }
-    }
-  }
+  return bytes;
 }
 
 function collectKimiCredentials(userEnv: Env, realHome: string): VerifiedFile[] {

@@ -36,7 +36,7 @@ const arch = process.arch === 'x64' ? 'amd64' : process.arch;
 const helperBin =
   process.env.GUI_TEST_HELPER ?? posix.join(import.meta.dir, '..', '..', '..', 'dist', 'native', `gui-helper-linux-${arch}`);
 const linux = process.platform === 'linux';
-const haveXvfb = linux && ((await lookPath('Xvfb')) !== '' || existsSync('/usr/bin/Xvfb'));
+const haveXvfb = linux && ((await lookPath('Xvfb')) !== null || existsSync('/usr/bin/Xvfb'));
 const haveHelper = existsSync(helperBin);
 const display = process.env.GUI_LATENCY_DISPLAY === GUIDisplay.Xwayland ? GUIDisplay.Xwayland : GUIDisplay.Xvfb;
 const codecs = (process.env.GUI_LATENCY_CODECS ?? 'vp8').split(',').filter(Boolean);
