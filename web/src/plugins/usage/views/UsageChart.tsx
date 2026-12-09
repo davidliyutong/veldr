@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import { t } from '../../../i18n';
 import type { Metric } from '../state';
 import { dailyDetails, dayOf, money, providerName, tokens, type CostReport, type CostRow } from '../model';
-import { providerColor } from '../logos';
+import { providerColor } from '../../../components/AgentIcon';
 import { KINDS, kindColor, shownProviders } from './shared';
 
 /** Horizontal position of the bar chart tooltip, clamped to the chart box. */

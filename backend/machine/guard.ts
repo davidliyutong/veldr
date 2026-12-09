@@ -1,4 +1,5 @@
-// What the explorer may change: every path goes through the agent's
+// What the features' file actions may change on a machine (the explorer's,
+// a database's SQLite file): every path goes through the agent's
 // expansion, and nothing touches the root, a directory holding the home
 // directory (the home directory itself included) or the agent's own data
 // directory, compared by file identity (device and inode), so a link or a
@@ -9,7 +10,6 @@
 import { lstatSync, realpathSync, statSync, type BigIntStats, type Stats } from 'node:fs';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
-import type { Entry } from '../protocol.ts';
 
 const { basename, dirname, join } = posix;
 
@@ -51,15 +51,6 @@ export function codeOf(e: unknown): Fail {
   }
   return new Fail('failed', 500, msg);
 }
-
-/** The entry of the file p as fi has it. */
-export const entryOf = (p: string, fi: Stats): Entry => ({
-  path: p,
-  exists: true,
-  ...(fi.isDirectory() ? { is_dir: true } : {}),
-  size: fi.size,
-  mtime: Math.floor(fi.mtimeMs),
-});
 
 /** Whether p is dir or below it, by name. */
 export const within = (p: string, dir: string): boolean => p === dir || p.startsWith(dir.replace(/\/+$/, '') + '/');

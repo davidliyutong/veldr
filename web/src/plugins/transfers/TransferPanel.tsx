@@ -1,6 +1,6 @@
 // What the uploads and downloads panels share (Transfers.tsx,
-// Downloads.tsx): the status bar button with the panel it opens, a row per
-// transfer (with its menu), and how durations and times are written. The
+// Downloads.tsx): the status bar button with the panel it opens and a row
+// per transfer (with its menu). The
 // guards (docs/features/52-ui-components.md): Cancel all is held, since a
 // cancelled transfer starts over from nothing; Delete on a running transfer
 // asks first; Clear history runs at once with Undo.
@@ -8,30 +8,15 @@
 import { useCallback, useEffect, useRef, type ComponentType, type MouseEvent, type ReactNode } from 'react';
 import { Ban, CircleAlert, CircleCheck, X, type LucideIcon } from 'lucide-react';
 import type { StoreApi, UseBoundStore } from 'zustand';
-import { locale, t } from '../i18n';
-import type { ListState } from '../transferList';
-import { confirmDialog } from '../dialog';
-import { HoldButton, undoToast } from '../ui';
-import { useDismiss, useReturnFocus } from './useDismiss';
-import { useHoverOpen } from './useHoverOpen';
-import { ensureTabStop, rove, ROW } from '../rowKeys';
-
-export function duration(ms: number): string {
-  if (ms < 1000) return t('transfers.underSecond');
-  const s = Math.round(ms / 1000);
-  if (s < 60) return t('transfers.seconds', { n: s });
-  const m = Math.floor(s / 60);
-  if (m < 60) return t('transfers.minutes', { m, s: s % 60 });
-  return t('transfers.hours', { h: Math.floor(m / 60), m: m % 60 });
-}
-
-export function when(ms: number): string {
-  const d = new Date(ms);
-  const today = d.toDateString() === new Date().toDateString();
-  return today
-    ? d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-}
+import { t } from '../../i18n';
+import type { ListState } from '../../transferList';
+import { confirmDialog } from '../../dialog';
+import { HoldButton, undoToast } from '../../ui';
+import { when } from '../../ui/time';
+import { useDismiss, useReturnFocus } from '../../components/useDismiss';
+import { useHoverOpen } from '../../components/useHoverOpen';
+import { ensureTabStop, rove, ROW } from '../../rowKeys';
+import './transfers.css';
 
 /** Asks before a running transfer is cancelled (from the keyboard, a
  * menu): it would start over from nothing. */

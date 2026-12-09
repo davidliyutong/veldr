@@ -124,88 +124,8 @@ button.gui-note:hover {
   bottom: calc(100% + 6px);
 }
 
-/* The uploads panel (components/Transfers.tsx), above the status bar. */
-.transfers-panel {
-  width: min(420px, calc(100vw - 32px));
-  max-width: none;
-  max-height: 60vh;
-  padding: 0 0 4px;
-  white-space: normal;
-}
-.transfers-head {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  background: var(--bg-2);
-  border-bottom: 1px solid var(--line);
-}
-.transfers-title {
-  font-weight: 600;
-}
-/* The transfers, each a row (.transfer) the arrows move between. */
-.transfers-rows {
-  display: flex;
-  flex-direction: column;
-}
-.transfer-item:focus-visible > .transfer {
-  background: var(--bg-3);
-}
-.transfer-name {
-  color: var(--fg);
-}
-.transfers-empty,
-.transfers-section {
-  padding: 8px 10px 2px;
-}
-.transfer {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 6px 6px 6px 10px;
-}
-.transfer:hover {
-  background: var(--bg-3);
-}
-.transfer-icon {
-  flex: none;
-  width: 1rem;
-  height: 1rem;
-  margin-top: 2px;
-  color: var(--accent);
-}
-.transfer.done .transfer-icon {
-  color: var(--done);
-}
-.transfer.failed .transfer-icon {
-  color: var(--error);
-}
-.transfer.cancelled .transfer-icon,
-.transfer.queued .transfer-icon {
-  color: var(--fg-dim);
-}
-.transfer-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.transfer-detail {
-  display: flex;
-  gap: 8px;
-  font-variant-numeric: tabular-nums;
-}
-.transfer-detail .ellipsis {
-  flex: 1;
-}
-.transfer-when {
-  flex: none;
-  color: var(--fg-dim);
-}
+/* A progress bar: an upload's or download's (plugins/transfers), a
+   machine's deploy (DeployProgress.tsx). */
 .transfer-bar {
   height: 4px;
   margin: 2px 0;
@@ -217,14 +137,6 @@ button.gui-note:hover {
   height: 100%;
   background: var(--accent);
   transition: width 0.25s linear;
-}
-.transfer.finishing .transfer-bar > div {
-  animation: transfer-pulse 1.2s ease-in-out infinite;
-}
-@keyframes transfer-pulse {
-  50% {
-    opacity: 0.45;
-  }
 }
 /* A download whose size is not known (an archive, or before it starts). */
 .transfer-bar.indeterminate > div {
@@ -243,28 +155,12 @@ button.gui-note:hover {
   .transfer-bar > div {
     transition: none;
   }
-  .transfer.finishing .transfer-bar > div {
-    animation: none;
-  }
   .transfer-bar.indeterminate > div {
     width: 100%;
     opacity: 0.5;
     animation: none;
   }
 }
-.transfer-actions {
-  flex: none;
-  display: flex;
-}
-.transfer-actions .icon {
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
-}
-.transfer-actions .icon .lucide {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-}
-
 /* The page of a browser window showing one program window, the virtual
    keyboard below it while shown. */
 .gui-page {

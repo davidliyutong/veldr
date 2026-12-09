@@ -17,7 +17,7 @@ import { Select, StatusBadge, Switch, TabPanel, Tabs, undoToast, type Status } f
 import { setSetting, useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { pluginSwitch, usePluginList, usePluginOn } from '../plugins/registry';
-import { ProviderLogo } from '../plugins/usage/logos';
+import { ProviderLogo } from '../components/AgentIcon';
 import { agentMachine, ModelPicker, reasonLabel } from './ModelPicker';
 import { ModelChecklist } from './ModelChecklist';
 import { ProviderPageHead, ProviderRows, type ProviderRow } from './ProviderRows';

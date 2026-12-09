@@ -1,0 +1,55 @@
+/* A PDF (PdfView.tsx): its toolbar over pdf.js's scrolling box, which
+   pdf.js wants absolutely placed; a new version is drawn in a second box
+   behind the one shown (.pdf-next) until it takes its place. pdf.js's own
+   stylesheet is scoped to .pdf-view by the build (scope.ts). */
+.pdf-view {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.pdf-toolbar {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  height: var(--h-toolbar);
+  padding: 0 4px;
+  font-size: var(--fs-md);
+  border-bottom: 1px solid var(--line);
+  /* In a narrow pane (half of a diff) what does not fit is cut off: a
+     wrapped page count would leave the toolbar's height. */
+  overflow: hidden;
+  white-space: nowrap;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pdf-page {
+  width: 4em;
+  text-align: right;
+}
+.pdf-scale {
+  min-width: 3.5em;
+  text-align: center;
+}
+.pdf-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.pdf-scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  outline: none;
+}
+.pdf-scroll.pdf-next {
+  visibility: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pdf-note {
+  position: absolute;
+  inset: 0 0 auto;
+  text-align: center;
+}

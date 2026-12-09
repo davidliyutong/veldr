@@ -6,7 +6,7 @@ import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import babel from '@rolldown/plugin-babel';
 import { APP_NAME } from './src/brand';
 import { katexWoff2, monacoWithoutMaps } from './vitePlugins';
-import { scopePdfViewerCss } from './src/pdf/scope';
+import { scopePdfViewerCss } from './src/plugins/pdf/scope';
 import { EXCALIDRAW_ASSET_PATH } from './src/plugins/whiteboard/excalidrawAssets';
 import {
   localeOf,
@@ -84,7 +84,7 @@ function bundledLicenses(): Plugin {
   };
 }
 
-// pdf.js (src/pdf/pdfjs.ts) fetches data while it reads a PDF: CMaps for
+// pdf.js (src/plugins/pdf/pdfjs.ts) fetches data while it reads a PDF: CMaps for
 // CJK fonts, the 14 standard fonts, WebAssembly image decoders and an ICC
 // profile. They are served from the UI's own origin under
 // assets/pdfjs/ (PDFJS_ASSETS), copied from pdfjs-dist into the build and
@@ -239,7 +239,7 @@ function excalidrawPatches(): Plugin {
   };
 }
 
-// pdf.js's stylesheet, scoped to the PDF view (src/pdf/scope.ts): as it is
+// pdf.js's stylesheet, scoped to the PDF view (src/plugins/pdf/scope.ts): as it is
 // written it also styles the app's own classes (the left sidebar took the
 // look of pdf.js's sidebar) and the page's root. A version the scoping
 // cannot take fails the build here, not in the window.
@@ -252,7 +252,7 @@ function pdfjsScopedCss(): Plugin {
       // The stylesheet itself, not a module of its text or URL.
       if (!/[\\/]pdfjs-dist[\\/]web[\\/]pdf_viewer\.css$/.test(path) || /(^|&)(raw|url)\b/.test(query)) return null;
       const scoped = scopePdfViewerCss(code);
-      if (scoped === undefined) this.error(`${id}: pdf.js's stylesheet has a rule src/pdf/scope.ts cannot scope to the PDF view`);
+      if (scoped === undefined) this.error(`${id}: pdf.js's stylesheet has a rule src/plugins/pdf/scope.ts cannot scope to the PDF view`);
       return { code: scoped, map: null };
     },
   };

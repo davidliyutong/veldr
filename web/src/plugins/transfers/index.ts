@@ -1,8 +1,8 @@
 // Uploads and downloads (docs/features/06-quick-look-and-files.md): their
 // trays in the status bar. A part of the app that is always on.
 import { ArrowDownUp } from 'lucide-react';
-import { TransfersTray } from '../../components/Transfers';
-import { DownloadsTray } from '../../components/Downloads';
+import { DownloadsTray } from './Downloads';
+import { TransfersTray } from './Transfers';
 import type { PluginDef } from '../api';
 
 export const transfersPlugin: PluginDef = {

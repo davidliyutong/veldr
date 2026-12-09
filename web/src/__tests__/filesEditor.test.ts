@@ -281,6 +281,7 @@ import {
   versionOf,
 } from '../plugins/files/EditorPane';
 import { docViewState } from '../lib/docViewState';
+import { codeDocView, markdownDocView } from '../plugins/files/editor/viewState';
 import { dropEdit } from '../unsaved';
 import { unsavedPanes } from '../state/panes';
 import { noteMoved, resetMoves } from '../plugins/files/moved';
@@ -1493,7 +1494,7 @@ describe('EditorPane', () => {
 
         // Unmount flushes Markdown state to Tier 2 so reopening in a new pane restores mode & topLine.
         await act(async () => root.unmount());
-        expect(docViewState.getTier2('m', '/home/u/sync.md', 'markdown')).toMatchObject({
+        expect(docViewState.getTier2('m', '/home/u/sync.md', markdownDocView)).toMatchObject({
           mode: 'source',
           topLine: 5,
         });
@@ -1516,7 +1517,7 @@ describe('EditorPane', () => {
         contributionsState: {},
       };
       await act(async () => root.unmount());
-      expect(docViewState.getTier2('m', '/home/u/tier2.ts', 'code')).toEqual({
+      expect(docViewState.getTier2('m', '/home/u/tier2.ts', codeDocView)).toEqual({
         kind: 'code',
         scrollTop: 420,
         scrollLeft: 18,
@@ -1552,7 +1553,8 @@ describe('EditorPane', () => {
 
   describe('remote file performance & tab-switch caching', () => {
     it('revalidates stale cache silently in the background on tab switch without flashing "Loading…"', async () => {
-      const { REVALIDATE_MS, putCachedFile } = await import('../plugins/files/fileCache');
+      const { putCachedFile } = await import('../plugins/files/fileCache');
+      const { REVALIDATE_MS } = await import('../lib/files');
       file = { text: 'v2 from disk', size: 12, mtime: 9000 };
       // Seed cache with an older (stale) version verified > REVALIDATE_MS ago.
       putCachedFile('m', '/home/u/stale.txt', 'v1 cached', { size: 9, mtime: 7000, bom: false }, Date.now() - REVALIDATE_MS - 500);

@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 //
-// A PDF in a preview pane (components/PdfView.tsx), with pdf.js stood in
+// The PDF viewer plugin's view (plugins/pdf/PdfView.tsx), with pdf.js stood in
 // for: it is read from its bytes; a new version is drawn behind the one
 // shown at the reader's zoom and scroll position and takes its place once
 // a page is drawn, the old one released; a version pdf.js cannot read
 // leaves the one shown; the toolbar pages, zooms and finds. pdf.js's
 // stylesheet, the installed version's, is scoped to the view
-// (pdf/scope.ts): none of its rules reaches the app's own elements.
+// (plugins/pdf/scope.ts): none of its rules reaches the app's own elements.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -14,7 +14,9 @@ import { isItem, useMenu } from '../contextMenu';
 import { activeFindTarget, resetFindTargets } from '../findTarget';
 import { t } from '../i18n';
 import { docViewState, resetDocViewState } from '../lib/docViewState';
-import { PDF_VIEW_CLASS, PDF_VIEW_SCOPE, ROOT_PROPERTIES, ROOT_SET_BY_PDFJS, scopePdfViewerCss } from '../pdf/scope';
+import { ScrollLink } from '../lib/scrollLink';
+import { PDF_VIEW_CLASS, PDF_VIEW_SCOPE, ROOT_PROPERTIES, ROOT_SET_BY_PDFJS, scopePdfViewerCss } from '../plugins/pdf/scope';
+import { pdfDocView } from '../plugins/pdf/viewState';
 import { createRoot, type Root } from 'react-dom/client';
 
 type Handler = (e: unknown) => void;
@@ -66,7 +68,7 @@ let failNext = false;
 
 let docNumPages = 3;
 
-vi.mock('../pdf/pdfjs', () => ({
+vi.mock('../plugins/pdf/pdfjs', () => ({
   documentOptions: { isEvalSupported: false },
   pdfL10n: {},
   loadPdfJs: async () => ({
@@ -95,7 +97,7 @@ vi.mock('../pdf/pdfjs', () => ({
   }),
 }));
 
-import { PdfView, ScrollLink } from '../components/PdfView';
+import { PdfView } from '../plugins/pdf/PdfView';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -145,8 +147,9 @@ describe('PdfView', () => {
     await flush();
     expect(viewers).toHaveLength(2);
     const second = viewers[1];
-    // Drawn behind the one shown, where the reader was.
+    // Drawn behind the one shown, where the reader was, inert to selection and find.
     expect(second.container.classList.contains('pdf-next')).toBe(true);
+    expect(second.container.hasAttribute('inert')).toBe(true);
     expect(second.currentScaleValue).toBe('page-width');
     expect(second.container.scrollTop).toBe(1234);
     expect(second.container.scrollLeft).toBe(5);
@@ -155,6 +158,7 @@ describe('PdfView', () => {
     await act(async () => second.eventBus.dispatch('pagerendered', { pageNumber: 4 }));
     await flush();
     expect(second.container.classList.contains('pdf-next')).toBe(false);
+    expect(second.container.hasAttribute('inert')).toBe(false);
     expect(first.container.isConnected).toBe(false);
     expect(first.doc).toBeNull();
     expect(destroyed).toEqual(['v1']);
@@ -294,9 +298,9 @@ describe('PdfView', () => {
       v.currentScaleValue = 'page-width';
       await act(async () => body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 20, clientY: 20 })));
       const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
-      expect(items.map((i) => i.label)).toContain(t('preview.pdf.find'));
-      expect(items.map((i) => i.label)).toContain(t('preview.pdf.resetZoom'));
-      await act(async () => items.find((i) => i.label === t('preview.pdf.resetZoom'))!.run!());
+      expect(items.map((i) => i.label)).toContain(t('pdf.find'));
+      expect(items.map((i) => i.label)).toContain(t('pdf.resetZoom'));
+      await act(async () => items.find((i) => i.label === t('pdf.resetZoom'))!.run!());
       expect(v.currentScaleValue).toBe('auto');
 
       await act(async () => target!.close?.());
@@ -346,7 +350,7 @@ describe('PdfView', () => {
 
       // Unmount (closing pane 1) flushes Tier 2 state cleanly.
       await act(async () => root.unmount());
-      const stored = docViewState.getTier2('m1', '/docs/paper.pdf', 'pdf');
+      const stored = docViewState.getTier2('m1', '/docs/paper.pdf', pdfDocView);
       expect(stored).toEqual({
         kind: 'pdf',
         page: 7,
@@ -452,7 +456,7 @@ describe('PdfView', () => {
     );
     await flush();
 
-    expect(docViewState.getTier2('m1', '/docs/a.pdf', 'pdf')).toMatchObject({ page: 3, scaleValue: 'page-width' });
+    expect(docViewState.getTier2('m1', '/docs/a.pdf', pdfDocView)).toMatchObject({ page: 3, scaleValue: 'page-width' });
     const viewerB = viewers[1];
     expect(viewerB.currentPageNumber).toBe(5);
     expect(viewerB.currentScaleValue).toBe('1.5');

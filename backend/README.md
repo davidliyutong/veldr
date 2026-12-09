@@ -12,6 +12,8 @@ Each layer imports only from the layers before it in this list:
 4. `features/`: what the product does, one directory per feature.
 5. `hosts/`: the composition roots: `bun/` the command line, `common/` what both hubs compose, `desktop/` the stdio multiplexer shared with the Electron shell, `machine/` the machine side's commands.
 
+A feature imports another only through that feature's wire protocol (`protocol.ts`) or for its types (`import type`): what several features use belongs to a layer before them, and a host only maps a worker's kind to the operations a feature defines beside its store. Tests and their helpers may reach any layer. `scripts/layers.ts` checks both rules (`scripts/check.sh`); its `ALLOWED` names the deliberate exceptions, and its `KNOWN` the imports that still cross, a list that may only shrink.
+
 `shared/`, `kernel/`, the features' hub side, `hosts/common/` and `hosts/desktop/` use Node's modules only, as the desktop app's Electron (Node) imports parts of them; `tsconfig.node.json` typechecks them with Node's types. `Bun.*` and `bun:*` are used only in `machine/`, `hosts/bun/`, `hosts/machine/`, the features' `machine.ts` and `machine/`, and tests (`scripts/check.sh`). Imports across directories use the package's aliases (`#shared/…`, `#kernel/…`, `#machine/…`, `#features/…`), relative paths within one.
 
 ## Features

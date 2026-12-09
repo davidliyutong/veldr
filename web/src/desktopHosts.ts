@@ -5,10 +5,10 @@
 // link's Open in VS Code, web links through the browser plugin, machines'
 // images through the media cache, a terminal's context menu and links,
 // programs' clipboard writes by the setting, told in toasts, and the
-// terminals' records, view-only, the settings, opening files and switching
-// an agent to a chat for the preview's curtain. Imported once by the app's
-// entry (main.tsx), before anything is rendered; a test of those views that
-// needs them imports it too.
+// terminals' records, view-only, the settings and opening files for the
+// preview's curtain (whose switch of an agent to a chat the agents plugin
+// adds). Imported once by the app's entry (main.tsx), before anything is
+// rendered; a test of those views that needs them imports it too.
 import { createElement } from 'react';
 import { actions } from './actions';
 import { PaneFindBar } from './components/FindBar';
@@ -18,14 +18,13 @@ import { PREVIEW_CYCLE_COMMAND } from './components/terminalPreview/cycle';
 import { setTerminalPreviewHost } from './components/terminalPreview/host';
 import { openMenu } from './contextMenu';
 import { setConversationHost } from './conversation/host';
+import { minimapEnabled } from './conversation/settings';
 import { transcriptContextMenu } from './conversation/transcriptMenu';
 import { useFindTarget } from './findTarget';
 import { t } from './i18n';
 import { isCommandKey } from './keymap';
 import { setMarkdownHost } from './markdown/host';
 import { surfaceMenu } from './menus';
-import { activeChatTarget, switchActiveCliToChat } from './plugins/agents/switchToChat';
-import { minimapEnabled } from './plugins/chat/api';
 import { isPluginOn } from './plugins/registry';
 import { getPrefs } from './prefs';
 import { pointAnchor } from './selectionActions';
@@ -91,9 +90,4 @@ setTerminalPreviewHost({
   directory: (m, terminal) => terms.directory(m, terminal),
   openFile: (m, terminal, path, line, col) => void actions.openPath(m, path, { line, col, from: terminal }),
   isCycleKey: (e) => isCommandKey(e, PREVIEW_CYCLE_COMMAND),
-  switchToChat: {
-    useEnabled: () => useSettings((s) => s.values['plugins.chat.enabled']?.value !== false),
-    target: activeChatTarget,
-    run: (m, terminal, target) => switchActiveCliToChat(m, terminal, target as { kind: string; session: string }),
-  },
 });

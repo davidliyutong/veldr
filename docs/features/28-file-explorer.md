@@ -30,7 +30,7 @@ Renames and moves use `renameNoReplace` (`backend/machine/sys/fs.ts`): on the no
 
 ### Refused paths, compared by identity
 
-The node refuses the root, every directory holding the home directory, the home directory itself and its own data directory, compared by device and inode after following links, so a link or another letter case does not reach them (`backend/features/files/machine/guard.ts`). Only a save may write the files of the data directory people edit by hand (`HAND_EDITED`), which the hub reads again and validates. On the hub's own machine, `backend/features/files/guard.ts` keeps the hub's secret files (`HUB_SECRET_FILES`) out of every file route at every level and the rest of the hub's state directory out of reach below `admin`.
+The node refuses the root, every directory holding the home directory, the home directory itself and its own data directory, compared by device and inode after following links, so a link or another letter case does not reach them (`backend/machine/guard.ts`). Only a save may write the files of the data directory people edit by hand (`HAND_EDITED`), which the hub reads again and validates. On the hub's own machine, `backend/kernel/access/hubstate.ts` keeps the hub's secret files (`HUB_SECRET_FILES`) out of every file route at every level and the rest of the hub's state directory out of reach below `admin`.
 
 ### Bounded walks on the machine
 

@@ -1,8 +1,7 @@
 // Slash-command and `@` mention parsing, ranking, compact command parsing, and attach error formatting.
 import { t } from '../../i18n';
-import type { SlashCommand } from '../../plugins/chat/protocol';
 import { AttachError, formatBytes } from '../attach';
-import { MAX_IMAGE } from '../model';
+import { MAX_IMAGE, type SlashCommand } from '../model';
 import type { FileSuggestion } from '../source';
 
 /** The list the field offers at the caret: the agent's commands after a

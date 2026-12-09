@@ -1,6 +1,6 @@
 import { machineWorker } from '#machine/state-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
-import type { cacheOperations } from './cache.ts';
+import type { CacheWorkerData, cacheOperations } from './cache.ts';
 import type { Entry } from './parsers.ts';
 
 /** The node owns the cache worker, even when one scan is cancelled. */
@@ -10,7 +10,7 @@ export class CacheWorker {
   private nextLoad = 0;
 
   constructor(base: string, life: AbortSignal) {
-    this.worker = new StateWorker(() => machineWorker({ kind: 'usage', base }));
+    this.worker = new StateWorker(() => machineWorker<CacheWorkerData>({ kind: 'usage', base }));
     this.life = life;
   }
 

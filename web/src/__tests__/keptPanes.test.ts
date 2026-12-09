@@ -1,5 +1,8 @@
-// The terminals shown last stay mounted while others are shown.
+// The terminals shown last stay mounted while others are shown, and the
+// documents and conversations the plugins' panes say they are
+// (PaneViewDef.keepMounted: the app's plugins, as plugins/index.ts lists them).
 import { beforeEach, describe, expect, it } from 'vitest';
+import '../plugins';
 import {
   isKeepableChatLeaf,
   isKeepableFileLeaf,

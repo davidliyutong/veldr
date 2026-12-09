@@ -7,8 +7,8 @@
 import type { Stats } from 'node:fs';
 import { Fail } from '#shared/lib/fail.ts';
 import { waitForResult } from '#shared/lib/wait.ts';
+import { errCode } from '#machine/guard.ts';
 import type { Entry } from '../protocol.ts';
-import { entryOf, errCode } from './guard.ts';
 
 export interface StatOptions {
   /** How long one stat action waits for its paths (the hub waits 20 s). */
@@ -21,6 +21,15 @@ export interface StatOptions {
   slotWaitMs?: number;
   stat: (p: string) => Promise<Stats>;
 }
+
+/** The entry of the file p as fi has it. */
+export const entryOf = (p: string, fi: Stats): Entry => ({
+  path: p,
+  exists: true,
+  ...(fi.isDirectory() ? { is_dir: true } : {}),
+  size: fi.size,
+  mtime: Math.floor(fi.mtimeMs),
+});
 
 const busy = () => new Fail('busy', 429, 'too many stats running');
 

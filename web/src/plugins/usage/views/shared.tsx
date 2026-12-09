@@ -20,7 +20,7 @@ import {
   type UsageSnapshot,
   type UsageWindow,
 } from '../model';
-import { ProviderLogo } from '../logos';
+import { ProviderLogo } from '../../../components/AgentIcon';
 import { Segmented, StatusBadge, type Status } from '../../../ui';
 
 export const clampShown = (used: number, remaining: boolean) =>

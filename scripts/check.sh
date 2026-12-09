@@ -48,7 +48,12 @@
 #      routes, and no wrangler.local.* files are tracked in git
 #  19. web plugin import boundaries (backend/scripts/plugin-boundaries.ts):
 #      no plugin under web/src/plugins/<id>/ imports from another plugin's
-#      directory, and web/src/plugins/platform/ imports no plugin directory
+#      directory, web/src/plugins/platform/ imports no plugin directory, and
+#      the core (web/src outside plugins/, the Mobile PWA) imports a plugin
+#      only through the plugin host and platform/
+#  20. backend layer order (backend/scripts/layers.ts): shared/, kernel/,
+#      machine/, features/, hosts/ import only the layers before them, and a
+#      feature imports another only through its protocol.ts or for types
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -444,6 +449,9 @@ done
 
 echo "==> web plugin import boundaries"
 bun backend/scripts/plugin-boundaries.ts --check || fail=1
+
+echo "==> backend layer order"
+bun backend/scripts/layers.ts --check || fail=1
 
 echo "==> shared test vectors"
 # The web UI's tests, or the desktop shell's for vectors the hub shares

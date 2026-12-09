@@ -27,7 +27,7 @@ import {
 } from './model';
 import { targetKey, useSessionReads, type SessionTarget } from './session';
 import { AccountLine, useCardOnScreen, useWarnAt } from './StatusItem';
-import { ProviderLogo } from './logos';
+import { ProviderLogo } from '../../components/AgentIcon';
 
 /** The session of the agent in the focused terminal, with its service
  * (useFocusedAgent); undefined without one. */

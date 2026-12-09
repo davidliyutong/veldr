@@ -1,8 +1,7 @@
 // Composer slash-command and `@` file-mention autocomplete state and selection hook.
 import { useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { t } from '../../i18n';
-import type { SlashCommand } from '../../plugins/chat/protocol';
-import type { ChatInfo } from '../model';
+import type { ChatInfo, SlashCommand } from '../model';
 import type { ChatSource, FileSuggestion } from '../source';
 import { parentDirOf, type ComposerDraft } from './drafts';
 import { matchSlashCommands, MAX_MENU, menuAt, SIDE_COMMANDS, SUGGEST_MS, type MenuItem } from './mentions';

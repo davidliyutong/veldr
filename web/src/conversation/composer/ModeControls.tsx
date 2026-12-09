@@ -5,8 +5,7 @@ import { Check, ChevronDown, Eye, ImagePlus, Paperclip, Pencil, Plus } from 'luc
 import { useDismiss } from '../../components/useDismiss';
 import { t } from '../../i18n';
 import { formatBytes } from '../attach';
-import { MAX_IMAGE } from '../model';
-import type { ConfigOption, ConfigValue } from '../../plugins/chat/protocol';
+import { MAX_IMAGE, type ConfigOption, type ConfigValue } from '../model';
 
 /** A mode's name in the UI's one vocabulary of permission modes (the
  * settings use the same words) when it is one of the host's. */

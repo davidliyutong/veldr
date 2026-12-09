@@ -3,8 +3,8 @@
 // file's bytes, an archive's chunks), read as fast as the client takes it,
 // and a request's body sent to the agent as chunks.
 import { ChunkReader, ChunkWriter, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
-import { Fail } from '#kernel/fail.ts';
-import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
+import { Fail } from '../fail.ts';
+import { closeStream, type AgentStream } from '../machines/transport/session.ts';
 
 /** How a body ended: all of it went out, the client went away, or it was
  * broken off while the client was there (a cancel, the machine went

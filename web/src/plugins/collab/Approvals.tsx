@@ -9,7 +9,7 @@ import { createPortal } from 'react-dom';
 import { Bell, Eye, Hand, MessageCircleQuestion, ShieldAlert, X } from 'lucide-react';
 import { actions } from '../../actions';
 import { AgentIcon } from '../../components/AgentIcon';
-import { duration } from '../../components/TransferPanel';
+import { duration } from '../../ui/time';
 import { hasMessage, t } from '../../i18n';
 import { useSecondTick } from '../../lib/scheduler';
 import { useStore } from '../../state/store';

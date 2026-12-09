@@ -340,12 +340,12 @@ describe('editor and preview panes', () => {
 });
 
 describe('downloads panel', () => {
-  let Downloads: typeof import('../components/Downloads');
+  let Downloads: typeof import('../plugins/transfers/Downloads');
   const id = (href: string) => new URL(href, 'http://hub').searchParams.get('dl')!;
   const active = () => download.useDownloads.getState().active;
   const history = () => download.useDownloads.getState().history;
   beforeAll(async () => {
-    Downloads = await import('../components/Downloads');
+    Downloads = await import('../plugins/transfers/Downloads');
   });
   beforeEach(() => {
     download.useDownloads.setState({ active: [], history: [], panel: false });

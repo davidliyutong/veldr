@@ -8,7 +8,7 @@
 // decoders). pdf.js never runs a PDF's scripts here (no scripting
 // manager) and is told not to compile code (isEvalSupported: false).
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { t } from '../i18n';
+import { t } from '../../i18n';
 
 /** Where the data pdf.js fetches is served (with a trailing slash). */
 export const PDFJS_ASSETS = '/assets/pdfjs/';
@@ -92,11 +92,11 @@ export const pdfL10n = {
 function text(id: string, args: Record<string, unknown>): string | undefined {
   switch (id) {
     case 'pdfjs-page-landmark':
-      return t('preview.pdf.pageLabel', { page: String(args.page ?? '') });
+      return t('pdf.pageLabel', { page: String(args.page ?? '') });
     case 'pdfjs-text-annotation-type':
-      return t('preview.pdf.annotation', { type: String(args.type ?? '') });
+      return t('pdf.annotation', { type: String(args.type ?? '') });
     case 'pdfjs-show-comment-button':
-      return t('preview.pdf.showComment');
+      return t('pdf.showComment');
     case 'pdfjs-annotation-date-time-string': {
       const d = typeof args.dateObj === 'number' ? new Date(args.dateObj) : undefined;
       return d ? d.toLocaleString(document.documentElement.lang || undefined) : '';

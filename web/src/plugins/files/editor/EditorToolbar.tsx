@@ -3,7 +3,7 @@
 
 import { useEffect, type ReactNode } from 'react';
 import { Code as CodeIcon, Columns2, Download, Eye, FileDiff, FolderTree, Pin, RotateCcw, Save, WrapText } from 'lucide-react';
-import { MediaView } from '../../../components/PreviewPane';
+import { MediaView } from '../../../components/MediaView';
 import { canDownload, startDownload } from '../../../download';
 import type { MixedLineEndings } from '../../../eol';
 import { t } from '../../../i18n';
@@ -16,7 +16,8 @@ import { keepEditor, loadRevealable, openFileMenu, reveal } from '../ops';
 import { quickDiff } from '../quickDiff';
 import { SqliteNote } from '../SqliteNote';
 import { Badge, EmptyState, ErrorState, LoadingState, Segmented } from '../../../ui';
-import { PREVIEW_KEY, setWordWrap, type EditorStatus, type MarkdownMode } from './model';
+import { PREVIEW_KEY, setWordWrap, type EditorStatus } from './model';
+import type { MarkdownMode } from './viewState';
 
 /** The editor bar: the file's state and the pane's tools, a pin for a
  * preview (the pane's header has the file's name and path). */

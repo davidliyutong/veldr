@@ -7,16 +7,16 @@
 
 import type { MouseEvent } from 'react';
 import { ArrowUpFromLine, Copy, Eye, FilePen, FolderSearch, X } from 'lucide-react';
-import { useStore } from '../state/store';
-import { actions } from '../actions';
-import { t } from '../i18n';
-import { openMenu, type MenuEntry } from '../contextMenu';
-import { FileExplorerService, serviceRegistry } from '../plugins/platform';
-import { isPluginOn } from '../plugins/registry';
-import { copyWithFeedback } from '../ui';
-import { CopyButton } from '../ui/CopyButton';
-import { formatSize } from '../lib/files';
-import { shortPath } from '../lib/machine';
+import { useStore } from '../../state/store';
+import { actions } from '../../actions';
+import { t } from '../../i18n';
+import { openMenu, type MenuEntry } from '../../contextMenu';
+import { FileExplorerService, serviceRegistry } from '../platform';
+import { isPluginOn } from '../registry';
+import { copyWithFeedback } from '../../ui';
+import { CopyButton } from '../../ui/CopyButton';
+import { formatSize } from '../../lib/files';
+import { shortPath } from '../../lib/machine';
 import {
   activeProgress,
   cancelAllUploads,
@@ -27,10 +27,9 @@ import {
   restoreUploadHistory,
   useTransfers,
   type Transfer,
-} from '../transfers';
-import { confirmCancel, duration, forgetHistory, TransferRow, TransferTray } from './TransferPanel';
-
-export { duration, when } from './TransferPanel';
+} from '../../transfers';
+import { duration } from '../../ui/time';
+import { confirmCancel, forgetHistory, TransferRow, TransferTray } from './TransferPanel';
 
 /** The line under an upload's name: how far it is or how it ended. */
 export function detail(x: Transfer): string {

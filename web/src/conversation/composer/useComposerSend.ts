@@ -1,10 +1,9 @@
 // Composer send, compact, stop, and queued-message actions hook.
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { t, type MessageKey } from '../../i18n';
-import type { Capabilities } from '../../plugins/chat/protocol';
 import { attachmentFromImage, fits, formatBytes, MAX_ATTACHMENTS, pathFromFileUri, promptContent, type Attachment } from '../attach';
 import { notifyComposerSent } from '../aiHooks';
-import { blocksText, MAX_PROMPT, type QueuedMessage } from '../model';
+import { blocksText, MAX_PROMPT, type Capabilities, type QueuedMessage } from '../model';
 import { errorText } from '../parts';
 import type { ChatSource, Delivery, FileSuggestion } from '../source';
 import { sendFailure, unsureOf, type Failure } from './ComposerBanners';

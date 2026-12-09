@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { checkPluginBoundaries, extractImports } from './plugin-boundaries.ts';
+import { checkCoreImports, checkPluginBoundaries, extractImports } from './plugin-boundaries.ts';
 
 const REPO_ROOT = resolve(dirname(import.meta.path), '../..');
 
@@ -122,5 +122,63 @@ describe('checkPluginBoundaries', () => {
     expect(report.violations).toEqual([]);
     expect(report.plugins.length).toBeGreaterThanOrEqual(15);
     expect(report.files).toBeGreaterThan(100);
+  });
+});
+
+describe('checkCoreImports', () => {
+  const dirs: string[] = [];
+  const makeRepo = (files: Record<string, string>): string => {
+    const root = mkdtempSync(join(tmpdir(), 'veldr-core-imports-'));
+    dirs.push(root);
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = join(root, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, 'utf8');
+    }
+    return root;
+  };
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  const repo = () =>
+    makeRepo({
+      'web/src/plugins/registry.ts': 'export const r = 1;\n',
+      'web/src/plugins/platform/contracts.ts': 'export const c = 1;\n',
+      'web/src/plugins/git/i18n/en.ts': 'export const en = {};\n',
+      'web/src/plugins/git/state.ts': 'export const s = 1;\n',
+      'web/src/plugins/chat/protocol.ts': 'export const p = 1;\n',
+      // The plugin host, platform/ and the catalogs' i18n are the core's way in.
+      'web/src/App.tsx': "import { r } from './plugins/registry';\nimport { c } from './plugins/platform/contracts';\n",
+      'web/src/i18n/en.ts': "import { en as gitEn } from '../plugins/git/i18n/en';\n",
+      // Tests may reach into a plugin.
+      'web/src/__tests__/git.test.ts': "import { s } from '../plugins/git/state';\n",
+      // A plugin's own module, from the core and from the Mobile PWA.
+      'web/src/components/Panel.tsx': "import { s } from '../plugins/git/state';\n",
+      'web/src/lib/other.ts': "import { en } from '../plugins/git/i18n/en';\n",
+      'mobile/src/chat/source.ts': "import { p } from '../../../web/src/plugins/chat/protocol.ts';\n",
+    });
+
+  it("allows the plugin host, platform/ and the catalogs, and refuses a plugin's own modules", () => {
+    const report = checkCoreImports(repo(), new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.specifier}`)).toEqual([
+      'web/src/components/Panel.tsx:1 -> ../plugins/git/state',
+      'web/src/lib/other.ts:1 -> ../plugins/git/i18n/en',
+      'mobile/src/chat/source.ts:1 -> ../../../web/src/plugins/chat/protocol.ts',
+    ]);
+    expect(report.stale).toEqual([]);
+  });
+
+  it('passes known imports over and names those that no longer occur', () => {
+    const known = new Set(['web/src/components/Panel.tsx -> git/state', 'web/src/App.tsx -> files/view']);
+    const report = checkCoreImports(repo(), known);
+    expect(report.violations.map((v) => v.file)).toEqual(['web/src/lib/other.ts', 'mobile/src/chat/source.ts']);
+    expect(report.stale).toEqual(['web/src/App.tsx -> files/view']);
+  });
+
+  it('passes on the live repository, every known import still there', () => {
+    const report = checkCoreImports(REPO_ROOT);
+    expect(report.violations).toEqual([]);
+    expect(report.stale).toEqual([]);
   });
 });

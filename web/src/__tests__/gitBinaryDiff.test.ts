@@ -11,6 +11,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { PdfViewerService, serviceRegistry } from '../plugins/platform';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 vi.mock('../dialog', async (importOriginal) => ({
@@ -18,21 +19,16 @@ vi.mock('../dialog', async (importOriginal) => ({
   confirmDialog: vi.fn(async () => true),
 }));
 
-// A PDF stands for what pdf.js is given.
-vi.mock('../components/PdfView', () => ({
-  PdfView: (p: { blob?: Blob; url?: string; version?: string; title: string; scroll?: object }) =>
+// The PDF viewer: a stub standing for what pdf.js is given.
+serviceRegistry.provide(PdfViewerService, {
+  PdfView: (p) =>
     createElement('div', {
       className: 'pdf-stub',
       'data-title': p.title,
       'data-version': p.version,
       'data-scroll': p.scroll ? 'linked' : '',
     }),
-  ScrollLink: class {
-    join() {
-      return { moved() {}, leave() {} };
-    }
-  },
-}));
+});
 
 class FakeModel {
   constructor(

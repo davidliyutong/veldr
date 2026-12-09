@@ -124,6 +124,7 @@ describe('plugins', () => {
   it('are on unless their setting is false; the built-in ones are listed', () => {
     expect(saved.map((p) => p.id)).toEqual([
       'transfers',
+      'pdf',
       'gui',
       'vscode',
       'browser',

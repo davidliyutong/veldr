@@ -1,19 +1,19 @@
 // Wire/transcript event decoding, type guards, metadata extraction, and block/tool normalization.
 import { APP_SLUG } from '../../brand';
-import type {
-  BackgroundTask,
-  Capabilities,
-  ConfigOption,
-  ConfigValue,
-  Limit,
-  SlashCommand,
-  TaskKind,
-  TaskStatus,
-} from '../../plugins/chat/protocol';
 import type { TaskMeta } from '../source';
 import {
   CHAT_NOTICES,
   NO_CAPABILITIES,
+  TASK_KINDS,
+  TASK_STATUSES,
+  type BackgroundTask,
+  type Capabilities,
+  type ConfigOption,
+  type ConfigValue,
+  type Limit,
+  type SlashCommand,
+  type TaskKind,
+  type TaskStatus,
   NOTICES,
   PLAN_STATUSES,
   STOPPED,
@@ -118,8 +118,8 @@ export const MAX_LIST = {
   agentQueue: 256,
 } as const;
 
-const TASK_KINDS_SET: ReadonlySet<string> = new Set(['shell', 'subagent', 'monitor', 'workflow', 'other']);
-const TASK_STATUSES_SET: ReadonlySet<string> = new Set(['running', 'pending', 'completed', 'failed', 'stopped']);
+const TASK_KINDS_SET: ReadonlySet<string> = new Set(TASK_KINDS);
+const TASK_STATUSES_SET: ReadonlySet<string> = new Set(TASK_STATUSES);
 
 function readTask(v: unknown): BackgroundTask | undefined {
   if (!isObject(v) || !nonEmpty(v.id)) return undefined;

@@ -31,8 +31,8 @@ import {
   release,
   resetMediaCache,
 } from '../lib/mediaCache';
-import { REVALIDATE_MS } from '../plugins/files/fileCache';
-import { MediaView } from '../components/PreviewPane';
+import { REVALIDATE_MS } from '../lib/files';
+import { MediaView } from '../components/MediaView';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { settle } from './fakeTerms';

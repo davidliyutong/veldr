@@ -8,7 +8,7 @@
 // (?dl=) the page tells the hub it follows ("download.watch", before the
 // download and after every reconnect); the hub reports to this page alone
 // what it wrote and how it ended ("download" events), so the downloads panel
-// (components/Downloads.tsx) shows progress, speed and the result, and can
+// (plugins/transfers/Downloads.tsx) shows progress, speed and the result, and can
 // cancel it ("download.cancel"). The history of finished downloads is kept
 // per browser (the last HISTORY_MAX, in localStorage; names and paths, no
 // contents). In the desktop app the shell also sees where each finished

@@ -27,14 +27,15 @@ import { agentFail, open } from '#kernel/agent.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { defineFeature, type FeatureContext } from '#kernel/feature.ts';
 import { ERROR_CODE_HEADER, Fail, failOf, forbidden } from '#kernel/fail.ts';
+import { assertLocalHubPathAllowed, HubFileAction, isLocalHubPathDenied, localHubReadDenier } from '#kernel/access/hubstate.ts';
 import { jsonBody } from '#kernel/http/app.ts';
+import { agentBody, sendChunks, type Transfer } from '#kernel/http/body.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
+import { FILE_CSP } from '#kernel/http/content.ts';
 import type { Ctx, Env } from '#kernel/http/env.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
-import { agentBody, sendChunks, type Transfer } from './body.ts';
 import { Downloads, DownloadCode, type Download } from './downloads.ts';
-import { assertLocalHubPathAllowed, HubFileAction, isLocalHubPathDenied, localHubReadDenier } from './guard.ts';
 import { archiveName, downloadPaths, uploadTarget } from './names.ts';
 import {
   CHANGES,
@@ -50,7 +51,7 @@ import {
   type Entry,
   type Result,
 } from './protocol.ts';
-import { FILE_CSP, TransferFail, attachment, failCode, serveFile, serveFileDirect } from './serve.ts';
+import { TransferFail, attachment, failCode, serveFile, serveFileDirect } from './serve.ts';
 import { excludeProblem, settings } from './settings.ts';
 import { FileWatches, WatchUnsupported, type WatchMessage, type Watcher } from './watch.ts';
 import { atLeast } from '#kernel/access/index.ts';

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { Check, ChevronRight } from 'lucide-react';
 import { t } from '../../i18n';
-import type { ConfigOption, ConfigValue } from '../../plugins/chat/protocol';
+import type { ConfigOption, ConfigValue } from '../model';
 import { ConfigSelect, effortName, placeConfigMenu, placeSubmenu, type ConfigMenuPlace, type FullBlocked } from './ModeControls';
 
 /** Combined Model + Effort selector styled after Claude Code's bottom-right

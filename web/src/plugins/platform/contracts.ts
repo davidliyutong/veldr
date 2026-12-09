@@ -4,7 +4,9 @@
 import type { ComponentType } from 'react';
 import type * as MonacoNs from 'monaco-editor';
 import type { MenuEntry } from '../../contextMenu';
+import type { DocKey } from '../../lib/docViewState';
 import type { LineChange } from '../../lib/lineDiff';
+import type { ScrollLink } from '../../lib/scrollLink';
 import { createServiceToken } from './services';
 
 export type { LineChange };
@@ -350,3 +352,28 @@ export interface CollabLinkApi {
 }
 
 export const CollabLinkService = createServiceToken<CollabLinkApi>('collab.link');
+
+// ---- PdfViewerService ----
+
+/** A PDF to show: its bytes (blob) or, for a file too large to keep, its
+ * URL, read with range requests. */
+export interface PdfViewerProps {
+  blob?: Blob;
+  url?: string;
+  /** Changes when the file does: the new version takes the old one's place. */
+  version?: string;
+  title: string;
+  /** The views it scrolls with (the Git diff's two versions). */
+  scroll?: ScrollLink;
+  /** Where the reader's place (page, zoom, scroll) is kept, if anywhere. */
+  storageKey?: DocKey;
+  /** The file's own entries (Download, Copy Path, Reveal…), after the
+   * document's in its context menu. */
+  menu?: () => MenuEntry[];
+}
+
+export interface PdfViewerApi {
+  PdfView: ComponentType<PdfViewerProps>;
+}
+
+export const PdfViewerService = createServiceToken<PdfViewerApi>('pdf.viewer');

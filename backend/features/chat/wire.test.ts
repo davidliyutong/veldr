@@ -148,10 +148,14 @@ describe('wire', () => {
     expect(odd.startsWith(auditText(odd).slice(0, -1))).toBe(true);
   });
 
-  // The page's mirror of the protocol lists every code an error it
-  // receives may have, by where it comes from, and the bounds it relies on.
+  // The page's mirror of the protocol (the chat plugin's protocol.ts, and
+  // what a session carries in the conversation's types) lists every code an
+  // error it receives may have, by where it comes from, and the bounds it
+  // relies on.
   test("the page's mirror", () => {
-    const src = readFileSync(join(REPO_ROOT, 'web/src/plugins/chat/protocol.ts'), 'utf8');
+    const src = ['web/src/plugins/chat/protocol.ts', 'web/src/conversation/model/types.ts']
+      .map((f) => readFileSync(join(REPO_ROOT, f), 'utf8'))
+      .join('\n');
     const list = (name: string) => {
       const m = new RegExp(`export const ${name} = \\[([^\\]]*)\\]`).exec(src);
       if (!m) throw new Error(`${name} not found`);

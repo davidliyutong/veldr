@@ -1,13 +1,19 @@
-// Hard CI boundary lint enforcing zero direct cross-plugin imports under
-// web/src/plugins/<pluginId>/ and zero plugin imports from plugins/platform/.
+// The web UI's plugin boundaries (docs/features/27-plugins.md), checked by
+// scripts/check.sh:
 //
-// Allowed sibling imports under web/src/plugins/ for plugin code:
-//   - ../platform and ../platform/*
-//   - ../api, ../registry, ../lazy, ../monaco, ../monacoHooks, ../monacoLocales,
-//     ../monacoMenu, ../saveKey
-//   - intra-plugin files (./* or within the same <pluginId>/)
-//   - parent app modules (../../...)
-//   - external packages
+// 1. A plugin under web/src/plugins/<pluginId>/ imports no other plugin's
+//    directory, and plugins/platform/ imports none. A plugin may import:
+//    - ../platform and ../platform/*
+//    - ../api, ../registry, ../lazy, ../monaco, ../monacoHooks, ../monacoLocales,
+//      ../monacoMenu, ../saveKey
+//    - its own files
+//    - the app's modules (../../...) and external packages
+// 2. The app's core (web/src outside plugins/, tests aside) and the Mobile
+//    PWA reach a plugin only through the plugin host: the modules directly
+//    under web/src/plugins/ and platform/. The message catalogs
+//    (web/src/i18n) gather every plugin's i18n/. What a plugin and the core
+//    both need belongs to the core; what the core asks of a plugin is a
+//    PluginDef member or a service of platform/contracts.ts.
 //
 // Usage:
 //   bun backend/scripts/plugin-boundaries.ts --check
@@ -49,6 +55,45 @@ export interface BoundaryReport {
   files: number;
   plugins: string[];
   violations: BoundaryViolation[];
+}
+
+/** Where the core's modules are (rule 2), from the repository's root. */
+export const CORE_ROOTS: readonly string[] = ['web/src', 'mobile/src'];
+
+/** Imports of a plugin's own modules by core modules, from before rule 2:
+ * `<importer> -> <module under web/src/plugins, without extension>`. The
+ * list may only shrink: an entry that no longer occurs fails the check too. */
+export const KNOWN_CORE_IMPORTS: ReadonlySet<string> = new Set([
+  // The browser plugin's layer, web apps and command ids in the shell.
+  'web/src/App.tsx -> browser/BrowserLayer',
+  'web/src/App.tsx -> browser/view',
+  'web/src/App.tsx -> browser/webApps',
+  'web/src/App.tsx -> files/scratch',
+  'web/src/App.tsx -> files/view',
+  // VS Code's native views in the shell.
+  'web/src/components/CodeLayer.tsx -> vscode/native',
+  'web/src/components/DetachedTabApp.tsx -> browser/BrowserLayer',
+  'web/src/components/DetachedTabApp.tsx -> browser/frames',
+  'web/src/components/DetachedTabApp.tsx -> browser/view',
+  'web/src/components/DetachedTabApp.tsx -> browser/webApps',
+  'web/src/detachedWindow.ts -> browser/view',
+  'web/src/keymap.ts -> browser/view',
+  'web/src/terminal/openLink.ts -> browser/api',
+  'web/src/terminal/openLink.ts -> browser/view',
+  // The Mobile PWA's chats, through the chat plugin's client.
+  'mobile/src/chat/connection.ts -> chat/chatSource',
+  'mobile/src/chat/connection.ts -> chat/connection',
+  'mobile/src/chat/connection.ts -> chat/protocol',
+  'mobile/src/chat/source.ts -> chat/chatSource',
+  'mobile/src/chat/source.ts -> chat/connection',
+  'mobile/src/chat/source.ts -> chat/protocol',
+]);
+
+export interface CoreReport {
+  files: number;
+  violations: BoundaryViolation[];
+  /** KNOWN_CORE_IMPORTS entries that no longer occur. */
+  stale: string[];
 }
 
 interface Token {
@@ -480,6 +525,55 @@ export function checkPluginBoundaries(root: string): BoundaryReport {
   return { files, plugins: pluginDirs, violations };
 }
 
+const isTestFile = (rel: string) => /(^|\/)__tests__\//.test(rel) || /\.test\.tsx?$/.test(rel);
+
+/** Checks rule 2 over the core's modules (CORE_ROOTS); known is
+ * KNOWN_CORE_IMPORTS but for tests. */
+export function checkCoreImports(root: string, known: ReadonlySet<string> = KNOWN_CORE_IMPORTS): CoreReport {
+  const pluginsRoot = resolve(root, PLUGINS_REL_ROOT);
+  const violations: BoundaryViolation[] = [];
+  const seen = new Set<string>();
+  let files = 0;
+  for (const coreRoot of CORE_ROOTS) {
+    let sources: string[];
+    try {
+      sources = collectSourceFiles(resolve(root, coreRoot));
+    } catch {
+      continue;
+    }
+    for (const absFile of sources) {
+      const relFile = relative(root, absFile).replaceAll('\\', '/');
+      if (relFile.startsWith(`${PLUGINS_REL_ROOT}/`) || isTestFile(relFile)) continue;
+      files++;
+      const inCatalog = relFile.startsWith('web/src/i18n/');
+      for (const ref of extractImports(readFileSync(absFile, 'utf8'))) {
+        if (!ref.specifier.startsWith('.')) continue;
+        const relToPlugins = relative(pluginsRoot, resolve(dirname(absFile), ref.specifier)).replaceAll('\\', '/');
+        if (relToPlugins === '' || relToPlugins.startsWith('..')) continue;
+        const segments = relToPlugins.split('/');
+        // The plugin host: a module directly under web/src/plugins/, or platform/.
+        if (segments.length === 1 || segments[0] === PLATFORM_DIR) continue;
+        if (inCatalog && segments[1] === 'i18n') continue;
+        const target = stripExt(relToPlugins);
+        const key = `${relFile} -> ${target}`;
+        if (known.has(key)) {
+          seen.add(key);
+          continue;
+        }
+        violations.push({
+          file: relFile,
+          line: ref.line,
+          plugin: segments[0]!,
+          specifier: ref.specifier,
+          target: relToPlugins,
+          reason: `the core imports plugin '${segments[0]}'s own module (use a PluginDef member or a plugins/platform service, or move what both need into the core)`,
+        });
+      }
+    }
+  }
+  return { files, violations, stale: [...known].filter((k) => !seen.has(k)).sort() };
+}
+
 if (import.meta.main) {
   const { values } = parseArgs({
     args: Bun.argv.slice(2),
@@ -492,12 +586,15 @@ if (import.meta.main) {
   });
   const root = values.root ? resolve(values.root) : resolve(dirname(import.meta.path), '../..');
   const report = checkPluginBoundaries(root);
-  if (report.violations.length > 0) {
-    for (const v of report.violations) {
-      console.error(`${v.file}:${v.line} -> ${v.specifier} (${v.reason})`);
-    }
-    console.error(`plugin-boundaries: ${report.violations.length} violation(s) across ${report.files} files`);
+  const core = checkCoreImports(root);
+  for (const v of [...report.violations, ...core.violations]) console.error(`${v.file}:${v.line} -> ${v.specifier} (${v.reason})`);
+  for (const k of core.stale) console.error(`KNOWN_CORE_IMPORTS: ${k} no longer occurs: remove it from the list`);
+  const failed = report.violations.length + core.violations.length + core.stale.length;
+  if (failed > 0) {
+    console.error(`plugin-boundaries: ${failed} problem(s) across ${report.files + core.files} files`);
     process.exit(1);
   }
-  console.log(`plugin-boundaries: checked ${report.files} files across ${report.plugins.length} plugins (0 violations)`);
+  console.log(
+    `plugin-boundaries: checked ${report.files} files across ${report.plugins.length} plugins and ${core.files} core files (0 violations)`,
+  );
 }

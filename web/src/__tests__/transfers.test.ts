@@ -25,7 +25,8 @@ import {
   useTransfers,
 } from '../transfers';
 import { setLocale } from '../i18n';
-import { detail, duration, TransfersTray } from '../components/Transfers';
+import { detail, TransfersTray } from '../plugins/transfers/Transfers';
+import { duration } from '../ui/time';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

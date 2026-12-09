@@ -16,6 +16,7 @@ import { en as aiEn } from '../plugins/ai/i18n/en';
 import { en as whiteboardEn } from '../plugins/whiteboard/i18n/en';
 import { en as databasesEn } from '../plugins/databases/i18n/en';
 import { en as collabEn } from '../plugins/collab/i18n/en';
+import { en as pdfEn } from '../plugins/pdf/i18n/en';
 import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
 import { depsEn } from './deps.en';
@@ -58,10 +59,10 @@ export const en = {
   'transfers.copied': 'Copied {path}',
   'transfers.forget': 'Remove from the list',
   'transfers.someFailed': '{n} of {total} files failed, {name} first: {error}',
-  'transfers.underSecond': 'under 1 s',
-  'transfers.seconds': '{n} s',
-  'transfers.minutes': '{m} min {s} s',
-  'transfers.hours': '{h} h {m} min',
+  'ui.duration.underSecond': 'under 1 s',
+  'ui.duration.seconds': '{n} s',
+  'ui.duration.minutes': '{m} min {s} s',
+  'ui.duration.hours': '{h} h {m} min',
   'transfers.cleared': 'Upload history cleared',
   'transfers.cancelConfirmTitle': 'Cancel the transfer?',
   'transfers.cancelConfirm': '{name} stops now; doing it again starts over from nothing.',
@@ -550,20 +551,6 @@ export const en = {
   'preview.imageCopied': 'Copied the image',
   'preview.copyImageFailed': 'The image could not be copied: {error}',
   'preview.copyFailed': 'Could not copy to the clipboard',
-  'preview.pdf.previousPage': 'Previous page',
-  'preview.pdf.nextPage': 'Next page',
-  'preview.pdf.page': 'Page',
-  'preview.pdf.pageLabel': 'Page {page}',
-  'preview.pdf.zoomIn': 'Zoom in',
-  'preview.pdf.zoomOut': 'Zoom out',
-  'preview.pdf.fitWidth': 'Fit to width',
-  'preview.pdf.resetZoom': 'Reset Zoom',
-  'preview.pdf.find': 'Find in the document',
-  'preview.pdf.findPrevious': 'Previous match (Shift+Enter)',
-  'preview.pdf.findNext': 'Next match (Enter)',
-  'preview.pdf.failed': 'This PDF could not be shown. Download it or open it in VS Code.',
-  'preview.pdf.annotation': '[{type} annotation]',
-  'preview.pdf.showComment': 'Show comment',
   'markdown.copy': 'Copy code',
   'markdown.alert.note': 'Note',
   'markdown.alert.tip': 'Tip',
@@ -2016,6 +2003,7 @@ export const en = {
   ...whiteboardEn,
   ...databasesEn,
   ...collabEn,
+  ...pdfEn,
   ...aiProvidersEn,
   ...conversationEn,
   ...depsEn,

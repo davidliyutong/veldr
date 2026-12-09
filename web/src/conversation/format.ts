@@ -1,8 +1,7 @@
 // Text the conversation view derives from items: a command's output as
 // plain text, what a tool call acts on, token counts, costs, the context
 // in use, limit windows and paths for people.
-import type { Limit } from '../plugins/chat/protocol';
-import { ownMeta, type Cost, type ToolItem, type Usage } from './model';
+import { ownMeta, type Cost, type Limit, type ToolItem, type Usage } from './model';
 
 // Terminal control sequences: OSC (to BEL or ST) and DCS, SOS, PM and APC
 // strings (to ST), CSI sequences, character set designations, then any

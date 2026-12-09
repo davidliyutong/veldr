@@ -5,8 +5,8 @@
 import { closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
+import { errCode, realPath } from '#machine/guard.ts';
 import { closeQuietly, openDirAt, renameNoReplace, unlinkAt } from '#machine/sys/fs.ts';
-import { errCode, realPath } from './guard.ts';
 
 const { basename, dirname, extname, join, relative } = posix;
 

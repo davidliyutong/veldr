@@ -1,10 +1,10 @@
-// The body of a preview pane (term/layout.ts PreviewLeaf): an image, video,
-// audio, PDF, text file or directory of the pane's machine, with the media
-// beside it in its directory one step away (← →). Stepping or entering a
-// directory shows that path in the same pane.
+// The body of a preview pane (term/layout.ts PreviewLeaf): a text file or
+// directory of the pane's machine, or its media (MediaView.tsx) with the
+// media beside it in its directory one step away (← →). Stepping or
+// entering a directory shows that path in the same pane.
 
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, Image as ImageIcon, Search } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, Search } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import { registerPane } from '../state/panes';
@@ -28,164 +28,44 @@ import { Markdown } from '../markdown/Markdown';
 import { compileFindQuery, findTextMatches } from '../vt/find';
 import { PaneFindBar } from './FindBar';
 import { highlightDomMatches } from './domFind';
+import { MediaView } from './MediaView';
 import { FileBack, useFollowFile } from './PluginPane';
-import { PdfView, type PdfViewProps } from './PdfView';
-import { useMedia } from '../lib/mediaCache';
-import { copyImage } from '../lib/copyImage';
 import { copyWithFeedback } from '../ui/toast';
 import { usePersistentState } from '../lib/persistentState';
-import { docViewState } from '../lib/docViewState';
+import { defineDocViewKind, docViewState, isNonNegFinite, isRatio, roundNonNeg, roundRatio } from '../lib/docViewState';
 import { applyElementScroll, readElementScroll } from '../lib/viewScroll';
 import { PathBar } from './PathBar';
 import { FileIcon } from '../fileIcons';
 import { join, normalizeDir } from '../lib/paths';
 
-const imageExt = /\.(png|jpe?g|gif|webp|avif|svg|bmp|ico)$/i;
-const videoExt = /\.(mp4|webm|mov|m4v|mkv|ogv)$/i;
-const audioExt = /\.(mp3|wav|ogg|flac|m4a|aac|opus)$/i;
+/** Where a text file's or directory's preview was scrolled to
+ * (lib/docViewState.ts); ratio places it again when its height changed
+ * (Markdown rendered or not). */
+export interface PreviewDocViewState {
+  kind: 'preview';
+  scrollTop: number;
+  scrollLeft?: number;
+  ratio?: number;
+}
+
+export const previewDocView = defineDocViewKind<PreviewDocViewState>({
+  kind: 'preview',
+  valid: (o) =>
+    isNonNegFinite(o.scrollTop) &&
+    (o.scrollLeft === undefined || isNonNegFinite(o.scrollLeft)) &&
+    (o.ratio === undefined || isRatio(o.ratio)),
+  isDefault: (s) => s.scrollTop <= 0 && (s.scrollLeft ?? 0) <= 0 && (s.ratio ?? 0) <= 0,
+  stored: (s) => ({
+    kind: 'preview',
+    scrollTop: roundNonNeg(s.scrollTop),
+    ...(s.scrollLeft !== undefined && s.scrollLeft > 0 ? { scrollLeft: roundNonNeg(s.scrollLeft) } : {}),
+    ...(s.ratio !== undefined ? { ratio: roundRatio(s.ratio) } : {}),
+  }),
+});
 
 export function dirname(p: string) {
   const i = p.lastIndexOf('/');
   return i > 0 ? p.slice(0, i) : '/';
-}
-
-/** Whether a path is shown by MediaView (an image, video, audio or PDF). */
-export const isMediaPath = (path: string) => mediaExt.test(path);
-
-/** An image, video, audio file or PDF of a machine, as large as fits.
- * Images and PDFs come from the media cache (lib/mediaCache.ts), shown at
- * once when the pane is shown again and read again when their file
- * changes (the pane follows it while shown, PluginDef.followFile); a PDF is
- * drawn by pdf.js (PdfView), which keeps the reader's place when it does.
- * With src, an image's or PDF's bytes come from that URL instead (a
- * version of the file in its repository, the Git plugin's diff), which is
- * not followed; a change of reload (not its first value) verifies them
- * (the diff read its sides again). pdf passes PdfView's own options on.
- * Video and audio stream from the file's URL, loaded again when it
- * changes. A video's box is the body's from its first frame
- * (.preview-video), its picture inside: the sizes the element reports
- * while a slow machine sends it (300×150, then the picture's) move
- * nothing. */
-export function MediaView({
-  m,
-  path,
-  pane,
-  shown = true,
-  src,
-  reload = 0,
-  pdf,
-  menu,
-}: {
-  m: string;
-  path: string;
-  pane?: string;
-  shown?: boolean;
-  src?: string;
-  reload?: number;
-  pdf?: Pick<PdfViewProps, 'scroll' | 'storageKey'>;
-  /** The file's entries of its context menu (Download, Copy Path,
-   * Reveal…), after an image's Copy Image. */
-  menu?: () => MenuEntry[];
-}) {
-  const [videoError, setVideoError] = useState(false);
-  const [reloadKey, setReloadKey] = useState(0);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const machineStatus = useStore((s) => s.machines[m]?.status);
-  const prevMachine = useRef({ m, status: machineStatus });
-  const follow = useFollowFile();
-  // What reload counts from: a pane mounted later reads from the cache.
-  const reloaded = useRef(reload);
-  const media = useMedia(m, path, { shown, reload: reloadKey + reload - reloaded.current, follow: src ? undefined : follow, src });
-  const streamed = videoExt.test(path) || audioExt.test(path);
-  // Persist PDF reading progress unless this is an ephemeral git-diff `src`
-  // override or a ScrollLink-coordinated side-by-side diff (unless explicitly keyed).
-  const pdfStorageKey = useMemo(
-    () => pdf?.storageKey ?? (src || pdf?.scroll ? undefined : { m, pane, path }),
-    [pdf?.storageKey, pdf?.scroll, src, m, pane, path],
-  );
-  useEffect(() => setVideoError(false), [path, reloadKey]);
-  useEffect(() => {
-    const prev = prevMachine.current;
-    prevMachine.current = { m, status: machineStatus };
-    if (prev.m === m && prev.status !== 'ready' && machineStatus === 'ready') {
-      setVideoError(false);
-      setReloadKey((n) => n + 1);
-    }
-  }, [m, machineStatus]);
-  useEffect(() => {
-    if (!shown) {
-      videoRef.current?.pause();
-      audioRef.current?.pause();
-    }
-  }, [shown]);
-  // A video or audio file written again while shown is loaded again.
-  useEffect(() => {
-    if (!streamed || !shown || !follow) return;
-    let seen: string | undefined;
-    return follow(m, path, (s) => {
-      if (!s.exists) return;
-      const v = `${s.size}-${s.mtime}`;
-      if (seen !== undefined && seen !== v) setReloadKey((n) => n + 1);
-      seen = v;
-    });
-  }, [m, path, streamed, shown, follow]);
-  const url = src ?? fileUrl(m, path);
-  const failed = media?.status === 'error' && <div className="error pad">{media.error}</div>;
-  // The file's menu on the media itself; an image copies its picture too.
-  const onMenu = (e: React.MouseEvent<HTMLElement>) => {
-    const img = e.currentTarget instanceof HTMLImageElement ? e.currentTarget : undefined;
-    openMenu(e, [
-      ...(img ? [{ label: t('preview.copyImage'), icon: <ImageIcon />, run: () => void copyImage(img) }, 'sep' as const] : []),
-      ...(menu?.() ?? []),
-    ]);
-  };
-  return (
-    <>
-      {imageExt.test(path) &&
-        media &&
-        (failed ||
-          (media.status === 'loading' ? (
-            <div className="pad muted">{t('preview.loading')}</div>
-          ) : media.status === 'direct' ? (
-            <img src={`${url}&v=${encodeURIComponent(media.version ?? '')}`} alt={path} onContextMenu={onMenu} />
-          ) : (
-            <img src={media.url} alt={path} onContextMenu={onMenu} />
-          )))}
-      {videoExt.test(path) &&
-        (videoError ? (
-          <div className="pad muted">{t('preview.videoUnsupported')}</div>
-        ) : (
-          <video
-            key={reloadKey}
-            ref={videoRef}
-            className="preview-video"
-            src={url}
-            controls
-            autoPlay={shown}
-            loop
-            muted
-            playsInline
-            onError={() => setVideoError(true)}
-            onContextMenu={menu && onMenu}
-          />
-        ))}
-      {audioExt.test(path) && <audio key={reloadKey} ref={audioRef} src={url} controls autoPlay={shown} onContextMenu={menu && onMenu} />}
-      {/\.pdf$/i.test(path) &&
-        media &&
-        (failed || (
-          <PdfView
-            blob={media.status === 'ready' ? media.blob : undefined}
-            url={media.status === 'direct' ? url : undefined}
-            version={media.version}
-            title={path}
-            {...pdf}
-            storageKey={pdfStorageKey}
-            menu={menu}
-          />
-        ))}
-    </>
-  );
 }
 
 /** The text or directory entries previews showed last, by machine and path
@@ -308,7 +188,7 @@ export function PreviewPane({
     const toggledRendered = prevRenderedRef.current !== rendered;
     prevRenderedRef.current = rendered;
     if (scrollRestoredRef.current === docKey && !toggledRendered) return;
-    const saved = docViewState.get({ m, pane, path }, 'preview');
+    const saved = docViewState.get({ m, pane, path }, previewDocView);
     scrollRestoredRef.current = docKey;
     if (!saved) {
       if (!toggledRendered) {
@@ -540,7 +420,7 @@ export function PreviewPane({
 
   const onBodyContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('.pdf-view, .find-bar')) return;
+    if (target?.closest('.find-bar')) return;
     const rawSel = selectionWithin(e.currentTarget)?.text ?? '';
     const seed = singleLineSeedWithin(e.currentTarget);
     const entries: MenuEntry[] = [];

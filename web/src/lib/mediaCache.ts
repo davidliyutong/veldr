@@ -13,8 +13,8 @@
 // last verified. As VS Code's file service reads with an etag, a cached
 // entry is verified with a conditional GET (If-None-Match): 304 keeps it,
 // 200 replaces it. That happens whenever a pane shows it (not within
-// REVALIDATE_MS of the last check, the editor's cache's interval, so that
-// panes mounting together ask once), when its machine connects again, and
+// REVALIDATE_MS of the last check, lib/files.ts, so that panes mounting
+// together ask once), when its machine connects again, and
 // when the pane's watch (followFile, plugins/files/gone.ts) says the file
 // changed and settled. A body that does not look complete (a PDF without
 // its %%EOF, a PNG without IEND: a build still writing it) does not
@@ -42,9 +42,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
-import { REVALIDATE_MS } from '../plugins/files/fileCache';
 import { errorText, plainFailure, request } from './api';
-import { fileUrl, versionOf } from './files';
+import { fileUrl, REVALIDATE_MS, versionOf } from './files';
 
 /** The bytes the cache holds at most (not counting what panes show): a
  * few dozen papers, figures and screenshots, a small part of a desktop's

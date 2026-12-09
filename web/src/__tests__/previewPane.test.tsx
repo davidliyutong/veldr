@@ -11,7 +11,8 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 
-import { MediaView, PreviewPane } from '../components/PreviewPane';
+import { MediaView } from '../components/MediaView';
+import { PreviewPane, previewDocView } from '../components/PreviewPane';
 import { isItem, useMenu } from '../contextMenu';
 import { activeFindTarget, resetFindTargets } from '../findTarget';
 import { docViewState, resetDocViewState } from '../lib/docViewState';
@@ -233,7 +234,7 @@ describe('PreviewPane binary transition', () => {
 
     // Unmount flushes scroll state to Tier 2.
     await act(async () => root.unmount());
-    expect(docViewState.getTier2('m', '/srv/long.txt', 'preview')).toEqual({
+    expect(docViewState.getTier2('m', '/srv/long.txt', previewDocView)).toEqual({
       kind: 'preview',
       scrollTop: 640,
       ratio: 0.4,

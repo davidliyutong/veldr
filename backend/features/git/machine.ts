@@ -16,7 +16,7 @@ import { MAX_HEADER_LINE } from '#shared/proto/agentproto/index.ts';
 import { writeLine } from '#shared/lib/streamio.ts';
 import { untilClosed } from '#machine/dispatch.ts';
 import { defineMachine, type ActionContext, type ActionStream, type Handlers } from '#machine/feature.ts';
-import { DirWatches, type DirWatchesOptions } from '#features/files/machine/watch.ts';
+import { DirWatches, type DirWatchesOptions } from '#machine/dirwatch.ts';
 import { READS, WRITES, gitProtocol, gitWatchCommand, rawFollows, type Params, type Read, type Write } from './protocol.ts';
 import {
   branches,

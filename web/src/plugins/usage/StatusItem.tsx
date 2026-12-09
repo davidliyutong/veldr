@@ -42,7 +42,7 @@ import {
   type UsageWindow,
 } from './model';
 import { Bar, tokensOf } from './UsagePanel';
-import { ProviderLogo, providerColor } from './logos';
+import { ProviderLogo, providerColor } from '../../components/AgentIcon';
 import { useFocusedAgent } from './focus';
 
 /** Accounts the card lists. */

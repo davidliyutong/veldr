@@ -21,7 +21,7 @@ import {
   type UsageWindow,
   type WindowSpend,
 } from '../model';
-import { ProviderLogo } from '../logos';
+import { ProviderLogo } from '../../../components/AgentIcon';
 import { AccountStatusBadge, Bar, accountStatus, clampShown, issueReason, level, levelPct } from './shared';
 import type { Status } from '../../../ui';
 

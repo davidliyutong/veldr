@@ -16,7 +16,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
 import type { ListState } from '../transferList';
-import { TransferTray } from '../components/TransferPanel';
+import { TransferTray } from '../plugins/transfers/TransferPanel';
 import { HOVER_CLOSE_MS, HOVER_OPEN_MS } from '../components/useHoverOpen';
 import { UsageStatusItem } from '../plugins/usage/StatusItem';
 import { applySnapshot, setView, useUsage } from '../plugins/usage/state';

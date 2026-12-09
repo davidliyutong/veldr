@@ -5,8 +5,7 @@
 // components) knows only this interface.
 import type { MouseEvent, ReactNode } from 'react';
 import type { MarkdownBase } from '../markdown/links';
-import type { BackgroundTask, Delivery } from '../plugins/chat/protocol';
-import type { ContentBlock, SourceEvent } from './model';
+import type { BackgroundTask, ContentBlock, Delivery, SourceEvent } from './model';
 
 export type { BackgroundTask, Delivery };
 

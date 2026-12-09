@@ -14,6 +14,8 @@ Agents on remote machines produce plots, videos, PDFs and logs whose paths scrol
 - A preview is a pane of the machine's layout document, so it splits, moves and survives reloads like any pane, and every client follows it. Rejected: previewing only inside VS Code (heavy for a glance, needs code-server); inline terminal images (sixel, Kitty), which the emulator does not support ([26](26-web-terminals.md)).
 - The file route streams with HTTP ranges and ETags, so a video seeks without downloading everything.
 - PDFs are drawn by pdf.js, which runs no PDF scripts and compiles no code from a PDF. Rejected: Chromium's PDF viewer in a frame of a `blob:`, which the CSP would have to allow, and which reopens each new version at its first page because it tells the page nothing of where the reader is.
+- The PDF viewer is a plugin of its own, always on and loaded with the first PDF a pane shows; the preview, the file editor and the Git diff reach it through a service of the plugin platform ([27](27-plugins.md)). Rejected: a viewer component of the app's core, which put pdf.js's know-how (its reader's place, its scoped stylesheet, its messages) into the core for every pane to import.
+- Where a reader left a document (a PDF's page and zoom, an editor's scroll and cursor, a preview's scroll) is kept by pane in memory and by file in the browser's storage. Each kind of view defines its own state where it is drawn, and a stored state is read back only through its kind, which checks it, since storage holds what any earlier release wrote. Rejected: one store that lists every view's state, which the core would have to change for each new kind of view.
 
 ### Files that change
 
@@ -43,7 +45,7 @@ What a pane shows is read again when its file changes on its machine, as VS Code
 
 ## Invariants
 
-- pdf.js's stylesheet, written for its own viewer page, is nested under the PDF view at build time (`web/src/pdf/scope.ts`); unscoped it restyles the app's sidebar and color scheme, and a version whose stylesheet cannot be nested fails the build.
+- pdf.js's stylesheet, written for its own viewer page, is nested under the PDF view at build time (`web/src/plugins/pdf/scope.ts`); unscoped it restyles the app's sidebar and color scheme, and a version whose stylesheet cannot be nested fails the build.
 - The media cache types its Blobs by the file's extension (images and PDFs only), never by the answer's type, so no file becomes a document of the UI's origin.
 
 ## Security

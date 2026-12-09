@@ -22,9 +22,10 @@ import { promisify } from 'node:util';
 import { Fail } from '#shared/lib/fail.ts';
 import { ChunkReader } from '#shared/proto/agentproto/index.ts';
 import { notePending, UPLOAD_TEMP_PREFIX } from '#machine/pending.ts';
+import { codeOf, errCode } from '#machine/guard.ts';
 import { openNoLinks, renameNoReplace } from '#machine/sys/fs.ts';
 import type { Entry } from '../protocol.ts';
-import { codeOf, entryOf, errCode } from './guard.ts';
+import { entryOf } from './stat.ts';
 
 const { basename, dirname, join } = posix;
 const writeAsync = promisify(write);

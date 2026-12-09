@@ -14,7 +14,7 @@ import { useEffect, useMemo } from 'react';
 import { hasMessage, t, type MessageKey } from '../i18n';
 import { Picker, type PickerItem } from '../components/Picker';
 import { usePluginOn } from '../plugins/registry';
-import { ProviderLogo } from '../plugins/usage/logos';
+import { ProviderLogo } from '../components/AgentIcon';
 import { localMachine } from '../fullDiskAccess';
 import { LAST, parsePurpose, purposeValue, shows, type PurposeView } from './types';
 import { providersApi, useProviders } from './providers';

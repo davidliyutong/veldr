@@ -49,6 +49,6 @@ Interactive rebase, three-way conflict resolution, submodule management, blame.
 ## Invariants
 
 - No run of git takes an option, a program or a configuration from the request.
-- `blob` and `raw` refuse the hub's own state files on its host, as the file routes do (`features/files/guard.ts`), and `raw` is served with `nosniff` and a sandboxing CSP.
+- `blob` and `raw` refuse the hub's own state files on its host, as the file routes do (`backend/kernel/access/hubstate.ts`), and `raw` is served with `nosniff` and a sandboxing CSP.
 - A failed read (machine offline, busy, timeout) is never remembered as "no repository" (`web/src/plugins/git/state.ts`).
 - Nodes of earlier releases answer `watchStream`, `repos` and `summaries` with `bad_params` "unknown action"; the UI then polls, and watches collapsed nested repositories instead of counting them.

@@ -10,18 +10,18 @@
 // timeout; the machine stops it when the request ends.
 //
 // On the hub's own machine a search stays out of the hub's state directory
-// as the file routes do (files/guard.ts): a directory there is refused below
-// admin; the protected directories below the one searched (an
-// administrator's, the secret files) are always excluded from the search,
-// before the caller's own patterns, so the machine never reads them (a
-// search where they cannot be named, or no longer fit, is refused); and the
-// files of the answer are filtered again, for hard links elsewhere.
+// as the file routes do (kernel/access/hubstate.ts): a directory there is
+// refused below admin; the protected directories below the one searched
+// (an administrator's, the secret files) are always excluded from the
+// search, before the caller's own patterns, so the machine never reads them
+// (a search where they cannot be named, or no longer fit, is refused); and
+// the files of the answer are filtered again, for hard links elsewhere.
 import { posix } from 'node:path';
 import { z } from 'zod';
+import { HubFileAction, hubStateExcludes, isLocalHubPathDenied, localHubReadDenier, type HubReadScope } from '#kernel/access/hubstate.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { Fail, forbidden } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
-import { HubFileAction, hubStateExcludes, isLocalHubPathDenied, localHubReadDenier, type HubReadScope } from '#features/files/guard.ts';
 import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, SEARCH_MS, searchProtocol, type searchResult, type SearchParams } from './protocol.ts';
 import { settings } from './settings.ts';
 

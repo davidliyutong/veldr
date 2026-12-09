@@ -32,7 +32,7 @@ import {
   type UsageAccount,
   type UsageWindow,
 } from '../model';
-import { ProviderLogo, providerColor } from '../logos';
+import { ProviderLogo, providerColor } from '../../../components/AgentIcon';
 import {
   AccountStatusBadge,
   Bar,

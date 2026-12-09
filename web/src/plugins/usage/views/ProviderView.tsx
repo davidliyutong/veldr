@@ -23,7 +23,7 @@ import {
   type MergedUsageAccount,
   type UsageAccount,
 } from '../model';
-import { providerColor } from '../logos';
+import { providerColor } from '../../../components/AgentIcon';
 import { Bar, KindBreakdown, MetricSwitch, ModelBreakdown, Stat, clampShown, levelPct, mergedTooltip, tokensOf } from './shared';
 import { AccountCard } from './AccountCard';
 import { ProviderDiagnostics } from './ProviderDiagnostics';

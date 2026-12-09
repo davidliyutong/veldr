@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
-import { isLocalHubPathDenied } from '#features/files/guard.ts';
+import { isLocalHubPathDenied } from '#kernel/access/hubstate.ts';
 import { testMachines, localSpec } from '#kernel/testing.ts';
 import { loadOrCreateHubKey, openCredentials, sealCredentials } from './crypto.ts';
 import { ConnectionStore } from './store.ts';

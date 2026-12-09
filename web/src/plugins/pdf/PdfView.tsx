@@ -1,8 +1,10 @@
-// A PDF in a preview pane, drawn by pdf.js (pdf/pdfjs.ts) from its bytes
-// (the media cache's, lib/mediaCache.ts) or, for a file too large to keep,
-// from its URL with range requests. A toolbar goes through the pages,
-// zooms and finds text (the find key, Cmd/Ctrl+F, in the pane); the text
-// can be selected and links followed.
+// A PDF, drawn by pdf.js (pdfjs.ts) from its bytes (the media cache's,
+// lib/mediaCache.ts) or, for a file too large to keep, from its URL with
+// range requests. A toolbar goes through the pages, zooms and finds text
+// (the find key, Cmd/Ctrl+F, in the pane); the text can be selected and
+// links followed. The app's panes reach it through PdfViewerService
+// (plugins/platform/contracts.ts): the preview's and the editor's MediaView
+// and the Git diff's two versions.
 //
 // When the file changes (a LaTeX or Typst build writes it again), the new
 // version is read into a second viewer behind the one shown, at the same
@@ -11,49 +13,28 @@
 // blank pane, as LaTeX Workshop's viewer keeps its place across rebuilds.
 // A version pdf.js cannot read leaves the one shown in place.
 //
-// Views joined by a ScrollLink (the Git diff's two versions of a PDF side by
-// side) scroll together: where one is scrolled to, as a fraction of how far
-// it can go down and across, the others go; one shown later (the other
-// version, inline) starts where the last one was.
+// Views joined by a ScrollLink (lib/scrollLink.ts) scroll together.
 
 import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Copy, MoveHorizontal, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
-import { openMenu, type MenuEntry } from '../contextMenu';
-import { copyWithFeedback } from '../ui/toast';
-import { useFindTarget } from '../findTarget';
-import { t } from '../i18n';
-import { isCommandKey, keyHint } from '../keymap';
-import { docViewState, isValidPdfScaleValue, type DocKey, type PdfDocViewState } from '../lib/docViewState';
-import { documentOptions, loadPdfJs, pdfL10n, type PdfJs } from '../pdf/pdfjs';
-import { PDF_VIEW_CLASS } from '../pdf/scope';
-import { selectionWithin, singleLineSeedWithin } from '../selectionActions';
-import { SELECT_SCOPE } from '../selectionScope';
-import { PaneFindBar } from './FindBar';
+import { PaneFindBar } from '../../components/FindBar';
+import { openMenu, type MenuEntry } from '../../contextMenu';
+import { useFindTarget } from '../../findTarget';
+import { t } from '../../i18n';
+import { isCommandKey, keyHint } from '../../keymap';
+import { docViewState, type DocKey } from '../../lib/docViewState';
+import { selectionWithin, singleLineSeedWithin } from '../../selectionActions';
+import { SELECT_SCOPE } from '../../selectionScope';
+import { copyWithFeedback } from '../../ui/toast';
+import type { PdfViewerProps } from '../platform';
+import { documentOptions, loadPdfJs, pdfL10n, type PdfJs } from './pdfjs';
+import { PDF_VIEW_CLASS } from './scope';
+import { isValidPdfScaleValue, pdfDocView, type PdfDocViewState } from './viewState';
+import './pdf.css';
 
 /** How long a new version waits for its page in view to be drawn before it
  * is shown anyway. */
 export const SWAP_MS = 1000;
-
-/** PDF views whose scrolling follows one another's; a view shown later
- * (the other version, inline) starts where the last one was. */
-export class ScrollLink {
-  private readonly views = new Set<(top: number, left: number) => void>();
-  /** Where a view went last (fractions of its range). */
-  last?: { top: number; left: number };
-
-  /** Joins a view, which go moves when another one scrolls: moved tells
-   * the others where it went (fractions of its range), leave parts it. */
-  join(go: (top: number, left: number) => void): { moved(top: number, left: number): void; leave(): void } {
-    this.views.add(go);
-    return {
-      moved: (top, left) => {
-        this.last = { top, left };
-        for (const v of this.views) if (v !== go) v(top, left);
-      },
-      leave: () => this.views.delete(go),
-    };
-  }
-}
 
 /** Where n is within max, from 0 to 1. */
 const fraction = (n: number, max: number) => (max > 0 ? Math.min(1, n / max) : 0);
@@ -143,7 +124,10 @@ const once = (bus: Bus, name: string) => new Promise<void>((resolve) => bus.on(n
 function makeGen(pdf: PdfJs, parent: HTMLElement, hidden: boolean, docIdentity: string): Gen {
   const box = document.createElement('div');
   box.className = hidden ? 'pdf-scroll pdf-next' : 'pdf-scroll';
-  if (!hidden) box.setAttribute(SELECT_SCOPE, '');
+  // A version drawn behind the one shown is inert: nothing selects, finds
+  // or focuses in it (selectionScope.ts HIDDEN_SUBTREE).
+  if (hidden) box.toggleAttribute('inert', true);
+  else box.setAttribute(SELECT_SCOPE, '');
   box.tabIndex = -1;
   const inner = document.createElement('div');
   inner.className = 'pdfViewer';
@@ -184,22 +168,7 @@ function makeGen(pdf: PdfJs, parent: HTMLElement, hidden: boolean, docIdentity: 
   return g;
 }
 
-export interface PdfViewProps {
-  blob?: Blob;
-  url?: string;
-  version?: string;
-  title: string;
-  /** The views it scrolls with. */
-  scroll?: ScrollLink;
-  /** Optional persistence key (machine, optional pane, path) for saving/restoring
-   * page, zoom and scroll position across pane close and app reload. */
-  storageKey?: DocKey;
-  /** The file's own entries (Download, Copy Path, Reveal…), after the
-   * document's in its context menu. */
-  menu?: () => MenuEntry[];
-}
-
-export function PdfView({ blob, url, version, title, scroll, storageKey, menu }: PdfViewProps) {
+export function PdfView({ blob, url, version, title, scroll, storageKey, menu }: PdfViewerProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const targetKey = `pdf:${useId()}`;
@@ -294,7 +263,7 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
           }
         : undefined;
       const saved: PdfDocViewState | undefined =
-        !place && !link.current?.last && docKeyRef.current ? docViewState.get(docKeyRef.current, 'pdf') : undefined;
+        !place && !link.current?.last && docKeyRef.current ? docViewState.get(docKeyRef.current, pdfDocView) : undefined;
       const doubleBuffered = !!prev || !!saved;
       const g = makeGen(pdf, parent, doubleBuffered, docIdentity);
       next = g;
@@ -365,6 +334,7 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
         applySavedPdfScroll(g, saved, doc.numPages);
       }
       g.box.classList.remove('pdf-next');
+      g.box.toggleAttribute('inert', false);
       g.box.setAttribute(SELECT_SCOPE, '');
       gen.current = g;
       next = undefined;
@@ -496,9 +466,9 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
     const seed = singleLineSeedWithin(e.currentTarget);
     const entries: MenuEntry[] = [];
     if (rawSel) entries.push({ label: t('surface.copy'), icon: <Copy />, run: () => void copyWithFeedback(rawSel) });
-    entries.push({ label: t('preview.pdf.find'), hint: keyHint('find.open'), icon: <Search />, run: () => openFind(seed) });
+    entries.push({ label: t('pdf.find'), hint: keyHint('find.open'), icon: <Search />, run: () => openFind(seed) });
     entries.push('sep');
-    entries.push({ label: t('preview.pdf.resetZoom'), icon: <RotateCcw />, run: () => zoom('reset') });
+    entries.push({ label: t('pdf.resetZoom'), icon: <RotateCcw />, run: () => zoom('reset') });
     if (menu) entries.push('sep', ...menu());
     openMenu(e, entries);
   };
@@ -507,6 +477,9 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
     <div
       className={PDF_VIEW_CLASS}
       ref={rootRef}
+      // Its menus are its own: the pane's around it (a preview's) opens on
+      // none of it, its toolbar included.
+      onContextMenu={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         if (isCommandKey(e.nativeEvent, 'find.open') || ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f')) {
           e.preventDefault();
@@ -526,8 +499,8 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
       <div className="pdf-toolbar">
         <button
           className="icon"
-          title={t('preview.pdf.previousPage')}
-          aria-label={t('preview.pdf.previousPage')}
+          title={t('pdf.previousPage')}
+          aria-label={t('pdf.previousPage')}
           disabled={page <= 1}
           onClick={() => go(page - 1)}
         >
@@ -536,7 +509,7 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
         <input
           className="pdf-page"
           value={pageText}
-          aria-label={t('preview.pdf.page')}
+          aria-label={t('pdf.page')}
           inputMode="numeric"
           onChange={(e) => setPageText(e.target.value)}
           onKeyDown={(e) => {
@@ -547,25 +520,25 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
         <span className="muted small">/ {pages || '–'}</span>
         <button
           className="icon"
-          title={t('preview.pdf.nextPage')}
-          aria-label={t('preview.pdf.nextPage')}
+          title={t('pdf.nextPage')}
+          aria-label={t('pdf.nextPage')}
           disabled={page >= pages}
           onClick={() => go(page + 1)}
         >
           <ChevronRight />
         </button>
         <span className="spacer" />
-        <button className="icon" title={t('preview.pdf.zoomOut')} aria-label={t('preview.pdf.zoomOut')} onClick={() => zoom('out')}>
+        <button className="icon" title={t('pdf.zoomOut')} aria-label={t('pdf.zoomOut')} onClick={() => zoom('out')}>
           <ZoomOut />
         </button>
         <span className="muted small pdf-scale">{Math.round(scale * 100)}%</span>
-        <button className="icon" title={t('preview.pdf.zoomIn')} aria-label={t('preview.pdf.zoomIn')} onClick={() => zoom('in')}>
+        <button className="icon" title={t('pdf.zoomIn')} aria-label={t('pdf.zoomIn')} onClick={() => zoom('in')}>
           <ZoomIn />
         </button>
-        <button className="icon" title={t('preview.pdf.fitWidth')} aria-label={t('preview.pdf.fitWidth')} onClick={() => zoom('width')}>
+        <button className="icon" title={t('pdf.fitWidth')} aria-label={t('pdf.fitWidth')} onClick={() => zoom('width')}>
           <MoveHorizontal />
         </button>
-        <button className="icon" title={t('preview.pdf.find')} aria-label={t('preview.pdf.find')} onClick={() => openFind()}>
+        <button className="icon" title={t('pdf.find')} aria-label={t('pdf.find')} onClick={() => openFind()}>
           <Search />
         </button>
       </div>
@@ -592,16 +565,16 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
               setWholeWord(next);
               if (query) search(query, '', false, caseSensitive, next);
             }}
-            label={t('preview.pdf.find')}
-            previousLabel={t('preview.pdf.findPrevious')}
-            nextLabel={t('preview.pdf.findNext')}
+            label={t('pdf.find')}
+            previousLabel={t('pdf.findPrevious')}
+            nextLabel={t('pdf.findNext')}
             onPrevious={() => stepFind(true)}
             onNext={() => stepFind(false)}
             onClose={closeFind}
           />
         )}
         {loading && !failed && <div className="pad muted pdf-note">{t('preview.loading')}</div>}
-        {failed && <div className="pad error pdf-note">{t('preview.pdf.failed')}</div>}
+        {failed && <div className="pad error pdf-note">{t('pdf.failed')}</div>}
       </div>
     </div>
   );

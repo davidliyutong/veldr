@@ -9,15 +9,15 @@
 
 import { useEffect, type MouseEvent } from 'react';
 import { ArrowDownToLine, Copy, ExternalLink, FolderOpen, FolderSearch, RotateCw, X } from 'lucide-react';
-import { useStore } from '../state/store';
-import { t } from '../i18n';
-import { openMenu, type MenuEntry } from '../contextMenu';
-import { formatSize } from '../lib/files';
-import { shortPath } from '../lib/machine';
-import { isMac } from '../keys';
-import { FileExplorerService, serviceRegistry } from '../plugins/platform';
-import { isPluginOn } from '../plugins/registry';
-import { copyWithFeedback } from '../ui';
+import { useStore } from '../../state/store';
+import { t } from '../../i18n';
+import { openMenu, type MenuEntry } from '../../contextMenu';
+import { formatSize } from '../../lib/files';
+import { shortPath } from '../../lib/machine';
+import { isMac } from '../../keys';
+import { FileExplorerService, serviceRegistry } from '../platform';
+import { isPluginOn } from '../registry';
+import { copyWithFeedback } from '../../ui';
 import {
   cancelAllDownloads,
   cancelDownload,
@@ -33,8 +33,9 @@ import {
   useDownloads,
   useSavedDownloads,
   type Download,
-} from '../download';
-import { confirmCancel, duration, forgetHistory, TransferRow, TransferTray } from './TransferPanel';
+} from '../../download';
+import { duration } from '../../ui/time';
+import { confirmCancel, forgetHistory, TransferRow, TransferTray } from './TransferPanel';
 
 /** Reveal in Finder, or its name on this computer's system. */
 export function revealLabel(): string {

@@ -1,127 +1,104 @@
-// Unified two-tier document view-state store built on top of `createViewScrollStore`
-// (`lib/viewScroll.ts`).
+// Where a document's view was left (how far it was scrolled, a PDF's page
+// and zoom, an editor's cursor), for it to be shown the same way again. Two
+// tiers, both bounded LRUs of createViewScrollStore (lib/viewScroll.ts):
+// - by pane (machine, pane, path), in memory: what a pane showed last,
+//   including what cannot be stored (Monaco's view state);
+// - by file (machine, path), in localStorage: what any pane opening the
+//   file starts from, after a reload too. Writes are debounced and flushed
+//   when the page is hidden or left.
 //
-// - Tier 1: bounded in-memory LRU keyed by `(m, pane, path)` for exact per-pane
-//   session recall, including heavyweight non-serializable Monaco `EditorViewState`.
-// - Tier 2: `localStorage`-backed 256-entry LRU keyed by `(m, path)` storing only
-//   compact JSON-serializable reading/scroll state that survives pane close and
-//   full page/app reloads.
-//
-// Writes to Tier 2 are debounced and flushed automatically on `pagehide` and
-// when the document transitions to `hidden`, as well as on explicit unmount flushes.
-
-import type { editor as MonacoEditorNs } from 'monaco-editor';
+// The store knows no kind of view: each is defined where it is drawn
+// (defineDocViewKind: the file editor's code and Markdown, the PDF viewer's,
+// the preview's), and a state is read back only through its kind, which
+// checks it, since what storage holds was written by any earlier release.
 import { createViewScrollStore, type StorageLike, type ViewScrollBacking, type ViewScrollStore } from './viewScroll';
 
-export type EditorViewState = MonacoEditorNs.ICodeEditorViewState;
-
-export type MarkdownViewMode = 'preview' | 'split' | 'source';
-
-export interface CodeDocViewState {
-  kind: 'code';
-  scrollTop: number;
-  scrollLeft: number;
-  line?: number;
-  col?: number;
-  /** Full Monaco editor view state (kept in Tier 1 memory only; omitted in Tier 2). */
-  viewState?: EditorViewState;
+/** A kind of view's state: `kind` names it. */
+export interface DocViewStateBase {
+  kind: string;
 }
 
-export interface MarkdownDocViewState {
-  kind: 'markdown';
-  mode: MarkdownViewMode;
-  /** 1-based fractional top visible source line anchor. */
-  topLine: number;
-  scrollTop?: number;
-  previewScrollTop?: number;
+/** A kind of view state, defined where views of that kind are drawn. */
+export interface DocViewKind<S extends DocViewStateBase> {
+  readonly kind: S['kind'];
+  /** Whether a value of this kind is well-formed. A stored one holds only
+   * what stored() keeps; one in memory may hold more (a view state). */
+  valid(value: Record<string, unknown>, stored: boolean): boolean;
+  /** Whether a state is how a view of this kind starts: nothing to keep. */
+  isDefault(state: S): boolean;
+  /** What of a state is stored: plain JSON, compact. */
+  stored(state: S): S;
 }
 
-export interface PdfDocViewState {
-  kind: 'pdf';
-  page: number;
-  scaleValue: string;
-  scrollTopRatio: number;
-  scrollLeftRatio: number;
+const kinds = new Map<string, DocViewKind<DocViewStateBase>>();
+
+/** Defines a kind of view state: the store keeps states of a kind only once
+ * it is defined. */
+export function defineDocViewKind<S extends DocViewStateBase>(def: DocViewKind<S>): DocViewKind<S> {
+  kinds.set(def.kind, def as unknown as DocViewKind<DocViewStateBase>);
+  return def;
 }
 
-export interface PreviewDocViewState {
-  kind: 'preview';
-  scrollTop: number;
-  scrollLeft?: number;
-  ratio?: number;
-}
+// Checks and rounding the kinds share.
+export const isNonNegFinite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+export const isPosInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1;
+export const isRatio = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+export const roundNonNeg = (n: number) => (Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0);
+export const roundRatio = (n: number) => (Number.isFinite(n) ? Math.min(1, Math.max(0, Math.round(n * 10000) / 10000)) : 0);
 
-export type DocumentViewState = CodeDocViewState | MarkdownDocViewState | PdfDocViewState | PreviewDocViewState;
-export type DocumentViewStateKind = DocumentViewState['kind'];
-
-export type DocumentViewStateByKind<K extends DocumentViewStateKind> = Extract<DocumentViewState, { kind: K }>;
-
+/** A document: on machine m, at path, in a pane when the state is the pane's. */
 export interface DocKey {
   m: string;
   pane?: string;
   path: string;
 }
 
-export interface DocumentViewStateSetOptions {
-  /** Write into Tier 1 in-memory per-pane map when `key.pane` is provided (default: true). */
+export interface DocViewStateSetOptions {
+  /** Keep it as the pane's when key.pane is given (default: true). */
   tier1?: boolean;
-  /** Write serializable subset into Tier 2 persistent LRU (default: true). */
+  /** Keep what kind.stored() keeps of it as the file's (default: true). */
   tier2?: boolean;
-  /** Flush Tier 2 immediately to backing storage (e.g. on unmount). */
+  /** Write the file's tier to storage now (a view going away). */
   flush?: boolean;
 }
 
-export interface DocumentViewStateStoreOptions {
-  /** Namespace for Tier 2 `createViewScrollStore` (default: 'docViewState'). */
+export interface DocViewStateStoreOptions {
+  /** The storage namespace of the files' tier (default: DOC_VIEW_STATE_NAMESPACE). */
   namespace?: string;
-  /** Maximum Tier 2 entries persisted in LRU order (default: 256). */
+  /** How many files' states are kept (default: DOC_VIEW_STATE_MAX_ENTRIES). */
   maxEntries?: number;
-  /** Maximum Tier 1 in-memory per-pane entries (default: 128). */
+  /** How many panes' states are kept (default: DOC_VIEW_STATE_TIER1_MAX_ENTRIES). */
   maxTier1Entries?: number;
-  /** Tier 2 persistence target (default: 'local'). */
   backing?: ViewScrollBacking;
-  /** Explicit StorageLike for Tier 2 (useful in tests). */
+  /** Storage of the files' tier in place of backing's (tests). */
   storage?: StorageLike | null;
-  /** Debounce delay in ms before writing Tier 2 to storage (default: 200). */
+  /** How long writes to storage wait (default: DOC_VIEW_STATE_DEBOUNCE_MS). */
   debounceMs?: number;
-  /** Attach global `pagehide` / `visibilitychange` flush hooks (default: true). */
+  /** Flush on pagehide and when the page is hidden (default: true). */
   attachLifecycle?: boolean;
 }
 
-export interface DocumentViewStateStore {
-  /** Reads the saved state for `key` (Tier 1 first, falling back to Tier 2). */
-  get(key: DocKey): DocumentViewState | undefined;
-  get<K extends DocumentViewStateKind>(key: DocKey, kind: K): DocumentViewStateByKind<K> | undefined;
-  /** Reads without promoting LRU recency (Tier 1 first, falling back to Tier 2). */
-  peek(key: DocKey): DocumentViewState | undefined;
-  peek<K extends DocumentViewStateKind>(key: DocKey, kind: K): DocumentViewStateByKind<K> | undefined;
-  /** Reads directly from Tier 1 `(m, pane, path)`. */
-  getTier1(m: string, pane: string, path: string): DocumentViewState | undefined;
-  getTier1<K extends DocumentViewStateKind>(m: string, pane: string, path: string, kind: K): DocumentViewStateByKind<K> | undefined;
-  /** Reads directly from Tier 2 `(m, path)`. */
-  getTier2(m: string, path: string): DocumentViewState | undefined;
-  getTier2<K extends DocumentViewStateKind>(m: string, path: string, kind: K): DocumentViewStateByKind<K> | undefined;
-  /** Reads and removes the Tier 1 entry for `(m, pane, path)` without touching Tier 2. */
-  takeTier1(m: string, pane: string, path: string): DocumentViewState | undefined;
-  takeTier1<K extends DocumentViewStateKind>(m: string, pane: string, path: string, kind: K): DocumentViewStateByKind<K> | undefined;
-  /** Stores state in Tier 1 (if `key.pane` is set) and its serializable subset in Tier 2. */
-  set(key: DocKey, state: DocumentViewState | undefined, opts?: DocumentViewStateSetOptions): void;
-  /** Removes all Tier 1 entries belonging to `(m, pane)` while keeping Tier 2 `(m, path)` entries intact. */
+export interface DocViewStateStore {
+  /** The pane's state of the document, else the file's. */
+  get<S extends DocViewStateBase>(key: DocKey, kind: DocViewKind<S>): S | undefined;
+  /** The pane's state of the document only. */
+  getTier1<S extends DocViewStateBase>(m: string, pane: string, path: string, kind: DocViewKind<S>): S | undefined;
+  /** The file's state only. */
+  getTier2<S extends DocViewStateBase>(m: string, path: string, kind: DocViewKind<S>): S | undefined;
+  /** The pane's state of the document, removed from the pane's tier. */
+  takeTier1<S extends DocViewStateBase>(m: string, pane: string, path: string, kind: DocViewKind<S>): S | undefined;
+  /** Keeps state (of a defined kind) as the pane's and the file's; undefined forgets them. */
+  set<S extends DocViewStateBase>(key: DocKey, state: S | undefined, opts?: DocViewStateSetOptions): void;
+  /** Forgets the pane's states; whether it had any. */
   deletePane(m: string, pane: string): boolean;
-  /** Removes Tier 1 entries for any `(m, pane)` where `isGone(m, pane)` returns true. */
+  /** Forgets the states of the panes isGone says are gone; whether there were any. */
   prunePanes(isGone: (m: string, pane: string) => boolean): boolean;
-  /** Removes `(m, path)` from both Tier 2 and any matching Tier 1 entries. */
-  deleteDoc(m: string, path: string): void;
-  /** Immediately flushes any pending debounced Tier 2 writes to backing storage. */
-  flush(): void;
-  /** Clears both Tier 1 and Tier 2 (including backing storage). */
   clear(): void;
-  /** Disposes lifecycle listeners and flushes (unless `{ flush: false }`). */
+  /** Removes its listeners, flushing unless { flush: false }. */
   dispose(opts?: { flush?: boolean }): void;
   readonly tier1Size: number;
   readonly tier2Size: number;
   tier1Keys(): string[];
-  tier2Keys(): string[];
 }
 
 export const DOC_VIEW_STATE_NAMESPACE = 'docViewState';
@@ -129,162 +106,40 @@ export const DOC_VIEW_STATE_MAX_ENTRIES = 256;
 export const DOC_VIEW_STATE_TIER1_MAX_ENTRIES = 128;
 export const DOC_VIEW_STATE_DEBOUNCE_MS = 200;
 
-const PDF_PRESET_SCALES = new Set(['auto', 'page-width', 'page-fit', 'page-actual', 'page-height']);
 const KEY_SEP = '\0';
+const tier1Key = (m: string, pane: string, path: string): string => `${m}${KEY_SEP}${pane}${KEY_SEP}${path}`;
+const tier2Key = (m: string, path: string): string => `${m}${KEY_SEP}${path}`;
 
-const isNonNegFinite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
-const isPosInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 1;
-const isRatio = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+const isStateShape = (v: unknown): v is DocViewStateBase =>
+  !!v && typeof v === 'object' && typeof (v as { kind?: unknown }).kind === 'string';
 
-/** Whether `s` is a valid pdf.js `currentScaleValue` preset or finite zoom factor. */
-export function isValidPdfScaleValue(s: unknown): s is string {
-  if (typeof s !== 'string' || s.length === 0 || s.length > 64) return false;
-  if (PDF_PRESET_SCALES.has(s)) return true;
-  if (!/^\d+(?:\.\d+)?$/.test(s)) return false;
-  const n = Number(s);
-  return Number.isFinite(n) && n >= 0.05 && n <= 20;
+/** Whether a state is its kind's default (an undefined kind's never is). */
+const isDefaultState = (s: DocViewStateBase) => kinds.get(s.kind)?.isDefault(s) ?? false;
+
+/** value as a state of kind, if it is a well-formed one. */
+function asKind<S extends DocViewStateBase>(value: DocViewStateBase | undefined, kind: DocViewKind<S>, stored: boolean): S | undefined {
+  if (!value || value.kind !== kind.kind) return undefined;
+  return kind.valid(value as unknown as Record<string, unknown>, stored) ? (value as S) : undefined;
 }
 
-/** Validates an unknown value as a well-formed `DocumentViewState`. */
-export function isDocumentViewState(value: unknown, opts?: { allowViewState?: boolean }): value is DocumentViewState {
-  if (!value || typeof value !== 'object') return false;
-  const o = value as Record<string, unknown>;
-  switch (o.kind) {
-    case 'code': {
-      if (!isNonNegFinite(o.scrollTop) || !isNonNegFinite(o.scrollLeft)) return false;
-      if (o.line !== undefined && !isPosInt(o.line)) return false;
-      if (o.col !== undefined && !isPosInt(o.col)) return false;
-      if (o.viewState !== undefined) {
-        if (!opts?.allowViewState) return false;
-        if (typeof o.viewState !== 'object' || o.viewState === null) return false;
-      }
-      return true;
-    }
-    case 'markdown': {
-      if (o.mode !== 'preview' && o.mode !== 'split' && o.mode !== 'source') return false;
-      if (typeof o.topLine !== 'number' || !Number.isFinite(o.topLine) || o.topLine < 1) return false;
-      if (o.scrollTop !== undefined && !isNonNegFinite(o.scrollTop)) return false;
-      if (o.previewScrollTop !== undefined && !isNonNegFinite(o.previewScrollTop)) return false;
-      return true;
-    }
-    case 'pdf': {
-      if (!isPosInt(o.page)) return false;
-      if (!isValidPdfScaleValue(o.scaleValue)) return false;
-      if (!isRatio(o.scrollTopRatio) || !isRatio(o.scrollLeftRatio)) return false;
-      return true;
-    }
-    case 'preview': {
-      if (!isNonNegFinite(o.scrollTop)) return false;
-      if (o.scrollLeft !== undefined && !isNonNegFinite(o.scrollLeft)) return false;
-      if (o.ratio !== undefined && !isRatio(o.ratio)) return false;
-      return true;
-    }
-    default:
-      return false;
-  }
-}
-
-/** Strict validator for Tier 2 persisted entries (never hydrates heavyweight `viewState`). */
-export function isPersistedDocumentViewState(value: unknown): value is DocumentViewState {
-  return isDocumentViewState(value, { allowViewState: false });
-}
-
-/** Whether a state represents the default un-scrolled origin (no need to keep in storage). */
-export function isDefaultDocumentViewState(state: DocumentViewState): boolean {
-  switch (state.kind) {
-    case 'code':
-      return (
-        state.viewState === undefined &&
-        state.scrollTop <= 0 &&
-        state.scrollLeft <= 0 &&
-        (state.line === undefined || state.line <= 1) &&
-        (state.col === undefined || state.col <= 1)
-      );
-    case 'markdown':
-      return state.mode === 'preview' && state.topLine <= 1 && (state.scrollTop ?? 0) <= 0 && (state.previewScrollTop ?? 0) <= 0;
-    case 'pdf':
-      return state.page <= 1 && state.scaleValue === 'auto' && state.scrollTopRatio <= 0 && state.scrollLeftRatio <= 0;
-    case 'preview':
-      return state.scrollTop <= 0 && (state.scrollLeft ?? 0) <= 0 && (state.ratio ?? 0) <= 0;
-  }
-}
-
-const clampNonNeg = (n: number) => (Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0);
-const clampRatio = (n: number) => (Number.isFinite(n) ? Math.min(1, Math.max(0, Math.round(n * 10000) / 10000)) : 0);
-
-/** Produces the compact JSON-serializable Tier 2 projection of `state`. */
-export function toPersistedDocumentViewState(state: DocumentViewState): DocumentViewState {
-  switch (state.kind) {
-    case 'code': {
-      const out: CodeDocViewState = {
-        kind: 'code',
-        scrollTop: clampNonNeg(state.scrollTop),
-        scrollLeft: clampNonNeg(state.scrollLeft),
-      };
-      if (state.line !== undefined && Number.isFinite(state.line) && state.line >= 1) out.line = Math.floor(state.line);
-      if (state.col !== undefined && Number.isFinite(state.col) && state.col >= 1) out.col = Math.floor(state.col);
-      return out;
-    }
-    case 'markdown': {
-      const topLine = Number.isFinite(state.topLine) && state.topLine >= 1 ? Math.round(state.topLine * 1000) / 1000 : 1;
-      const out: MarkdownDocViewState = {
-        kind: 'markdown',
-        mode: state.mode,
-        topLine,
-      };
-      if (state.scrollTop !== undefined) out.scrollTop = clampNonNeg(state.scrollTop);
-      if (state.previewScrollTop !== undefined) out.previewScrollTop = clampNonNeg(state.previewScrollTop);
-      return out;
-    }
-    case 'pdf':
-      return {
-        kind: 'pdf',
-        page: Number.isFinite(state.page) && state.page >= 1 ? Math.floor(state.page) : 1,
-        scaleValue: isValidPdfScaleValue(state.scaleValue) ? state.scaleValue : 'auto',
-        scrollTopRatio: clampRatio(state.scrollTopRatio),
-        scrollLeftRatio: clampRatio(state.scrollLeftRatio),
-      };
-    case 'preview': {
-      const out: PreviewDocViewState = {
-        kind: 'preview',
-        scrollTop: clampNonNeg(state.scrollTop),
-      };
-      if (state.scrollLeft !== undefined && state.scrollLeft > 0) out.scrollLeft = clampNonNeg(state.scrollLeft);
-      if (state.ratio !== undefined) out.ratio = clampRatio(state.ratio);
-      return out;
-    }
-  }
-}
-
-export const docTier1Key = (m: string, pane: string, path: string): string => `${m}${KEY_SEP}${pane}${KEY_SEP}${path}`;
-export const docTier2Key = (m: string, path: string): string => `${m}${KEY_SEP}${path}`;
-
-function matchKind<K extends DocumentViewStateKind>(
-  value: DocumentViewState | undefined,
-  kind?: K,
-): DocumentViewStateByKind<K> | undefined {
-  if (!value) return undefined;
-  if (kind && value.kind !== kind) return undefined;
-  return value as DocumentViewStateByKind<K>;
-}
-
-/** Creates a two-tier DocumentViewStateStore backed by `createViewScrollStore`. */
-export function createDocumentViewStateStore(options: DocumentViewStateStoreOptions = {}): DocumentViewStateStore {
-  const tier1: ViewScrollStore<DocumentViewState> = createViewScrollStore<DocumentViewState>({
-    namespace: `${options.namespace ?? DOC_VIEW_STATE_NAMESPACE}.mem`,
+export function createDocViewStateStore(options: DocViewStateStoreOptions = {}): DocViewStateStore {
+  const namespace = options.namespace ?? DOC_VIEW_STATE_NAMESPACE;
+  const tier1: ViewScrollStore<DocViewStateBase> = createViewScrollStore<DocViewStateBase>({
+    namespace: `${namespace}.mem`,
     maxEntries: options.maxTier1Entries ?? DOC_VIEW_STATE_TIER1_MAX_ENTRIES,
     backing: 'memory',
-    isEmpty: isDefaultDocumentViewState,
+    isEmpty: isDefaultState,
   });
-
-  const tier2: ViewScrollStore<DocumentViewState> = createViewScrollStore<DocumentViewState>({
-    namespace: options.namespace ?? DOC_VIEW_STATE_NAMESPACE,
+  // What is read back from storage is checked by its kind when it is asked
+  // for, since the kinds are defined as their views load.
+  const tier2: ViewScrollStore<DocViewStateBase> = createViewScrollStore<DocViewStateBase>({
+    namespace,
     maxEntries: options.maxEntries ?? DOC_VIEW_STATE_MAX_ENTRIES,
     backing: options.backing ?? 'local',
     storage: options.storage,
     debounceMs: options.debounceMs ?? DOC_VIEW_STATE_DEBOUNCE_MS,
-    validate: isPersistedDocumentViewState,
-    isEmpty: isDefaultDocumentViewState,
+    validate: isStateShape,
+    isEmpty: isDefaultState,
   });
 
   let detachLifecycle: (() => void) | undefined;
@@ -294,179 +149,84 @@ export function createDocumentViewStateStore(options: DocumentViewStateStoreOpti
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') tier2.flush();
     };
     globalThis.addEventListener('pagehide', onPageHide);
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', onVisibility);
-    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     detachLifecycle = () => {
       globalThis.removeEventListener('pagehide', onPageHide);
-      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-        document.removeEventListener('visibilitychange', onVisibility);
-      }
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
   }
 
-  function get(key: DocKey): DocumentViewState | undefined;
-  function get<K extends DocumentViewStateKind>(key: DocKey, kind: K): DocumentViewStateByKind<K> | undefined;
-  function get(key: DocKey, kind?: DocumentViewStateKind): DocumentViewState | undefined {
-    if (!key.m || !key.path) return undefined;
-    if (key.pane) {
-      const hit = matchKind(tier1.get(docTier1Key(key.m, key.pane, key.path)), kind);
-      if (hit) return hit;
+  const getTier1 = <S extends DocViewStateBase>(m: string, pane: string, path: string, kind: DocViewKind<S>) =>
+    m && pane && path ? asKind(tier1.get(tier1Key(m, pane, path)), kind, false) : undefined;
+  const getTier2 = <S extends DocViewStateBase>(m: string, path: string, kind: DocViewKind<S>) =>
+    m && path ? asKind(tier2.get(tier2Key(m, path)), kind, true) : undefined;
+  const prunePanes = (isGone: (m: string, pane: string) => boolean): boolean => {
+    let removed = false;
+    for (const k of tier1.keys()) {
+      const [m, pane] = k.split(KEY_SEP, 2);
+      if (pane !== undefined && isGone(m, pane)) {
+        tier1.delete(k);
+        removed = true;
+      }
     }
-    return matchKind(tier2.get(docTier2Key(key.m, key.path)), kind);
-  }
-
-  function peek(key: DocKey): DocumentViewState | undefined;
-  function peek<K extends DocumentViewStateKind>(key: DocKey, kind: K): DocumentViewStateByKind<K> | undefined;
-  function peek(key: DocKey, kind?: DocumentViewStateKind): DocumentViewState | undefined {
-    if (!key.m || !key.path) return undefined;
-    if (key.pane) {
-      const hit = matchKind(tier1.peek(docTier1Key(key.m, key.pane, key.path)), kind);
-      if (hit) return hit;
-    }
-    return matchKind(tier2.peek(docTier2Key(key.m, key.path)), kind);
-  }
-
-  function getTier1(m: string, pane: string, path: string): DocumentViewState | undefined;
-  function getTier1<K extends DocumentViewStateKind>(
-    m: string,
-    pane: string,
-    path: string,
-    kind: K,
-  ): DocumentViewStateByKind<K> | undefined;
-  function getTier1(m: string, pane: string, path: string, kind?: DocumentViewStateKind): DocumentViewState | undefined {
-    if (!m || !pane || !path) return undefined;
-    return matchKind(tier1.get(docTier1Key(m, pane, path)), kind);
-  }
-
-  function getTier2(m: string, path: string): DocumentViewState | undefined;
-  function getTier2<K extends DocumentViewStateKind>(m: string, path: string, kind: K): DocumentViewStateByKind<K> | undefined;
-  function getTier2(m: string, path: string, kind?: DocumentViewStateKind): DocumentViewState | undefined {
-    if (!m || !path) return undefined;
-    return matchKind(tier2.get(docTier2Key(m, path)), kind);
-  }
-
-  function takeTier1(m: string, pane: string, path: string): DocumentViewState | undefined;
-  function takeTier1<K extends DocumentViewStateKind>(
-    m: string,
-    pane: string,
-    path: string,
-    kind: K,
-  ): DocumentViewStateByKind<K> | undefined;
-  function takeTier1(m: string, pane: string, path: string, kind?: DocumentViewStateKind): DocumentViewState | undefined {
-    if (!m || !pane || !path) return undefined;
-    const k = docTier1Key(m, pane, path);
-    const val = matchKind(tier1.peek(k), kind);
-    if (val) tier1.delete(k);
-    return val;
-  }
+    return removed;
+  };
 
   return {
-    get,
-    peek,
+    get: (key, kind) => (key.pane ? getTier1(key.m, key.pane, key.path, kind) : undefined) ?? getTier2(key.m, key.path, kind),
     getTier1,
     getTier2,
-    takeTier1,
+    takeTier1(m, pane, path, kind) {
+      const state = getTier1(m, pane, path, kind);
+      if (state) tier1.delete(tier1Key(m, pane, path));
+      return state;
+    },
 
-    set(key: DocKey, state: DocumentViewState | undefined, opts?: DocumentViewStateSetOptions): void {
+    set(key, state, opts) {
       if (!key.m || !key.path) return;
       const writeTier1 = opts?.tier1 !== false && !!key.pane;
       const writeTier2 = opts?.tier2 !== false;
       if (state === undefined) {
-        if (writeTier1 && key.pane) tier1.delete(docTier1Key(key.m, key.pane, key.path));
-        if (writeTier2) {
-          tier2.delete(docTier2Key(key.m, key.path));
-          if (opts?.flush) tier2.flush();
-        }
-        return;
+        if (writeTier1) tier1.delete(tier1Key(key.m, key.pane!, key.path));
+        if (writeTier2) tier2.delete(tier2Key(key.m, key.path));
+      } else {
+        const kind = kinds.get(state.kind);
+        if (!kind?.valid(state as unknown as Record<string, unknown>, false)) return;
+        if (writeTier1) tier1.set(tier1Key(key.m, key.pane!, key.path), state);
+        if (writeTier2) tier2.set(tier2Key(key.m, key.path), kind.stored(state));
       }
-      if (!isDocumentViewState(state, { allowViewState: true })) return;
-      if (writeTier1 && key.pane) {
-        tier1.set(docTier1Key(key.m, key.pane, key.path), state);
-      }
-      if (writeTier2) {
-        tier2.set(docTier2Key(key.m, key.path), toPersistedDocumentViewState(state));
-        if (opts?.flush) tier2.flush();
-      }
+      if (writeTier2 && opts?.flush) tier2.flush();
     },
 
-    deletePane(m: string, pane: string): boolean {
-      if (!m || !pane) return false;
-      const prefix = `${m}${KEY_SEP}${pane}${KEY_SEP}`;
-      let removed = false;
-      for (const k of tier1.keys()) {
-        if (k.startsWith(prefix)) {
-          tier1.delete(k);
-          removed = true;
-        }
-      }
-      return removed;
-    },
+    deletePane: (m, pane) => prunePanes((km, kp) => km === m && kp === pane),
+    prunePanes,
 
-    prunePanes(isGone: (m: string, pane: string) => boolean): boolean {
-      let removed = false;
-      for (const k of tier1.keys()) {
-        const first = k.indexOf(KEY_SEP);
-        const second = first >= 0 ? k.indexOf(KEY_SEP, first + 1) : -1;
-        if (first < 0 || second < 0) continue;
-        const m = k.slice(0, first);
-        const pane = k.slice(first + 1, second);
-        if (isGone(m, pane)) {
-          tier1.delete(k);
-          removed = true;
-        }
-      }
-      return removed;
-    },
-
-    deleteDoc(m: string, path: string): void {
-      if (!m || !path) return;
-      const prefix = `${m}${KEY_SEP}`;
-      const suffix = `${KEY_SEP}${path}`;
-      for (const k of tier1.keys()) {
-        if (k.startsWith(prefix) && k.endsWith(suffix)) tier1.delete(k);
-      }
-      tier2.delete(docTier2Key(m, path));
-    },
-
-    flush(): void {
-      tier2.flush();
-    },
-
-    clear(): void {
+    clear() {
       tier1.clear();
       tier2.clear();
     },
 
-    dispose(opts?: { flush?: boolean }): void {
+    dispose(opts) {
       detachLifecycle?.();
       detachLifecycle = undefined;
       tier1.dispose({ flush: false });
       tier2.dispose(opts);
     },
 
-    get tier1Size(): number {
+    get tier1Size() {
       return tier1.size;
     },
-
-    get tier2Size(): number {
+    get tier2Size() {
       return tier2.size;
     },
-
-    tier1Keys(): string[] {
-      return tier1.keys();
-    },
-
-    tier2Keys(): string[] {
-      return tier2.keys();
-    },
+    tier1Keys: () => tier1.keys(),
   };
 }
 
-/** Shared singleton store for file editor, Markdown, PDF and preview view states. */
-export const docViewState: DocumentViewStateStore = createDocumentViewStateStore();
+/** The app's store: the file editor's, the PDF viewer's and previews' views. */
+export const docViewState: DocViewStateStore = createDocViewStateStore();
 
-/** Clears all Tier 1 and Tier 2 document view states (for tests). */
+/** Forgets every state (tests). */
 export function resetDocViewState(): void {
   docViewState.clear();
 }

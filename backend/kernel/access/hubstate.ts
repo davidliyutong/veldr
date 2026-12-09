@@ -1,7 +1,8 @@
 // Hub-side guard for the hub's own state directory on its local machine
 // (SECURITY.md): generic file routes (/api/m/local/file, /download, /list,
-// /upload and /api/m/local/p/files/*), git's reads and Project Search must
-// enforce the same permission boundary as provider/hub admin routes.
+// /upload and /api/m/local/p/files/*), git's reads, Project Search and the
+// databases' SQLite files must enforce the same permission boundary as
+// provider/hub admin routes.
 //
 //   - The secret files (HUB_SECRET_FILES: ai-credentials.json's plaintext
 //     API keys, databases-credentials.json and databases.key, hub-cloud.json's
@@ -14,7 +15,7 @@
 //     hub-*.db*, settings.json, keybindings.json, machines.json, etc.), nor
 //     download an ancestor directory (e.g. ~ or /) whose archive would sweep it up.
 //   - Generic /api/m/local/upload (fs.write) cannot write into the hub's
-//     state directory at any level, matching files/machine/guard.ts, but
+//     state directory at any level, matching machine/guard.ts, but
 //     for a new file right in the machine's upload directory (isNewUpload):
 //     a node keeps it in its data directory, which a hub of its instance
 //     shares on its host, and it holds uploads alone, no hub state.
@@ -24,10 +25,10 @@
 //     paths, "..", hard links and case variants cannot bypass the boundary.
 import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync, type BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, posix } from 'node:path';
-import { atLeast, type Level } from '#kernel/access/index.ts';
-import { forbidden } from '#kernel/fail.ts';
-import type { Machine } from '#kernel/machines/machine.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
+import { forbidden } from '../fail.ts';
+import type { Machine } from '../machines/machine.ts';
+import { atLeast, type Level } from './types.ts';
 
 /** Files inside the hub's data directory whose contents must never be served
  * or altered via generic file routes at any authorization level. */
@@ -321,11 +322,11 @@ function isLink(p: string): boolean {
 /** Whether abs is a file not there yet right in the machine's upload
  * directory uploadDir (Info.upload_dir, <data_dir>/uploads on a node), where
  * the upload route puts pasted files under a name it makes
- * (names.ts uploadTarget): that directory holds uploads alone, no hub state.
- * It counts only as a directory of its own: not a link, which could lead
- * the write anywhere in the state directory, and neither one of dataDirs
- * nor a directory holding one. An entry already at abs (a link, a hard
- * link) is checked as any other path. */
+ * (features/files/names.ts uploadTarget): that directory holds uploads
+ * alone, no hub state. It counts only as a directory of its own: not a
+ * link, which could lead the write anywhere in the state directory, and
+ * neither one of dataDirs nor a directory holding one. An entry already at
+ * abs (a link, a hard link) is checked as any other path. */
 function isNewUpload(abs: string, uploadDir: string, dataDirs: readonly string[]): boolean {
   if (!uploadDir || !samePath(dirname(abs), uploadDir)) return false;
   if (identity(abs, false) !== null || isLink(uploadDir)) return false;
@@ -373,7 +374,7 @@ export function isLocalHubPathDenied(o: HubFileGuardInput): boolean {
             if (identity(join(dir, secret), true) !== null) return true;
           }
         }
-        // Generic upload (fs.write) bypasses files/machine/guard.ts, so block
+        // Generic upload (fs.write) bypasses machine/guard.ts, so block
         // uploading into the hub state directory at any level.
         if (o.action === HubFileAction.Upload && reachesDir(abs, dir)) return true;
         if (!isAdmin) {

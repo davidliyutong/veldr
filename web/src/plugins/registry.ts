@@ -359,6 +359,9 @@ function wrapPaneView(plugin: string, kind: string, raw: PaneViewDef): PaneViewD
         : {}),
       ...(raw.useTabIndicator ? { useTabIndicator: raw.useTabIndicator } : {}),
       ...(raw.menu ? { menu: (m, view) => safeInvoke(plugin, `paneViews.${kind}.menu`, () => raw.menu!(m, view), []) } : {}),
+      ...(raw.keepMounted
+        ? { keepMounted: (view) => safeInvoke(plugin, `paneViews.${kind}.keepMounted`, () => raw.keepMounted!(view), undefined) }
+        : {}),
       component: raw.component,
     };
     wrappedPaneViews.set(raw, wrapped);

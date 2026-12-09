@@ -24,7 +24,7 @@ import { conversationHost, setConversationHost } from '../conversation/host';
 import { MAX_DIFF_LINES } from '../conversation/diff';
 import { MARK_TEXT_MAX, minimapMarks } from '../conversation/Minimap';
 import { buildVirtualLayout } from '../conversation/virtual';
-import { minimapEnabled } from '../plugins/chat/api';
+import { minimapEnabled } from '../conversation/settings';
 import {
   CHAT_NOTICES,
   NOTICES,

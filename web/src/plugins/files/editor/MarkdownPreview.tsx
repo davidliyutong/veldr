@@ -16,7 +16,7 @@ import { openWebLink } from '../../../terminal/openLink';
 import { compileFindQuery } from '../../../vt/find';
 import { copyText, openEditor, reveal, revealEntries } from '../ops';
 import { parentOf } from '../tree';
-import type { MarkdownMode } from './model';
+import type { MarkdownMode } from './viewState';
 
 export interface UseMarkdownFindOptions {
   m: string;

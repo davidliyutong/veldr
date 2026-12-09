@@ -8,14 +8,14 @@ import { createElement, type MouseEvent, type ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, ExternalLink, Plus, Power, PowerOff } from 'lucide-react';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { t } from '../i18n';
-import { ProviderLogo } from '../plugins/usage/logos';
+import { ProviderLogo } from '../components/AgentIcon';
 import { Switch } from '../ui';
 
 export interface ProviderRow {
   id: string;
   /** The heading it is listed under (rows of a group are adjacent). */
   group?: string;
-  /** The mark (usage/logos.tsx ProviderLogo's provider). */
+  /** The mark (components/AgentIcon.tsx ProviderLogo's provider). */
   logo: string;
   name: string;
   summary?: string;

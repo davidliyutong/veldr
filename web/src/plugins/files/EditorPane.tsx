@@ -18,9 +18,8 @@
 // flashes "Loading..." and only revalidates silently in the background.
 
 import { useDeferredValue, useLayoutEffect, useRef } from 'react';
-import { isMediaPath } from '../../components/PreviewPane';
+import { isMediaPath } from '../../components/MediaView';
 import { useMixedLineEndings } from '../../eol';
-import type { CodeDocViewState } from '../../lib/docViewState';
 import { isMarkdownPath } from '../../markdown/links';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
@@ -36,6 +35,7 @@ import { isPreviewChord, useWordWrap, type EditorInstance, type KeptText } from 
 import { useFileSync, type FileLifecycleCallbacks } from './editor/useFileSync';
 import { useMonacoLifecycle } from './editor/useMonacoLifecycle';
 import { useQuickDiff } from './editor/useQuickDiff';
+import type { CodeDocViewState } from './editor/viewState';
 import { resetFileCache } from './fileCache';
 import { t } from '../../i18n';
 import { undoToast } from '../../ui';
@@ -64,9 +64,9 @@ export {
   setWordWrap,
   takeViewState,
   type Loaded,
-  type MarkdownMode,
   type Version,
 } from './editor/model';
+export type { MarkdownMode } from './editor/viewState';
 
 export function EditorPane(props: PaneViewProps) {
   const path = String(props.view.path ?? '');

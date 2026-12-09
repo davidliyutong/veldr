@@ -13,7 +13,7 @@
 // rule's specificity what pdf.js wrote, and :root's declarations on the view
 // itself but those the view inherits from the root (ROOT_PROPERTIES).
 
-/** The class of the element a PDF is shown in (components/PdfView.tsx). */
+/** The class of the element a PDF is shown in (PdfView.tsx). */
 export const PDF_VIEW_CLASS = 'pdf-view';
 
 /** The rule pdf.js's stylesheet is nested in. */

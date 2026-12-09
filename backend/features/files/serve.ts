@@ -2,58 +2,15 @@
 // of one file): ranges, so a video seeks without downloading everything;
 // validators, so the editor and the browser's cache know a file that did
 // not change; a content type that never makes a file an active document
-// of the UI's origin.
+// of the UI's origin (kernel/http/content.ts).
 import { posix } from 'node:path';
-import { getMimeType } from 'hono/utils/mime';
 import { Op, type Stat } from '#shared/proto/agentproto/index.ts';
 import { Fail } from '#kernel/fail.ts';
+import { agentBody, type Transfer } from '#kernel/http/body.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
+import { FILE_CSP, contentType } from '#kernel/http/content.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError, closeStream } from '#kernel/machines/transport/session.ts';
-import { agentBody, type Transfer } from './body.ts';
-
-/** Keeps a file opened as a document from running script on the origin. */
-export const FILE_CSP = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox";
-
-const TEXT = 'text/plain; charset=utf-8';
-
-/** Types for files the common table does not know, or knows otherwise
- * (.ts is TypeScript here, not an MPEG stream). */
-const EXTRA_TYPES: Record<string, string> = {
-  mkv: 'video/x-matroska',
-  mov: 'video/quicktime',
-  webm: 'video/webm',
-  mp4: 'video/mp4',
-  m4v: 'video/mp4',
-  avif: 'image/avif',
-  webp: 'image/webp',
-  heic: 'image/heic',
-  flac: 'audio/flac',
-  opus: 'audio/ogg',
-  md: 'text/markdown; charset=utf-8',
-  log: TEXT,
-  py: TEXT,
-  ts: TEXT,
-  go: TEXT,
-  rs: TEXT,
-  toml: TEXT,
-  yaml: TEXT,
-  yml: TEXT,
-  sh: TEXT,
-  svg: 'image/svg+xml',
-};
-
-/** The content type a file named name is served with. HTML, scripts and
- * XHTML are plain text: opened from the UI's origin, they would run there. */
-export function contentType(name: string): string {
-  const dot = name.lastIndexOf('.');
-  const ext = dot > name.lastIndexOf('/') ? name.slice(dot + 1).toLowerCase() : '';
-  if (ext in EXTRA_TYPES) return EXTRA_TYPES[ext];
-  const t = ext ? getMimeType(`x.${ext}`) : undefined;
-  if (!t) return 'application/octet-stream';
-  if (t.startsWith('text/html') || t.includes('javascript') || t.includes('xhtml')) return TEXT;
-  return t;
-}
 
 /** A position in a Range header: digits. */
 const INT = /^\d+$/;
@@ -161,7 +118,7 @@ export async function serveFile(m: Machine, req: Request, st: Stat, download: bo
       // A resumed download of a file that shrank since.
       h.delete('Content-Disposition');
       h.set('Content-Range', `bytes */${st.size}`);
-      h.set('Content-Type', TEXT);
+      h.set('Content-Type', 'text/plain; charset=utf-8');
       t.fail?.('changed');
       return answer(416, 'broken', 'invalid range\n');
     }

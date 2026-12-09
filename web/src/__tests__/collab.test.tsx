@@ -8,7 +8,7 @@ import { CollabError, collabErrorText, collabMessage, loadCollab, saveManagedCon
 import { actionText, CollabOverlays, reasonText } from '../plugins/collab/Approvals';
 import { CollabPanel } from '../plugins/collab/CollabPanel';
 import { inPanel } from './inPanel';
-import { duration } from '../components/TransferPanel';
+import { duration } from '../ui/time';
 import { locale, t } from '../i18n';
 import { useRevealable } from '../plugins/files/ops';
 import { definePlugins } from '../plugins/registry';

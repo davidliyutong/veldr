@@ -1,9 +1,12 @@
-// Crisp colored vector SVG icons for every supported coding agent kind.
-// Uses the repository's bundled SVG marks (web/src/assets/ai-logos) plus
-// crisp inline vector marks for OpenCode and secondary agents, styled with
-// eager brand CSS variables (agentIcon.css) so icons always render in color
-// without waiting for lazy plugin stylesheets.
-import { Bot } from 'lucide-react';
+// The marks of the AI services and coding agents (web/src/assets/ai-logos,
+// Lobe Icons, MIT; and marks drawn here in their manner for OpenCode and the
+// others), each in its color: the service's own where it has one (Claude's
+// clay, DeepSeek's blue, Grok's black or white), else a hue that keeps the
+// services apart, as CodexBar does. The colors are --usage-<brand>
+// (agentIcon.css, loaded with the app, darker in the light theme). Every
+// place that draws a mark (panes' and tabs' agents, AI usage, Settings › AI)
+// draws it from here.
+import { Bot, LayoutGrid } from 'lucide-react';
 import claude from '../assets/ai-logos/claude.svg?raw';
 import codex from '../assets/ai-logos/codex.svg?raw';
 import grok from '../assets/ai-logos/grok.svg?raw';
@@ -64,42 +67,60 @@ export function agentBrandKey(kind: string | undefined): string {
   return kind in AGENT_SVGS ? kind : '';
 }
 
-/** CSS brand color variable for an agent kind. */
-export function agentBrandColor(kind: string | undefined): string {
-  const key = agentBrandKey(kind);
-  return key ? `var(--usage-${key})` : 'var(--fg-dim)';
-}
+/** The CSS color of a brand (a key of the marks, as a usage provider's). */
+export const providerColor = (brand: string) => (brand in AGENT_SVGS ? `var(--usage-${brand})` : 'var(--fg-dim)');
 
-/** Crisp colored vector SVG icon for a coding agent kind. */
-export function AgentIcon({
-  kind,
+/** CSS brand color variable for an agent kind. */
+export const agentBrandColor = (kind: string | undefined): string => providerColor(agentBrandKey(kind));
+
+/** A brand's mark, in its color unless plain; the generic mark for a brand
+ * without one. */
+function Mark({
+  brand,
   plain,
   className = '',
   title,
+  agent,
 }: {
-  kind: string | undefined;
+  brand: string;
   plain?: boolean;
   className?: string;
   title?: string;
+  /** The agent kind it stands for (data-agent-icon). */
+  agent?: string;
 }) {
-  const key = agentBrandKey(kind);
-  const svg = key ? AGENT_SVGS[key] : undefined;
-  const style = plain ? undefined : { color: agentBrandColor(kind) };
-  if (svg) {
-    return (
-      <span
-        className={`ai-logo ${className}`.trim()}
-        style={style}
-        data-agent-icon={kind ?? ''}
-        title={title}
-        aria-hidden
-        dangerouslySetInnerHTML={{ __html: svg }}
-      />
-    );
-  }
+  const svg = brand ? AGENT_SVGS[brand] : undefined;
+  const props = {
+    className: `ai-logo ${className}`.trim(),
+    style: plain ? undefined : { color: providerColor(brand) },
+    'data-agent-icon': agent,
+    title,
+    'aria-hidden': true,
+  };
+  // The marks are files of the repository, not data from elsewhere.
+  if (svg) return <span {...props} dangerouslySetInnerHTML={{ __html: svg }} />;
   return (
-    <span className={`ai-logo ${className}`.trim()} style={style} data-agent-icon={kind ?? ''} title={title} aria-hidden>
+    <span {...props}>
       <Bot />
+    </span>
+  );
+}
+
+/** The mark of a coding agent kind. */
+export function AgentIcon({ kind, ...rest }: { kind: string | undefined; plain?: boolean; className?: string; title?: string }) {
+  return <Mark brand={agentBrandKey(kind)} agent={kind ?? ''} {...rest} />;
+}
+
+/** The mark of an AI service (a usage provider: claude, codex, …). */
+export function ProviderLogo({ provider, ...rest }: { provider: string; plain?: boolean; className?: string }) {
+  return <Mark brand={provider} {...rest} />;
+}
+
+/** The mark of the AI usage overview. */
+export function OverviewLogo({ className = '' }: { className?: string }) {
+  return (
+    <span className={`ai-logo ${className}`.trim()} aria-hidden>
+      <LayoutGrid />
     </span>
   );
 }

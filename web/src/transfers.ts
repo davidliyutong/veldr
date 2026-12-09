@@ -1,5 +1,5 @@
 // Uploads of files pasted or dropped into panes, for the uploads panel in
-// the status bar (components/Transfers.tsx): each file's progress and speed,
+// the status bar (plugins/transfers/Transfers.tsx): each file's progress and speed,
 // cancelling, and the history of finished uploads, which this browser keeps
 // (the last HISTORY_MAX, in localStorage; names and paths, no contents).
 //

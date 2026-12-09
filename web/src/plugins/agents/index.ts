@@ -13,10 +13,13 @@
 import { Bot } from 'lucide-react';
 import { actions } from '../../actions';
 import { cyclePreview, hasCurtain, PREVIEW_CYCLE_COMMAND } from '../../components/terminalPreview/cycle';
+import { setTerminalPreviewHost } from '../../components/terminalPreview/host';
 import { terms } from '../../state/terms';
 import type { PluginDef } from '../api';
+import { usePluginOn } from '../registry';
 import { ContinueInChat } from './ContinueInChat';
 import { PreviewToggle } from './PreviewToggle';
+import { activeChatTarget, switchActiveCliToChat } from './switchToChat';
 
 /** The focused pane's terminal, when it has a preview curtain. */
 function previewTarget(): { m: string; terminal: string } | undefined {
@@ -31,6 +34,17 @@ export const agentsPlugin: PluginDef = {
   icon: Bot,
   domain: 'ai',
   headerActions: [PreviewToggle, ContinueInChat],
+  // The preview curtain's Switch to Chat, with the chat plugin on.
+  activate(ctx) {
+    setTerminalPreviewHost({
+      switchToChat: {
+        useEnabled: () => usePluginOn('chat'),
+        target: activeChatTarget,
+        run: (m, terminal, target) => switchActiveCliToChat(m, terminal, target as { kind: string; session: string }),
+      },
+    });
+    ctx.onDeactivate(() => setTerminalPreviewHost({ switchToChat: undefined }));
+  },
   commands: {
     [PREVIEW_CYCLE_COMMAND]: {
       enabled: () => !!previewTarget(),

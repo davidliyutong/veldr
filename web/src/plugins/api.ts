@@ -65,6 +65,11 @@ export interface PaneHeaderViewProps {
   home?: string;
 }
 
+/** Which hidden panes a pane stays mounted with (keptPanes.ts): the
+ * documents (editors, diffs) or the conversations (chats, kept while they
+ * work). */
+export type KeepMounted = 'document' | 'conversation';
+
 /** A kind of pane a plugin draws: the layout's leaf {view: {id, plugin,
  * kind, ...}}, whose other fields are the plugin's. */
 export interface PaneViewDef {
@@ -106,6 +111,10 @@ export interface PaneViewDef {
   useTabIndicator?(m: string, view: PluginView): TabIndicator | undefined;
   /** Entries the menus of the pane's header and tab start with. */
   menu?(m: string, view: PluginView): MenuEntry[];
+  /** Whether the pane stays mounted while hidden, so that it shows at once
+   * when shown again, and with which (KeepMounted); absent or undefined, it
+   * is drawn afresh. Never one that plays audio or video. */
+  keepMounted?(view: PluginView): KeepMounted | undefined;
   component: ComponentType<PaneViewProps>;
 }
 

@@ -3,7 +3,7 @@
 
 import { create as createStore } from 'zustand';
 import { plainFailure } from '../../../lib/api';
-import { docViewState, resetDocViewState, type CodeDocViewState, type MarkdownDocViewState } from '../../../lib/docViewState';
+import { docViewState, resetDocViewState } from '../../../lib/docViewState';
 import { FileCode, fileUrl, versionOf } from '../../../lib/files';
 import { hasSqliteHeader, sniffSqliteFile } from '../../../lib/sqliteSniff';
 import { t } from '../../../i18n';
@@ -17,6 +17,7 @@ import type { CodeEditor, EditorViewState, Monaco, TextModel } from '../../monac
 import { errorText, type Entry } from '../api';
 import { dedupLoad, dropInflightFile, resetFileCache } from '../fileCache';
 import { noteFile } from '../gone';
+import { codeDocView, markdownDocView, type CodeDocViewState, type MarkdownDocViewState, type MarkdownMode } from './viewState';
 
 /** The browser's key of the override of soft-wrapping (useWordWrapPref). */
 const WORD_WRAP_PREF = 'files.wordWrap';
@@ -48,9 +49,6 @@ export function useWordWrap(): boolean {
 export const MAX_SIZE = 32 << 20;
 /** How often an open file is checked for changes on disk. */
 export const CHECK_MS = 5000;
-
-/** View modes for Markdown files in the editor pane. */
-export type MarkdownMode = 'preview' | 'split' | 'source';
 
 /** The key that turns a Markdown file's preview on and off, VS Code's:
  * Cmd+Shift+V on macOS, Ctrl+Shift+V elsewhere. Like the save chord
@@ -377,11 +375,11 @@ export function keepViewState(m: string, pane: string, path: string, state: Edit
 }
 
 export function keptViewState(m: string, pane: string, path: string): EditorViewState | undefined {
-  return docViewState.getTier1(m, pane, path, 'code')?.viewState;
+  return docViewState.getTier1(m, pane, path, codeDocView)?.viewState;
 }
 
 export function takeViewState(m: string, pane: string, path: string): EditorViewState | undefined {
-  const entry = docViewState.takeTier1(m, pane, path, 'code');
+  const entry = docViewState.takeTier1(m, pane, path, codeDocView);
   const prefix = `${m}\0${pane}\0`;
   const exact = `${prefix}${path}`;
   for (const k of docViewState.tier1Keys()) {
@@ -411,11 +409,11 @@ export function keepMarkdownState(m: string, pane: string, path: string, state: 
 }
 
 export function keptMarkdownMode(m: string, pane: string, path: string): MarkdownMode | undefined {
-  return docViewState.get({ m, pane, path }, 'markdown')?.mode;
+  return docViewState.get({ m, pane, path }, markdownDocView)?.mode;
 }
 
 export function keptMarkdownState(m: string, pane: string, path: string): MarkdownDocViewState | undefined {
-  return docViewState.get({ m, pane, path }, 'markdown');
+  return docViewState.get({ m, pane, path }, markdownDocView);
 }
 
 export function dropGoneViewStates(machines = useTerms.getState().machines) {

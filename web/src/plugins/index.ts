@@ -11,6 +11,7 @@ import {
   FileDiff,
   FilePen,
   Files,
+  FileText,
   Gauge,
   GitBranch,
   GitGraph,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-react';
 import { actions, current } from '../actions';
 import { hostCaps } from '../host';
+import { avExt } from '../terminal/links';
 import { t } from '../i18n';
 import { useStore } from '../state/store';
 import * as L from '../term/layout';
@@ -157,6 +159,7 @@ const filesPlugin = lazyPlugin(
         path: (_m, v) => (typeof v.path === 'string' && v.path ? v.path : undefined),
         directory: (_m, v) => (typeof v.path === 'string' && v.path ? parentOf(v.path) : undefined),
         preview: (_m, v) => v.preview === true,
+        keepMounted: (v) => (avExt.test(String(v.path ?? '')) ? undefined : 'document'),
       },
       // A scratchpad (files/scratch.ts).
       [SCRATCH_KIND]: { icon: StickyNote, title: () => t('files.scratch.title') },
@@ -206,6 +209,7 @@ const gitPlugin = lazyPlugin(
           typeof v.repo === 'string' && v.repo && typeof v.path === 'string' && v.path ? joinPosix(v.repo, v.path) : undefined,
         directory: (_m, v) =>
           typeof v.repo === 'string' && v.repo && typeof v.path === 'string' && v.path ? parentOf(joinPosix(v.repo, v.path)) : undefined,
+        keepMounted: () => 'document',
       },
     },
     commands: { 'git.graph': {} },
@@ -288,6 +292,7 @@ const chatPlugin = lazyPlugin(
       chat: {
         icon: BotMessageSquare,
         title: (_m, v) => (typeof v.title === 'string' && v.title ? v.title.slice(0, 500) : t('chat.pane')),
+        keepMounted: (v) => (typeof v.chat === 'string' && v.chat ? 'conversation' : undefined),
       },
     },
     commands: {
@@ -422,9 +427,23 @@ const collabPlugin = lazyPlugin(
   () => import('./collab').then((m) => m.collabPlugin),
 );
 
+// The PDF viewer: loaded when a pane first asks for PdfViewerService.
+const pdfPlugin = lazyPlugin(
+  {
+    id: 'pdf',
+    title: 'pdf.title',
+    description: 'pdf.description',
+    icon: FileText,
+    enableSetting: null,
+    activationEvents: ['onService:pdf.viewer'],
+  },
+  () => import('./pdf').then((m) => m.pdfPlugin),
+);
+
 setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
 definePlugins([
   transfersPlugin,
+  pdfPlugin,
   guiPlugin,
   vscodePlugin,
   browserPlugin,

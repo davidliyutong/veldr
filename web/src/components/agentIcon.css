@@ -1,5 +1,5 @@
-/* Colored brand vector icons for coding agents (available eagerly before lazy
-   plugins like usage.css load). */
+/* The marks of the AI services and coding agents (AgentIcon.tsx) and their
+   colors, loaded with the app: every plugin draws its marks with these. */
 :root {
   --usage-claude: #d97757;
   --usage-codex: #4aa8b8;

@@ -2,8 +2,7 @@
 import type { MouseEvent } from 'react';
 import { Folder, GitBranch } from 'lucide-react';
 import { t } from '../../i18n';
-import type { ConfigOption } from '../../plugins/chat/protocol';
-import type { Usage } from '../model';
+import type { ConfigOption, Usage } from '../model';
 import { ConfigSelect, modeName, type FullBlocked } from './ModeControls';
 import { ModelEffortSelect } from './ModelPicker';
 import { UsageLine } from './UsageLine';

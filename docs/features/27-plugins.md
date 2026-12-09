@@ -32,6 +32,8 @@ Right-sidebar panels stay small (lists, trees, forms); diffs, editors and graphs
 
 Cross-plugin integration goes through typed service tokens of `web/src/plugins/platform`, never by importing another plugin's directory. A plugin's messages live in its own `web/src/plugins/<id>/i18n/` ([12](12-internationalization.md)), so two plugins' changes never meet in one file, and its stylesheet loads with its chunk.
 
+The app's core reaches a plugin the same way: through `PluginDef` members (a pane kind's `keepMounted`, a terminal header's actions) and platform services (the PDF viewer, the file explorer), never by importing the plugin's own modules. What a plugin and the core both need belongs to the core (the AI services' marks, the conversation's types, how durations are written), and a plugin that is the app's own (uploads and downloads, the PDF viewer) still keeps its code in its directory. Rejected: the core importing a plugin's module, which loads the plugin with the core, ties the core to its internals, and leaves the plugin's switch and lazy loading half true.
+
 ### A faulty plugin is contained
 
 Each pane body, panel, status item, overlay and plugin settings section is wrapped in an error boundary, so one throw shows the error and **Try Again** while the rest of the page goes on. Repeated faults within a short window suspend the plugin (its panels, commands and handlers withdrawn) until the user resumes it.
@@ -51,5 +53,5 @@ With Cmd held (Alt on Windows and Linux, where Ctrl with the wheel zooms), a ver
 ## Invariants
 
 - Every feature's routes are walked by its tests with `checkGuarded` (`backend/kernel/testing.ts`).
-- No plugin under `web/src/plugins/<id>/` imports from another plugin's directory, and `web/src/plugins/platform/` imports none (`backend/scripts/plugin-boundaries.ts`, run by `scripts/check.sh`).
+- No plugin under `web/src/plugins/<id>/` imports from another plugin's directory, `web/src/plugins/platform/` imports none, and the core (the rest of `web/src`, tests aside, and the Mobile PWA) imports a plugin only through the modules directly under `web/src/plugins/` and `platform/` (`backend/scripts/plugin-boundaries.ts`, run by `scripts/check.sh`). The core's imports from before that rule are listed there and the list may only shrink.
 - Each component imports the stylesheet that styles it, and plugins draw controls, states and dialogs with the kit of `web/src/ui` ([52](52-ui-components.md); `web/src/__tests__/cssOwnership.test.ts`).

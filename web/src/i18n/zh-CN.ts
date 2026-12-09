@@ -14,6 +14,7 @@ import { zhCN as aiZhCN } from '../plugins/ai/i18n/zh-CN';
 import { zhCN as whiteboardZhCN } from '../plugins/whiteboard/i18n/zh-CN';
 import { zhCN as databasesZhCN } from '../plugins/databases/i18n/zh-CN';
 import { zhCN as collabZhCN } from '../plugins/collab/i18n/zh-CN';
+import { zhCN as pdfZhCN } from '../plugins/pdf/i18n/zh-CN';
 import { zhCN as aiProvidersZhCN } from '../ai/i18n/zh-CN';
 import { zhCN as conversationZhCN } from '../conversation/i18n/zh-CN';
 import { depsZhCN } from './deps.zh-CN';
@@ -56,10 +57,10 @@ export const zhCN: Messages = {
   'transfers.copied': '已复制 {path}',
   'transfers.forget': '从列表中移除',
   'transfers.someFailed': '{total} 个文件中有 {n} 个失败，第一个是 {name}：{error}',
-  'transfers.underSecond': '不到 1 秒',
-  'transfers.seconds': '{n} 秒',
-  'transfers.minutes': '{m} 分 {s} 秒',
-  'transfers.hours': '{h} 小时 {m} 分',
+  'ui.duration.underSecond': '不到 1 秒',
+  'ui.duration.seconds': '{n} 秒',
+  'ui.duration.minutes': '{m} 分 {s} 秒',
+  'ui.duration.hours': '{h} 小时 {m} 分',
   'transfers.cleared': '已清除上传记录',
   'transfers.cancelConfirmTitle': '取消传输？',
   'transfers.cancelConfirm': '{name} 将立即停止；再次传输需从头开始。',
@@ -541,20 +542,6 @@ export const zhCN: Messages = {
   'preview.imageCopied': '已复制图片',
   'preview.copyImageFailed': '无法复制图片：{error}',
   'preview.copyFailed': '无法复制到剪贴板',
-  'preview.pdf.previousPage': '上一页',
-  'preview.pdf.nextPage': '下一页',
-  'preview.pdf.page': '页码',
-  'preview.pdf.pageLabel': '第 {page} 页',
-  'preview.pdf.zoomIn': '放大',
-  'preview.pdf.zoomOut': '缩小',
-  'preview.pdf.fitWidth': '适合宽度',
-  'preview.pdf.resetZoom': '重置缩放',
-  'preview.pdf.find': '在文档中查找',
-  'preview.pdf.findPrevious': '上一个匹配（Shift+Enter）',
-  'preview.pdf.findNext': '下一个匹配（Enter）',
-  'preview.pdf.failed': '无法显示这个 PDF。可以下载，或在 VS Code 中打开。',
-  'preview.pdf.annotation': '[{type} 批注]',
-  'preview.pdf.showComment': '显示批注',
   'markdown.copy': '复制代码',
   'markdown.alert.note': '备注',
   'markdown.alert.tip': '提示',
@@ -1944,6 +1931,7 @@ export const zhCN: Messages = {
   ...whiteboardZhCN,
   ...databasesZhCN,
   ...collabZhCN,
+  ...pdfZhCN,
   ...aiProvidersZhCN,
   ...conversationZhCN,
   ...depsZhCN,

@@ -1,6 +1,6 @@
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
-import type { accessOperations } from '#hosts/common/hub-state-worker.ts';
+import type { AccessLogWorkerData, accessOperations } from './accesslog-ops.ts';
 import { AccessLog, Result, type Access, type AccessLogOptions } from './accesslog.ts';
 
 type Worker = StateWorker<ReturnType<typeof accessOperations>>;
@@ -14,7 +14,7 @@ export class WorkerAccessLog {
   constructor(options: AccessLogOptions) {
     this.options = options;
     const { logger, ...opts } = options;
-    if (opts.db) this.worker = new StateWorker(() => hubWorker({ kind: 'vault', options: opts }), logger);
+    if (opts.db) this.worker = new StateWorker(() => hubWorker<AccessLogWorkerData>({ kind: 'vault', options: opts }), logger);
     else this.memory = new AccessLog(options);
   }
 

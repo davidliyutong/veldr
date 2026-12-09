@@ -19,6 +19,11 @@ export function fileUrl(m: string, path: string): string {
   return `/api/m/${encodeURIComponent(m)}/file?${new URLSearchParams({ path })}`;
 }
 
+/** How long a file's contents read by a pane are trusted before they are
+ * checked again (the editor's file cache, the media cache), so that panes
+ * showing a file together ask once. */
+export const REVALIDATE_MS = 1500;
+
 /** A file's size and modification time (Unix ms): its version, as the
  * hub's ETag says it. */
 export interface FileVersion {

@@ -27,7 +27,7 @@ import {
   type MergedUsageAccount,
   type UsageAccount,
 } from './model';
-import { OverviewLogo, ProviderLogo, providerColor } from './logos';
+import { OverviewLogo, ProviderLogo, providerColor } from '../../components/AgentIcon';
 import { OverviewView } from './views/OverviewView';
 import { ProviderView } from './views/ProviderView';
 import { shownProviders } from './views/shared';
