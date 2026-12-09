@@ -9,6 +9,189 @@ theirs under Added, Changed and Fixed, after
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-09
+
+- **Breaking:** the headless hub (`veldr serve`) no longer serves a web
+  UI and opens no TCP port by default; the UI is the desktop app's alone.
+  `--listen`, `--insecure-listen`, `--proxy-secret-file`,
+  `--user-header`, `--allowed-origin`, `--local-only` and `--web-dir` are
+  gone, and a hub started with any of them stops with an error: remove
+  them from systemd and launchd units. Reach a hub by pairing a desktop
+  app with it, over SSH (`veldr pair` on the hub's host) or with a
+  one-time code over WSS (`remote.wss.listen`, `--wss-listen`), or from a
+  Mobile PWA you host (over WSS with a certificate the phone trusts, or
+  through a Cloud you host). Reverse-proxy identity headers are no longer
+  read: grants name the users of paired devices, so a grant for a former
+  proxy user name matches only a user created with that id. Pairing over
+  SSH with a hub of 0.7 or earlier says the hub must be upgraded.
+
+- **Breaking:** a `view` grant now only observes terminals, agents and
+  chats; files, Git, search, databases, the vault, the monitor, AI and
+  the rest need `operate`.
+
+- **Breaking:** the hub keeps known hosts of its own beside its settings
+  and no longer reads or writes `~/.ssh/known_hosts`. Its first start
+  copies once what `~/.ssh/known_hosts` and the system's file hold for
+  the stored machines and their jump hosts, so an upgrade asks nothing:
+  start it that first time with `ssh` installed and without `--machine`,
+  or the machines left out ask for their keys again. From then on a new
+  or changed key is asked about, with its fingerprint, in the machine's
+  sign-in, whatever `StrictHostKeyChecking` says in `~/.ssh/config`;
+  **Settings → Machines → Known Hosts** lists and removes keys. On
+  Windows, accept a new host's key once with
+  `ssh -F "$env:USERPROFILE\.veldr\ssh_config" <target>`.
+
+- **Breaking:** push-to-talk dictation is now the keybinding
+  `ai.pushToTalk` (Alt or Option by default; any key, a held or a
+  double-tapped modifier) instead of the setting `ai.speech.pushToTalk`:
+  if you had turned it off, unbind it again. Inline completion's context
+  is a token budget, `ai.complete.contextTokens`, replacing
+  `ai.complete.prefixLines` and `ai.complete.suffixLines`, whose values
+  are not carried over. Settings that no longer exist are shown as
+  ignored entries of the settings file.
+
+- **Breaking:** the command line's archives carry `veldr-rtc` beside
+  `veldr`, and the install script installs both; when deploying by hand,
+  copy it beside `veldr` too. Only publishing through a Cloud needs it.
+
+- **Breaking:** databases are migrated forward only, so installing 0.7
+  again does not undo the upgrade: after a downgrade a machine's chats
+  stay unavailable until its `chat-<host>.db` is moved away.
+
+- **Breaking:** machines run a terminal core of the node's own by
+  default, each terminal in a small process of its own that keeps running
+  while the node stops or upgrades. A herdr-core already running is
+  adopted with its terminals, and **Terminal service** in a machine's
+  settings can still choose herdr-core, which a later release removes.
+  Agent collaboration and side chats work on a machine once its older
+  chat host is idle and replaced (**Restart Chat Host** in the Chats
+  panel).
+
+- **Breaking:** nothing of the Go program of 0.5.0 and earlier is read
+  any more: upgrade a hub or machine still on 0.5.x to 0.7 first, so
+  that its files are adopted and its node taken over.
+
+- **Settings → Remote Access** publishes a hub, headless or the desktop
+  app's own, over SSH, on a WSS endpoint or through a Cloud you host on
+  Cloudflare, which reaches phones across NATs over WebRTC; every session
+  is end-to-end encrypted with Noise IK. **Pair a Device** shows a
+  one-time code and its QR code, an administrator approves the device
+  after comparing the key fingerprint both screens show, and **Users &
+  Access** manages devices, users and grants by tag. The desktop app
+  connects to remote hubs as well as its own, keeping its preferences,
+  keybindings and Web Apps on your computer; `veldr pair` and `veldr
+  devices` pair and revoke devices from the hub's host, and **Hub name**
+  names a hub to its clients.
+
+- The **Mobile PWA**, hosted by you, shows on a phone what waits for you
+  first, with permissions answered from the list, chats as the desktop
+  app draws them, an agent CLI's transcript read as a chat with a bar
+  that types into it, and terminals with a key bar. Phones paired through
+  your Cloud get end-to-end encrypted lock-screen notifications when an
+  agent waits or finishes. Phones reach only the inbox, chats and
+  terminals.
+
+- **Agent Collaboration**, turned on per workspace, gives the chats
+  started there an MCP server to message one another (waiting for the
+  reply or not, by priority), start and stop agents, and work with the
+  workspace's terminals and the desktop app's browser tabs, which you can
+  take over at any moment. A message to an agent with more permissions
+  than its sender waits for your approval, and agent configuration shared
+  through the workspace is versioned in Git without touching the agents'
+  own.
+
+- Chats: `/btw` opens a **Side chat**, a fork beside the chat that stays
+  out of it; Mermaid diagrams are drawn and tables wrap; a minimap
+  (`chat.minimap`) jumps through the conversation; several selected
+  chats export as one zip; **Hide from List** hides an agent's earlier
+  session from your list without touching its files; a line of a diff
+  opens the file there; ⌘F finds text; ArrowUp and ArrowDown recall
+  earlier messages. A Codex side chat no longer starts your MCP servers
+  a second time.
+
+- An agent CLI in a terminal shows its transcript as a chat pulled down
+  over the terminal (**Switch Agent Preview Layout** cycles CLI, split
+  and full), whose composer types into the CLI. Codex's and Antigravity's
+  terminals are matched to their current sessions, asking you when
+  unsure, and **Restart Program** brings an agent back with its session.
+
+- `veldr FILE` (or `veldr open FILE:LINE`) in a terminal the app started
+  opens the file in your window's editor, and a folder in the explorer,
+  as VS Code's `code` does.
+
+- The desktop app's browser tabs are native browser views with separate
+  identity **Profiles**; **Web Apps** pins sites in the sidebar (select
+  several, rename in place, remove with Undo); the **Port Forwards** panel
+  adds forwards by hand and keeps them across restarts, made again only
+  for a machine with the same host key; VS Code panes run in an origin of
+  their own.
+
+- The **Database Viewer** plugin (off by default) shows the tables and
+  rows of PostgreSQL, MySQL and MongoDB connections and of SQLite files
+  on any machine, read-only until you turn editing on. **Whiteboard**
+  keeps Excalidraw boards in tabs on the hub, with **Duplicate**.
+
+- **Explorer**: a move, copy, paste or drop onto a name that is taken
+  asks once per name (**Replace**, which Undo takes back, **Keep Both**
+  or **Skip**); **Select for Compare** and **Compare with Selected** diff
+  two files; **Properties** shows a selection's size; open files and the
+  tree follow changes on the machine at once; PDFs are drawn with pdf.js;
+  the editor opens files up to 32 MB.
+
+- **Source Control**: **Stage Change** and **Unstage Change** beside
+  **Revert** in diffs, a review row per hunk, a band dragged over the
+  changes selects them, history filtered by branch and remote, worktrees
+  and submodules in the repository picker and diffs, and word wrap in
+  diffs. The AI commit message takes a format, instructions, a language
+  and the style of recent commits.
+
+- **Project Search** can include ignored files
+  (`search.respectIgnoreFiles`), and ⌘F finds text in chats, Markdown
+  previews and browser tabs too.
+
+- Settings are grouped into six areas, each row showing where its value
+  applies, and **Machine Differences** lists the values set per machine.
+  **Dependencies** shows the pinned dependencies' health; an
+  administrator can opt into a signed update channel (`deps.channel`),
+  pin one by hand and roll back.
+
+- Program windows have a toolbar (key combinations, a virtual keyboard,
+  **Collapse**), share the clipboard and take Unicode input; **GPU for
+  program windows** chooses a machine's GPU, and GPUs can be switched,
+  blocked or paused for a while. Windows appear faster, no longer freeze
+  after a lost announcement, and machines on musl get video encoders.
+
+- Lists across the app select with Shift, Cmd or Ctrl and a dragged
+  band, rename in place, close or delete with one **Undo**, and remember
+  their state; workspaces are selected across machines, and closing
+  several selected tabs takes one click. Questions about what Undo takes
+  back offer **Don't ask again** (also `git.confirmCommitAll` and
+  `layout.confirmBulkClose`), the new-tab menu's items can be chosen, and
+  a pane header's path has the explorer's menu. A binding of yours now
+  wins over another command's default on the same key.
+
+- An SSH machine's sign-in can keep its password and its key's
+  passphrase in the vault, each answering only its own prompt and
+  forgotten when it fails. **Task Manager** shows which terminal a
+  process runs in.
+
+- **Allow opt-in agent subscriptions** lets Antigravity serve AI
+  Assistant tasks, and Kimi Code and Grok serve them in an isolated home;
+  translation has a language switch in the status bar and translates
+  prose files whole. **AI Usage** reads Antigravity's quotas with agy
+  only when you allow it, showing a closed Antigravity as unavailable.
+
+- Machines push file and Git changes instead of being polled, an idle or
+  hidden window makes no periodic requests, terminals share one WebGL
+  canvas per window, and large uploads are no longer truncated.
+  **Connection transport** can move SSH machines to QUIC (off by
+  default).
+
+- Project Search and file name search below `admin` no longer reach the
+  hub's own state directory, and the hub runs its helper programs only
+  from beside its executable. A kept terminal whose program exited while
+  no node was attached stays ended instead of starting a new shell.
+
 ## [0.7.0] - 2026-11-30
 
 - **Breaking:** the hub keeps its settings, keybindings, machines list,
