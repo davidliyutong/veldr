@@ -24,7 +24,6 @@ import {
   type ChatEvent,
   type ConfigOption,
   type ConfigValue,
-  type ContentBlock,
   type Cost,
   type Delivery,
   type Limit,
@@ -33,6 +32,7 @@ import {
   type TaskKind,
   type TaskStatus,
 } from '../../conversation/model/types';
+import { COMMAND_OPS, type Command, type CommandOp } from '../../conversation/chatProtocol';
 import { ClientCode } from '../../lib/clientCode';
 
 // What a session of the chat host carries is the conversation's own
@@ -295,59 +295,7 @@ export interface Options {
   models?: string[];
 }
 
-/** The operations of a command (chatproto.Op*), each answered by an ack. */
-export const COMMAND_OPS = [
-  'prompt',
-  'cancel',
-  'permission',
-  'answer',
-  'set_config',
-  'cancel_queued',
-  'steer_queued',
-  'compact',
-  'rename',
-  'handoff',
-  'stop_task',
-  'rewind',
-] as const;
-export type CommandOp = (typeof COMMAND_OPS)[number];
-
-/** A command for an attached chat (chatproto.Command). The hub sets its
- * id; the page names the command in ClientMessage.id. */
-export interface Command {
-  op: CommandOp;
-  id?: string;
-  /** prompt, rewind: ACP content blocks (text, image, resource_link). */
-  content?: ContentBlock[];
-  /** prompt, rewind: the page's id of the message, given back in its user or
-   * queued event. */
-  clientId?: string;
-  /** prompt, steer_queued: how to deliver while a turn runs. */
-  delivery?: Delivery;
-  /** permission, answer: the request answered. */
-  request?: string;
-  /** permission: the optionId chosen. */
-  option?: string;
-  /** answer: by question id. */
-  answers?: Record<string, string[]>;
-  /** permission without an option; a question skipped. */
-  cancelled?: boolean;
-  /** set_config */
-  config?: string;
-  value?: string;
-  /** cancel_queued, steer_queued */
-  message?: string;
-  /** rename */
-  title?: string;
-  /** stop_task: BackgroundTask.id to terminate. */
-  task?: string;
-  /** rewind: target EventType.User seq to rewind to. */
-  seq?: number;
-  /** rewind: restore file checkpoints (when capabilities.rewindFiles). */
-  restoreFiles?: boolean;
-  /** compact: optional compaction guidance instructions. */
-  instructions?: string;
-}
+export { COMMAND_OPS, type Command, type CommandOp };
 
 /** Whether s is a chat id as the host makes them (chatproto.ValidChatID):
  * "c" and 16 lower-case hexadecimal digits. */

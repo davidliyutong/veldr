@@ -8,6 +8,7 @@ import {
   checkPluginBoundaries,
   checkPluginCssBoundaries,
   checkPluginI18nBoundaries,
+  checkSharedChatPurity,
   extractImports,
 } from './plugin-boundaries.ts';
 
@@ -183,10 +184,94 @@ describe('checkCoreImports', () => {
     expect(report.stale).toEqual(['web/src/App.tsx -> files/view']);
   });
 
+  it('forbids mobile/src from importing anything under web/src/plugins/** including platform/ and host modules', () => {
+    const root = makeRepo({
+      'web/src/plugins/index.ts': 'export const idx = 1;\n',
+      'web/src/plugins/registry.ts': 'export const r = 1;\n',
+      'web/src/plugins/platform/index.ts': 'export const p = 1;\n',
+      'web/src/plugins/platform/contracts.ts': 'export const c = 1;\n',
+      'web/src/plugins/chat/protocol.ts': 'export const cp = 1;\n',
+      'mobile/src/a.ts': [
+        "import { idx } from '../../web/src/plugins';",
+        "import { r } from '../../web/src/plugins/registry.ts';",
+        "import { p } from '../../web/src/plugins/platform/index.ts';",
+        "import { c } from '../../web/src/plugins/platform/contracts.ts';",
+        "import { cp } from '../../web/src/plugins/chat/protocol.ts';",
+        'export const all = [idx, r, p, c, cp];',
+      ].join('\n'),
+    });
+
+    const report = checkCoreImports(root, new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.target}`)).toEqual([
+      'mobile/src/a.ts:1 -> index',
+      'mobile/src/a.ts:2 -> registry.ts',
+      'mobile/src/a.ts:3 -> platform/index.ts',
+      'mobile/src/a.ts:4 -> platform/contracts.ts',
+      'mobile/src/a.ts:5 -> chat/protocol.ts',
+    ]);
+  });
+
   it('passes on the live repository, every known import still there', () => {
     const report = checkCoreImports(REPO_ROOT);
     expect(report.violations).toEqual([]);
     expect(report.stale).toEqual([]);
+  });
+});
+
+describe('checkSharedChatPurity', () => {
+  const dirs: string[] = [];
+  const makeRepo = (files: Record<string, string>): string => {
+    const root = mkdtempSync(join(tmpdir(), 'veldr-shared-chat-'));
+    dirs.push(root);
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = join(root, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, 'utf8');
+    }
+    return root;
+  };
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('rejects plugin, desktop host, desktop transport, portSocket, and store imports in shared chat modules', () => {
+    const root = makeRepo({
+      'web/src/conversation/chatProtocol.ts': [
+        "import { ApiError } from '../lib/api';",
+        "import { openChannel } from '../lib/transport';",
+        "import { installPortSocket } from '../lib/portSocket';",
+        "import { hostCaps } from '../host';",
+        'export const x = [ApiError, openChannel, installPortSocket, hostCaps];',
+      ].join('\n'),
+      'web/src/conversation/chatSourceCore.ts': [
+        "import { RETRY_RESET_MS } from '../lib/retry';",
+        "import { useStore } from '../state/store';",
+        "import { isPluginOn } from '../plugins/registry';",
+        "import { FileExplorerService } from '../plugins/platform/contracts';",
+        "import { chatApi } from '../plugins/chat/api';",
+        "import { desktop } from '../host/desktop';",
+        'export const y = [RETRY_RESET_MS, useStore, isPluginOn, FileExplorerService, chatApi, desktop];',
+      ].join('\n'),
+    });
+
+    const report = checkSharedChatPurity(root);
+    expect(report.files).toBe(2);
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.target}`)).toEqual([
+      'web/src/conversation/chatProtocol.ts:2 -> lib/transport',
+      'web/src/conversation/chatProtocol.ts:3 -> lib/portSocket',
+      'web/src/conversation/chatProtocol.ts:4 -> host',
+      'web/src/conversation/chatSourceCore.ts:2 -> state/store',
+      'web/src/conversation/chatSourceCore.ts:3 -> plugins/registry',
+      'web/src/conversation/chatSourceCore.ts:4 -> plugins/platform/contracts',
+      'web/src/conversation/chatSourceCore.ts:5 -> plugins/chat/api',
+      'web/src/conversation/chatSourceCore.ts:6 -> host/desktop',
+    ]);
+  });
+
+  it('passes with zero violations on the live repository', () => {
+    const report = checkSharedChatPurity(REPO_ROOT);
+    expect(report.files).toBe(2);
+    expect(report.violations).toEqual([]);
   });
 });
 

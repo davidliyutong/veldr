@@ -49,9 +49,11 @@
 #  19. web plugin import & string boundaries (backend/scripts/plugin-boundaries.ts):
 #      no plugin under web/src/plugins/<id>/ imports from another plugin's
 #      directory, web/src/plugins/platform/ imports no plugin directory, the
-#      core (web/src outside plugins/, the Mobile PWA) imports a plugin only
-#      through the plugin host and platform/, and plugin i18n prefixes, CSS
-#      class prefixes and plugin IDs are isolated from core/other plugins
+#      core (web/src outside plugins/) imports a plugin only through the plugin
+#      host and platform/, the Mobile PWA imports nothing under web/src/plugins/,
+#      web/src/conversation/{chatProtocol,chatSourceCore}.ts stay transport-agnostic,
+#      and plugin i18n prefixes, CSS class prefixes and plugin IDs are isolated
+#      from core/other plugins
 #  20. backend layer order (backend/scripts/layers.ts): shared/, kernel/,
 #      machine/, features/, hosts/ import only the layers before them, and a
 #      feature imports another only through its protocol.ts or for types
@@ -186,7 +188,9 @@ echo "==> cross references between the renderer, the shell, the hub and the Mobi
 # portSocket import nothing, i18n/shell only its dictionaries. The renderer
 # takes nothing of the hub, the shell or the Mobile PWA (spec/'s JSON is
 # shared data); the hub takes nothing of the renderer or the shell; the
-# Mobile PWA may take the renderer's modules but nothing of the shell.
+# Mobile PWA may take the renderer's shared modules, never desktop/ or
+# desktop-only renderer code (web/src/plugins/, web/src/host/, lib/transport,
+# lib/portSocket).
 # Runtime code only: tests, their helpers and testdata, and the build's
 # scripts (backend/scripts, which write web/src's generated files) may reach
 # further.
@@ -235,6 +239,9 @@ while IFS= read -r entry; do
     mobile/*)
       if [[ "$target" == desktop/* ]]; then
         echo "$f:$line: '$spec' is the shell's (the Mobile PWA imports nothing of desktop/)"
+        xref_bad=1
+      elif [[ "$target" =~ ^web/src/(plugins(/|$)|host(/|$)|lib/transport(\.ts)?$|lib/portSocket(\.ts)?$) ]]; then
+        echo "$f:$line: '$spec' is desktop-only renderer code (the Mobile PWA must not import web/src/plugins/, web/src/host/, lib/transport or lib/portSocket)"
         xref_bad=1
       fi ;;
   esac

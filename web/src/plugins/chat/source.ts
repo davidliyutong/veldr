@@ -1,8 +1,8 @@
-// The desktop app's chat sources (chatSource.ts ChatSourceCore): on the
-// page's chat connection (connection.ts), with the page's stores (the chats'
-// states and live state, state.ts; the machines, state/store.ts), the hub's
-// routes for pages of events and folder trust (api.ts), and the `@` files of
-// the chat's directory (lib/files.ts).
+// The desktop app's chat sources (conversation/chatSourceCore.ts ChatSourceCore):
+// on the page's chat connection (connection.ts), with the page's stores (the
+// chats' states and live state, state.ts; the machines, state/store.ts), the
+// hub's routes for pages of events and folder trust (api.ts), and the `@` files
+// of the chat's directory (lib/files.ts).
 //
 // Unmounted sources keep their live subscription for KEEP_MS up to
 // KEEP_IDLE, then detach their WebSocket while keeping a
@@ -10,13 +10,13 @@
 // incrementally from `last` with zero replay.
 import { useEffect, useMemo } from 'react';
 import { resourceCapability, useAccess } from '../../access';
+import { ChatSourceCore, CommandError, type ChatConn, type ChatSourceHost, type DetachedSnapshot } from '../../conversation/chatSourceCore';
 import { peekSavedScroll } from '../../conversation/scrollState';
 import type { FileSuggestion } from '../../conversation/source';
 import { listDir } from '../../lib/files';
 import { useStore } from '../../state/store';
 import { chatApi } from './api';
-import { ChatSourceCore, type ChatConn, type ChatSourceHost, type DetachedSnapshot } from './chatSource';
-import { chatConnection, CommandError } from './connection';
+import { chatConnection } from './connection';
 import { chatCwd, setLive, useChats } from './state';
 
 export {
@@ -28,7 +28,7 @@ export {
   REPLAY_PROGRESS_MS,
   type ChatConn,
   type ChatSourceHost,
-} from './chatSource';
+} from '../../conversation/chatSourceCore';
 export { chatCwd };
 
 /** How long a source no pane shows keeps its live subscription. */

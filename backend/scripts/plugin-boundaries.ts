@@ -8,12 +8,18 @@
 //      ../monacoMenu, ../saveKey
 //    - its own files
 //    - the app's modules (../../...) and external packages
-// 2. The app's core (web/src outside plugins/, tests aside) and the Mobile
-//    PWA reach a plugin only through the plugin host: the modules directly
-//    under web/src/plugins/ and platform/. The message catalogs
-//    (web/src/i18n) gather every plugin's i18n/. Pre-existing exceptions are
-//    tracked in `spec/allowlists/plugin-core-imports.json` (shrink-only).
-// 3. String-level plugin boundaries (P3 #9):
+// 2. The app's core (web/src outside plugins/, tests aside) reaches a plugin
+//    only through the plugin host: the modules directly under web/src/plugins/
+//    and platform/. The message catalogs (web/src/i18n) gather every plugin's
+//    i18n/. The Mobile PWA (mobile/src) runs no plugin host and must not
+//    import anything under web/src/plugins/ (including platform/ and host
+//    modules). Pre-existing exceptions are tracked in
+//    `spec/allowlists/plugin-core-imports.json` (shrink-only).
+// 3. Shared transport-agnostic chat client purity:
+//    `web/src/conversation/{chatProtocol,chatSourceCore}.ts` are shared by the
+//    desktop chat plugin and the Mobile PWA and must not import `plugins/*`,
+//    `host/*`, `lib/transport`, `lib/portSocket`, or `state/store`.
+// 4. String-level plugin boundaries (P3 #9):
 //    a) Plugin i18n prefix ownership: `<pluginId>.*` message keys defined in
 //       `web/src/plugins/<pluginId>/i18n/en.ts` may only be referenced inside
 //       that plugin, `web/src/i18n/`, or `web/src/plugins/index.ts`. Exceptions:
@@ -301,15 +307,19 @@ export function checkCoreImports(root: string, known?: ReadonlySet<string>): Cor
       if (relFile.startsWith(`${PLUGINS_REL_ROOT}/`) || isTestFile(relFile)) continue;
       files++;
       const inCatalog = relFile.startsWith('web/src/i18n/');
+      const isMobile = relFile.startsWith('mobile/src/');
       for (const ref of extractImports(readFileSync(absFile, 'utf8'))) {
         if (!ref.specifier.startsWith('.')) continue;
         const relToPlugins = relative(pluginsRoot, resolve(dirname(absFile), ref.specifier)).replaceAll('\\', '/');
-        if (relToPlugins === '' || relToPlugins.startsWith('..')) continue;
-        const segments = relToPlugins.split('/');
+        if (relToPlugins.startsWith('..')) continue;
+        if (relToPlugins === '' && !isMobile) continue;
+        const normalizedRel = relToPlugins === '' ? 'index' : relToPlugins;
+        const segments = normalizedRel.split('/');
         // The plugin host: a module directly under web/src/plugins/, or platform/.
-        if (segments.length === 1 || segments[0] === PLATFORM_DIR) continue;
+        // The Mobile PWA runs no plugin host and must not import anything under web/src/plugins/.
+        if (!isMobile && (segments.length === 1 || segments[0] === PLATFORM_DIR)) continue;
         if (inCatalog && segments[1] === 'i18n') continue;
-        const target = stripExt(relToPlugins);
+        const target = stripExt(normalizedRel);
         const key = `${relFile} -> ${target}`;
         foundKeys.add(key);
         allFindings.push({
@@ -317,8 +327,10 @@ export function checkCoreImports(root: string, known?: ReadonlySet<string>): Cor
           line: ref.line,
           plugin: segments[0]!,
           specifier: ref.specifier,
-          target: relToPlugins,
-          reason: `the core imports plugin '${segments[0]}'s own module (use a PluginDef member or a plugins/platform service, or move what both need into the core)`,
+          target: normalizedRel,
+          reason: isMobile
+            ? `the Mobile PWA must not import anything under ${PLUGINS_REL_ROOT}/ (use shared web/src/conversation, web/src/ui, web/src/vt, or web/src/lib modules)`
+            : `the core imports plugin '${segments[0]}'s own module (use a PluginDef member or a plugins/platform service, or move what both need into the core)`,
           key,
         });
       }
@@ -336,6 +348,61 @@ export function checkCoreImports(root: string, known?: ReadonlySet<string>): Cor
     stale: reconciled.stale,
     allowlistedCount: reconciled.matched.length,
   };
+}
+
+/** Shared transport-agnostic chat client modules consumed by both the desktop
+ * chat plugin and the Mobile PWA. */
+export const SHARED_CHAT_MODULES: readonly string[] = ['web/src/conversation/chatProtocol.ts', 'web/src/conversation/chatSourceCore.ts'];
+
+const FORBIDDEN_SHARED_CHAT_TARGETS: ReadonlyArray<{ match: (relToWebSrc: string) => boolean; label: string }> = [
+  { match: (p) => p === 'plugins' || p.startsWith('plugins/'), label: 'web/src/plugins/*' },
+  { match: (p) => p === 'host' || p.startsWith('host/'), label: 'web/src/host/*' },
+  { match: (p) => p === 'lib/transport', label: 'web/src/lib/transport' },
+  { match: (p) => p === 'lib/portSocket', label: 'web/src/lib/portSocket' },
+  { match: (p) => p === 'state/store', label: 'web/src/state/store' },
+];
+
+export interface SharedChatPurityReport {
+  files: number;
+  violations: BoundaryViolation[];
+}
+
+/** Verifies that shared conversation chat client modules remain free of
+ * desktop plugin, host, transport, and app-store dependencies. */
+export function checkSharedChatPurity(root: string): SharedChatPurityReport {
+  const webSrcRoot = resolve(root, 'web/src');
+  const violations: BoundaryViolation[] = [];
+  let files = 0;
+
+  for (const relFile of SHARED_CHAT_MODULES) {
+    const absFile = resolve(root, relFile);
+    if (!existsSync(absFile)) continue;
+    files++;
+    for (const ref of extractImports(readFileSync(absFile, 'utf8'))) {
+      let absTarget: string;
+      if (ref.specifier.startsWith('.')) {
+        absTarget = resolve(dirname(absFile), ref.specifier);
+      } else if (ref.specifier.startsWith('web/src/')) {
+        absTarget = resolve(root, ref.specifier);
+      } else {
+        continue;
+      }
+      const relToWebSrc = stripExt(relative(webSrcRoot, absTarget).replaceAll('\\', '/'));
+      if (relToWebSrc === '' || relToWebSrc.startsWith('..')) continue;
+      const forbidden = FORBIDDEN_SHARED_CHAT_TARGETS.find((rule) => rule.match(relToWebSrc));
+      if (!forbidden) continue;
+      violations.push({
+        file: relFile,
+        line: ref.line,
+        plugin: 'conversation',
+        specifier: ref.specifier,
+        target: relToWebSrc,
+        reason: `shared chat module must not import ${forbidden.label} (must remain transport-agnostic for desktop and Mobile PWA)`,
+      });
+    }
+  }
+
+  return { files, violations };
 }
 
 /** Extracts `<pluginId>.*` message keys defined in `web/src/plugins/<pluginId>/i18n/en.ts`. */
@@ -762,11 +829,12 @@ if (import.meta.main) {
   const root = values.root ? resolve(values.root) : DEFAULT_REPO_ROOT;
   const report = checkPluginBoundaries(root);
   const core = checkCoreImports(root);
+  const chatPurity = checkSharedChatPurity(root);
   const i18n = checkPluginI18nBoundaries(root);
   const css = checkPluginCssBoundaries(root);
   const ids = checkCorePluginIds(root);
 
-  for (const v of [...report.violations, ...core.violations]) {
+  for (const v of [...report.violations, ...core.violations, ...chatPurity.violations]) {
     console.error(`${v.file}:${v.line} -> ${v.specifier} (${v.reason})`);
   }
   for (const v of [...i18n.violations, ...css.violations, ...ids.violations]) {
@@ -789,6 +857,7 @@ if (import.meta.main) {
     report.violations.length +
     core.violations.length +
     core.stale.length +
+    chatPurity.violations.length +
     i18n.violations.length +
     i18n.stale.length +
     css.violations.length +

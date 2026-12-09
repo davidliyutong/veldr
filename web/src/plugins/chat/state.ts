@@ -15,15 +15,15 @@
 // replaces what the page has: a machine that is not in it, and of which
 // no message came meanwhile, has no states the page knows.
 import { create } from 'zustand';
+import type { ChatLink, ChatLivePatch } from '../../conversation/chatProtocol';
 import { chatKinds, type AgentKind } from '../../conversation/kinds';
-import type { ChatInfo, Usage } from '../../conversation/model';
 import type { MachineState } from '../../lib/machine';
 import { isPluginOn } from '../registry';
 import { settingValue, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { ChatFailure, chatApi, isChatProviderEnabled, MAX_CHATS, readStates, type States } from './api';
 import { CHAT_PLUGIN } from './view';
-import { STATE_DELETED, type AgentStatus, type ChatError, type ChatState } from './protocol';
+import { STATE_DELETED, type AgentStatus, type ChatState } from './protocol';
 
 /** How long a machine's list of agents is used before it is asked again. */
 export const AGENTS_TTL_MS = 5 * 60_000;
@@ -41,19 +41,10 @@ export const SNAPSHOT_MAX_RETRIES = 6;
 /** Where an attached chat's subscription is: attaching, attached, waiting
  * for the page's connection or the machine (offline), the chat is no more
  * (gone), or the hub refused it (failed, with the error). */
-export type Link = 'attaching' | 'attached' | 'offline' | 'gone' | 'failed';
+export type Link = ChatLink;
 
 /** What an attached chat states (source.ts). */
-export interface LiveChat {
-  link: Link;
-  linkError?: ChatError;
-  /** The chat as the host stated it last (attach, info events). */
-  info?: ChatInfo;
-  /** Its state and why it failed (info and state events). */
-  state?: string;
-  error?: ChatError;
-  usage?: Usage;
-}
+export type LiveChat = ChatLivePatch;
 
 export interface ChatsState {
   /** By machine, then chat id. */

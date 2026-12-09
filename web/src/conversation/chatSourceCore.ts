@@ -1,9 +1,10 @@
 // A chat as the conversation view sees it (conversation/source.ts): the
 // events of a chat that a machine's chat host runs, through a subscription
-// of the client's chat connection (ChatConn: the page's WebSocket,
-// connection.ts, in the desktop app; the phone's hublink session in the
-// Mobile PWA), and its commands. What it asks of the client it runs in is
-// its ChatSourceHost; the desktop app's is source.ts's.
+// of the client's chat connection (ChatConn of chatProtocol.ts: the page's
+// WebSocket in the desktop app; the phone's hublink session in the Mobile
+// PWA), and its commands. What it asks of the client it runs in is its
+// ChatSourceHost; the desktop app's is plugins/chat/source.ts, the phone's
+// is mobile/src/chat/source.ts.
 //
 // Cold attaches load locally first: the recent tail window when at the bottom
 // (tail: INITIAL_TAIL_EVENTS), or a bidirectional local window centered on the
@@ -14,33 +15,39 @@
 // jumps atomically to the live tail without a blank flash. Attaching again
 // sends the last stored sequence number the source has, so only what came
 // since is replayed.
-import { blocksText, readChat, readUsage, type ContentBlock, type SourceEvent, type Usage } from '../../conversation/model';
-import { deleteSavedScroll, peekSavedScroll } from '../../conversation/scrollState';
-import type { ChatSource, Delivery, PermissionReply, QuestionReply, RewindOptions, WindowState } from '../../conversation/source';
-import { RETRY_RESET_MS, retryDelay } from '../../lib/retry';
-import { CLOSED, CommandError, readError, type AttachedWindow, type SubHandler, type Subscription } from './connection';
-import type { Command, Event } from './protocol';
-import type { LiveChat } from './state';
+import { blocksText, readChat, readUsage, type ContentBlock, type SourceEvent, type Usage } from './model';
+import { deleteSavedScroll, peekSavedScroll } from './scrollState';
+import type { ChatSource, Delivery, PermissionReply, QuestionReply, RewindOptions, WindowState } from './source';
+import { ApiError } from '../lib/api';
+import { RETRY_RESET_MS, retryDelay } from '../lib/retry';
+import {
+  CLOSED,
+  readError,
+  type AttachedWindow,
+  type ChatConn,
+  type ChatLivePatch,
+  type Command,
+  type Event,
+  type EventsPage,
+  type Subscription,
+} from './chatProtocol';
 
-/** What a source attaches and sends its chat's commands on: the page's
- * ChatConnection, or another client's of the same contract. */
-export interface ChatConn {
-  /** Subscribes to a chat's events after handler.from() (connection.ts
-   * SubHandler); ends with the subscription's detach. */
-  attach(m: string, chat: string, handler: SubHandler): Subscription;
-  /** Sends a command on the chat's subscription; resolves once the host took
-   * it, rejects with a CommandError otherwise (unsure: it may have been
-   * carried out). */
-  command(m: string, chat: string, cmd: Command): Promise<void>;
-}
+export type { ChatConn, ChatLivePatch, EventsPage };
 
-/** One page of a chat's stored events (GET /api/m/{id}/p/chat/events). */
-export interface EventsPage {
-  events: Event[];
-  first: number;
-  last: number;
-  hasEarlier: boolean;
-  hasLater: boolean;
+/** The error of a command or a subscription, with its code (chatproto's,
+ * the hub's, or the client's own: offline, timeout, too_many, too_large).
+ * unsure: the command was sent and may have been carried out all the
+ * same. */
+export class CommandError extends ApiError {
+  readonly stderr?: string;
+  readonly unsure: boolean;
+
+  constructor(code: string, message = code, stderr?: string, unsure = false) {
+    super(code, message);
+    this.name = 'CommandError';
+    this.stderr = stderr;
+    this.unsure = unsure;
+  }
 }
 
 /** What a source asks of the client it runs in. */
@@ -61,7 +68,7 @@ export interface ChatSourceHost {
   machine?(m: string): { status?: string; hcState?: string } | undefined;
   /** What the source tells of its chat as it goes (its link, the chat's
    * state, usage); undefined once it ended. */
-  setLive(m: string, chat: string, patch: Partial<LiveChat> | undefined): void;
+  setLive(m: string, chat: string, patch: Partial<ChatLivePatch> | undefined): void;
   /** What the client keeps of the chat beside the source is stale (it is
    * gone, or its log started over). */
   forget?(m: string, chat: string): void;
@@ -849,7 +856,7 @@ export class ChatSourceCore implements ChatSource {
     for (const fn of [...this.fns]) fn(ev);
   }
 
-  private live(patch: Partial<LiveChat>) {
+  private live(patch: Partial<ChatLivePatch>) {
     if (!this.stopped) this.host.setLive(this.m, this.chat, patch);
   }
 

@@ -28,7 +28,7 @@ import { minimapEnabled } from '../../conversation/settings';
 import { compactOptionsEnabled, failureText, fullAccessAllowed, rememberModel } from './api';
 import { folderMenu, stateLabel, useChatKind } from './ChatHeader';
 import { agentName, brandKindIcon, chatPaneClosed, forkChat, openChat, openSideChat, useChatUi } from './ops';
-import { FINAL } from './chatSource';
+import { FINAL } from '../../conversation/chatSourceCore';
 import { useChatSource } from './source';
 import { chatGone, chatTitle, follow, liveKey, useChats } from './state';
 import { chatRef } from './view';

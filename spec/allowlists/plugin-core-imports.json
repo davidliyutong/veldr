@@ -5,30 +5,6 @@
   "owner": "backend/scripts/plugin-boundaries.ts",
   "entries": [
     {
-      "key": "mobile/src/chat/connection.ts -> chat/chatSource",
-      "reason": "Mobile PWA chat client reuses chat plugin source implementation"
-    },
-    {
-      "key": "mobile/src/chat/connection.ts -> chat/connection",
-      "reason": "Mobile PWA chat client reuses chat plugin connection manager"
-    },
-    {
-      "key": "mobile/src/chat/connection.ts -> chat/protocol",
-      "reason": "Mobile PWA chat client reuses chat plugin wire protocol"
-    },
-    {
-      "key": "mobile/src/chat/source.ts -> chat/chatSource",
-      "reason": "Mobile PWA chat source reuses chat plugin source implementation"
-    },
-    {
-      "key": "mobile/src/chat/source.ts -> chat/connection",
-      "reason": "Mobile PWA chat source reuses chat plugin connection manager"
-    },
-    {
-      "key": "mobile/src/chat/source.ts -> chat/protocol",
-      "reason": "Mobile PWA chat source reuses chat plugin wire protocol"
-    },
-    {
       "key": "web/src/App.tsx -> browser/BrowserLayer",
       "reason": "App shell mounts BrowserLayer directly"
     },
