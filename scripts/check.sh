@@ -46,14 +46,22 @@
 #      mobile/wrangler.toml, site/wrangler.jsonc) contain no non-commented
 #      account_id, no non-placeholder database_id, and no custom-domain
 #      routes, and no wrangler.local.* files are tracked in git
-#  19. web plugin import boundaries (backend/scripts/plugin-boundaries.ts):
+#  19. web plugin import & string boundaries (backend/scripts/plugin-boundaries.ts):
 #      no plugin under web/src/plugins/<id>/ imports from another plugin's
-#      directory, web/src/plugins/platform/ imports no plugin directory, and
-#      the core (web/src outside plugins/, the Mobile PWA) imports a plugin
-#      only through the plugin host and platform/
+#      directory, web/src/plugins/platform/ imports no plugin directory, the
+#      core (web/src outside plugins/, the Mobile PWA) imports a plugin only
+#      through the plugin host and platform/, and plugin i18n prefixes, CSS
+#      class prefixes and plugin IDs are isolated from core/other plugins
 #  20. backend layer order (backend/scripts/layers.ts): shared/, kernel/,
 #      machine/, features/, hosts/ import only the layers before them, and a
 #      feature imports another only through its protocol.ts or for types
+#  21. standard test hygiene (backend/scripts/test-hygiene.ts): non-extended
+#      unit tests across all packages must not use Bun.which, scripts/build.ts,
+#      external subprocesses, Bun.sleep, real non-zero setTimeout, setInterval,
+#      or sleep() without fake timers or extended/extendedDescribe
+#  22. unified shrink-only allowlists (backend/scripts/allowlists.ts): validates
+#      schema/sort-order of every spec/allowlists/*.json file and prints every
+#      allowlist's current entry count
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -120,9 +128,10 @@ echo "==> desktopShell confined to web/src/host/desktop"
 # The web UI talks to the desktop shell exclusively through web/src/host/ ports.
 # Direct desktopShell references are permitted only in web/src/host/desktop/,
 # web/src/host/contract.ts and web/src/host/contract/ (its derived interface),
-# and test mocks under web/src/__tests__/.
+# and test files under web/src/__tests__/ or web/src/plugins/<id>/.
 hits=$(grep -rnE --include='*.ts' --include='*.tsx' '\bdesktopShell\b' web/src --exclude-dir=node_modules 2>/dev/null \
   | grep -vE '^web/src/(host/desktop/|host/contract(\.ts:|/)|__tests__/)' \
+  | grep -vE '(\.test\.tsx?:|/__tests__/)' \
   | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
 if [[ -n "$hits" ]]; then
   echo "desktopShell referenced outside web/src/host/desktop/ (use web/src/host/ ports instead):"
@@ -447,22 +456,55 @@ for f in backend/shared/proto/hublink-transports/*.ts; do
   done < <(grep -vE '^\s*(//|/?\*)' "$f" | grep -oE "(from|import)\s+['\"][^'\"]+['\"]" | sed -E "s/.*['\"]([^'\"]+)['\"]/\1/")
 done
 
-echo "==> web plugin import boundaries"
+echo "==> web plugin import and string boundaries"
 bun backend/scripts/plugin-boundaries.ts --check || fail=1
 
 echo "==> backend layer order"
 bun backend/scripts/layers.ts --check || fail=1
 
+echo "==> standard test hygiene"
+bun backend/scripts/test-hygiene.ts --check || fail=1
+
+echo "==> shrink-only allowlists summary"
+bun backend/scripts/allowlists.ts --check || fail=1
+
 echo "==> shared test vectors"
-# The web UI's tests, or the desktop shell's for vectors the hub shares
-# with the shell alone (the vault's unlock keys), run every vector: they
-# name the file (<dir>/<name>.json), the directory's files (<dir>/*.json)
-# or the directory itself ("…/vectors/<dir>"), so a new vector file
-# cannot go unrun.
-for f in spec/vectors/*/*.json; do
-  rel=${f#spec/vectors/}
-  dir=${rel%%/*}
-  grep -rqF -e "$rel" -e "$dir/*.json" -e "vectors/$dir\"" web/src/__tests__ desktop/src || { echo "$f is run by no test in web/src/__tests__ or desktop/src"; fail=1; }
-done
+# The web UI's tests (central or co-located under web/src/plugins/), or the
+# desktop shell's for vectors the hub shares with the shell alone (the vault's
+# unlock keys), run every vector: they name the file (<dir>/<name>.json), the
+# directory's files (<dir>/*.json) or the directory itself ("…/vectors/<dir>"),
+# so a new vector file cannot go unrun.
+bun - <<'EOF' || fail=1
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+
+function walk(dir: string, match: RegExp, out: string[] = []): string[] {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const e of entries) {
+    if (e.name === 'node_modules' || e.name === 'dist') continue;
+    const full = join(dir, e.name);
+    if (e.isDirectory()) walk(full, match, out);
+    else if (match.test(e.name)) out.push(full);
+  }
+  return out;
+}
+
+const testSources = [...walk('web/src', /\.test\.tsx?$/), ...walk('desktop/src', /\.test\.tsx?$/)].map((f) =>
+  readFileSync(f, 'utf8'),
+);
+const vectors = walk('spec/vectors', /\.json$/).sort();
+let bad = false;
+for (const v of vectors) {
+  const rel = relative('spec/vectors', v).replaceAll('\\', '/');
+  const dir = rel.split('/')[0]!;
+  const needles = [rel, `${dir}/*.json`, `vectors/${dir}"`, `vectors/${dir}'`];
+  if (!testSources.some((src) => needles.some((n) => src.includes(n)))) {
+    console.error(`${v} is run by no test in web/src or desktop/src`);
+    bad = true;
+  }
+}
+if (bad) process.exit(1);
+EOF
 
 exit $fail

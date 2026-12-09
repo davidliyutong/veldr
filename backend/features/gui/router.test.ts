@@ -1,6 +1,5 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, jest, test } from 'bun:test';
 import { GUIEnc, marshalFrameHeader, parseFrameHeader, type GUICommand, type GUIEvent } from '#shared/proto/agentproto/index.ts';
-import { sleep } from '#kernel/testing.ts';
 import { Router } from './router.ts';
 import { DEFAULT_LIMITS, DEFAULT_TIMING, type Timing } from './timing.ts';
 import { Viewer } from './viewer.ts';
@@ -305,25 +304,32 @@ describe('routing', () => {
 
   // Closing a browser window closes the program window after a grace
   // period, unless the browser window comes back (a reload).
-  test('close grace', async () => {
-    const t = attached({ timing: { closeGraceMs: 30 } });
-    const { v } = recorder();
-    t.r.attach(7, v);
-    t.next(); // watch
-    t.r.close(7); // the request may arrive before the WebSocket closes
-    t.r.detach(7, v);
-    expect(t.cmds.splice(0).map((c) => c.cmd)).toEqual(['release', 'unwatch']);
-    const v2 = recorder().v;
-    t.r.attach(7, v2); // reloaded within the grace period
-    expect(t.next().cmd).toBe('watch');
-    await sleep(100);
-    expect(t.cmds).toEqual([]);
+  test('close grace', () => {
+    jest.useFakeTimers();
+    try {
+      const t = attached({ timing: { closeGraceMs: 30 } });
+      const { v } = recorder();
+      t.r.attach(7, v);
+      t.next(); // watch
+      t.r.close(7); // the request may arrive before the WebSocket closes
+      t.r.detach(7, v);
+      expect(t.cmds.splice(0).map((c) => c.cmd)).toEqual(['release', 'unwatch']);
+      const v2 = recorder().v;
+      t.r.attach(7, v2); // reloaded within the grace period
+      expect(t.next().cmd).toBe('watch');
+      jest.advanceTimersByTime(100);
+      expect(t.cmds).toEqual([]);
 
-    t.r.close(7);
-    t.r.detach(7, v2);
-    t.cmds.splice(0);
-    await sleep(100);
-    expect(t.cmds).toEqual([{ cmd: 'close', id: 7 }]);
+      t.r.close(7);
+      t.r.detach(7, v2);
+      t.cmds.splice(0);
+      jest.advanceTimersByTime(29);
+      expect(t.cmds).toEqual([]);
+      jest.advanceTimersByTime(1);
+      expect(t.cmds).toEqual([{ cmd: 'close', id: 7 }]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   // Windows, layers, dialogs and the pointer: what each viewer gets, and

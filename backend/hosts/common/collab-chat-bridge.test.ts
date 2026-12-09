@@ -41,6 +41,7 @@ describe("the collab feature's chat bridge", () => {
       content: [{ type: 'text', text: '[collab task from lead]\nDo it' }],
     });
 
+    let taken = 0;
     let done = false;
     const woke = bridge
       .promptAgent({
@@ -49,12 +50,13 @@ describe("the collab feature's chat bridge", () => {
         clientId: 'collab-wake-1',
         text: 'wake',
         until: 'turnEnded',
+        onTaken: () => taken++,
         signal: AbortSignal.timeout(5000),
       })
       .then(() => (done = true));
     await waitFor('the wake prompt', () => r.host.commands.length === 2 && r.host.attachedTo(ID) > 0);
     await r.host.emit(ID, { t: chat.EventType.User, clientId: 'collab-wake-1' });
-    await Bun.sleep(30);
+    await waitFor('the wake taken', () => taken === 1);
     expect(done).toBe(false);
     await r.host.emit(ID, { t: chat.EventType.Turn, state: chat.TurnState.End, stopReason: 'end_turn' });
     await woke;
@@ -80,8 +82,10 @@ describe("the collab feature's chat bridge", () => {
     await waitFor('the steered prompt', () => r.host.commands.length === 1 && r.host.attachedTo(ID) > 0);
     expect(r.host.commands.at(-1)).toMatchObject({ op: chat.CommandOp.Prompt, clientId: 'collab-delivery-1', delivery: 'steer' });
     await r.host.emit(ID, { t: chat.EventType.Queued, clientId: 'collab-delivery-1', state: chat.QueuedState.Waiting, steered: true });
-    await Bun.sleep(30);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
     expect(done).toBe(false);
+    expect(taken).toBe(0);
     await r.host.emit(ID, { t: chat.EventType.Queued, clientId: 'collab-delivery-1', state: chat.QueuedState.Taken });
     await steer;
     expect(done).toBe(true);

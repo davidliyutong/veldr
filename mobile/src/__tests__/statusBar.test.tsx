@@ -24,9 +24,7 @@ import { barColor, fillIndexHtml, pageColor, webManifest } from '../app/manifest
 import type { NavEntry } from '../app/nav.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
-import { at, startAt } from './screens.ts';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { at, flushAct, startAt, until } from './screens.ts';
 
 // The tests run in mobile/ (pnpm -C mobile test).
 const MOBILE = process.cwd();
@@ -206,10 +204,12 @@ describe('every screen’s top bar', () => {
     document.body.appendChild(container);
     root = createRoot(container);
     for (const entries of SCREENS) {
-      startAt(at(...entries));
       await act(async () => {
+        startAt(at(...entries));
         root!.render(<App key={JSON.stringify(entries)} cloud={null} store={store} autoConnect={false} />);
       });
+      await until(() => container!.querySelector('.ui-loading') === null);
+      await flushAct();
       const pages = container.querySelectorAll('.m-shell > .m-page');
       const top = pages[pages.length - 1] as HTMLElement;
       const what = JSON.stringify(entries);

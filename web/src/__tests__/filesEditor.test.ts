@@ -263,7 +263,7 @@ import { terms, useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import type { Layout } from '../term/layout';
-import { definePlugins } from '../plugins/registry';
+import { stubPlugin, withPlugins } from './fixtures';
 import { DATABASES_PLUGIN, DATABASES_VIEW, SQLITE_SOURCE } from '../plugins/databases/view';
 import { t } from '../i18n';
 import { keyLabel } from '../keys';
@@ -292,8 +292,6 @@ import { useGoneFiles, watchMessage } from '../plugins/files/gone';
 import { useSettings } from '../settings';
 import { MIXED_LINE_ENDINGS } from '../eol';
 import { settle } from './fakeTerms';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 /** The file on the machine. */
 let file: { text: string | Uint8Array<ArrayBuffer>; size: number; mtime: number } | undefined;
@@ -511,17 +509,17 @@ describe('EditorPane', () => {
       // On the toolbar, outside Monaco: Ctrl+S (Cmd+S on macOS) of the pane at hand.
       await act(async () => editors[1].model!.setValue('second'));
       const bar = hosts[1].querySelector<HTMLElement>('.files-editor')!;
-      const key = (init: KeyboardEventInit) => {
+      const key = async (init: KeyboardEventInit) => {
         const ev = new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true, ...init });
-        bar.dispatchEvent(ev);
+        await act(async () => void bar.dispatchEvent(ev));
         return ev;
       };
       const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
       const chord = mac ? { metaKey: true } : { ctrlKey: true };
-      expect(key({ ...chord, shiftKey: true }).defaultPrevented).toBe(false);
-      expect(key({ ...chord, repeat: true }).defaultPrevented).toBe(true);
+      expect((await key({ ...chord, shiftKey: true })).defaultPrevented).toBe(false);
+      expect((await key({ ...chord, repeat: true })).defaultPrevented).toBe(true);
       expect(writes).toHaveLength(1);
-      expect(key(chord).defaultPrevented).toBe(true);
+      expect((await key(chord)).defaultPrevented).toBe(true);
       await flush();
       expect(writes.map((w) => [w.q.get('path'), w.body])).toEqual([
         ['/home/u/a.txt', 'first'],
@@ -722,15 +720,20 @@ describe('EditorPane', () => {
     /** A database's first page, as SQLite writes it: the header, then binary. */
     const database = () => new Uint8Array([...header, 0x10, 0x00, 0x01, 0x01, 0x00, 0x40, 0x20, 0x20, ...new Uint8Array(64)]);
     const setDatabasesOn = (on: boolean) =>
-      useSettings.setState((s) => ({ values: { ...s.values, [`plugins.${DATABASES_PLUGIN}.enabled`]: { value: on, source: 'global' } } }));
+      act(async () =>
+        useSettings.setState((s) => ({
+          values: { ...s.values, [`plugins.${DATABASES_PLUGIN}.enabled`]: { value: on, source: 'global' } },
+        })),
+      );
 
-    beforeEach(() => definePlugins([{ id: DATABASES_PLUGIN, title: 'databases.title', icon: () => null }]));
-    afterEach(() => {
-      definePlugins([]);
-      useSettings.setState((s) => {
-        const { [`plugins.${DATABASES_PLUGIN}.enabled`]: _, ...values } = s.values;
-        return { values };
-      });
+    withPlugins([stubPlugin(DATABASES_PLUGIN)]);
+    afterEach(async () => {
+      await act(async () =>
+        useSettings.setState((s) => {
+          const { [`plugins.${DATABASES_PLUGIN}.enabled`]: _, ...values } = s.values;
+          return { values };
+        }),
+      );
       vi.restoreAllMocks();
     });
 
@@ -753,7 +756,7 @@ describe('EditorPane', () => {
     });
 
     it('turns the editor into the database viewer of the file, in its place', async () => {
-      setDatabasesOn(true);
+      await setDatabasesOn(true);
       file = { text: database(), size: 88, mtime: 1 };
       const mutate = vi.spyOn(terms, 'mutate').mockReturnValue(true);
       await render('/home/u/app.db');
@@ -780,7 +783,7 @@ describe('EditorPane', () => {
     });
 
     it('offers to turn the databases plugin on while it is off, unless view only', async () => {
-      setDatabasesOn(false);
+      await setDatabasesOn(false);
       file = { text: database(), size: 88, mtime: 1 };
       await render('/home/u/app.db');
       expect(host.textContent).toContain(t('files.sqlite', { name: 'app.db' }));
@@ -793,7 +796,7 @@ describe('EditorPane', () => {
 
       await act(async () => root.unmount());
       root = createRoot(host);
-      setDatabasesOn(false);
+      await setDatabasesOn(false);
       useStore.getState().setViewOnly(true);
       await render('/home/u/app.db');
       expect(host.textContent).toContain(t('files.sqlite.pluginOff'));
@@ -811,7 +814,7 @@ describe('EditorPane', () => {
         [2, 3, 'qd-modified'],
       ]);
     } finally {
-      stop();
+      await act(async () => stop());
     }
   });
 
@@ -1017,11 +1020,13 @@ describe('EditorPane', () => {
   describe('mixed line endings', () => {
     const mixed = 'one\r\ntwo\nthree\r\nfour\n';
     const setMode = (v: string) =>
-      useSettings.setState((s) => ({ values: { ...s.values, [MIXED_LINE_ENDINGS]: { value: v, source: 'global' } } }));
+      act(async () => useSettings.setState((s) => ({ values: { ...s.values, [MIXED_LINE_ENDINGS]: { value: v, source: 'global' } } })));
     beforeEach(() => {
       file = { text: mixed, size: mixed.length, mtime: 1000 };
     });
-    afterEach(() => setMode('keep'));
+    afterEach(async () => {
+      await setMode('keep');
+    });
 
     it('keeps each line’s own ending when saved', async () => {
       await render('/home/u/mixed.txt');
@@ -1038,7 +1043,7 @@ describe('EditorPane', () => {
     });
 
     it('writes the editor’s endings when told to unify them', async () => {
-      setMode('unify');
+      await setMode('unify');
       await render('/home/u/mixed.txt');
       expect(host.querySelector('.eol-note')?.textContent).toBe(t('eol.unify', { name: 'mixed.txt' }));
       await act(async () => editor.model!.setValue('one\ntwo\nthree\nfour\n'));
@@ -1049,7 +1054,7 @@ describe('EditorPane', () => {
     });
 
     it('opens such a file read-only when told', async () => {
-      setMode('readOnly');
+      await setMode('readOnly');
       await render('/home/u/mixed.txt');
       expect(editor.readOnly).toBe(true);
       expect(host.querySelector('.eol-note')?.textContent).toBe(t('eol.readOnly', { name: 'mixed.txt' }));

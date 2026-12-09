@@ -18,7 +18,7 @@ vi.mock('../plugins/monaco', () => ({ createEditor: vi.fn(), createDiffEditor: v
 
 import { useSettings } from '../settings';
 import { emitAgentActivity } from '../lib/machine';
-import { definePlugins } from '../plugins/registry';
+import { withPlugins } from './fixtures';
 import { useShownDirs } from '../plugins/files/decorations';
 import { notifyFileActivity } from '../plugins/files/gone';
 import { gitPlugin } from '../plugins/git';
@@ -51,9 +51,7 @@ import {
 import { useTerms } from '../state/terms';
 import type { Status, StatusFile } from '../plugins/git/api';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-definePlugins([gitPlugin]);
+withPlugins([gitPlugin]);
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 

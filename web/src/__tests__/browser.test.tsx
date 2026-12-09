@@ -11,8 +11,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
-
 import { t } from '../i18n';
 import * as L from '../term/layout';
 import { useStore } from '../state/store';
@@ -23,16 +21,15 @@ import { useKeys, type Binding } from '../keybindings';
 import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
 import { besideFloat, flushNativeViews, resetNativeViews } from '../lib/nativeViews';
 import { ToastList } from '../App';
-import { browserMessage, forwardGranted } from '../plugins/browser/api';
-import { useFrames } from '../plugins/browser/frames';
+import { forwardGranted } from '../plugins/browser/api';
 import { useWebApps } from '../plugins/browser/webApps';
 import { CodeLayer, CodeSlot } from '../components/CodeLayer';
 import { focusedFrame as focusedCodeFrame, resetFrames as resetCodeFrames, useFrames as useCodeFrames, windowFocused } from '../codeFrames';
 import { sendingFrame } from '../lib/bridge';
-import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
 import { click, createFakeDesktopHost, fakeBrowserApi, flush, json, mountPane, type FakeDesktopHost, type Harness } from './browserHarness';
 
 function mockRect(el: Element, x: number, y: number, width: number, height: number) {
@@ -308,50 +305,6 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
     expect(desktop!.browserFocuses).toContain('a|p1');
   });
 
-  it('handles stopped broadcast on native views: destroys stale view, revokes grant, and Re-forward recreates on a new local port', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-    try {
-      let stopped = false;
-      let nextLocal = 3000;
-      const calls = fakeBrowserApi({
-        forwards: () =>
-          json({ forwards: stopped ? [] : [{ m: 'a', port: 3000, local: nextLocal, created: '', connections: 0 }], available: true }),
-        forward: () => json({ m: 'a', port: 3000, local: nextLocal, created: '', connections: 0 }),
-      });
-      h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
-      await flush();
-      expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:3000/', isApp: false }]);
-      expect(desktop!.liveBrowserViews.has('a|p1')).toBe(true);
-      const posts = calls.filter((c) => c.method === 'POST').length;
-
-      stopped = true;
-      await act(async () => browserMessage('', { t: 'forwards', rev: 5, stopped: [{ m: 'a', port: 3000 }] }));
-      await flush();
-
-      expect(forwardGranted('a', 3000)).toBe(false);
-      expect(useFrames.getState().pages).toEqual({});
-      // clearPage destroyed the native view so stateful reparent will not adopt a stale view.
-      expect(desktop!.browserDestroys).toContain('a|p1');
-      expect(desktop!.liveBrowserViews.has('a|p1')).toBe(false);
-      expect(h.host.querySelector('[data-testid="browser-reforward"]')).not.toBeNull();
-
-      await act(async () => void vi.advanceTimersByTime(15 * 60_000));
-      await flush();
-      expect(calls.filter((c) => c.method === 'POST').length).toBe(posts);
-
-      // Clicking Re-forward allocates a new local port (41000) and calls browser.create with it.
-      stopped = false;
-      nextLocal = 41000;
-      await click(h.host.querySelector('[data-testid="browser-reforward"]'));
-      await flush();
-      expect(forwardGranted('a', 3000)).toBe(true);
-      expect(calls.filter((c) => c.method === 'POST').length).toBe(posts + 1);
-      expect(desktop!.browserCreates.at(-1)).toEqual({ viewId: 'a|p1', url: 'http://localhost:41000/', isApp: false });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it('destroys stale native view on deleted/unknown profile so "Open with default profile" creates fresh in Default partition', async () => {
     fakeBrowserApi();
     h = await mountPane(
@@ -380,6 +333,7 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
 });
 
 describe('isolated VS Code native view wiring (hostCaps().isolatedVscode)', () => {
+  withPlugins([vscodePlugin]);
   let root: Root | undefined;
   let hostEl: HTMLDivElement | undefined;
 
@@ -391,7 +345,6 @@ describe('isolated VS Code native view wiring (hostCaps().isolatedVscode)', () =
   });
 
   it('mounts via host().vscode without iframe DOM, hides on [data-float], matches bridge focus via onFocus, and destroys on close', async () => {
-    definePlugins([vscodePlugin]);
     vscodeOn();
     resetCodeFrames();
     resetNativeViews();

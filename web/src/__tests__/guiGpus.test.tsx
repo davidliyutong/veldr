@@ -39,6 +39,10 @@ const gpus = [
 ];
 
 function render(el: FunctionComponent<{ m: string }>, props: { m: string }, st: Partial<GuiState>) {
+  if (root) {
+    act(() => root!.unmount());
+    root = undefined;
+  }
   setLocale('en');
   useGui.setState({ machines: { m1: { m: 'm1', phase: 'ready', windows: [], gpus, ...st } } });
   const host = document.createElement('div');
@@ -108,8 +112,6 @@ describe('the machine’s GPU', () => {
     const host = render(GuiGpuChoice, { m: 'm1' }, { choice_blocked: 'GPU-bbbbbbbb' });
     expect(host.textContent).toContain('GPU 1 · RTX B');
     expect(host.textContent).toContain('Blocked for now');
-    act(() => root!.unmount());
-    root = undefined;
     // A machine with one GPU has nothing to choose.
     expect(render(GuiGpuChoice, { m: 'm1' }, { gpus: gpus.slice(0, 1) }).textContent).toBe('');
   });

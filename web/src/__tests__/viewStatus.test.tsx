@@ -16,10 +16,11 @@ vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
-import { allPlugins, definePlugins, onViewStatus, viewPaneOf, viewStatus } from '../plugins/registry';
+import { definePlugins, onViewStatus, viewPaneOf, viewStatus } from '../plugins/registry';
 import type { PluginDef } from '../plugins/api';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
 import { Sidebar } from '../components/Sidebar';
 import { Workspace } from '../components/Workspace';
 import { followViewsSeen, paneFocused, paneOnScreen } from '../seen';
@@ -29,7 +30,7 @@ import { DUMMY, dummyPlugin, resetViewStatuses, seenCalls, setViewStatus, subscr
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const saved = [...allPlugins()];
+withPlugins([dummyPlugin]);
 
 /** Machine m: workspace aaaaaaaa with a tab of terminal t1 beside v1 (t1
  * focused) and a tab of v2; workspace bbbbbbbb with a working agent in t2. */
@@ -58,7 +59,6 @@ let hub: FakeHub;
 beforeEach(async () => {
   vi.stubGlobal('fetch', () => Promise.resolve(new Response('{}', { status: 200 })));
   resetViewStatuses();
-  definePlugins([dummyPlugin]);
   useSettings.setState({ values: {} });
   hub = new FakeHub();
   machine(hub);
@@ -72,7 +72,6 @@ beforeEach(async () => {
   await settle();
 });
 afterEach(() => {
-  definePlugins(saved);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });

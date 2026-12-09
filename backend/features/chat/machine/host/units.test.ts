@@ -4,6 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as chat from '#shared/proto/chatproto/index.ts';
+import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
 import { AgentProcesses } from '../agentproc.ts';
 import { AGENT_SESSION_VARS, Environment, agentEnv, agentVar, loginEnv, lookPath, parseEnv } from './env.ts';
 import { ELISION, capStderr, checkAnswers, checkContent, clip, cutMiddle, cutStrings, fit, masked, promptTitle } from './events.ts';
@@ -73,7 +74,7 @@ describe("the agents' environment", () => {
     expect(await lookPath('', { PATH: bin })).toBeNull();
   });
 
-  test("the login shell's environment, its bounds, and the host's own when it tells none", async () => {
+  extended("the login shell's environment and its bounds", async () => {
     const d = temp();
     const writeShell = (name: string, script: string) => {
       const p = join(d, name);
@@ -109,6 +110,12 @@ describe("the agents' environment", () => {
         return true;
       }
     });
+  });
+
+  test("Environment falls back to the host's own when lookup fails and reloads when a startup file changes", async () => {
+    const d = temp();
+    const procs = new AgentProcesses();
+    const signal = new AbortController().signal;
     // The host's own when the shell does not tell; kept, and asked again
     // when a startup file changes.
     let asked = 0;
@@ -264,7 +271,7 @@ describe("the host's log", () => {
   });
 });
 
-describe("the host's end on the terminal core's signals", () => {
+extendedDescribe("the host's end on the terminal core's signals", () => {
   const HOST = join(import.meta.dir, '..', '..', 'testdata', 'hostmain.ts');
 
   async function hostWithAgent(env: Record<string, string>) {

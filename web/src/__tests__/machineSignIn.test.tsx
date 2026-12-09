@@ -220,8 +220,10 @@ describe('saved sign-in in a machine’s settings', () => {
     ...over,
   });
   const render = async (m: MachineState, viewOnly = false) => {
-    useSettings.setState({ loaded: true, defs: [], sections: [], values: {}, machineValues: {}, problems: [], file: '' } as never);
-    await act(async () => root.render(createElement(MachineSettingsOverview, { m, viewOnly, onReplaced: () => {} })));
+    await act(async () => {
+      useSettings.setState({ loaded: true, defs: [], sections: [], values: {}, machineValues: {}, problems: [], file: '' } as never);
+      root.render(createElement(MachineSettingsOverview, { m, viewOnly, onReplaced: () => {} }));
+    });
     await flush();
   };
   const row = () => host.querySelector<HTMLElement>('.setting[data-row="ssh-secret"]');

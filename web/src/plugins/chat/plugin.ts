@@ -115,6 +115,7 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
           if (chat && !chatGone(useChats.getState(), m, chat)) startRename(m, v.id);
         },
         menu: chatMenu,
+        showIconOnNamedTab: true,
         component: ui.ChatPane,
       },
     },

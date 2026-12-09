@@ -197,8 +197,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** Renders and waits until the lazy renderer has produced its content. */
+const tick = () => new Promise((r) => setTimeout(r, 0));
 /** Answers the image files a document names (the media cache reads them,
  * MachineImage) with a few bytes; the paths asked for. */
 function stubImages(): string[] {
@@ -214,35 +213,35 @@ function stubImages(): string[] {
   return asked;
 }
 
+/** Renders and waits until the lazy renderer has produced its content. */
 async function show(props: MarkdownProps) {
   await act(async () => {
     root.render(createElement(Markdown, props));
   });
-  await vi.waitFor(() => expect(host.querySelector('.markdown-plain')).toBeNull(), { timeout: 5000 });
+  await until(() => !host.querySelector('.markdown-plain'));
 }
-/** Waits for `fn` to hold, letting React flush each time. */
+/** Waits for `fn` to hold, letting React flush inside act() each tick. */
 async function until(fn: () => unknown) {
-  await vi.waitFor(
-    async () => {
-      await act(async () => {
-        await sleep(20);
-      });
-      expect(fn()).toBeTruthy();
-    },
-    { timeout: 5000 },
-  );
+  for (let i = 0; i < 120; i++) {
+    if (fn()) return;
+    await act(async () => {
+      await tick();
+    });
+  }
+  expect(fn()).toBeTruthy();
 }
 const q = (sel: string) => host.querySelector(sel);
 
 describe('Markdown', () => {
-  it('shows the text plainly while the renderer loads', () => {
+  it('shows the text plainly while the renderer loads', async () => {
     act(() => root.render(createElement(Markdown, { text: '# Title' })));
     expect(q('.markdown-plain')?.textContent).toBe('# Title');
+    await until(() => !q('.markdown-plain'));
   });
 
   it('renders from its first paint once its packages are loaded (a client loads them beforehand)', async () => {
     await loadMarkdownPackages();
-    act(() => root.render(createElement(Markdown, { text: 'The **backoff timer**', variant: 'compact' })));
+    await act(async () => root.render(createElement(Markdown, { text: 'The **backoff timer**', variant: 'compact' })));
     expect(q('.markdown-plain')).toBeNull();
     expect(q('strong')?.textContent).toBe('backoff timer');
   });
@@ -616,7 +615,8 @@ describe('Markdown', () => {
     renderMath.mockImplementationOnce(async () => null as unknown as string);
     await show({ text: '$\\bad$' });
     await act(async () => {
-      await sleep(20);
+      await tick();
+      await tick();
     });
     expect(q('.md-math-source code')?.textContent).toBe('\\bad');
   });
@@ -994,72 +994,90 @@ describe('Mermaid diagrams', () => {
   });
 
   it('refuses a source over the bound without loading mermaid', async () => {
-    const big = 'graph TD\n' + 'N1 --> N2\n'.repeat(Math.ceil(MERMAID_MAX_SOURCE / 10));
-    await show({ text: '```mermaid\n' + big + '```' });
-    await act(async () => {
-      await sleep(MERMAID_SETTLE_MS);
-    });
-    expect(mermaidRender).not.toHaveBeenCalled();
-    expect(q('.md-mermaid-note')?.textContent).toBe(t('markdown.mermaid.tooLarge', { max: MERMAID_MAX_SOURCE.toLocaleString() }));
-    expect(q('[data-kind="mermaid"] pre')?.textContent).toBe(big.replace(/\n$/, ''));
+    await loadMarkdownPackages();
+    vi.useFakeTimers();
+    try {
+      const big = 'graph TD\n' + 'N1 --> N2\n'.repeat(Math.ceil(MERMAID_MAX_SOURCE / 10));
+      await act(async () => {
+        root.render(createElement(Markdown, { text: '```mermaid\n' + big + '```' }));
+      });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS + 10)));
+      expect(mermaidRender).not.toHaveBeenCalled();
+      expect(q('.md-mermaid-note')?.textContent).toBe(t('markdown.mermaid.tooLarge', { max: MERMAID_MAX_SOURCE.toLocaleString() }));
+      expect(q('[data-kind="mermaid"] pre')?.textContent).toBe(big.replace(/\n$/, ''));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('while the text arrives, shows the source until the fence closes, then draws once', async () => {
-    const src = 'flowchart LR\n  S1 --> S2';
-    const stream = (text: string, live = true) =>
-      act(async () => {
-        root.render(createElement(StreamMarkdown, { text, live, variant: 'compact' }));
-      });
-    await stream('Intro\n\n```mermaid\nflowchart LR');
-    await until(() => q('[data-kind="mermaid"] pre'));
-    await stream('Intro\n\n```mermaid\nflowchart LR\n  S1 -->');
-    await stream('Intro\n\n```mermaid\n' + src + '\n``');
-    await act(async () => {
-      await sleep(MERMAID_SETTLE_MS * 2);
-    });
-    expect(mermaidRender).not.toHaveBeenCalled();
-    expect(q('.md-mermaid-note')).toBeNull();
-    expect(q('[data-kind="mermaid"] pre')?.textContent).toContain('S1 --> S2');
+    await loadMarkdownPackages();
+    vi.useFakeTimers();
+    try {
+      const src = 'flowchart LR\n  S1 --> S2';
+      const stream = (text: string, live = true) =>
+        act(async () => {
+          root.render(createElement(StreamMarkdown, { text, live, variant: 'compact' }));
+        });
+      await stream('Intro\n\n```mermaid\nflowchart LR');
+      await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+      expect(q('[data-kind="mermaid"] pre')).not.toBeNull();
+      await stream('Intro\n\n```mermaid\nflowchart LR\n  S1 -->');
+      await stream('Intro\n\n```mermaid\n' + src + '\n``');
+      await act(async () => void (await vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS * 2)));
+      expect(mermaidRender).not.toHaveBeenCalled();
+      expect(q('.md-mermaid-note')).toBeNull();
+      expect(q('[data-kind="mermaid"] pre')?.textContent).toContain('S1 --> S2');
 
-    await stream('Intro\n\n```mermaid\n' + src + '\n```');
-    await until(() => image());
-    expect(mermaidRender).toHaveBeenCalledTimes(1);
-    expect(mermaidRender.mock.calls[0][1]).toBe(src);
-    await stream('Intro\n\n```mermaid\n' + src + '\n```\n\nAfter');
-    await stream('Intro\n\n```mermaid\n' + src + '\n```\n\nAfter all', false);
-    // The whole text draws the block anew, from the diagram already made.
-    expect(q('.md-stream')).toBeNull();
-    await until(() => image());
-    expect(mermaidRender).toHaveBeenCalledTimes(1);
+      await stream('Intro\n\n```mermaid\n' + src + '\n```');
+      await act(async () => void (await vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS + 10)));
+      expect(image()).not.toBeNull();
+      expect(mermaidRender).toHaveBeenCalledTimes(1);
+      expect(mermaidRender.mock.calls[0][1]).toBe(src);
+      await stream('Intro\n\n```mermaid\n' + src + '\n```\n\nAfter');
+      await stream('Intro\n\n```mermaid\n' + src + '\n```\n\nAfter all', false);
+      // The whole text draws the block anew, from the diagram already made.
+      expect(q('.md-stream')).toBeNull();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS + 10)));
+      expect(image()).not.toBeNull();
+      expect(mermaidRender).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('draws an unclosed fence of a whole text, telling no error of it', async () => {
-    await show({ text: '```mermaid\ngraph TD\n  U1 --> U2' });
-    await until(() => image());
-    mermaidRender.mockRejectedValueOnce(new Error('Parse error on line 2:'));
-    await show({ text: '```mermaid\ngraph TD\n  U1 -->' });
-    await until(() => mermaidRender.mock.calls.length === 2);
-    await act(async () => {
-      await sleep(20);
-    });
-    expect(q('.md-mermaid-note')).toBeNull();
+    await loadMarkdownPackages();
+    vi.useFakeTimers();
+    try {
+      await act(async () => root.render(createElement(Markdown, { text: '```mermaid\ngraph TD\n  U1 --> U2' })));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS + 10)));
+      expect(image()).not.toBeNull();
+      mermaidRender.mockRejectedValueOnce(new Error('Parse error on line 2:'));
+      await act(async () => root.render(createElement(Markdown, { text: '```mermaid\ngraph TD\n  U1 -->' })));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS + 10)));
+      expect(mermaidRender.mock.calls.length).toBe(2);
+      expect(q('.md-mermaid-note')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('draws again, once, with the colors of a theme that changes', async () => {
+    await loadMarkdownPackages();
+    vi.useFakeTimers();
     const rootEl = document.documentElement;
     rootEl.style.setProperty('--ds-accent', '#123456');
     rootEl.style.setProperty('--ds-color-hover', 'var(--elsewhere)');
     try {
-      await show({ text: fence('graph LR\n  T1 --> T2') });
-      await until(() => image());
+      await act(async () => root.render(createElement(Markdown, { text: fence('graph LR\n  T1 --> T2') })));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS + 10)));
+      expect(image()).not.toBeNull();
       expect(mermaidRender).toHaveBeenCalledTimes(1);
       const inits = mermaidInitialize.mock.calls.length;
-      act(() => {
-        rootEl.dataset.theme = 'light';
-      });
-      await until(() => mermaidRender.mock.calls.length === 2);
       await act(async () => {
-        await sleep(MERMAID_SETTLE_MS);
+        rootEl.dataset.theme = 'light';
+        await vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS + 10);
       });
       expect(mermaidRender).toHaveBeenCalledTimes(2);
       expect(mermaidInitialize).toHaveBeenCalledTimes(inits + 1);
@@ -1070,9 +1088,12 @@ describe('Mermaid diagrams', () => {
       expect(vars.primaryColor).toBeUndefined();
       expect(image()).not.toBeNull();
     } finally {
-      delete rootEl.dataset.theme;
-      rootEl.style.removeProperty('--ds-accent');
-      rootEl.style.removeProperty('--ds-color-hover');
+      await act(async () => {
+        delete rootEl.dataset.theme;
+        rootEl.style.removeProperty('--ds-accent');
+        rootEl.style.removeProperty('--ds-color-hover');
+      });
+      vi.useRealTimers();
     }
   });
 

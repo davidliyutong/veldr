@@ -4,6 +4,8 @@ import {
   ADMIN_USER,
   BASE_INFO,
   NORMAL_USER,
+  TEST_NOW,
+  advanceTimers,
   click,
   installFetchMock,
   mountPortal,
@@ -59,7 +61,7 @@ describe('Admin Users and System Settings', () => {
           totp_enabled: false,
           has_password: true,
           oidc_linked: false,
-          created_at: Date.now(),
+          created_at: TEST_NOW,
           last_login_at: null,
         };
         users = [...users, created];
@@ -126,9 +128,10 @@ describe('Admin Users and System Settings', () => {
     await click(enableBtn);
     await until(() => aliceRow().textContent?.includes('Disable') === true);
 
-    // Search query sends q parameter
+    // Search query sends q parameter after debounce
     const searchInput = mounted.container.querySelector<HTMLInputElement>('input[type="search"]')!;
     await setInputValue(searchInput, 'alice');
+    await advanceTimers(250);
     await until(() => mock.calls.some((c) => c.url.includes('/api/admin/users?q=alice')));
 
     // Delete Alice

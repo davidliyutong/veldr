@@ -1,11 +1,13 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
+import { vi } from 'vitest';
 import type { ServerInfo, User } from '../api/index.ts';
 import { PortalProviders, PortalRoutes } from '../App.tsx';
 import type { Locale } from '../i18n/index.tsx';
+import { TEST_NOW } from './setup.ts';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+export { TEST_NOW };
 
 export interface RecordedCall {
   method: string;
@@ -40,8 +42,8 @@ export const ADMIN_USER: User = {
   totp_enabled: false,
   has_password: true,
   oidc_linked: false,
-  created_at: Date.now() - 86_400_000 * 10,
-  last_login_at: Date.now() - 60_000,
+  created_at: TEST_NOW - 86_400_000 * 10,
+  last_login_at: TEST_NOW - 60_000,
 };
 
 export const NORMAL_USER: User = {
@@ -54,8 +56,8 @@ export const NORMAL_USER: User = {
   totp_enabled: false,
   has_password: true,
   oidc_linked: true,
-  created_at: Date.now() - 86_400_000 * 3,
-  last_login_at: Date.now() - 120_000,
+  created_at: TEST_NOW - 86_400_000 * 3,
+  last_login_at: TEST_NOW - 120_000,
 };
 
 export function installFetchMock(handler: FetchHandler): { calls: RecordedCall[]; restore: () => void } {
@@ -126,16 +128,25 @@ export async function mountPortal(initialPath: string, locale: Locale = 'en'): P
   };
 }
 
-export async function until(check: () => boolean, timeoutMs = 4000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() > deadline) {
-      throw new Error('Timed out waiting for condition');
-    }
+export async function until(check: () => boolean, maxTurns = 50): Promise<void> {
+  for (let i = 0; i < maxTurns; i++) {
+    if (check()) return;
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 10));
+      await Promise.resolve();
+      if (vi.isFakeTimers()) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
     });
   }
+  if (!check()) {
+    throw new Error('Timed out waiting for condition');
+  }
+}
+
+export async function advanceTimers(ms: number): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
 }
 
 export async function setInputValue(el: HTMLInputElement | HTMLSelectElement, value: string): Promise<void> {

@@ -36,7 +36,6 @@ import { CodeLayer, CodeSlot } from '../components/CodeLayer';
 import { flushNativeViews, resetNativeViews } from '../lib/nativeViews';
 import { storage } from '../brand';
 import { registerPane } from '../state/panes';
-import { definePlugins } from '../plugins/registry';
 import { t } from '../i18n';
 import { commandEnabled } from '../keymap';
 import '../commands';
@@ -44,10 +43,11 @@ import { useSettings } from '../settings';
 import { vscodePlugin } from '../plugins/vscode';
 import { createFakeDesktopHost } from './browserHarness';
 import { vscodeOn } from './fakeSettings';
+import { withPlugins } from './fixtures';
 
 // VS Code is a plugin, off by default: these tests have it on.
-definePlugins([vscodePlugin]);
-vscodeOn();
+withPlugins([vscodePlugin]);
+beforeEach(() => vscodeOn());
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

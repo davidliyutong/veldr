@@ -36,6 +36,25 @@ afterEach(() => {
 });
 afterAll(removeHomes);
 
+/** The CLI holding its lock: its time set every 100 ms until release
+ * (which removes it, as unlock does). Used only by extended lock tests. */
+function holdLock(lockDir: string): () => void {
+  mkdirSync(lockDir, { recursive: true });
+  const t = setInterval(() => {
+    const now = new Date();
+    utimesSync(lockDir, now, now);
+  }, 100);
+  let done = false;
+  const release = () => {
+    if (done) return;
+    done = true;
+    clearInterval(t);
+    rmSync(lockDir, { recursive: true, force: true });
+  };
+  holders.push(release);
+  return release;
+}
+
 /** Kimi's token and usage endpoints, and a credential file whose token
  * ended a minute ago. */
 function kimiFake() {
@@ -69,24 +88,6 @@ function kimiFake() {
       return accs[0]!;
     },
     content: () => readFileSync(f.file, 'utf8'),
-    /** The CLI holding its lock: its time set every 100 ms until release
-     * (which removes it, as unlock does). */
-    holdLock(): () => void {
-      mkdirSync(f.lockDir, { recursive: true });
-      const t = setInterval(() => {
-        const now = new Date();
-        utimesSync(f.lockDir, now, now);
-      }, 100);
-      let done = false;
-      const release = () => {
-        if (done) return;
-        done = true;
-        clearInterval(t);
-        rmSync(f.lockDir, { recursive: true, force: true });
-      };
-      holders.push(release);
-      return release;
-    },
   };
   api.replies.set('/api/oauth/token', () => {
     f.asked++;
@@ -197,9 +198,9 @@ describe('renewal', () => {
 });
 
 describe('the CLI’s lock', () => {
-  test('held by the CLI: waited for, never broken, lock_busy', async () => {
+  extended('held by the CLI: waited for, never broken, lock_busy', async () => {
     const f = kimiFake();
-    f.holdLock();
+    holdLock(f.lockDir);
     const before = f.content();
     const start = Date.now();
     expect(await f.limits(true)).toMatchObject({ status: 'stale', code: 'lock_busy' });
@@ -211,6 +212,7 @@ describe('the CLI’s lock', () => {
 
   test('stale by the CLI’s rule but not abandoned: kept; abandoned: taken over and removed', async () => {
     const f = kimiFake();
+    f.e.t = { ...f.e.t, kimiLockWaitMs: 0 };
     mkdirSync(f.lockDir, { recursive: true });
     const old = new Date(Date.now() - 10_000);
     utimesSync(f.lockDir, old, old);
@@ -224,10 +226,10 @@ describe('the CLI’s lock', () => {
     expect(() => statSync(f.lockDir)).toThrow();
   });
 
-  test('the CLI renews meanwhile: its tokens are used, not overwritten', async () => {
+  extended('the CLI renews meanwhile: its tokens are used, not overwritten', async () => {
     const f = kimiFake();
     f.e.t = { ...f.e.t, kimiLockWaitMs: 30_000 };
-    const release = f.holdLock();
+    const release = holdLock(f.lockDir);
     setTimeout(() => {
       write(f.file, creds(kimiJWT('cli'), 'r-cli-SECRET', testNowSec + 900));
       release();

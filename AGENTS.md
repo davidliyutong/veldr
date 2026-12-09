@@ -15,9 +15,11 @@ The UI (`web/`, React) is the renderer of the Electron desktop app (`desktop/`),
 | Task | Command |
 | --- | --- |
 | Install JS deps | `make deps` |
-| Unit tests (the hub's `bun test`, web, desktop, site, Mobile PWA) | `make test` |
-| Extended tests of every suite (below) | `make test-extended` |
-| All checks: `scripts/check.sh` (its header lists them), typecheck and format of every package, the web UI's import cycles | `make check` |
+| Unit tests (backend, web, desktop, site, Mobile PWA), running every suite without stopping at the first failure (`TEST_ARGS='--suites ... --retry 1'`) | `make test` |
+| Cloud Worker and Cloud Portal unit tests (`cloud/`, `cloud/web/`), non-fail-fast | `make test-cloud` |
+| Only the unit tests affected by git-changed files (`CHANGED_ARGS='--list'` / `CHANGED_ARGS='--base origin/main'`) | `make test-changed` |
+| Extended tests of every suite including `site` and `cloud` (below), non-fail-fast | `make test-extended` |
+| All checks: `scripts/check.sh` (its header lists them), typecheck and format of every package, the web UI's import cycles, non-fail-fast (`CHECK_ARGS='--only ...'`) | `make check` |
 | Regenerate the design tokens' CSS and `spec/generated/registry.json` with the settings and commands tables of `docs/reference.md`, after editing `spec/tokens.json`, settings, commands or agent kinds | `make tokens` |
 | Program windows' integration test against a real Xvfb in Docker, from any host | `scripts/gui-it.sh` |
 | Integration tests with a real terminal core (`HC_TEST_BIN` names a herdr-core, else the pinned one is fetched), GUI integration, VS Code's machine side (`E2E_CODE_SERVER_SEED=<dir>` or `IT_WITH_VSCODE=1`) | `make it` |
@@ -45,7 +47,7 @@ Every test belongs to one group, selected by location and name:
 
 - A feature: `cd backend && bun test features/git`; its web UI: `pnpm -C web test git`; its e2e spec: `make e2e E2E_ARGS='tests/git.spec.ts'`.
 - A kernel part: `bun test kernel/config` (in `backend/`); the machine side: `bun test machine`; the hosts: `bun test hosts`; a shared library: `bun test shared/store`; the build's scripts: `bun test scripts`.
-- A web UI area, one file per area in `web/src/__tests__`: `pnpm -C web test term`.
+- A web UI area, in `web/src/__tests__` or co-located under `web/src/plugins/<id>/__tests__`: `pnpm -C web test term`.
 - The desktop shell, beside its sources in `desktop/src`: `pnpm -C desktop test hub` (no argument: the whole shell).
 - The Mobile PWA, one file per area in `mobile/src/__tests__`: `pnpm -C mobile test hubSession` (no argument: the whole PWA).
 - Cross-cutting contracts are a group of their own: the wire protocols (`bun test shared/proto`), the agents' kinds and transcripts with the vectors of `spec/vectors` (`bun test shared/agents`, `pnpm -C web test transcriptVectors`, the terminal keys' `vt-keys.json` run by the vt tests).
@@ -53,10 +55,10 @@ Every test belongs to one group, selected by location and name:
 
 The hub's tests are `<name>.test.ts` beside their sources. Each group is split into **standard** and **extended** tests:
 
-- **Standard** tests run in `make test` and on every change to their group: fast, deterministic, independent of the machine they run on (a temporary `HOME`, no network, no fixed ports, no tools beyond the documented toolchain; an absent optional tool skips with a reason, and the test is extended). Run `make check` and the groups a change touches; run `make test` before merging and after a change that crosses groups (a protocol, a shared module). Do not run the whole suite after each edit.
-- **Extended** tests wait on real time, programs, compiles, Docker or large inputs, or give little benefit for their cost; a test that waits on what runs in the background waits generously and is extended. Mark them with `extended`/`extendedDescribe` of `backend/shared/testdata/extended.ts` (hub), `web/src/__tests__/extended.ts` (web UI), `desktop/src/extended.ts` (shell) or `mobile/src/__tests__/extended.ts` (Mobile PWA); `EXTENDED_TESTS=1` runs them (one file: `EXTENDED_TESTS=1 bun test <file>`, likewise `pnpm -C web test <file>`, `pnpm -C desktop test <name>`, `pnpm -C mobile test <name>`). `make it`, `make e2e` and the machine matrix cost minutes and load the machine: run them only for what they cover, the whole set before a release.
+- **Standard** tests run in `make test` and on every change to their group: fast, deterministic, independent of the machine they run on (a temporary `HOME`, no network, no fixed ports, no tools beyond the documented toolchain; an absent optional tool skips with a reason, and the test is extended). Run `make check` and `make test-changed` (or the groups a change touches); run `make test` before merging and after a change that crosses groups (a protocol, a shared module). Do not run the whole suite after each edit.
+- **Extended** tests wait on real time, programs, compiles, Docker or large inputs, or give little benefit for their cost; a test that waits on what runs in the background waits generously and is extended. Mark them with `extended`/`extendedDescribe` of `backend/shared/testdata/extended.ts` (hub), `web/src/__tests__/extended.ts` (web UI), `desktop/src/extended.ts` (shell), `mobile/src/__tests__/extended.ts` (Mobile PWA), `site/`, or `cloud/`; `EXTENDED_TESTS=1` runs them (one file: `EXTENDED_TESTS=1 bun test <file>`, likewise `pnpm -C web test <file>`, `pnpm -C desktop test <name>`, `pnpm -C mobile test <name>`). `make it`, `make e2e` and the machine matrix cost minutes and load the machine: run them only for what they cover, the whole set before a release.
 - Every test removes the temporary files and directories it made, also when it fails: a hub test makes them with `tempDir` of `backend/shared/testdata/tempdir.ts` (removed when the run ends, by the preload `backend/bunfig.toml` names) or removes them itself in a `finally` or an `afterEach`/`afterAll`.
-- Never add load (stress tools, busy loops) to the user's machine to provoke a failure.
+- Never add load (stress tools, busy loops) to the user's machine to provoke a failure; use `.github/workflows/flaky-check.yml` (`workflow_dispatch` / daily schedule) to repeat-hunt flakiness on CI runners.
 
 ## Local test environment (`.env`)
 

@@ -214,7 +214,6 @@ describe('the shell on the visual viewport', () => {
   });
 
   it('follows the window’s visual viewport while the app is mounted (useViewport)', () => {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const screen = viewport(800);
     const original = Object.getOwnPropertyDescriptor(window, 'visualViewport');
     Object.defineProperty(window, 'visualViewport', { configurable: true, value: screen.vv });

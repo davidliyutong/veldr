@@ -14,7 +14,7 @@ import { Bot } from 'lucide-react';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { useSettings } from '../settings';
-import { allPlugins, definePlugins, TerminalHeaderActions } from '../plugins/registry';
+import { definePlugins, TerminalHeaderActions } from '../plugins/registry';
 import type { PluginDef, TerminalHeaderProps } from '../plugins/api';
 import { fakeSettingsApi } from './fakeSettings';
 
@@ -32,7 +32,6 @@ const props: TerminalHeaderProps = { m: 'a', terminal: 't1', leaf: { terminal: '
 describe('terminal header actions', () => {
   let host: HTMLDivElement;
   let root: Root;
-  const saved = [...allPlugins()];
 
   beforeEach(() => {
     fakeSettingsApi();
@@ -45,18 +44,19 @@ describe('terminal header actions', () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
-    definePlugins(saved);
     vi.restoreAllMocks();
   });
 
   const draw = () => act(() => root.render(createElement('div', null, createElement(TerminalHeaderActions, props))));
 
   it('draw nothing while no plugin that is on has any', async () => {
-    definePlugins([plain]);
+    await act(async () => definePlugins([plain]));
     await draw();
     expect(host.firstElementChild!.childNodes.length).toBe(0);
-    definePlugins([plain, withButtons]);
-    useSettings.setState({ values: { 'plugins.buttons.enabled': { value: false, source: 'global' } } });
+    await act(async () => {
+      definePlugins([plain, withButtons]);
+      useSettings.setState({ values: { 'plugins.buttons.enabled': { value: false, source: 'global' } } });
+    });
     await draw();
     expect(host.firstElementChild!.childNodes.length).toBe(0);
   });

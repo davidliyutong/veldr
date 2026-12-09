@@ -26,7 +26,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { posix } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { GUIDisplay, GUIEnc, GUIMessage, parseFrameHeader, readGUI, writeGUI, type GUIEvent } from '#shared/proto/agentproto/index.ts';
-import { extended } from '#shared/testdata/extended.ts';
+import { allowConsole } from '#shared/testdata/console-guard.ts';
 import { machineOf, rig, until, type Rig } from '#machine/testing.ts';
 import { machineAgent } from './agent.ts';
 import { guiMachine } from './machine.ts';
@@ -38,45 +38,10 @@ const helperBin =
 const linux = process.platform === 'linux';
 const haveXvfb = linux && ((await lookPath('Xvfb')) !== '' || existsSync('/usr/bin/Xvfb'));
 const haveHelper = existsSync(helperBin);
-const temps: string[] = [];
-const rigs: Rig[] = [];
-const kill: number[] = [];
-
-function xclient(): string {
-  if (process.env.GUI_TEST_XCLIENT) return process.env.GUI_TEST_XCLIENT;
-  const dir = mkdtempSync('/tmp/gx-');
-  temps.push(dir);
-  const out = posix.join(dir, 'e2e-xclient');
-  const src = posix.join(import.meta.dir, '..', '..', '..', 'e2e', 'fakes', 'xclient.ts');
-  const r = spawnSync(process.execPath, ['build', '--compile', src, '--outfile', out], { cwd: dir, encoding: 'utf8' });
-  return r.status === 0 ? out : '';
-}
-
-const xprog = linux && haveHelper && process.env.EXTENDED_TESTS ? xclient() : '';
 const display = process.env.GUI_LATENCY_DISPLAY === GUIDisplay.Xwayland ? GUIDisplay.Xwayland : GUIDisplay.Xvfb;
 const codecs = (process.env.GUI_LATENCY_CODECS ?? 'vp8').split(',').filter(Boolean);
 const glxgears = process.env.GUI_LATENCY_GLXGEARS ?? '';
-const why = !linux
-  ? 'Linux only'
-  : !haveXvfb && display === GUIDisplay.Xvfb
-    ? 'no Xvfb'
-    : !haveHelper
-      ? `no ${helperBin}`
-      : !xprog
-        ? 'no X program'
-        : '';
-
-afterAll(async () => {
-  for (const pid of kill) {
-    try {
-      process.kill(pid, 'SIGTERM');
-    } catch {
-      // gone
-    }
-  }
-  for (const r of rigs) await r.close();
-  for (const d of temps) rmSync(d, { recursive: true, force: true });
-});
+const why = !linux ? 'Linux only' : !haveXvfb && display === GUIDisplay.Xvfb ? 'no Xvfb' : !haveHelper ? `no ${helperBin}` : '';
 
 /** A stand-in for veldr-encoder: VP8 only, starting after
  * GUI_TEST_ENCODER_START_MS, a packet per frame of about the size a
@@ -137,209 +102,231 @@ interface Arrival {
   shown: boolean;
 }
 
-/** A browser at the end of a link: frames arrive after the link carried
- * them (bandwidth) and half the round trip, are drawn, and acknowledged
- * (arriving half a round trip later). */
-class Browser {
-  readonly arrivals: Arrival[] = [];
-  readonly events: GUIEvent[] = [];
-  private linkFree = 0;
-  private stream = '';
-  private decoding = false;
-  private readonly t0 = performance.now();
-  private readonly send: (c: object) => Promise<void>;
-  private readonly link: { mbit: number; rttMs: number; drawMs: number };
-
-  constructor(send: (c: object) => Promise<void>, link: { mbit: number; rttMs: number; drawMs: number }) {
-    this.send = send;
-    this.link = link;
-  }
-
-  now(): number {
-    return performance.now() - this.t0;
-  }
-
-  event(ev: GUIEvent): void {
-    this.events.push(ev);
-    if (ev.ev === 'video') {
-      this.stream = ev.video?.codec ?? '';
-      this.decoding = false;
-    }
-  }
-
-  frame(payload: Buffer): void {
-    const h = parseFrameHeader(payload);
-    const now = this.now();
-    const start = Math.max(this.linkFree, now);
-    this.linkFree = start + (payload.length * 8) / (this.link.mbit * 1000);
-    const arrive = this.linkFree + this.link.rttMs / 2;
-    const video = h.enc === GUIEnc.Video || h.enc === GUIEnc.VideoKey;
-    let shown = !video;
-    if (video && this.stream) {
-      if (h.enc === GUIEnc.VideoKey) this.decoding = true;
-      shown = this.decoding;
-    }
-    const drawn = arrive + this.link.drawMs;
-    setTimeout(
-      () => {
-        this.arrivals.push({ at: drawn, enc: h.enc, seq: h.seq, bytes: payload.length, top: h.x === 0 && h.y === 0, shown });
-        void this.send({ cmd: 'ack', id: h.window, seq: h.seq }).catch(() => {});
-      },
-      Math.max(0, drawn + this.link.rttMs / 2 - now),
-    );
-  }
-
-  /** Updates of the window shown in [from, to) (pictures of one update
-   * count once). */
-  shown(from: number, to: number): Arrival[] {
-    return this.arrivals.filter((a) => a.shown && a.top && a.at >= from && a.at < to).sort((a, b) => a.at - b.at);
-  }
-
-  /** The longest time without a frame shown within [from, to). */
-  maxGap(from: number, to: number): number {
-    let last = from;
-    let gap = 0;
-    for (const a of this.shown(from, to)) {
-      gap = Math.max(gap, a.at - last);
-      last = a.at;
-    }
-    return Math.max(gap, to - last);
-  }
-
-  stats(): Array<Record<string, unknown>> {
-    return this.events.filter((e) => e.ev === 'stats').map((e) => e.stats as unknown as Record<string, unknown>);
-  }
-}
-
-/** A display with an encoder and the X program on it, watched by a
- * browser. */
-async function scene(args: string[], o: { program?: string; title?: string } = {}, link = { mbit: 40, rttMs: 30, drawMs: 3 }) {
-  const bytes = readFileSync(helperBin);
-  const r = await rig({
-    features: [guiMachine({ helper: async () => ({ bytes, digest: createHash('sha256').update(bytes).digest('hex') }) })],
-  });
-  rigs.push(r);
-  const m = machineOf(r.session);
-  const signal = new AbortController().signal;
-  const enc = encoder();
-  const vs = await machineAgent.installVideo(m, enc.digest, enc.gz, { signal, timeoutMs: 120_000 });
-  expect(vs?.video_encoders).toContain('vp8');
-  if (process.env.GUI_LATENCY_REPORT) console.log(`gui latency encoders: ${(vs?.video_encoders ?? []).join(',')}`);
-  const st = await machineAgent.request(m, 'start', { args: [display], signal, timeoutMs: 60_000 });
-  expect(st.kind).toBe(display);
-  kill.push(JSON.parse(readFileSync(posix.join(r.dirs.run, 'gui.json'), 'utf8')).pid);
-  const { conn } = await machineAgent.attach(m, signal);
-  const send = (c: object) => writeGUI(conn.stream, GUIMessage.JSON, Buffer.from(JSON.stringify(c)));
-  const b = new Browser(send, link);
-  void (async () => {
-    try {
-      for (;;) {
-        const msg = await readGUI(conn.reader);
-        if (msg.kind === GUIMessage.JSON) b.event(JSON.parse(msg.payload.toString()));
-        else b.frame(msg.payload);
-      }
-    } catch {
-      // ended
-    }
-  })();
-  const prog: ChildProcess = spawn(o.program ?? xprog, args, {
-    env: { PATH: '/usr/bin:/bin', DISPLAY: st.display!, XAUTHORITY: st.xauthority!, vblank_mode: '0' },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  kill.push(prog.pid!);
-  const out: string[] = [];
-  prog.stdout!.setEncoding('utf8');
-  prog.stdout!.on('data', (s: string) => out.push(...s.split('\n').filter(Boolean)));
-  const title = o.title ?? 'e2e window';
-  await until(() => b.events.some((e) => e.ev === 'window' && e.window?.title === title), 'the window', 20_000);
-  const w = b.events.find((e) => e.ev === 'window' && e.window?.title === title)!.window!;
-  return { b, w, send, out, real: enc.real, close: () => (prog.kill(), conn.stream.destroy()) };
-}
-
 const report = (name: string, v: Record<string, unknown>) => {
-  if (process.env.GUI_LATENCY_REPORT) console.log(`gui latency ${name}: ${JSON.stringify(v)}`);
+  if (process.env.GUI_LATENCY_REPORT) allowConsole(() => console.log(`gui latency ${name}: ${JSON.stringify(v)}`));
 };
 
 const round = (x: number) => Math.round(x);
 
-describe.skipIf(!!why)('latency of program windows', () => {
+const temps: string[] = [];
+const rigs: Rig[] = [];
+const kill: number[] = [];
+
+afterAll(async () => {
+  for (const pid of kill) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      // gone
+    }
+  }
+  for (const r of rigs) await r.close();
+  for (const d of temps) rmSync(d, { recursive: true, force: true });
+});
+
+describe.skipIf(!process.env.EXTENDED_TESTS || !!why)('latency of program windows', () => {
+  let xprog = '';
+
+  function xclient(): string {
+    if (process.env.GUI_TEST_XCLIENT) return process.env.GUI_TEST_XCLIENT;
+    const dir = mkdtempSync('/tmp/gx-');
+    temps.push(dir);
+    const out = posix.join(dir, 'e2e-xclient');
+    const src = posix.join(import.meta.dir, '..', '..', '..', 'e2e', 'fakes', 'xclient.ts');
+    const r = spawnSync(process.execPath, ['build', '--compile', src, '--outfile', out], { cwd: dir, encoding: 'utf8' });
+    return r.status === 0 ? out : '';
+  }
+
+  /** A browser at the end of a link: frames arrive after the link carried
+   * them (bandwidth) and half the round trip, are drawn, and acknowledged
+   * (arriving half a round trip later). */
+  class Browser {
+    readonly arrivals: Arrival[] = [];
+    readonly events: GUIEvent[] = [];
+    private linkFree = 0;
+    private stream = '';
+    private decoding = false;
+    private readonly t0 = performance.now();
+    private readonly send: (c: object) => Promise<void>;
+    private readonly link: { mbit: number; rttMs: number; drawMs: number };
+
+    constructor(send: (c: object) => Promise<void>, link: { mbit: number; rttMs: number; drawMs: number }) {
+      this.send = send;
+      this.link = link;
+    }
+
+    now(): number {
+      return performance.now() - this.t0;
+    }
+
+    event(ev: GUIEvent): void {
+      this.events.push(ev);
+      if (ev.ev === 'video') {
+        this.stream = ev.video?.codec ?? '';
+        this.decoding = false;
+      }
+    }
+
+    frame(payload: Buffer): void {
+      const h = parseFrameHeader(payload);
+      const now = this.now();
+      const start = Math.max(this.linkFree, now);
+      this.linkFree = start + (payload.length * 8) / (this.link.mbit * 1000);
+      const arrive = this.linkFree + this.link.rttMs / 2;
+      const video = h.enc === GUIEnc.Video || h.enc === GUIEnc.VideoKey;
+      let shown = !video;
+      if (video && this.stream) {
+        if (h.enc === GUIEnc.VideoKey) this.decoding = true;
+        shown = this.decoding;
+      }
+      const drawn = arrive + this.link.drawMs;
+      setTimeout(
+        () => {
+          this.arrivals.push({ at: drawn, enc: h.enc, seq: h.seq, bytes: payload.length, top: h.x === 0 && h.y === 0, shown });
+          void this.send({ cmd: 'ack', id: h.window, seq: h.seq }).catch(() => {});
+        },
+        Math.max(0, drawn + this.link.rttMs / 2 - now),
+      );
+    }
+
+    /** Updates of the window shown in [from, to) (pictures of one update
+     * count once). */
+    shown(from: number, to: number): Arrival[] {
+      return this.arrivals.filter((a) => a.shown && a.top && a.at >= from && a.at < to).sort((a, b) => a.at - b.at);
+    }
+
+    /** The longest time without a frame shown within [from, to). */
+    maxGap(from: number, to: number): number {
+      let last = from;
+      let gap = 0;
+      for (const a of this.shown(from, to)) {
+        gap = Math.max(gap, a.at - last);
+        last = a.at;
+      }
+      return Math.max(gap, to - last);
+    }
+
+    stats(): Array<Record<string, unknown>> {
+      return this.events.filter((e) => e.ev === 'stats').map((e) => e.stats as unknown as Record<string, unknown>);
+    }
+  }
+
+  /** A display with an encoder and the X program on it, watched by a
+   * browser. */
+  async function scene(args: string[], o: { program?: string; title?: string } = {}, link = { mbit: 40, rttMs: 30, drawMs: 3 }) {
+    const bytes = readFileSync(helperBin);
+    const r = await rig({
+      features: [guiMachine({ helper: async () => ({ bytes, digest: createHash('sha256').update(bytes).digest('hex') }) })],
+    });
+    rigs.push(r);
+    const m = machineOf(r.session);
+    const signal = new AbortController().signal;
+    const enc = encoder();
+    const vs = await machineAgent.installVideo(m, enc.digest, enc.gz, { signal, timeoutMs: 120_000 });
+    expect(vs?.video_encoders).toContain('vp8');
+    if (process.env.GUI_LATENCY_REPORT) allowConsole(() => console.log(`gui latency encoders: ${(vs?.video_encoders ?? []).join(',')}`));
+    const st = await machineAgent.request(m, 'start', { args: [display], signal, timeoutMs: 60_000 });
+    expect(st.kind).toBe(display);
+    kill.push(JSON.parse(readFileSync(posix.join(r.dirs.run, 'gui.json'), 'utf8')).pid);
+    const { conn } = await machineAgent.attach(m, signal);
+    const send = (c: object) => writeGUI(conn.stream, GUIMessage.JSON, Buffer.from(JSON.stringify(c)));
+    const b = new Browser(send, link);
+    void (async () => {
+      try {
+        for (;;) {
+          const msg = await readGUI(conn.reader);
+          if (msg.kind === GUIMessage.JSON) b.event(JSON.parse(msg.payload.toString()));
+          else b.frame(msg.payload);
+        }
+      } catch {
+        // ended
+      }
+    })();
+    const program = o.program ?? (xprog || (xprog = xclient()));
+    if (!program) throw new Error('failed to build xclient');
+    const prog: ChildProcess = spawn(program, args, {
+      env: { PATH: '/usr/bin:/bin', DISPLAY: st.display!, XAUTHORITY: st.xauthority!, vblank_mode: '0' },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    kill.push(prog.pid!);
+    const out: string[] = [];
+    prog.stdout!.setEncoding('utf8');
+    prog.stdout!.on('data', (s: string) => out.push(...s.split('\n').filter(Boolean)));
+    const title = o.title ?? 'e2e window';
+    await until(() => b.events.some((e) => e.ev === 'window' && e.window?.title === title), 'the window', 20_000);
+    const w = b.events.find((e) => e.ev === 'window' && e.window?.title === title)!.window!;
+    return { b, w, send, out, real: enc.real, close: () => (prog.kill(), conn.stream.destroy()) };
+  }
+
   // A window that keeps changing from the start: its first frame comes at
   // once, pictures go on while the encoder starts, video follows.
-  extended(
-    'a window drawing all the time',
-    async () => {
-      const s = await scene(['--anim', '--texture', '--size', '1280x720']);
-      const t0 = s.b.now();
-      await s.send({ cmd: 'watch', id: s.w.id, codecs });
-      await new Promise((r) => setTimeout(r, 8000));
-      const first = s.b.shown(t0, Infinity)[0]?.at ?? Infinity;
-      const video = s.b.arrivals.find((a) => a.shown && (a.enc === GUIEnc.Video || a.enc === GUIEnc.VideoKey))?.at ?? Infinity;
-      const end = s.b.now();
-      const last3 = s.b.shown(end - 3000, end).length / 3;
-      const m = {
-        encoder: s.real ? 'real' : 'stand-in',
-        first_frame_ms: round(first - t0),
-        first_video_ms: round(video - t0),
-        max_gap_ms: round(s.b.maxGap(first, end)),
-        fps_last_3s: round(last3),
-        video_streams: s.b.events.filter((e) => e.ev === 'video' && e.video?.codec).length,
-        stats: s.b.stats().slice(-3),
-      };
-      report('continuous', m);
-      s.close();
-      expect(m.first_frame_ms).toBeLessThan(1000);
-      // Pictures keep coming while the encoder starts.
-      expect(m.max_gap_ms).toBeLessThan(400);
-      expect(m.first_video_ms).toBeLessThan(6000);
-      expect(m.fps_last_3s).toBeGreaterThan(20);
-    },
-    60_000,
-  );
+  test('a window drawing all the time', async () => {
+    const s = await scene(['--anim', '--texture', '--size', '1280x720']);
+    const t0 = s.b.now();
+    await s.send({ cmd: 'watch', id: s.w.id, codecs });
+    await new Promise((r) => setTimeout(r, 8000));
+    const first = s.b.shown(t0, Infinity)[0]?.at ?? Infinity;
+    const video = s.b.arrivals.find((a) => a.shown && (a.enc === GUIEnc.Video || a.enc === GUIEnc.VideoKey))?.at ?? Infinity;
+    const end = s.b.now();
+    const last3 = s.b.shown(end - 3000, end).length / 3;
+    const m = {
+      encoder: s.real ? 'real' : 'stand-in',
+      first_frame_ms: round(first - t0),
+      first_video_ms: round(video - t0),
+      max_gap_ms: round(s.b.maxGap(first, end)),
+      fps_last_3s: round(last3),
+      video_streams: s.b.events.filter((e) => e.ev === 'video' && e.video?.codec).length,
+      stats: s.b.stats().slice(-3),
+    };
+    report('continuous', m);
+    s.close();
+    expect(m.first_frame_ms).toBeLessThan(1000);
+    // Pictures keep coming while the encoder starts.
+    expect(m.max_gap_ms).toBeLessThan(400);
+    expect(m.first_video_ms).toBeLessThan(6000);
+    expect(m.fps_last_3s).toBeGreaterThan(20);
+  }, 60_000);
 
   // A window idle for longer than a stream lasts, then drawn for a few
   // seconds after a key press: the first frame follows the key at once and
   // the frame rate comes back within a second, without a stall while the
   // encoder (re)starts, and the stream is not left frozen.
-  extended(
-    'a window idle, then drawing after a key press',
-    async () => {
-      const s = await scene(['--burst', '4000', '--texture', '--size', '1280x720']);
-      await s.send({ cmd: 'watch', id: s.w.id, codecs });
-      // A first burst, then idle for longer than a stream outlives its
-      // window's last change.
-      await s.send({ cmd: 'focus', id: s.w.id });
-      await s.send({ cmd: 'key', id: s.w.id, keycode: 38, down: true });
-      await s.send({ cmd: 'key', id: s.w.id, keycode: 38 });
-      await until(() => s.out.includes('burst'), 'the first burst', 10_000);
-      await new Promise((r) => setTimeout(r, 4000 + 10_000));
-      const runs = s.out.filter((l) => l === 'burst').length;
-      const k = s.b.now();
-      await s.send({ cmd: 'key', id: s.w.id, keycode: 38, down: true });
-      await s.send({ cmd: 'key', id: s.w.id, keycode: 38 });
-      await until(() => s.out.filter((l) => l === 'burst').length > runs, 'the second burst', 10_000);
-      await new Promise((r) => setTimeout(r, 4500));
-      const first = s.b.shown(k, Infinity)[0]?.at ?? Infinity;
-      const m = {
-        encoder: s.real ? 'real' : 'stand-in',
-        key_to_frame_ms: round(first - k),
-        max_gap_ms: round(s.b.maxGap(first, k + 3800)),
-        fps_first_s: s.b.shown(k, k + 1000).length,
-        fps_s2_s4: round(s.b.shown(k + 1000, k + 3800).length / 2.8),
-        video_in_burst: s.b.shown(k, k + 4000).filter((a) => a.enc === GUIEnc.Video || a.enc === GUIEnc.VideoKey).length,
-        stats: s.b.stats().slice(-5),
-      };
-      report('idle-then-burst', m);
-      s.close();
-      expect(m.key_to_frame_ms).toBeLessThan(300);
-      expect(m.max_gap_ms).toBeLessThan(400);
-      expect(m.fps_first_s).toBeGreaterThan(15);
-      expect(m.fps_s2_s4).toBeGreaterThan(20);
-    },
-    90_000,
-  );
+  test('a window idle, then drawing after a key press', async () => {
+    const s = await scene(['--burst', '4000', '--texture', '--size', '1280x720']);
+    await s.send({ cmd: 'watch', id: s.w.id, codecs });
+    // A first burst, then idle for longer than a stream outlives its
+    // window's last change.
+    await s.send({ cmd: 'focus', id: s.w.id });
+    await s.send({ cmd: 'key', id: s.w.id, keycode: 38, down: true });
+    await s.send({ cmd: 'key', id: s.w.id, keycode: 38 });
+    await until(() => s.out.includes('burst'), 'the first burst', 10_000);
+    await new Promise((r) => setTimeout(r, 4000 + 10_000));
+    const runs = s.out.filter((l) => l === 'burst').length;
+    const k = s.b.now();
+    await s.send({ cmd: 'key', id: s.w.id, keycode: 38, down: true });
+    await s.send({ cmd: 'key', id: s.w.id, keycode: 38 });
+    await until(() => s.out.filter((l) => l === 'burst').length > runs, 'the second burst', 10_000);
+    await new Promise((r) => setTimeout(r, 4500));
+    const first = s.b.shown(k, Infinity)[0]?.at ?? Infinity;
+    const m = {
+      encoder: s.real ? 'real' : 'stand-in',
+      key_to_frame_ms: round(first - k),
+      max_gap_ms: round(s.b.maxGap(first, k + 3800)),
+      fps_first_s: s.b.shown(k, k + 1000).length,
+      fps_s2_s4: round(s.b.shown(k + 1000, k + 3800).length / 2.8),
+      video_in_burst: s.b.shown(k, k + 4000).filter((a) => a.enc === GUIEnc.Video || a.enc === GUIEnc.VideoKey).length,
+      stats: s.b.stats().slice(-5),
+    };
+    report('idle-then-burst', m);
+    s.close();
+    expect(m.key_to_frame_ms).toBeLessThan(300);
+    expect(m.max_gap_ms).toBeLessThan(400);
+    expect(m.fps_first_s).toBeGreaterThan(15);
+    expect(m.fps_s2_s4).toBeGreaterThan(20);
+  }, 90_000);
   // glxgears on the display, drawing as fast as it can: video comes, and
   // keeps coming.
-  (glxgears ? extended : test.skip)(
+  test.skipIf(!glxgears)(
     'glxgears',
     async () => {
       const s = await scene(['-geometry', '1280x720'], { program: glxgears, title: 'glxgears' });

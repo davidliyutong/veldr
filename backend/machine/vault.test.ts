@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
+import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
 import { existsSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { connect } from 'node:net';
@@ -114,7 +115,7 @@ describe('the vault socket', () => {
     expect((await ask(sockOf(r), { tool: 'get', names: ['A'] })).code).toBe('unavailable');
   });
 
-  test('the newest agent of the instance takes the socket over, and the other serves it again once it is free', async () => {
+  extended('the newest agent of the instance takes the socket over, and the other serves it again once it is free', async () => {
     r = await rig();
     await until(() => existsSync(sockOf(r!)), 'the vault socket');
     const first = inode(sockOf(r));
@@ -194,6 +195,21 @@ describe('the vault socket', () => {
 });
 
 describe("the MCP command's link", () => {
+  // TestSocketPath: the data directory holding the command, or the
+  // instance's: its runtime directory on this host.
+  test('the socket of the data directory the link is in, else of the instance', () => {
+    const run = (base: string) => join(runDir(base), 'vault.sock');
+    expect(mcpSocketPath(`/home/u/.x-dev/bin/${MCP_LINK_NAME}`, '/home/u', '')).toBe(run('/home/u/.x-dev'));
+    expect(mcpSocketPath(`/home/u/.x-dev/bin/${platformLink('Linux', 'x86_64')}`, '/home/u', '')).toBe(run('/home/u/.x-dev'));
+    const byInstance = run(join('/home/u', dataDir('dev')));
+    expect(mcpSocketPath(MCP_LINK_NAME, '/home/u', 'dev')).toBe(byInstance);
+    expect(mcpSocketPath('/usr/bin/agent', '/home/u', 'dev')).toBe(byInstance);
+    expect(isMcpLink(`/x/bin/${platformLink('Darwin', 'arm64')}`)).toBe(true);
+    expect(isMcpLink('/x/bin/agent')).toBe(false);
+  });
+});
+
+extendedDescribe("the MCP command's link (process execution)", () => {
   const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'mcplink-')));
   /** A program at dir/name that says its name and arguments. */
   const programAt = (dir: string, name: string) => {
@@ -244,18 +260,5 @@ describe("the MCP command's link", () => {
       await agent.close();
       rmSync(t, { recursive: true, force: true });
     }
-  });
-
-  // TestSocketPath: the data directory holding the command, or the
-  // instance's: its runtime directory on this host.
-  test('the socket of the data directory the link is in, else of the instance', () => {
-    const run = (base: string) => join(runDir(base), 'vault.sock');
-    expect(mcpSocketPath(`/home/u/.x-dev/bin/${MCP_LINK_NAME}`, '/home/u', '')).toBe(run('/home/u/.x-dev'));
-    expect(mcpSocketPath(`/home/u/.x-dev/bin/${platformLink('Linux', 'x86_64')}`, '/home/u', '')).toBe(run('/home/u/.x-dev'));
-    const byInstance = run(join('/home/u', dataDir('dev')));
-    expect(mcpSocketPath(MCP_LINK_NAME, '/home/u', 'dev')).toBe(byInstance);
-    expect(mcpSocketPath('/usr/bin/agent', '/home/u', 'dev')).toBe(byInstance);
-    expect(isMcpLink(`/x/bin/${platformLink('Darwin', 'arm64')}`)).toBe(true);
-    expect(isMcpLink('/x/bin/agent')).toBe(false);
   });
 });

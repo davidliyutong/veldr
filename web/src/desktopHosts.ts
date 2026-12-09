@@ -25,7 +25,7 @@ import { t } from './i18n';
 import { isCommandKey } from './keymap';
 import { setMarkdownHost } from './markdown/host';
 import { surfaceMenu } from './menus';
-import { isPluginOn } from './plugins/registry';
+import { isPluginOn, usePluginOn } from './plugins/registry';
 import { getPrefs } from './prefs';
 import { pointAnchor } from './selectionActions';
 import { useSettings } from './settings';
@@ -84,7 +84,7 @@ setTerminalPreviewHost({
   record: (m, terminal) => useTerms.getState().machines[m]?.terminals[terminal],
   useViewOnly: () => useStore((s) => s.viewOnly),
   viewOnly: () => useStore.getState().viewOnly,
-  useEnabled: () => useSettings((s) => s.values['plugins.agents.enabled']?.value !== false),
+  useEnabled: () => usePluginOn('agents'),
   useMinimap: () => useSettings((s) => minimapEnabled(s.values)),
   useHome: (m) => useStore((s) => s.machines[m]?.info?.home),
   directory: (m, terminal) => terms.directory(m, terminal),

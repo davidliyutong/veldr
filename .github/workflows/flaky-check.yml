@@ -1,0 +1,266 @@
+name: flaky-check
+
+# Repeatedly executes timing-sensitive or targeted unit test suites on GitHub
+# Actions runners (never stressing developer machines) to surface intermittent
+# failures proactively. Any test that fails on even one repetition fails the job
+# and publishes a detailed Markdown summary + JSON/JUnit artifacts.
+on:
+  schedule:
+    # Daily at 03:17 UTC
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: 'Number of repetitions per selected suite'
+        required: false
+        default: '5'
+        type: string
+      mode:
+        description: 'Run curated timing-sensitive targets or full standard suites'
+        required: false
+        default: 'targeted'
+        type: choice
+        options:
+          - targeted
+          - full
+      suites:
+        description: 'Optional comma-separated suite override (e.g. backend,web,desktop,mobile,cloud)'
+        required: false
+        default: ''
+        type: string
+      files:
+        description: 'Optional explicit --files spec (e.g. web:web/src/plugins/files/__tests__/filesGone.test.ts)'
+        required: false
+        default: ''
+        type: string
+      extended:
+        description: 'Run with EXTENDED_TESTS=1'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flaky-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchains
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/go.sum') }}
+      - run: native/build.sh release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native
+          path: dist/native/*
+          if-no-files-found: error
+
+  repeat:
+    needs: native
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
+      - name: Restore native helper execute permissions
+        if: runner.os != 'Windows'
+        run: chmod +x dist/native/* 2>/dev/null || true
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            desktop/pnpm-lock.yaml
+            backend/pnpm-lock.yaml
+            mobile/pnpm-lock.yaml
+            cloud/pnpm-lock.yaml
+            cloud/web/pnpm-lock.yaml
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Install dependencies
+        run: |
+          pnpm -C backend install --frozen-lockfile
+          pnpm -C web install --frozen-lockfile
+          pnpm -C desktop install --frozen-lockfile
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            pnpm -C mobile install --frozen-lockfile
+            pnpm -C cloud install --frozen-lockfile
+            pnpm -C cloud/web install --frozen-lockfile
+          fi
+          bun backend/scripts/fetch-deps.ts --only vt
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: 1
+      - name: Run repeated flakiness check
+        env:
+          INPUT_REPEAT: ${{ inputs.repeat || '5' }}
+          INPUT_MODE: ${{ inputs.mode || 'targeted' }}
+          INPUT_SUITES: ${{ inputs.suites || '' }}
+          INPUT_FILES: ${{ inputs.files || '' }}
+          INPUT_EXTENDED: ${{ inputs.extended || 'false' }}
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          repeat="${INPUT_REPEAT:-5}"
+          args=(--repeat "$repeat" --fail-on-flaky --report-dir "dist/flaky-reports/${MATRIX_OS}" --summary-title "Flaky Repeat Check (${MATRIX_OS}, ${repeat}x)")
+          if [[ "$INPUT_EXTENDED" == "true" ]]; then
+            args+=(--extended)
+          fi
+
+          if [[ -n "$INPUT_FILES" ]]; then
+            # Explicit workflow_dispatch target override.
+            suites="$INPUT_SUITES"
+            if [[ -z "$suites" ]]; then
+              if [[ "$INPUT_FILES" == backend:hub:* ]]; then
+                suites="backend:hub"
+              else
+                suites="${INPUT_FILES%%:*}"
+              fi
+            fi
+            args+=(--suites "$suites" --files "$INPUT_FILES")
+          elif [[ "$INPUT_MODE" == "full" ]]; then
+            if [[ -n "$INPUT_SUITES" ]]; then
+              args+=(--suites "$INPUT_SUITES")
+            elif [[ "$RUNNER_OS" == "Windows" ]]; then
+              args+=(--suites "backend:hub,web,desktop")
+            elif [[ "$RUNNER_OS" == "macOS" ]]; then
+              args+=(--suites "backend,web,desktop")
+            else
+              args+=(--suites "backend,web,desktop,mobile,cloud,cloud-web")
+            fi
+          else
+            # Curated set of historically timing-sensitive tests, resolved dynamically
+            # by path/basename so co-located or renamed files never break discovery.
+            find_existing() {
+              local root="$1"; shift
+              local found=()
+              local pat
+              for pat in "$@"; do
+                while IFS= read -r hit; do
+                  if [[ -n "$hit" ]]; then found+=("$hit"); fi
+                done < <(find "$root" -type f -path "$pat" 2>/dev/null | sort)
+              done
+              if [[ ${#found[@]} -gt 0 ]]; then
+                local IFS=,
+                echo "${found[*]}"
+              fi
+            }
+
+            suites=()
+            if [[ "$RUNNER_OS" == "Windows" ]]; then
+              be_files=$(find_existing backend \
+                'backend/shared/proto/yamux.test.ts' \
+                'backend/shared/proto/hublink/transport.test.ts' \
+                'backend/shared/store/host.test.ts' \
+                'backend/kernel/hublink/cloud.test.ts' \
+                'backend/features/files/explorer.test.ts' \
+                'backend/features/git/watch.test.ts')
+              if [[ -n "$be_files" ]]; then
+                suites+=("backend:hub")
+                args+=(--files "backend:hub:${be_files}")
+              fi
+            else
+              be_files=$(find_existing backend \
+                'backend/shared/proto/yamux.test.ts' \
+                'backend/shared/proto/hublink/transport.test.ts' \
+                'backend/shared/store/host.test.ts' \
+                'backend/kernel/hublink/cloud.test.ts' \
+                'backend/machine/dirwatch.test.ts' \
+                'backend/machine/termcore/termcore.test.ts' \
+                'backend/machine/termcore/holder.test.ts' \
+                'backend/features/files/explorer.test.ts' \
+                'backend/features/files/machine/watch.test.ts' \
+                'backend/features/git/machine.test.ts' \
+                'backend/features/git/watch.test.ts' \
+                'backend/features/chat/hidden.test.ts' \
+                'backend/features/chat/machine/host/units.test.ts')
+              if [[ -n "$be_files" ]]; then
+                suites+=("backend")
+                args+=(--files "backend:${be_files}")
+              fi
+            fi
+
+            web_files=$(find_existing web/src \
+              '*/filesGone.test.ts*' \
+              '*/monitor.test.ts*' \
+              '*/conversationView.test.ts*' \
+              '*/terminalPreview.test.ts*' \
+              '*/transport.test.ts*')
+            if [[ -n "$web_files" ]]; then
+              suites+=("web")
+              args+=(--files "web:${web_files}")
+            fi
+
+            desk_files=$(find_existing desktop/src \
+              'desktop/src/hub.test.ts' \
+              'desktop/src/hubs.test.ts' \
+              'desktop/src/hubPairing.test.ts' \
+              'desktop/src/browserCdp.test.ts' \
+              'desktop/src/remoteForwards.test.ts' \
+              'desktop/src/webApps.test.ts')
+            if [[ -n "$desk_files" ]]; then
+              suites+=("desktop")
+              args+=(--files "desktop:${desk_files}")
+            fi
+
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              mob_files=$(find_existing mobile/src/__tests__ \
+                '*/reconnect.test.ts*' \
+                '*/home.test.ts*' \
+                '*/selection.test.ts*' \
+                '*/noiseAndTransport.test.ts*')
+              if [[ -n "$mob_files" ]]; then
+                suites+=("mobile")
+                args+=(--files "mobile:${mob_files}")
+              fi
+
+              cloud_files=$(find_existing cloud/test \
+                'cloud/test/pairing.test.ts' \
+                'cloud/test/directory-signaling.test.ts' \
+                'cloud/test/device-code.test.ts')
+              if [[ -n "$cloud_files" ]]; then
+                suites+=("cloud")
+                args+=(--files "cloud:${cloud_files}")
+              fi
+            fi
+
+            if [[ -n "$INPUT_SUITES" ]]; then
+              args+=(--suites "$INPUT_SUITES")
+            elif [[ ${#suites[@]} -gt 0 ]]; then
+              IFS=,
+              args+=(--suites "${suites[*]}")
+              unset IFS
+            else
+              echo "No curated flaky test targets found for ${MATRIX_OS}" >&2
+              exit 1
+            fi
+          fi
+
+          bun scripts/test-all.ts "${args[@]}"
+      - name: Upload flaky repeat reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flaky-reports-${{ matrix.os }}
+          path: dist/flaky-reports/${{ matrix.os }}
+          if-no-files-found: ignore

@@ -166,8 +166,7 @@ describe('the app-server and its requests', () => {
     await prompt(s, 'm1', 'go');
     await k.wait('both asked', (k) => k.perms.length === 1 && k.questions.length === 1);
     // The resolved permission's wait ends.
-    const deadline = Date.now() + 5000;
-    while (state(s).pending.size !== 1 && Date.now() < deadline) await Bun.sleep(10);
+    await k.wait('resolved permission ended', () => state(s).pending.size === 1, 5000);
     await s.cancel(AbortSignal.timeout(5000));
     await k.wait("the turn's end", turnEnds(1));
     const r = f.replies(1);
@@ -203,7 +202,7 @@ describe('the app-server and its requests', () => {
 
   // An app-server that starts tool calls and subagents it never completes
   // grows no map without end: the oldest go beyond MAX_TRACKED.
-  test('the tool calls that never complete and the subagents it tells of are bounded', async () => {
+  extended('the tool calls that never complete and the subagents it tells of are bounded', async () => {
     const n = 5000;
     const sc = new Script();
     sc.begin();

@@ -1283,13 +1283,18 @@ describe('the conversation view’s list', () => {
     commits = 0;
 
     // Stream stored and live events while hidden: zero React commits should occur.
-    await act(async () => {
-      for (let i = 0; i < 10; i++) s.emit(prompt(`queued-${i}`));
-      s.emit({ ...say('live-1'), live: true });
-      s.emit({ ...say('-2'), live: true });
-      await Promise.resolve();
-      await new Promise((r) => setTimeout(r, 30));
-    });
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        for (let i = 0; i < 10; i++) s.emit(prompt(`queued-${i}`));
+        s.emit({ ...say('live-1'), live: true });
+        s.emit({ ...say('-2'), live: true });
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(50);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     expect(commits).toBe(0);
     // DOM still shows pre-hide content until shown again.
     expect(qa('.conv-user-text').map((e) => e.textContent)).toEqual(['initial']);
@@ -1513,7 +1518,7 @@ describe('the minimap', () => {
       y: -700,
       toJSON: () => ({}),
     });
-    marks()[1].focus();
+    await act(async () => marks()[1].focus());
     await click(marks()[1]);
     expect(top).toBe(1500 - 700 - 12);
     expect(document.activeElement).toBe(marks()[1]);

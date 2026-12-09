@@ -202,6 +202,10 @@ describe('folders dropped on the Dock icon', () => {
   const toasts = () => store.useStore.getState().toasts.map((t) => t.msg);
   const local = (status: string) => ({ id: 'local', label: 'Mac', kind: 'local', session: 'default', enabled: true, status });
 
+  beforeEach(() => {
+    act(() => root?.unmount());
+    root = undefined;
+  });
   afterEach(() => vi.useRealTimers());
 
   it('become workspaces on the local machine once it connects, in order', async () => {

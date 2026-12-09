@@ -9,8 +9,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const connMock = vi.hoisted(() => ({ setTheme: () => {}, api: () => Promise.resolve({}), retry: vi.fn(), stop: vi.fn() }));
 vi.mock('../lib/conn', () => ({ conn: connMock }));
-vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
-vi.mock('../components/PaneHeader', () => ({ PaneHeader: () => null }));
 
 import {
   applyConfigCapabilities,

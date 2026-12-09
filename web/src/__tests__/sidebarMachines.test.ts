@@ -50,8 +50,10 @@ describe('Sidebar machines', () => {
 
   it('offers to start the terminal core where it failed, except read-only', async () => {
     const hub = new FakeHub();
-    hub.install();
-    await settle();
+    await act(async () => {
+      hub.install();
+      await settle();
+    });
     const start = () => Array.from(host.querySelectorAll('button')).find((b) => b.textContent === 'Start Terminal Service');
     await act(async () =>
       useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState]),
@@ -91,10 +93,10 @@ describe('Sidebar machines', () => {
       ],
       selected: 1,
     });
-    hub.install();
-    await act(async () =>
-      useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState]),
-    );
+    await act(async () => {
+      hub.install();
+      useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState]);
+    });
     await act(async () => useStore.getState().selectMachine('gpu'));
     await act(async () => hub.model.subscribe('gpu'));
     await act(settle);
@@ -123,10 +125,10 @@ describe('Sidebar machines', () => {
         selected: 0,
       },
     );
-    hub.install();
-    await act(async () =>
-      useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState]),
-    );
+    await act(async () => {
+      hub.install();
+      useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState]);
+    });
     await act(async () => hub.model.subscribe('gpu'));
     await act(settle);
     const agents = () => [...host.querySelectorAll<HTMLElement>('.inbox-item')];
@@ -159,12 +161,12 @@ describe('Sidebar machines', () => {
       ],
       selected: 0,
     });
-    hub.install();
-    await act(async () =>
+    await act(async () => {
+      hub.install();
       useStore
         .getState()
-        .setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]),
-    );
+        .setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+    });
     await act(async () => useStore.getState().selectMachine('gpu'));
     await act(async () => hub.model.subscribe('gpu'));
     await act(settle);
@@ -204,12 +206,12 @@ describe('Sidebar machines', () => {
       ],
       selected: 0,
     });
-    hub.install();
-    await act(async () =>
+    await act(async () => {
+      hub.install();
       useStore
         .getState()
-        .setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]),
-    );
+        .setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+    });
     await act(async () => useStore.getState().selectMachine('gpu'));
     await act(async () => hub.model.subscribe('gpu'));
     await act(settle);
@@ -250,10 +252,10 @@ describe('Sidebar machines', () => {
         selected: 0,
       },
     );
-    hub.install();
-    await act(async () =>
-      useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState]),
-    );
+    await act(async () => {
+      hub.install();
+      useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'ready' } as unknown as MachineState]);
+    });
     await act(async () => useStore.getState().selectMachine('gpu'));
     await act(async () => hub.model.subscribe('gpu'));
     await act(settle);
@@ -393,7 +395,7 @@ describe('Sidebar machines', () => {
     await act(async () => useStore.setState({ sshLogin: false }));
     expect(buttons()).toEqual(['Retry', 'Disable']);
     expect(host.querySelector('.machine-status')?.textContent).toContain('ssh-add');
-    useStore.setState({ sshLogin: true });
+    await act(async () => useStore.setState({ sshLogin: true }));
   });
 
   it('renames a machine in its header', async () => {

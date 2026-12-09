@@ -21,7 +21,7 @@ import { settingsPages, type CorePage, type Page } from '../components/settings/
 import { SettingRow } from '../components/settings/SettingRow';
 import { searchPages, searchRows, SettingsSearchResults } from '../components/settings/SettingsSearch';
 import type { PluginDef } from '../plugins/api';
-import { allPlugins, definePlugins } from '../plugins/registry';
+import { definePlugins } from '../plugins/registry';
 import { useSettings, type Section, type SettingDef } from '../settings';
 import { loadPref, savePref, useStore } from '../state/store';
 import '../plugins/files/overrides';
@@ -68,7 +68,6 @@ const ctx = { core: [remote], plugins, allSections: sections };
 
 let host: HTMLDivElement;
 let root: Root;
-const saved = [...allPlugins()];
 
 beforeEach(() => {
   useSettings.setState({ loaded: true, defs, sections, values: {}, problems: [] });
@@ -80,7 +79,6 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
-  definePlugins(saved);
   useStore.setState({ hiddenStatusWidgets: [] });
   savePref('files.hidden', null);
 });
@@ -178,7 +176,6 @@ describe('settings overridden in this browser', () => {
 
   it('counts a status bar item hidden here as its setting set over', () => {
     definePlugins([
-      ...saved,
       {
         id: 'demo',
         title: 'plugins.title',

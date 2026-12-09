@@ -34,6 +34,7 @@ const realWS = globalThis.WebSocket;
 
 beforeEach(() => {
   globalThis.WebSocket = FakeWS as unknown as typeof WebSocket;
+  window.resizeTo = vi.fn();
 });
 afterEach(() => {
   globalThis.WebSocket = realWS;
@@ -367,8 +368,10 @@ describe('a viewed program window', () => {
       expect(made).toHaveLength(2);
       await new Promise((r) => setTimeout(r, 0));
       expect(ws.sent.at(-1)).toEqual({ cmd: 'pictures' });
+      vi.useFakeTimers();
       ws.onclose?.();
-      await new Promise((r) => setTimeout(r, 1100));
+      await vi.advanceTimersByTimeAsync(1100);
+      vi.useRealTimers();
       expect(FakeWS.last).not.toBe(ws);
       expect(FakeWS.last.url).not.toContain('video=');
       s.dispose();

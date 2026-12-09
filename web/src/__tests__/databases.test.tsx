@@ -56,9 +56,11 @@ import {
   updateBody,
 } from '../plugins/databases/model';
 import { loadPref, savePref } from '../state/store';
-import '../plugins';
+import { withPlugins } from './fixtures';
+import { databasesPlugin } from '../plugins/databases';
+import { filesPlugin } from '../plugins/files';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+withPlugins([databasesPlugin, filesPlugin]);
 
 function setPluginEnabled(id: string, on: boolean) {
   useSettings.setState((s) => ({
@@ -613,6 +615,36 @@ describe('database viewer model', () => {
     expect(updateBody({ ...saved, password: 'new' })).toMatchObject({ password: 'new' });
     expect(updateBody({ ...saved, clearPassword: true })).toMatchObject({ password: null });
   });
+
+  it('copies rows as tab-separated values, JSON and INSERT statements of the engine', () => {
+    const cols = [
+      { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+      { name: 'note', type: 'text', nullable: true, primaryKey: false },
+      { name: 'raw', type: 'bytea', nullable: true, primaryKey: false },
+    ];
+    const rows = [
+      { id: 1, note: 'it\'s\ta "tab"', raw: { $type: 'bytes', base64: 'AQI=' } },
+      { id: 2, note: null, raw: null },
+    ];
+    expect(formatRowsTsv(rows, cols)).toBe('id\tnote\traw\n1\t"it\'s\ta ""tab"""\tAQI=\n2\t\t');
+    expect(JSON.parse(formatRowsJson(rows, cols))).toEqual(rows);
+    expect(formatRowsInsert(rows, cols, { table: 'notes', schema: 'public', engine: 'postgres' })).toBe(
+      `INSERT INTO "public"."notes" ("id", "note", "raw") VALUES (1, 'it''s\ta "tab"', '\\x0102');\n` +
+        `INSERT INTO "public"."notes" ("id", "note", "raw") VALUES (2, NULL, NULL);`,
+    );
+    expect(formatRowsInsert([{ id: 1, note: 'a\\b', raw: null }], cols, { table: 'notes', engine: 'mysql' })).toBe(
+      "INSERT INTO `notes` (`id`, `note`, `raw`) VALUES (1, 'a\\\\b', NULL);",
+    );
+    // A SQLite table's synthetic rowid is no column an INSERT names.
+    const rowid = [
+      { name: '__rowid__', type: 'integer', nullable: false, primaryKey: true },
+      { name: 'v', type: 'boolean', nullable: true, primaryKey: false },
+    ];
+    expect(formatRowsInsert([{ __rowid__: 7, v: true }], rowid, { table: 't', engine: 'sqlite' })).toBe(
+      'INSERT INTO "t" ("v") VALUES (1);',
+    );
+    expect(formatRowsInsert(rows, cols, { table: 'c', engine: 'mongodb' })).toBeUndefined();
+  });
 });
 
 describe('DatabasePane navigation and editing', () => {
@@ -1028,36 +1060,6 @@ describe('DatabasePane navigation and editing', () => {
           .dispatchEvent(new MouseEvent('dblclick', { bubbles: true })),
       );
       expect(document.querySelector<HTMLInputElement>('#db-field-name')?.value).toBe('Bob');
-    });
-
-    it('copies rows as tab-separated values, JSON and INSERT statements of the engine', () => {
-      const cols = [
-        { name: 'id', type: 'integer', nullable: false, primaryKey: true },
-        { name: 'note', type: 'text', nullable: true, primaryKey: false },
-        { name: 'raw', type: 'bytea', nullable: true, primaryKey: false },
-      ];
-      const rows = [
-        { id: 1, note: 'it\'s\ta "tab"', raw: { $type: 'bytes', base64: 'AQI=' } },
-        { id: 2, note: null, raw: null },
-      ];
-      expect(formatRowsTsv(rows, cols)).toBe('id\tnote\traw\n1\t"it\'s\ta ""tab"""\tAQI=\n2\t\t');
-      expect(JSON.parse(formatRowsJson(rows, cols))).toEqual(rows);
-      expect(formatRowsInsert(rows, cols, { table: 'notes', schema: 'public', engine: 'postgres' })).toBe(
-        `INSERT INTO "public"."notes" ("id", "note", "raw") VALUES (1, 'it''s\ta "tab"', '\\x0102');\n` +
-          `INSERT INTO "public"."notes" ("id", "note", "raw") VALUES (2, NULL, NULL);`,
-      );
-      expect(formatRowsInsert([{ id: 1, note: 'a\\b', raw: null }], cols, { table: 'notes', engine: 'mysql' })).toBe(
-        "INSERT INTO `notes` (`id`, `note`, `raw`) VALUES (1, 'a\\\\b', NULL);",
-      );
-      // A SQLite table's synthetic rowid is no column an INSERT names.
-      const rowid = [
-        { name: '__rowid__', type: 'integer', nullable: false, primaryKey: true },
-        { name: 'v', type: 'boolean', nullable: true, primaryKey: false },
-      ];
-      expect(formatRowsInsert([{ __rowid__: 7, v: true }], rowid, { table: 't', engine: 'sqlite' })).toBe(
-        'INSERT INTO "t" ("v") VALUES (1);',
-      );
-      expect(formatRowsInsert(rows, cols, { table: 'c', engine: 'mongodb' })).toBeUndefined();
     });
   });
 

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { duplexPair, type Duplex } from 'node:stream';
 import { EOFError, Reader } from '#shared/lib/streamio.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import {
   Conn,
   ERR_CLOSED,
@@ -63,16 +64,11 @@ class FakeCore {
   }
 
   async next(): Promise<Frame> {
-    const deadline = Date.now() + 5000;
     for (;;) {
       const f = this.frames.shift();
       if (f) return f;
       if (this.closed) throw new Error('client closed the connection');
-      if (Date.now() > deadline) throw new Error('no frame from the client');
-      await new Promise<void>((r) => {
-        this.waiters.push(r);
-        setTimeout(r, 100);
-      });
+      await new Promise<void>((r) => this.waiters.push(r));
     }
   }
 
@@ -239,7 +235,10 @@ describe('streams', () => {
     await expectFrame(Kind.Facts, '{"bg":"#000000","cell":[8,16]}');
 
     // A stream waits without holding up calls or other streams.
-    expect(s.recv(AbortSignal.timeout(20))).rejects.toThrow();
+    const abortRecv = new AbortController();
+    const waiting = s.recv(abortRecv.signal);
+    abortRecv.abort();
+    await expect(waiting).rejects.toThrow();
 
     // The program ends: what was sent before is received, then the end.
     expect(s.exit()).toBeNull();
@@ -295,7 +294,7 @@ describe('streams', () => {
     const { stream: s } = await attach(c, f, '{"channel":3,"terminal":{"address":"t7"}}');
     const chunk = Buffer.alloc(64 << 10);
     for (let i = 0; i <= MAX_QUEUED / chunk.length; i++) f.send([3, Kind.Data, chunk]);
-    const err = await Promise.race([c.done(), Bun.sleep(5000).then(() => null)]);
+    const err = await c.done();
     expect(err?.message).toContain('credit');
     expect(s.recv()).rejects.toBeDefined();
   });
@@ -343,8 +342,10 @@ test('events', async () => {
 test('a dial given up closes the connection', async () => {
   const [a, b] = duplexPair();
   b.resume(); // a core that never answers
-  expect(Conn.dial(a, AbortSignal.timeout(30))).rejects.toThrow();
-  await Bun.sleep(60);
+  const ac = new AbortController();
+  const dialing = Conn.dial(a, ac.signal);
+  ac.abort();
+  await expect(dialing).rejects.toThrow();
   expect(a.destroyed).toBe(true);
 });
 
@@ -378,7 +379,8 @@ test("isolatedRun puts the node's command directory first in PATH through the sh
   expect(stripPath([...env, 'vim'])).toBeUndefined();
 });
 
-test.skipIf(process.platform === 'win32')('the PATH shell puts the directory first once and execs the program', () => {
+extended('the PATH shell puts the directory first once and execs the program', () => {
+  if (process.platform === 'win32') return;
   const run = (path: string | undefined, target: string[]) => {
     const [bin, ...args] = withPath(target, '/opt/x bin');
     return execFileSync(bin, args, { encoding: 'utf8', env: path === undefined ? {} : { PATH: path } });

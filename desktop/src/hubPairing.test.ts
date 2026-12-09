@@ -74,6 +74,8 @@ interface CodeHub {
   readonly sessions: HublinkSession[];
   /** Streams cancelled by the device. */
   readonly cancelled: string[];
+  /** Resolves once at least `count` pairing request streams have been cancelled. */
+  waitCancelled(count?: number): Promise<void>;
   accept(transport: Transport): Promise<void>;
   /** Answers every waiting device. */
   decide(outcome: 'approve' | 'reject'): void;
@@ -89,6 +91,7 @@ function createCodeHub(opts: { caps?: string[]; decideByMs?: number } = {}): Cod
   const requests: CodeHub['requests'] = [];
   const sessions: HublinkSession[] = [];
   const cancelled: string[] = [];
+  const cancelWaiters = new Set<() => void>();
   const send = (stream: MuxStream, reply: PairReply, fin: boolean) =>
     stream.trySend(encodePairMessage(reply), fin ? { fin: true } : undefined);
 
@@ -98,6 +101,17 @@ function createCodeHub(opts: { caps?: string[]; decideByMs?: number } = {}): Cod
     requests,
     sessions,
     cancelled,
+    waitCancelled(count = 1) {
+      if (cancelled.length >= count) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const check = () => {
+          if (cancelled.length < count) return;
+          cancelWaiters.delete(check);
+          resolve();
+        };
+        cancelWaiters.add(check);
+      });
+    },
     async accept(transport) {
       let peer = '';
       const session: HublinkSession = await acceptServerSession(transport, {
@@ -132,7 +146,10 @@ function createCodeHub(opts: { caps?: string[]; decideByMs?: number } = {}): Cod
               claim = { id: `pr-${claims.size + 1}`, decideBy: Date.now() + (opts.decideByMs ?? 300_000) };
               claims.set(peer, claim);
             }
-            stream.onCancel(() => cancelled.push(peer));
+            stream.onCancel(() => {
+              cancelled.push(peer);
+              for (const fn of [...cancelWaiters]) fn();
+            });
             waiters.set(peer, { stream, session });
             send(
               stream,
@@ -150,7 +167,7 @@ function createCodeHub(opts: { caps?: string[]; decideByMs?: number } = {}): Cod
       sessions.push(session);
     },
     decide(outcome) {
-      for (const [pub, { stream, session }] of waiters) {
+      for (const [pub, { stream }] of waiters) {
         waiters.delete(pub);
         if (outcome === 'approve') {
           paired.add(pub);
@@ -167,7 +184,6 @@ function createCodeHub(opts: { caps?: string[]; decideByMs?: number } = {}): Cod
         } else {
           send(stream, { ok: false, error: PairingErrorCode.Rejected, message: 'declined' }, true);
         }
-        setTimeout(() => session.close('pairing done'), 10);
       }
     },
     dropAll() {
@@ -225,7 +241,7 @@ async function withManager(
     appVersion: '1.0.0-test',
     defaultDeviceName: 'Test Desktop',
     reconnectMinMs: 60_000,
-    pairTiming: { retryMinMs: 5, retryMaxMs: 20, wssTimeoutMs: 3_000 },
+    pairTiming: { retryMinMs: 0, retryMaxMs: 0, wssTimeoutMs: 3_000 },
     onPairProgress: (p) => progress.push(p),
     dialTransport: (address) => {
       dialed.push(address);
@@ -240,6 +256,7 @@ async function withManager(
     await fn({ mgr, progress, dialed, dir });
   } finally {
     mgr.dispose();
+    hub.dropAll();
     await rm(dir, { recursive: true, force: true });
   }
 }
@@ -321,7 +338,7 @@ test('cancelling a pairing by code ends the wait and the request stream', async 
     assert.equal(mgr.cancelPair(), true);
     assert.deepEqual(await result, { ok: false, error: 'cancelled' });
     assert.equal(progress.events.at(-1)?.stage, 'cancelled');
-    await new Promise((r) => setTimeout(r, 20));
+    await hub.waitCancelled(1);
     assert.equal(hub.cancelled.length, 1);
     assert.equal(mgr.store.get(HUB_ID), undefined);
   });
@@ -397,9 +414,10 @@ test('a bare code pairs over SSH with the hub key, the instance and the remote c
 });
 
 test('planOfferPairing takes the SSH target from the offer or the arguments and refuses another class', () => {
+  const now = 1_700_000_000_000;
   const key = Buffer.alloc(32, 9).toString('base64url');
   const offer = (extra: Partial<PairingOffer>) =>
-    encodePairingOffer({ v: 2, t: 'hublink-pair', hub: HUB_ID, key, code: CODE, exp: Date.now() + 60_000, cls: 'desktop', ...extra });
+    encodePairingOffer({ v: 2, t: 'hublink-pair', hub: HUB_ID, key, code: CODE, exp: now + 60_000, cls: 'desktop', ...extra });
   const plan = planOfferPairing(
     {
       offer: offer({
@@ -407,21 +425,21 @@ test('planOfferPairing takes the SSH target from the offer or the arguments and 
         wss: [{ url: 'wss://lab:8443/hublink' }],
       }),
     },
-    Date.now(),
+    now,
   );
   assert.deepEqual(plan.ssh, { kind: 'ssh', target: 'dev@lab', instance: 'work', binary: '/opt/hub/bin/hub' });
   assert.deepEqual(plan.wss, [{ kind: 'wss', url: 'wss://lab:8443/hublink' }]);
   assert.equal(plan.hubId, HUB_ID);
   assert.deepEqual([...plan.hubKey], [...Buffer.alloc(32, 9)]);
   // The arguments fill in and override the offer's SSH target.
-  assert.deepEqual(planOfferPairing({ offer: offer({ ssh: { instance: 'work' } }), sshTarget: 'me@lab2' }, Date.now()).ssh, {
+  assert.deepEqual(planOfferPairing({ offer: offer({ ssh: { instance: 'work' } }), sshTarget: 'me@lab2' }, now).ssh, {
     kind: 'ssh',
     target: 'me@lab2',
     instance: 'work',
   });
   const refused = (args: Parameters<typeof planOfferPairing>[0]) => {
     try {
-      planOfferPairing(args, Date.now());
+      planOfferPairing(args, now);
     } catch (err) {
       return (err as { code?: string }).code;
     }

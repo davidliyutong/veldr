@@ -1,0 +1,650 @@
+// @vitest-environment jsdom
+//
+// Uploads into the file explorer (plugins/files/upload.ts): dropped folders
+// read with their contents, the folders made before their files, names
+// taken asked about once (replace, keep both, skip, for all), a folder as
+// one upload of the uploads panel, the menus' entries, and rows dragged
+// out of the page as downloads.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FakeUpload } from '../../../__tests__/fakeUpload';
+
+vi.mock('../../../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
+vi.mock('../../monaco', () => ({ createEditor: vi.fn(), loadMonaco: vi.fn() }));
+
+import { useStore } from '../../../state/store';
+import type { MachineState } from '../../../lib/machine';
+import { isItem, type MenuItem } from '../../../contextMenu';
+import { useDialog, type DialogRequest } from '../../../dialog';
+import { t } from '../../../i18n';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { innerFolders, readEntries, uploadInto, type Picked } from '../upload';
+import { copyInto, menuFor, moveInto, numbered, panelMenu, pasteFiles } from '../ops';
+import { dragOutUrl, FilesPanel } from '../FilesPanel';
+import { useTree } from '../tree';
+import { cancelUpload, uploadPlaced, useTransfers } from '../../../transfers';
+import { UploadCancelled } from '../../../lib/files';
+import { FakeHub, settle } from '../../../__tests__/fakeTerms';
+import { inPanel } from '../../../__tests__/inPanel';
+
+const file = (name: string, size = 3) => new File([new Uint8Array(size)], name);
+const pick = (rel: string, size = 3): Picked => ({ rel, file: file(rel.split('/').pop()!, size) });
+
+/** What the machine has, by path: true for a folder. */
+let there: Record<string, boolean>;
+const posts: Array<[string, unknown]> = [];
+/** Answers of actions, by action, instead of the default. */
+let acts: Record<string, (body: never) => unknown>;
+
+function stubFetch() {
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    if (init?.body instanceof ReadableStream) return FakeUpload.fetch(input, init);
+    const url = new URL(input, 'http://x');
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    const action = url.pathname.replace('/api/m/m/p/files/', '');
+    posts.push([action, body]);
+    const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
+    if (action === 'stat')
+      return json({ entries: body.paths.map((p: string) => ({ path: p, exists: p in there, is_dir: !!there[p], size: 0, mtime: 1 })) });
+    if (action === 'mkdir') {
+      let p = body.path;
+      for (let i = 1; body.unique && p in there; i++) p = `${body.path}-${i}`;
+      there[p] = true;
+      return json({ paths: [p] });
+    }
+    if (acts[action]) return json(acts[action](body as never));
+    if (action === 'mkdirs') {
+      for (const p of body.paths) there[p] = true;
+      return json({ paths: body.paths });
+    }
+    return json({ dir: { path: '/r' }, entries: [] });
+  });
+}
+
+/** The uploads sent: path and whether they replace. */
+const uploads = () =>
+  FakeUpload.requests.map((r) => {
+    const q = new URL(r.url, 'http://x').searchParams;
+    return [q.get('path'), q.get('replace') === '1'];
+  });
+
+/** Answers the dialog shown: replace, keep, skip or cancel, with the box. */
+async function answer(how: 'replace' | 'keep' | 'skip' | 'cancel', all = false) {
+  for (let i = 0; i < 50 && !useDialog.getState().current; i++) await new Promise((r) => setTimeout(r));
+  const req = useDialog.getState().current as Extract<DialogRequest, { kind: 'confirm' }>;
+  expect(req?.kind).toBe('confirm');
+  useDialog.setState({ current: undefined });
+  req.resolve(how === 'replace', all, how === 'keep', how === 'skip');
+  return req;
+}
+
+beforeEach(() => {
+  FakeUpload.reset();
+  FakeUpload.reply = (url) => [200, { paths: [new URL(url, 'http://x').searchParams.get('path')] }];
+  there = {};
+  acts = {};
+  posts.length = 0;
+  stubFetch();
+  localStorage.clear();
+  useTransfers.setState({ active: [], history: [], panel: false });
+  useDialog.setState({ current: undefined });
+  const s = useStore.getState();
+  s.setViewOnly(false);
+  s.setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+  useTree.setState({ m: 'm', root: '/r', dirs: { '/r': { entries: [] } }, expanded: {}, selection: [], cursor: undefined });
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('reading a drop', () => {
+  /** A folder entry whose reader answers in batches of two. */
+  const dirEntry = (name: string, children: FileSystemEntry[]): FileSystemEntry =>
+    ({
+      name,
+      isFile: false,
+      isDirectory: true,
+      createReader: () => {
+        let at = 0;
+        return {
+          readEntries: (ok: (b: FileSystemEntry[]) => void) => {
+            const batch = children.slice(at, at + 2);
+            at += 2;
+            setTimeout(() => ok(batch));
+          },
+        };
+      },
+    }) as unknown as FileSystemEntry;
+  const fileEntry = (name: string, fail = false): FileSystemEntry =>
+    ({
+      name,
+      isFile: true,
+      isDirectory: false,
+      file: (ok: (f: File) => void, err: (e: Error) => void) => (fail ? err(new Error('denied')) : ok(file(name))),
+    }) as unknown as FileSystemEntry;
+
+  it('takes folders with everything in them, read in batches', async () => {
+    const tree = dirEntry('photos', [
+      fileEntry('a.jpg'),
+      dirEntry('2024', [fileEntry('b.jpg'), fileEntry('c.jpg'), fileEntry('d.jpg')]),
+      dirEntry('empty', []),
+      fileEntry('secret', true),
+    ]);
+    const { picked, unreadable } = await readEntries([tree, file('top.txt')]);
+    expect(picked.map((p) => [p.rel, !!p.file])).toEqual([
+      ['photos', false],
+      ['photos/a.jpg', true],
+      ['photos/2024', false],
+      ['photos/2024/b.jpg', true],
+      ['photos/2024/c.jpg', true],
+      ['photos/2024/d.jpg', true],
+      ['photos/empty', false],
+      ['top.txt', true],
+    ]);
+    expect(unreadable).toBe(1);
+  });
+
+  it('makes only the deepest folders, which make those above', () => {
+    expect(innerFolders([{ rel: 'p' }, pick('p/a/b/x'), { rel: 'p/a' }, { rel: 'p/e' }, pick('p/y')])).toEqual(['a/b', 'e']);
+  });
+});
+
+describe('uploading into a folder', () => {
+  it('sends files, and folders as one upload each after making their folders', async () => {
+    await uploadInto('m', '/r', [
+      pick('a.txt'),
+      { rel: 'photos' },
+      pick('photos/2024/b.jpg', 5),
+      pick('photos/c.jpg', 7),
+      { rel: 'photos/empty' },
+    ]);
+    expect(posts.filter(([a]) => a === 'mkdir' || a === 'mkdirs')).toEqual([
+      ['mkdir', { path: '/r/photos', unique: true }],
+      ['mkdirs', { paths: ['/r/photos/2024', '/r/photos/empty'] }],
+    ]);
+    expect(uploads()).toEqual([
+      ['/r/a.txt', false],
+      ['/r/photos/2024/b.jpg', false],
+      ['/r/photos/c.jpg', false],
+    ]);
+    const h = useTransfers.getState().history;
+    expect(h.map((x) => [x.name, x.status, x.size, x.path])).toEqual([
+      ['photos', 'done', 12, '/r/photos'],
+      ['a.txt', 'done', 3, '/r/a.txt'],
+    ]);
+  });
+
+  it('asks about names taken: replace, keep both, skip, once for all; cancel stops it all', async () => {
+    there = { '/r/a.txt': false, '/r/b.txt': false, '/r/c.txt': false, '/r/d.txt': false, '/r/dir': false };
+    const done = uploadInto('m', '/r', [pick('a.txt'), pick('b.txt'), pick('c.txt'), pick('d.txt'), pick('dir/x'), pick('new.txt')]);
+    const first = await answer('replace');
+    expect(first.title).toBe(t('files.upload.conflictTitle'));
+    expect(first.cancel).toBeUndefined(); // Cancel
+    expect(first.extra).toBe(t('files.upload.skip'));
+    expect(first.check).toBe(t('files.upload.applyAll', { n: 3 }));
+    await answer('keep');
+    await answer('skip', true);
+    await done;
+    // d.txt skipped with the box; dir is a file there: the folder goes beside it.
+    expect(uploads()).toEqual([
+      ['/r/a.txt', true],
+      ['/r/b.txt', false],
+      ['/r/dir-1/x', false],
+      ['/r/new.txt', false],
+    ]);
+    expect(useDialog.getState().current).toBeUndefined();
+
+    // Cancelled at the second name: nothing goes, not even the names free.
+    FakeUpload.reset();
+    const again = uploadInto('m', '/r', [pick('a.txt'), pick('b.txt'), pick('new.txt')]);
+    await answer('replace');
+    await answer('cancel');
+    await again;
+    expect(uploads()).toEqual([]);
+    expect(useDialog.getState().current).toBeUndefined();
+  });
+
+  it('offers no Skip when the name taken is all that goes', async () => {
+    there = { '/r/a.txt': false };
+    const done = uploadInto('m', '/r', [pick('a.txt')]);
+    const req = await answer('cancel');
+    expect(req.extra).toBeUndefined();
+    expect(req.check).toBeUndefined();
+    await done;
+    expect(uploads()).toEqual([]);
+  });
+
+  it('merges a folder replaced: its files replace those of the same names', async () => {
+    there = { '/r/photos': true };
+    const done = uploadInto('m', '/r', [{ rel: 'photos' }, pick('photos/sub/a.jpg')]);
+    const req = await answer('replace');
+    expect(req.message).toBe(t('files.upload.folderExists', { name: 'photos', dir: '/r' }));
+    await done;
+    expect(posts.some(([a]) => a === 'mkdir')).toBe(false);
+    expect(posts.find(([a]) => a === 'mkdirs')).toEqual(['mkdirs', { paths: ['/r/photos/sub'] }]);
+    expect(uploads()).toEqual([['/r/photos/sub/a.jpg', true]]);
+  });
+});
+
+describe('moving and copying onto names taken', () => {
+  const changed = () => posts.filter(([a]) => a !== 'stat' && a !== 'list' && !a.startsWith('/api/'));
+  const lastToast = () => useStore.getState().toasts.at(-1);
+
+  it('numbers a name kept beside one of its name as uploads do', () => {
+    expect(numbered('/r/a.txt', 1)).toBe('/r/a-1.txt');
+    expect(numbered('/r/.bashrc', 2)).toBe('/r/.bashrc-2');
+    expect(numbered('/r/dir', 3)).toBe('/r/dir-3');
+  });
+
+  it('replaces what is there by putting it into the trash first, and Undo puts it back', async () => {
+    there = { '/r/a.txt': false, '/r/b.txt': false };
+    acts.trash = () => ({ paths: ['/T/a.txt', '/T/b.txt'] });
+    acts.move = () => ({ paths: ['/r/a.txt', '/r/b.txt'] });
+    const done = moveInto('m', ['/s/a.txt', '/s/b.txt'], '/r');
+    const req = await answer('replace');
+    expect(req.message).toBe(t('files.place.fileExists', { name: 'a.txt', dir: '/r' }));
+    await answer('replace');
+    await done;
+    expect(changed()).toEqual([
+      ['trash', { paths: ['/r/a.txt', '/r/b.txt'] }],
+      ['move', { paths: ['/s/a.txt', '/s/b.txt'], dir: '/r' }],
+    ]);
+    expect(lastToast()?.msg).toBe(t('files.movedReplacing', { what: t('files.items', { n: 2 }), dir: 'r' }));
+    posts.length = 0;
+    await act(async () => lastToast()!.action!.run());
+    expect(changed()).toEqual([
+      ['rename', { path: '/r/a.txt', to: '/s/a.txt' }],
+      ['rename', { path: '/r/b.txt', to: '/s/b.txt' }],
+      ['untrash', { paths: ['/T/a.txt', '/T/b.txt'], dests: ['/r/a.txt', '/r/b.txt'] }],
+    ]);
+  });
+
+  it('keeps one beside under a free name, skips another, and moves nothing when cancelled', async () => {
+    there = { '/r/a.txt': false, '/r/a-1.txt': false, '/r/b': true };
+    let done = moveInto('m', ['/s/a.txt', '/s/b', '/s/c'], '/r');
+    expect((await answer('keep')).message).toBe(t('files.place.fileExists', { name: 'a.txt', dir: '/r' }));
+    expect((await answer('skip')).message).toBe(t('files.place.folderExists', { name: 'b', dir: '/r' }));
+    await done;
+    expect(changed()).toEqual([
+      ['move', { paths: ['/s/c'], dir: '/r' }],
+      ['rename', { path: '/s/a.txt', to: '/r/a-2.txt' }],
+    ]);
+    posts.length = 0;
+    done = moveInto('m', ['/s/a.txt'], '/r');
+    await answer('cancel');
+    await done;
+    expect(changed()).toEqual([]);
+  });
+
+  it('copies beside as "name copy", never asks about a duplicate, and undoes a copy that replaced', async () => {
+    there = { '/r/a.txt': false };
+    acts.copy = () => ({ paths: ['/r/a copy.txt'] });
+    let done = copyInto('m', ['/s/a.txt'], '/r');
+    await answer('keep');
+    await done;
+    expect(changed()).toEqual([['copy', { paths: ['/s/a.txt'], dir: '/r' }]]);
+    // A duplicate in its own folder.
+    posts.length = 0;
+    await copyInto('m', ['/r/a.txt'], '/r');
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(changed()).toEqual([['copy', { paths: ['/r/a.txt'], dir: '/r' }]]);
+    // Replaced: Undo puts the copy into the trash and what it replaced back.
+    posts.length = 0;
+    acts.trash = (b: { paths: string[] }) => ({ paths: b.paths.map((p) => '/T' + p) });
+    acts.copy = () => ({ paths: ['/r/a.txt'] });
+    done = copyInto('m', ['/s/a.txt'], '/r');
+    await answer('replace');
+    await done;
+    expect(lastToast()?.msg).toBe(t('files.copiedReplacing', { what: 'a.txt', dir: 'r' }));
+    await act(async () => lastToast()!.action!.run());
+    expect(changed()).toEqual([
+      ['trash', { paths: ['/r/a.txt'] }],
+      ['copy', { paths: ['/s/a.txt'], dir: '/r' }],
+      ['trash', { paths: ['/r/a.txt'] }],
+      ['untrash', { paths: ['/T/r/a.txt'], dests: ['/r/a.txt'] }],
+    ]);
+  });
+
+  it('deletes what has no trash only after asking, and replaces nothing a source is in', async () => {
+    there = { '/r/a.txt': false, '/r/d': true };
+    acts.trash = () => ({ failed: { '/r/a.txt': 'trash_unavailable' } });
+    const done = moveInto('m', ['/s/a.txt'], '/r');
+    await answer('replace');
+    const ask = await answer('cancel');
+    expect(ask.message).toContain(t('files.confirm.replaceDelete', { what: 'a.txt' }));
+    await done;
+    expect(changed()).toEqual([['trash', { paths: ['/r/a.txt'] }]]);
+    // A folder holding the source is not replaced by it.
+    posts.length = 0;
+    const inside = moveInto('m', ['/r/d/x/d'], '/r');
+    await answer('replace');
+    await inside;
+    expect(changed()).toEqual([]);
+    expect(lastToast()?.kind).toBe('error');
+  });
+});
+
+describe('a folder as one upload', () => {
+  it('adds up its files, fails once its files went, and stops when cancelled', async () => {
+    FakeUpload.reply = undefined;
+    const files = [file('a', 10), file('b', 20), file('c', 30)];
+    const sent: number[] = [];
+    let fail = 1;
+    const done = uploadPlaced('m', [
+      {
+        name: 'dir',
+        dir: '/r',
+        files,
+        path: '/r/dir',
+        send: async (k, o) => {
+          sent.push(k);
+          o.onProgress?.(files[k].size / 2);
+          if (k === fail) throw new Error('nope');
+          return `/r/dir/${files[k].name}`;
+        },
+      },
+    ]);
+    await done;
+    expect(sent).toEqual([0, 1, 2]);
+    const x = useTransfers.getState().history[0];
+    expect(x).toMatchObject({ name: 'dir', status: 'failed', size: 60 });
+    expect(x.error).toBe(t('transfers.someFailed', { n: 1, total: 3, name: 'b', error: 'nope' }));
+
+    // Cancelled: the files after it are not sent.
+    sent.length = 0;
+    fail = -1;
+    let id = '';
+    const second = uploadPlaced('m', [
+      {
+        name: 'dir2',
+        dir: '/r',
+        files,
+        send: (k, o) =>
+          new Promise((resolve, reject) => {
+            sent.push(k);
+            id = useTransfers.getState().active[0].id;
+            o.signal?.addEventListener('abort', () => reject(new UploadCancelled()));
+            if (k === 0) resolve('/r/dir2/a');
+          }),
+      },
+    ]);
+    for (let i = 0; i < 50 && sent.length < 2; i++) await new Promise((r) => setTimeout(r));
+    cancelUpload(id);
+    await second;
+    expect(sent).toEqual([0, 1]);
+    expect(useTransfers.getState().history[0]).toMatchObject({ name: 'dir2', status: 'cancelled' });
+  });
+});
+
+describe('menus', () => {
+  const labels = (entries: ReturnType<typeof menuFor>) => entries.filter(isItem).map((e: MenuItem) => e.label);
+
+  it('offer uploads on folders and the empty space, transfers, and nothing that writes when view only', () => {
+    const isDir = (p: string) => p === '/r/dir';
+    expect(labels(menuFor('m', ['/r/dir'], isDir))).toEqual(expect.arrayContaining([t('files.uploadFiles'), t('files.uploadFolder')]));
+    expect(labels(menuFor('m', ['/r/a.txt'], isDir))).not.toContain(t('files.uploadFiles'));
+    const empty = labels(menuFor('m', [], isDir));
+    expect(empty).toEqual(expect.arrayContaining([t('files.uploadFiles'), t('files.showUploads'), t('files.showDownloads')]));
+    useTree.setState({ selection: ['/r/a.txt', '/r/dir'] });
+    expect(labels(panelMenu('m', isDir))).toEqual(
+      expect.arrayContaining([t('files.uploadFiles'), t('files.uploadFolder'), t('files.download'), t('files.showUploads')]),
+    );
+    useStore.getState().setViewOnly(true);
+    expect(labels(menuFor('m', [], isDir))).not.toContain(t('files.uploadFiles'));
+    expect(labels(panelMenu('m', isDir))).not.toContain(t('files.uploadFolder'));
+    expect(labels(panelMenu('m', isDir))).toContain(t('files.download'));
+  });
+
+  it('show the uploads and downloads panels', () => {
+    const item = menuFor('m', [], () => false).find((e): e is MenuItem => isItem(e) && e.label === t('files.showUploads'))!;
+    item.run!();
+    expect(useTransfers.getState().panel).toBe(true);
+  });
+});
+
+describe('pasting locally copied files', () => {
+  const dirEntry = (name: string, children: FileSystemEntry[]): FileSystemEntry =>
+    ({
+      name,
+      isFile: false,
+      isDirectory: true,
+      createReader: () => {
+        let done = false;
+        return {
+          readEntries: (ok: (b: FileSystemEntry[]) => void) => {
+            const batch = done ? [] : children;
+            done = true;
+            setTimeout(() => ok(batch));
+          },
+        };
+      },
+    }) as unknown as FileSystemEntry;
+  const fileEntry = (name: string): FileSystemEntry =>
+    ({
+      name,
+      isFile: true,
+      isDirectory: false,
+      file: (ok: (f: File) => void) => ok(file(name)),
+    }) as unknown as FileSystemEntry;
+
+  it('uploads pasted clipboard files and folders onto a remote machine', async () => {
+    const folder = dirEntry('assets', [fileEntry('logo.png')]);
+    const items = [
+      { kind: 'file', type: '', webkitGetAsEntry: () => folder, getAsFile: () => null },
+      { kind: 'file', type: 'text/plain', webkitGetAsEntry: () => null, getAsFile: () => file('note.txt', 5) },
+    ] as unknown as DataTransferItemList;
+    await pasteFiles('m', '/r/sub', { items, files: [] as unknown as FileList });
+    expect(posts.filter(([a]) => a === 'mkdir')).toEqual([['mkdir', { path: '/r/sub/assets', unique: true }]]);
+    expect(uploads()).toEqual([
+      ['/r/sub/assets/logo.png', false],
+      ['/r/sub/note.txt', false],
+    ]);
+    expect(useTree.getState().expanded['/r/sub']).toBe(true);
+    expect(
+      useStore.getState().toasts.some((toast) => toast.msg.includes(t('surface.uploadingInto', { n: 2, machine: 'box', dir: '/r/sub' }))),
+    ).toBe(true);
+  });
+
+  it('falls back to clipboardData.files and handles unnamed clipboard images', async () => {
+    const img = new File([new Uint8Array([1, 2, 3])], '', { type: 'image/png' });
+    await pasteFiles('m', '/r', {
+      items: [] as unknown as DataTransferItemList,
+      files: [img, file('doc.pdf', 4)] as unknown as FileList,
+    });
+    expect(uploads()).toEqual([
+      ['/r/paste.png', false],
+      ['/r/doc.pdf', false],
+    ]);
+  });
+
+  it('reports unreadable pasted items with an error toast', async () => {
+    const badEntry = {
+      name: 'secret',
+      isFile: true,
+      isDirectory: false,
+      file: (_ok: (f: File) => void, err: (e: Error) => void) => err(new Error('denied')),
+    } as unknown as FileSystemEntry;
+    const items = [{ kind: 'file', type: '', webkitGetAsEntry: () => badEntry, getAsFile: () => null }] as unknown as DataTransferItemList;
+    await pasteFiles('m', '/r', { items, files: [] as unknown as FileList });
+    expect(uploads()).toEqual([]);
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({
+      msg: t('files.paste.unreadable', { n: 1 }),
+      kind: 'error',
+    });
+  });
+
+  it('uploads when Electron desktopShell.pathForFile is present for a remote machine, and copies on local', async () => {
+    const prevShell = (globalThis as { desktopShell?: unknown }).desktopShell;
+    (globalThis as { desktopShell?: { pathForFile: (f: File) => string } }).desktopShell = {
+      pathForFile: (f: File) => `/Users/me/Desktop/${f.name}`,
+    };
+    try {
+      useStore.getState().setViewOnly(false);
+      useStore
+        .getState()
+        .setMachines([
+          { id: 'm', label: 'box', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState,
+          { id: 'local', label: 'mac', kind: 'local', status: 'ready', info: { home: '/Users/me' } } as unknown as MachineState,
+        ]);
+
+      // Remote machine: still uploads rather than copying local paths on the remote host.
+      const f1 = file('remote.txt', 6);
+      await pasteFiles('m', '/r', {
+        items: [{ kind: 'file', type: 'text/plain', webkitGetAsEntry: () => null, getAsFile: () => f1 }] as unknown as DataTransferItemList,
+        files: [f1] as unknown as FileList,
+      });
+      expect(uploads()).toEqual([['/r/remote.txt', false]]);
+      expect(posts.some(([a]) => a === 'copy')).toBe(false);
+
+      // Local machine: copies local file paths directly.
+      const copied: Array<{ paths: string[]; dir: string }> = [];
+      vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+        const url = new URL(input, 'http://x');
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        if (url.pathname === '/api/m/local/p/files/copy') copied.push(body);
+        return new Response(JSON.stringify({ paths: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      });
+      const f2 = file('local.txt', 6);
+      await pasteFiles('local', '/Users/me/dest', {
+        items: [{ kind: 'file', type: 'text/plain', webkitGetAsEntry: () => null, getAsFile: () => f2 }] as unknown as DataTransferItemList,
+        files: [f2] as unknown as FileList,
+      });
+      expect(copied).toEqual([{ paths: ['/Users/me/Desktop/local.txt'], dir: '/Users/me/dest' }]);
+    } finally {
+      if (prevShell === undefined) delete (globalThis as { desktopShell?: unknown }).desktopShell;
+      else (globalThis as { desktopShell?: unknown }).desktopShell = prevShell;
+    }
+  });
+
+  it('handles paste events on a focused folder/node in FilesPanel and ignores inputs and view-only pages', async () => {
+    const hub = new FakeHub();
+    hub.machine('m', [FakeHub.term('p1', { cwd: '/home/u/src' })], {
+      version: 2,
+      workspaces: [{ id: 'w1w1w1w1', name: 'one', cwd: '', tabs: [{ root: { terminal: 'p1' }, focused: 'p1' }], selected: 0 }],
+      selected: 0,
+    });
+    hub.install();
+    useStore.getState().selectMachine('m');
+    hub.model.subscribe('m');
+    await settle();
+
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      if (init?.body instanceof ReadableStream) return FakeUpload.fetch(input, init);
+      const url = new URL(input, 'http://x');
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      const json = (v: unknown, status = 200) =>
+        new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
+      if (url.pathname === '/api/m/m/list') {
+        const p = url.searchParams.get('path')!;
+        if (p === '/home/u/src')
+          return json({
+            dir: { path: p },
+            entries: [
+              { name: 'sub', is_dir: true, size: 0, mode: 0o755, mtime: 1 },
+              { name: 'a.txt', is_dir: false, size: 1, mode: 0o644, mtime: 1 },
+            ],
+          });
+        return json({ dir: { path: p }, entries: [] });
+      }
+      if (url.pathname === '/api/m/m/p/files/stat') {
+        return json({ entries: body.paths.map((p: string) => ({ path: p, exists: false, is_dir: false, size: 0, mtime: 1 })) });
+      }
+      return json({ paths: [] });
+    });
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root: Root = createRoot(host);
+    try {
+      await act(async () => root.render(inPanel(FilesPanel)));
+      await act(async () => settle());
+
+      // Focus the 'sub' folder row and paste a file.
+      await act(async () => host.querySelector<HTMLElement>('.files-row[data-path="/home/u/src/sub"]')!.click());
+      await act(async () => settle());
+      const tree = host.querySelector<HTMLElement>('.files-tree')!;
+      const dispatchPaste = async (target: HTMLElement, files: File[]) => {
+        const ev = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, 'clipboardData', { value: { files, items: [] } });
+        await act(async () => target.dispatchEvent(ev));
+        await act(async () => settle());
+        return ev;
+      };
+
+      const ev1 = await dispatchPaste(tree, [file('pasted.txt', 4)]);
+      expect(ev1.defaultPrevented).toBe(true);
+      expect(uploads()).toEqual([['/home/u/src/sub/pasted.txt', false]]);
+
+      // Focusing a file row pastes into its parent directory (/home/u/src).
+      FakeUpload.reset();
+      await act(async () => host.querySelector<HTMLElement>('.files-row[data-path="/home/u/src/a.txt"]')!.click());
+      await act(async () => settle());
+      await dispatchPaste(tree, [file('sibling.txt', 4)]);
+      expect(uploads()).toEqual([['/home/u/src/sibling.txt', false]]);
+
+      // Pasting inside an inline edit input does not trigger file upload.
+      FakeUpload.reset();
+      await act(async () => tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true })));
+      const input = host.querySelector<HTMLInputElement>('.files-row input')!;
+      const evInput = await dispatchPaste(input, [file('ignored.txt', 4)]);
+      expect(evInput.defaultPrevented).toBe(false);
+      expect(uploads()).toEqual([]);
+
+      // View only ignores file paste.
+      await act(async () => useStore.getState().setViewOnly(true));
+      const evRo = await dispatchPaste(tree, [file('ro.txt', 4)]);
+      expect(evRo.defaultPrevented).toBe(false);
+      expect(uploads()).toEqual([]);
+
+      // Earlier in-app copy does not block pasting newly copied OS files via Cmd/Ctrl+V.
+      await act(async () => useStore.getState().setViewOnly(false));
+      FakeUpload.reset();
+      await act(async () => useTree.setState({ clipboard: { m: 'm', paths: ['/home/u/src/a.txt'], cut: false } }));
+      const keyV = new KeyboardEvent('keydown', { key: 'v', metaKey: true, ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => tree.dispatchEvent(keyV));
+      expect(keyV.defaultPrevented).toBe(false);
+      await dispatchPaste(tree, [file('os-newer.txt', 4)]);
+      expect(uploads()).toEqual([['/home/u/src/os-newer.txt', false]]);
+
+      // In-app copy event writes marker so an older OS file copy does not shadow it.
+      FakeUpload.reset();
+      const written: Record<string, string> = {};
+      const copyEv = new Event('copy', { bubbles: true, cancelable: true });
+      Object.defineProperty(copyEv, 'clipboardData', {
+        value: {
+          setData: (type: string, val: string) => {
+            written[type] = val;
+          },
+        },
+      });
+      await act(async () => tree.dispatchEvent(copyEv));
+      expect(copyEv.defaultPrevented).toBe(true);
+      const markerTypes = Object.keys(written);
+      expect(markerTypes.length).toBe(1);
+
+      const pasteWithMarker = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(pasteWithMarker, 'clipboardData', {
+        value: { types: [...markerTypes, 'Files'], files: [file('stale-os.txt', 4)], items: [] },
+      });
+      await act(async () => tree.dispatchEvent(pasteWithMarker));
+      await act(async () => settle());
+      expect(pasteWithMarker.defaultPrevented).toBe(true);
+      expect(uploads()).toEqual([]);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+});
+
+describe('dragging rows out of the page', () => {
+  it('downloads a file as itself and anything else as a zip', () => {
+    const isDir = (p: string) => p.endsWith('dir');
+    const url = (paths: string[]) => dragOutUrl('m', paths, isDir)!;
+    expect(url(['/r/a:b.txt'])).toBe(`application/octet-stream:a_b.txt:${location.origin}/api/m/m/download?path=%2Fr%2Fa%3Ab.txt`);
+    expect(url(['/r/dir']).split(':')[1]).toBe('dir.zip');
+    expect(url(['/r/x/a', '/r/y/b']).split(':')[1]).toBe('r.zip');
+    expect(url(['/a', '/b']).split(':')[1]).toBe('download.zip');
+  });
+});

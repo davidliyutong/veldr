@@ -174,6 +174,34 @@ function makeAiHub(o: {
   };
 }
 
+async function waitAllModelsInstalled(h: ReturnType<typeof makeAiHub>): Promise<void> {
+  let done = false;
+  let checking = false;
+  const check = () => {
+    if (done || checking) return;
+    checking = true;
+    void h
+      .request('GET', '/api/p/ai/models')
+      .then((r) => r.json() as Promise<{ models: Array<{ state: string }> }>)
+      .then((j) => {
+        if (j.models.length > 0 && j.models.every((m) => m.state === 'installed')) done = true;
+      })
+      .finally(() => {
+        checking = false;
+      });
+  };
+  const off = h.registry.onChange(check);
+  try {
+    check();
+    await waitFor('models installed', () => {
+      if (!done) check();
+      return done;
+    });
+  } finally {
+    off();
+  }
+}
+
 const H1 = '1'.repeat(64);
 const C1 = '2'.repeat(64);
 const sampleReviewBody = (extra: Record<string, unknown> = {}) => ({
@@ -1138,15 +1166,18 @@ describe('AI feature routes & security guardrails', () => {
          const m = JSON.parse(l);
          if (m.op === 'hello') process.stdout.write(JSON.stringify({ id: m.id, ok: true, activeBackend: 'metal' }) + '\\n');
          else if (m.op === 'load') process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + '\\n');
+         else if (m.op === 'shutdown') process.exit(0);
          else if (m.op === 'fim' && !m.prefix.includes('HANG')) process.stdout.write(JSON.stringify({ id: m.id, ok: true, text: '42;' }) + '\\n');
-       });`,
+       });
+       rl.on('close', () => process.exit(0));`,
     );
     const speechScript = join(dir, 'speech.ts');
     writeFileSync(
       speechScript,
       `function send(o){const p=Buffer.from(JSON.stringify(o));const h=Buffer.allocUnsafe(5);h.writeUInt32BE(p.length,0);h.writeUInt8(0,4);process.stdout.write(Buffer.concat([h,p]));}
        let b=Buffer.alloc(0);
-       process.stdin.on('data',(c)=>{b=Buffer.concat([b,c]);while(b.length>=5){const n=b.readUInt32BE(0);const k=b.readUInt8(4);if(b.length<5+n)break;const p=b.subarray(5,5+n);b=b.subarray(5+n);if(k===0){const m=JSON.parse(p.toString());if(m.op==='init')send({t:'init',ok:true,activeBackend:'cpu'});else if(m.op==='session.flush')send({t:'final',sid:m.sid,text:'hello dictation'});}}});`,
+       process.stdin.on('data',(c)=>{b=Buffer.concat([b,c]);while(b.length>=5){const n=b.readUInt32BE(0);const k=b.readUInt8(4);if(b.length<5+n)break;const p=b.subarray(5,5+n);b=b.subarray(5+n);if(k===0){const m=JSON.parse(p.toString());if(m.op==='init')send({t:'init',ok:true,activeBackend:'cpu'});else if(m.op==='shutdown')process.exit(0);else if(m.op==='session.flush')send({t:'final',sid:m.sid,text:'hello dictation'});}}});
+       process.stdin.on('end',()=>process.exit(0));`,
     );
 
     const h = makeAiHub({
@@ -1157,7 +1188,7 @@ describe('AI feature routes & security guardrails', () => {
         llamaArgs: ['run', llamaScript],
         speechBin: process.execPath,
         speechArgs: ['run', speechScript],
-        limits: { timeoutMs: { commit: 45_000, review: 60_000, explain: 30_000, translate: 30_000, polish: 25_000, complete: 1500 } },
+        limits: { timeoutMs: { commit: 45_000, review: 60_000, explain: 30_000, translate: 30_000, polish: 25_000, complete: 100 } },
         fetch: async (url) => {
           const map: Record<string, Buffer> = {
             'https://example.test/fim': fimBytes,
@@ -1175,12 +1206,7 @@ describe('AI feature routes & security guardrails', () => {
         const r = await h.request('POST', `/api/p/ai/models/${id}/install`);
         expect(r.status).toBe(202);
       }
-      for (let i = 0; i < 100; i++) {
-        const r = await h.request('GET', '/api/p/ai/models');
-        const j = (await r.json()) as { models: Array<{ state: string }> };
-        if (j.models.every((m) => m.state === 'installed')) break;
-        await new Promise((res) => setTimeout(res, 10));
-      }
+      await waitAllModelsInstalled(h);
 
       // The model is not loaded yet: the first request starts loading it
       // and answers at once (warming); once loaded, completions run.
@@ -1190,13 +1216,24 @@ describe('AI feature routes & security guardrails', () => {
       expect(cold.status).toBe(503);
       expect(await cold.json()).toMatchObject({ error: 'warming' });
       let comp: Response | undefined;
-      for (let i = 0; i < 100; i++) {
-        comp = await h.request('POST', '/api/p/ai/run', {
-          body: JSON.stringify({ task: 'complete', prefix: 'const answer = ', suffix: '', multiline: false }),
-        });
-        if (comp.status !== 503) break;
-        await new Promise((res) => setTimeout(res, 20));
-      }
+      let compPending = false;
+      await waitFor('fim warmed and completed', () => {
+        if (comp && comp.status !== 503) return true;
+        if (!compPending) {
+          compPending = true;
+          void h
+            .request('POST', '/api/p/ai/run', {
+              body: JSON.stringify({ task: 'complete', prefix: 'const answer = ', suffix: '', multiline: false }),
+            })
+            .then((r) => {
+              if (r.status !== 503) comp = r;
+            })
+            .finally(() => {
+              compPending = false;
+            });
+        }
+        return false;
+      });
       expect(comp!.status).toBe(200);
       const compBody = (await comp!.json()) as { completionId?: string };
       expect(compBody).toMatchObject({ task: 'complete', text: '42;', modelVersion: 'qwen2.5-coder-1.5b-fim@v1', provider: 'local' });
@@ -1376,9 +1413,10 @@ describe('AI feature routes & security guardrails', () => {
          const m = JSON.parse(l);
          if (m.op === 'hello') process.stdout.write(JSON.stringify({ id: m.id, ok: true, activeBackend: 'cpu' }) + '\\n');
          else if (m.op === 'load') process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + '\\n');
+         else if (m.op === 'shutdown') process.exit(0);
          else if (m.op === 'cancel') {
-           const t = timers.get(m.target);
-           if (t) { clearInterval(t); timers.delete(m.target); }
+           const t = timers.get(m.id);
+           if (t) { clearInterval(t); timers.delete(m.id); }
          } else if (m.op === 'fim') {
            const prefix = String(m.prefix ?? '');
            if (prefix.startsWith('HOLD:')) {
@@ -1395,7 +1433,8 @@ describe('AI feature routes & security guardrails', () => {
              process.stdout.write(JSON.stringify({ id: m.id, ok: true, text: 'fast:' + prefix }) + '\\n');
            }
          }
-       });`,
+       });
+       rl.on('close', () => process.exit(0));`,
     );
 
     const h = makeAiHub({
@@ -1412,21 +1451,26 @@ describe('AI feature routes & security guardrails', () => {
     try {
       // Install and warm the FIM model.
       expect((await h.request('POST', '/api/p/ai/models/qwen2.5-coder-1.5b-fim/install')).status).toBe(202);
-      for (let i = 0; i < 200; i++) {
-        const j = (await (await h.request('GET', '/api/p/ai/models')).json()) as { models: Array<{ state: string }> };
-        if (j.models.every((m) => m.state === 'installed')) break;
-        await new Promise((res) => setTimeout(res, 10));
-      }
+      await waitAllModelsInstalled(h);
       await h.request('POST', '/api/p/ai/complete/warm');
       let warmed = false;
-      for (let i = 0; i < 200; i++) {
-        const r = await h.request('POST', '/api/p/ai/complete/warm');
-        if (((await r.json()) as { state: string }).state === 'ready') {
-          warmed = true;
-          break;
+      let warmChecking = false;
+      await waitFor('fim warmed', () => {
+        if (warmed) return true;
+        if (!warmChecking) {
+          warmChecking = true;
+          void h
+            .request('POST', '/api/p/ai/complete/warm')
+            .then((r) => r.json() as Promise<{ state: string }>)
+            .then((j) => {
+              if (j.state === 'ready') warmed = true;
+            })
+            .finally(() => {
+              warmChecking = false;
+            });
         }
-        await new Promise((res) => setTimeout(res, 15));
-      }
+        return false;
+      });
       expect(warmed).toBe(true);
 
       // Invalid sessionId (empty/whitespace or >128 chars) -> 400 bad_request.
@@ -1603,6 +1647,7 @@ describe('AI feature routes & security guardrails', () => {
          const m = JSON.parse(l);
          if (m.op === 'hello') process.stdout.write(JSON.stringify({ id: m.id, ok: true, activeBackend: 'cpu' }) + '\\n');
          else if (m.op === 'load') process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + '\\n');
+         else if (m.op === 'shutdown') process.exit(0);
          else if (m.op === 'generate') {
            const user = String(m.user ?? '');
            const pid = /hunkId=(p\\d+_\\w+)/.exec(user)?.[1];
@@ -1611,7 +1656,8 @@ describe('AI feature routes & security guardrails', () => {
              : 'local text ok';
            process.stdout.write(JSON.stringify({ id: m.id, ok: true, text, inputTokens: 12, outputTokens: 8 }) + '\\n');
          }
-       });`,
+       });
+       rl.on('close', () => process.exit(0));`,
     );
 
     const seenPrompts: Array<{ url: string; system: string; user: string }> = [];
@@ -1721,11 +1767,7 @@ describe('AI feature routes & security guardrails', () => {
     try {
       // Install local text model.
       expect((await h.request('POST', '/api/p/ai/models/qwen2.5-1.5b-instruct/install')).status).toBe(202);
-      for (let i = 0; i < 200; i++) {
-        const j = (await (await h.request('GET', '/api/p/ai/models')).json()) as { models: Array<{ state: string }> };
-        if (j.models.every((m) => m.state === 'installed')) break;
-        await new Promise((res) => setTimeout(res, 10));
-      }
+      await waitAllModelsInstalled(h);
 
       const matrix = [
         { label: 'openai', purpose: 'openai/gpt-5-mini' },

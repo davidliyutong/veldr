@@ -102,11 +102,14 @@ case "$JOB" in
     run_act e2e "$EXT_IMAGE" "--init --network host" "$@"
     ;;
   all)
-    "$0" native
-    "$0" check
-    "$0" integration
-    "$0" desktop-linux
-    "$0" cross-compile
+    fail=0
+    for j in native check integration cross-compile desktop-linux; do
+      if ! "$0" "$j"; then
+        echo "==> ci-local: job $j FAILED" >&2
+        fail=1
+      fi
+    done
+    exit "$fail"
     ;;
   *)
     echo "usage: $0 [native|check|integration|desktop|e2e|cross-compile|all] [act args...]" >&2

@@ -299,49 +299,52 @@ describe('stop', () => {
     expect(await refused({ port: 3000, pid: 4242 })).toBe('stale');
   });
 
-  test.skipIf(process.platform === 'win32')('stops a real listening child process discovered by OS port listing', async () => {
-    const script = `
+  test.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')(
+    'stops a real listening child process discovered by OS port listing',
+    async () => {
+      const script = `
       const net = require('node:net');
       const s = net.createServer();
       s.listen(0, '127.0.0.1', () => {
         process.stdout.write(JSON.stringify({ port: s.address().port, pid: process.pid }) + '\\n');
       });
     `;
-    const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
-    children.push(child);
-    let exited = false;
-    child.once('exit', () => {
-      exited = true;
-    });
-    const line = await new Promise<string>((resolve, reject) => {
-      let buf = '';
-      child.stdout!.on('data', (chunk: Buffer) => {
-        buf += chunk.toString();
-        const nl = buf.indexOf('\n');
-        if (nl >= 0) resolve(buf.slice(0, nl));
+      const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+      children.push(child);
+      let exited = false;
+      child.once('exit', () => {
+        exited = true;
       });
-      child.once('exit', (code) => reject(new Error(`child exited early: ${code}`)));
-    });
-    const info = JSON.parse(line) as { port: number; pid: number };
-    r = await rig({ features: [browserMachine()] });
-    const m = machineOf(r.session);
-    const { ports } = await call(m, browserProtocol, 'listening', {});
-    const found = ports.find((p) => p.port === info.port);
-    expect(found?.pid).toBe(info.pid);
-    const stopped = await call(m, browserProtocol, 'stop', { port: info.port, pid: info.pid });
-    expect(stopped.pid).toBe(info.pid);
-    await until(() => exited, 'child to exit', 5000);
-    // Confirm the port refuses connections once the child has exited.
-    const closed = await new Promise<boolean>((resolve) => {
-      const sock = connect({ host: '127.0.0.1', port: info.port });
-      sock.once('connect', () => {
-        sock.destroy();
-        resolve(false);
+      const line = await new Promise<string>((resolve, reject) => {
+        let buf = '';
+        child.stdout!.on('data', (chunk: Buffer) => {
+          buf += chunk.toString();
+          const nl = buf.indexOf('\n');
+          if (nl >= 0) resolve(buf.slice(0, nl));
+        });
+        child.once('exit', (code) => reject(new Error(`child exited early: ${code}`)));
       });
-      sock.once('error', () => resolve(true));
-    });
-    expect(closed).toBe(true);
-  });
+      const info = JSON.parse(line) as { port: number; pid: number };
+      r = await rig({ features: [browserMachine()] });
+      const m = machineOf(r.session);
+      const { ports } = await call(m, browserProtocol, 'listening', {});
+      const found = ports.find((p) => p.port === info.port);
+      expect(found?.pid).toBe(info.pid);
+      const stopped = await call(m, browserProtocol, 'stop', { port: info.port, pid: info.pid });
+      expect(stopped.pid).toBe(info.pid);
+      await until(() => exited, 'child to exit', 5000);
+      // Confirm the port refuses connections once the child has exited.
+      const closed = await new Promise<boolean>((resolve) => {
+        const sock = connect({ host: '127.0.0.1', port: info.port });
+        sock.once('connect', () => {
+          sock.destroy();
+          resolve(false);
+        });
+        sock.once('error', () => resolve(true));
+      });
+      expect(closed).toBe(true);
+    },
+  );
 });
 
 // Self-signed ECDSA P-256 test certificate for loopback TLS probe tests.
@@ -438,8 +441,8 @@ describe('probe', () => {
       features: [
         browserMachine({
           listPorts: async () => listedPorts.map((port) => ({ port })),
-          probeBannerMs: 60,
-          probePortMs: 400,
+          probeBannerMs: 40,
+          probePortMs: 200,
           probeTotalMs: 3_000,
         }),
       ],
@@ -533,19 +536,28 @@ describe('probe', () => {
   });
 
   test('enforces max 64 ports, concurrency limit, and total budget', async () => {
-    let active = 0;
+    const concurrency = 4;
+    const total = 12;
     let peak = 0;
+    let released = 0;
+    let flushing = false;
+    const batch: Socket[] = [];
     const held: number[] = [];
-    for (let i = 0; i < 16; i++) {
+    const flushBatch = () => {
+      flushing = false;
+      for (const s of batch.splice(0)) {
+        released++;
+        s.end('SSH-2.0-Slow\r\n');
+      }
+    };
+    for (let i = 0; i < total; i++) {
       const p = (await rawServer((c) => {
-        active++;
-        if (active > peak) peak = active;
-        setTimeout(() => {
-          c.end('SSH-2.0-Slow\r\n');
-        }, 50);
-        c.once('close', () => {
-          active--;
-        });
+        batch.push(c);
+        if (batch.length > peak) peak = batch.length;
+        if (!flushing && batch.length >= Math.min(concurrency, total - released)) {
+          flushing = true;
+          setTimeout(flushBatch, 0);
+        }
       }))!;
       held.push(p);
     }
@@ -559,17 +571,17 @@ describe('probe', () => {
       features: [
         browserMachine({
           listPorts: async () => [...held, ...extraFake].map((port) => ({ port })),
-          probeBannerMs: 200,
-          probePortMs: 300,
-          probeTotalMs: 2_000,
-          probeConcurrency: 4,
+          probeBannerMs: 1_000,
+          probePortMs: 2_000,
+          probeTotalMs: 5_000,
+          probeConcurrency: concurrency,
         }),
       ],
     });
     const { results } = await call(machineOf(r.session), browserProtocol, 'probe', { ports: held });
     expect(results.length).toBe(held.length);
     expect(peak).toBeGreaterThan(0);
-    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBeLessThanOrEqual(concurrency);
     for (const p of held) {
       expect(results.find((x) => x.port === p)?.protocol).toBe('other');
     }
@@ -603,7 +615,7 @@ describe('probe', () => {
           listPorts: async () => slowPorts.map((port) => ({ port })),
           probeBannerMs: 200,
           probePortMs: 1_500,
-          probeTotalMs: 150,
+          probeTotalMs: 40,
           probeConcurrency: 2,
         }),
       ],

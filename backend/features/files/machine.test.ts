@@ -417,7 +417,7 @@ describe('stat', () => {
     const calls = new Map<string, number>();
     const real = (p: string) => import('node:fs/promises').then((m) => m.stat(p));
     const f = await files({
-      statWaitMs: 100,
+      statWaitMs: 25,
       maxStatting: 8,
       stat: async (p) => {
         calls.set(p, (calls.get(p) ?? 0) + 1);
@@ -451,16 +451,28 @@ describe('stat', () => {
 
   test('briefly queues transient stat bursts beyond max slots instead of returning busy immediately', async () => {
     const real = (p: string) => import('node:fs/promises').then((m) => m.stat(p));
+    let active = 0;
+    let peak = 0;
+    const pending: Array<() => void> = [];
     const f = await files({
       statWaitMs: 2000,
       maxStatting: 2,
       stat: async (p) => {
-        await Bun.sleep(15);
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise<void>((r) => pending.push(r));
+        active--;
         return real(p);
       },
     });
     for (let i = 0; i < 6; i++) write(`${f.home}/q${i}`, `v${i}`);
-    const results = await Promise.all(Array.from({ length: 6 }, (_, i) => f.act('stat', { paths: [`~/q${i}`] }) as Promise<Entry[]>));
+    const all = Promise.all(Array.from({ length: 6 }, (_, i) => f.act('stat', { paths: [`~/q${i}`] }) as Promise<Entry[]>));
+    for (let batch = 0; batch < 3; batch++) {
+      await until(() => pending.length === 2, `stat batch ${batch + 1}`);
+      expect(peak).toBe(2);
+      for (const release of pending.splice(0)) release();
+    }
+    const results = await all;
     expect(results.every((es) => es[0].exists && !es[0].error)).toBe(true);
   });
 });
@@ -472,7 +484,7 @@ describe('find concurrency gate', () => {
     const releases: Array<() => void> = [];
     const f = await files({
       maxFinding: 2,
-      findSlotWaitMs: 60,
+      findSlotWaitMs: 20,
       find: async () => {
         active++;
         peak = Math.max(peak, active);
@@ -505,7 +517,7 @@ describe('find concurrency gate', () => {
     let finds = 0;
     const f = await files({
       maxFinding: 1,
-      findSlotWaitMs: 60,
+      findSlotWaitMs: 20,
       find: async (o) => {
         // The first walk stops waiting for a call that returns later.
         if (finds++ === 0) void o.pending?.track(new Promise<void>((r) => (answer = r)));
@@ -541,7 +553,7 @@ describe('usage', () => {
     const releases: Array<() => void> = [];
     const f = await files({
       maxMeasuring: 1,
-      findSlotWaitMs: 60,
+      findSlotWaitMs: 20,
       measure: async (o) => {
         await new Promise<void>((r) => releases.push(r));
         return {
@@ -573,7 +585,7 @@ describe('usage', () => {
     let walks = 0;
     const f = await files({
       maxMeasuring: 1,
-      findSlotWaitMs: 60,
+      findSlotWaitMs: 20,
       measure: async (o) => {
         // The first walk stops waiting for a call that returns later.
         if (walks++ === 0) void o.pending?.track(new Promise<void>((r) => (answer = r)));
@@ -708,13 +720,17 @@ describe('saving', () => {
     expect(statSync(p).mode & 0o777).toBe(0o444);
   });
 
-  test('a FIFO or a directory is not written, and a FIFO does not hold the save', async () => {
+  test('a directory is not written', async () => {
+    const f = await files();
+    mkdirSync(join(f.home, 'dir'));
+    expect((await f.send('write', { path: join(f.home, 'dir'), force: true }, 'x')).code).toBe('bad_params');
+  });
+
+  extended('a FIFO is not written, and a FIFO does not hold the save', async () => {
     const f = await files();
     const fifo = join(f.home, 'fifo');
     if (Bun.spawnSync(['mkfifo', fifo]).exitCode !== 0) return;
     expect((await f.send('write', { path: fifo, force: true }, 'x')).code).toBe('bad_params');
-    mkdirSync(join(f.home, 'dir'));
-    expect((await f.send('write', { path: join(f.home, 'dir'), force: true }, 'x')).code).toBe('bad_params');
   });
 
   test('a file swapped for a link, or a directory above it swapped for one, after the path was resolved is a conflict, also forced', async () => {

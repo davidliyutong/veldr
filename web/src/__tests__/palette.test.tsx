@@ -63,7 +63,9 @@ describe('palette', () => {
     expect(items().length).toBeGreaterThan(5);
     expect(items().length).toBeLessThan(60);
     expect(items()[0].getAttribute('aria-setsize')).toBe('250');
-    const page = (n: number) => Array.from({ length: n }, () => key('PageDown')).reduce((a, b) => a.then(() => b), Promise.resolve());
+    const page = async (n: number) => {
+      for (let i = 0; i < n; i++) await key('PageDown');
+    };
     await page(1);
     const step = Number(host.querySelector('.palette-item.sel')!.getAttribute('aria-posinset')) - 1;
     expect(step).toBeGreaterThan(1);

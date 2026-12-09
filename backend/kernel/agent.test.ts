@@ -175,13 +175,17 @@ describe('agent actions', () => {
 
   // A signal that ends before the reply ends the call with its reason.
   test('aborted', async () => {
-    const { m } = await connected(() => {});
+    const received = Promise.withResolvers<void>();
+    const { m } = await connected(() => {
+      received.resolve();
+    });
     const ac = new AbortController();
     const p = call(m, proto, 'strict', {}, { signal: ac.signal }).then(
       () => null,
       (e: Error) => e,
     );
-    setTimeout(() => ac.abort(), 20);
+    await received.promise;
+    ac.abort();
     const err = await p;
     expect(err).not.toBeInstanceOf(Fail);
     expect(err?.name).toBe('AbortError');

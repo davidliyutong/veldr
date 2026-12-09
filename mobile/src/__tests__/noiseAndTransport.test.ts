@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { generateX25519KeyPair } from '../../../backend/shared/proto/hublink/crypto.ts';
 import { FrameFlag, FrameType, decodeFrame, encodeFrame } from '../../../backend/shared/proto/hublink/frame.ts';
 import { createMemoryTransportPair } from '../../../backend/shared/proto/hublink/memory.ts';
@@ -30,6 +30,7 @@ class MockWebSocket implements BrowserWebSocketLike {
   onmessage: ((ev: { data: unknown }) => void) | null = null;
   readonly sent: Array<ArrayBuffer | ArrayBufferView | string> = [];
   closedReason?: string;
+  private readonly sentWaiters: Array<{ count: number; resolve: () => void }> = [];
 
   open(): void {
     this.readyState = 1;
@@ -42,6 +43,19 @@ class MockWebSocket implements BrowserWebSocketLike {
 
   send(data: ArrayBuffer | ArrayBufferView | string): void {
     this.sent.push(data);
+    for (let i = this.sentWaiters.length - 1; i >= 0; i--) {
+      if (this.sent.length >= this.sentWaiters[i]!.count) {
+        const w = this.sentWaiters.splice(i, 1)[0]!;
+        w.resolve();
+      }
+    }
+  }
+
+  waitForSent(count: number): Promise<void> {
+    if (this.sent.length >= count) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.sentWaiters.push({ count, resolve });
+    });
   }
 
   close(_code?: number, reason?: string): void {
@@ -98,6 +112,7 @@ class MockPeerConnection implements BrowserPeerConnectionLike {
   readonly channels = new Map<string, MockDataChannel>();
   readonly iceServers: unknown;
   readonly remoteCandidates: unknown[] = [];
+  private readonly candidateWaiters: Array<{ count: number; resolve: () => void }> = [];
   remoteDesc: { type: string; sdp?: string } | null = null;
   offerCalls: Array<{ iceRestart?: boolean }> = [];
   closed = false;
@@ -125,6 +140,19 @@ class MockPeerConnection implements BrowserPeerConnectionLike {
 
   async addIceCandidate(candidate: { candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null }): Promise<void> {
     this.remoteCandidates.push(candidate);
+    for (let i = this.candidateWaiters.length - 1; i >= 0; i--) {
+      if (this.remoteCandidates.length >= this.candidateWaiters[i]!.count) {
+        const w = this.candidateWaiters.splice(i, 1)[0]!;
+        w.resolve();
+      }
+    }
+  }
+
+  waitForRemoteCandidates(count: number): Promise<void> {
+    if (this.remoteCandidates.length >= count) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.candidateWaiters.push({ count, resolve });
+    });
   }
 
   close(): void {
@@ -140,6 +168,10 @@ async function openMockRtc(
   extra: { readonly iceRestartAfterMs?: number; readonly iceRestartTimeoutMs?: number } = {},
 ) {
   const calls: string[] = [];
+  let resolveRevoke!: () => void;
+  const revokedPromise = new Promise<void>((r) => {
+    resolveRevoke = r;
+  });
   const lease = (renewedCount: number) => ({
     id: 'lease_1',
     accountId: 'acc_1',
@@ -172,14 +204,22 @@ async function openMockRtc(
       if (url.endsWith('/v1/leases/lease_1/renew')) {
         return renew ? renew() : new Response(JSON.stringify({ lease: lease(1), ttlMs: MAX_LEASE_TTL_MS }), { status: 200 });
       }
-      if (url.endsWith('/v1/leases/lease_1/revoke')) return new Response(null, { status: 204 });
+      if (url.endsWith('/v1/leases/lease_1/revoke')) {
+        resolveRevoke();
+        return new Response(null, { status: 204 });
+      }
       return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
     },
   });
   let pc!: MockPeerConnection;
   let signalWs!: MockWebSocket;
+  let resolveWsCreated!: () => void;
+  const wsCreated = new Promise<void>((r) => {
+    resolveWsCreated = r;
+  });
   const out = {
     calls,
+    revokedPromise,
     revokedReason: null as string | null,
     closeReason: null as string | null,
   };
@@ -195,15 +235,16 @@ async function openMockRtc(
     },
     createWebSocket: () => {
       signalWs = new MockWebSocket();
+      resolveWsCreated();
       return signalWs;
     },
     onRevoked: (reason) => {
       out.revokedReason = reason;
     },
   });
-  await new Promise((r) => setTimeout(r, 5));
+  await wsCreated;
   signalWs.open();
-  await new Promise((r) => setTimeout(r, 5));
+  await signalWs.waitForSent(1);
   signalWs.deliver(JSON.stringify({ type: 'answer', sessionId: 'sess_rtc_1', sdp: 'v=0\r\ns=hub-answer\r\n' }));
   for (const dc of pc.channels.values()) dc.open();
   pc.connectionState = 'connected';
@@ -381,7 +422,7 @@ describe('Browser Noise IK Client & Hub Static Public Key Pinning', () => {
     const serverPromise = acceptServerSession(serverL0, {
       staticKeyPair: hubStatic,
       hello: { proto: { min: 1, max: 1 }, api: { min: 1, max: 1 }, caps: ['mobile.v1'], build: 'hub/1.0' },
-      rejectCloseDelayMs: 10,
+      rejectCloseDelayMs: 0,
       lookupDevice: () => ({ status: 'revoked', deviceId: 'dev_revoked' }),
     }).catch((e: unknown) => e);
 
@@ -504,6 +545,10 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
 
     let pc!: MockPeerConnection;
     let signalWs!: MockWebSocket;
+    let resolveWsCreated!: () => void;
+    const wsCreated = new Promise<void>((r) => {
+      resolveWsCreated = r;
+    });
     let revokedReason: string | null = null;
     let closeReason: string | null = null;
 
@@ -520,6 +565,7 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
       },
       createWebSocket: () => {
         signalWs = new MockWebSocket();
+        resolveWsCreated();
         return signalWs;
       },
       onRevoked: (reason) => {
@@ -527,8 +573,8 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
       },
     });
 
-    // Wait a tick for signaling ticket fetch & PC creation
-    await new Promise((r) => setTimeout(r, 10));
+    // Wait for signaling ticket fetch & PC creation
+    await wsCreated;
     expect(pc).toBeDefined();
     expect(pc.channels.size).toBe(3);
     expect([...pc.channels.keys()].sort()).toEqual(['bulk', 'control', 'events']);
@@ -538,7 +584,7 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
 
     // Open signaling socket and simulate Cloud welcome + Hub answer + remote ICE
     signalWs.open();
-    await new Promise((r) => setTimeout(r, 10));
+    await signalWs.waitForSent(1);
     const sentOffer = JSON.parse(String(signalWs.sent[0])) as { type: string; sessionId: string; sdp: string };
     expect(sentOffer.type).toBe('offer');
     expect(sentOffer.sessionId).toBe('sess_rtc_1');
@@ -607,7 +653,7 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
     expect(rig.closeReason).toBe('lease_expired');
     expect(rig.revokedReason).toBeNull();
     expect(rig.pc.closed).toBe(true);
-    await new Promise((r) => setTimeout(r, 0));
+    await rig.revokedPromise;
     expect(rig.calls.some((u) => u.endsWith('/v1/leases/lease_1/revoke'))).toBe(true);
   });
 
@@ -626,32 +672,29 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
   });
 
   it('restarts ICE once the connection stays disconnected, and ends the transport when that cannot help', async () => {
-    // What the timers lead to, waited for as long as a loaded machine takes.
-    const until = async (check: () => boolean) => {
-      const deadline = performance.now() + 5000;
-      while (!check()) {
-        if (performance.now() > deadline) throw new Error('timed out');
-        await new Promise((r) => setTimeout(r, 5));
-      }
-    };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     // Back on its own path: the restart renegotiates and the transport stays.
     const back = await openMockRtc(undefined, { iceRestartAfterMs: 10, iceRestartTimeoutMs: 40 });
     back.pc.connectionState = 'disconnected';
     back.pc.onconnectionstatechange?.({});
-    await until(() => back.signalWs.sent.filter((m) => (JSON.parse(String(m)) as { type: string }).type === 'offer').length === 2);
+    await vi.advanceTimersByTimeAsync(10);
+    await back.signalWs.waitForSent(2);
     expect(back.pc.offerCalls.some((c) => c.iceRestart === true)).toBe(true);
     const restartOffer = back.signalWs.sent.map((m) => JSON.parse(String(m)) as { type: string }).filter((m) => m.type === 'offer');
     expect(restartOffer).toHaveLength(2);
     back.pc.connectionState = 'connected';
     back.pc.onconnectionstatechange?.({});
-    await new Promise((r) => setTimeout(r, 60));
+    await vi.advanceTimersByTimeAsync(60);
     expect(back.closeReason).toBeNull();
+    back.rtc.close('test done');
 
     // The restart does not connect in time: the transport ends, the caller connects anew.
     const stuck = await openMockRtc(undefined, { iceRestartAfterMs: 10, iceRestartTimeoutMs: 20 });
     stuck.pc.connectionState = 'disconnected';
     stuck.pc.onconnectionstatechange?.({});
-    await until(() => stuck.closeReason !== null);
+    await vi.advanceTimersByTimeAsync(10);
+    await stuck.signalWs.waitForSent(2);
+    await vi.advanceTimersByTimeAsync(20);
     expect(stuck.closeReason).toBe('ice_restart_failed');
 
     // Without the signaling socket there is no restart: the transport ends.
@@ -661,7 +704,7 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
     expect(alone.closeReason).toBeNull();
     alone.pc.connectionState = 'disconnected';
     alone.pc.onconnectionstatechange?.({});
-    await until(() => alone.closeReason !== null);
+    await vi.advanceTimersByTimeAsync(10);
     expect(alone.closeReason).toBe('rtc_disconnected');
     expect(alone.pc.offerCalls.some((c) => c.iceRestart === true)).toBe(false);
   });
@@ -731,6 +774,10 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
     });
 
     const mockWs = new MockWebSocket();
+    let resolveWsCreated!: () => void;
+    const wsCreated = new Promise<void>((r) => {
+      resolveWsCreated = r;
+    });
     let resolveRemoteDesc!: () => void;
     let pc!: MockPeerConnection;
 
@@ -740,7 +787,10 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
       deviceId: 'dev_ice',
       sessionId: 'rtc_order_test',
       connectTimeoutMs: 5_000,
-      createWebSocket: () => mockWs,
+      createWebSocket: () => {
+        resolveWsCreated();
+        return mockWs;
+      },
       createPeerConnection: (cfg) => {
         pc = new MockPeerConnection(cfg);
         pc.setLocalDescription = async () => {
@@ -770,9 +820,9 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
       },
     });
 
-    await new Promise((r) => setTimeout(r, 10));
+    await wsCreated;
     mockWs.open();
-    await new Promise((r) => setTimeout(r, 10));
+    await mockWs.waitForSent(3);
 
     // Verify `offer` was sent BEFORE any local `ice` frames!
     const sentTypes = mockWs.sent.map((raw) => (JSON.parse(String(raw)) as { type: string }).type);
@@ -803,7 +853,7 @@ describe('Browser WSS & WebRTC L0 Transport Adapters', () => {
     expect(pc.remoteCandidates).toHaveLength(0);
 
     resolveRemoteDesc();
-    await new Promise((r) => setTimeout(r, 10));
+    await pc.waitForRemoteCandidates(2);
 
     // Both buffered remote candidates MUST now have been flushed in order!
     expect(pc.remoteCandidates).toHaveLength(2);

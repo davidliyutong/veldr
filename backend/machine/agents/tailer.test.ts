@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, closeSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { posix } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { SafeFileTailer, isWithinRoot, openContainedRegular } from './tailer.ts';
 
 function tempRoot(prefix = 'tailer-'): { dir: string; cleanup: () => void } {
@@ -22,7 +23,7 @@ describe('SafeFileTailer & openContainedRegular', () => {
     expect(isWithinRoot('/a', '/a/b')).toBe(false);
   });
 
-  test('openContainedRegular opens owned regular files and refuses symlinks, parent-dir escapes, wrong uid, dirs, and FIFOs', () => {
+  test('openContainedRegular opens owned regular files and refuses symlinks, parent-dir escapes, wrong uid, and dirs', () => {
     const t = tempRoot();
     const outside = tempRoot('tailer-out-');
     const uid = process.getuid!();
@@ -44,11 +45,6 @@ describe('SafeFileTailer & openContainedRegular', () => {
 
       // Directory is rejected.
       expect(openContainedRegular(sub, [root], uid)).toBeNull();
-
-      // FIFO is rejected without blocking.
-      const fifo = posix.join(sub, 'pipe.jsonl');
-      mkfifo(fifo);
-      expect(openContainedRegular(fifo, [root], uid)).toBeNull();
 
       // Leaf symlink to outside file is rejected.
       const secret = posix.join(outside.dir, 'secret.jsonl');
@@ -75,6 +71,21 @@ describe('SafeFileTailer & openContainedRegular', () => {
     } finally {
       t.cleanup();
       outside.cleanup();
+    }
+  });
+
+  extended('openContainedRegular refuses FIFOs without blocking', () => {
+    const t = tempRoot();
+    const uid = process.getuid!();
+    try {
+      const root = posix.join(t.dir, 'root');
+      const sub = posix.join(root, 'brain', 'sess-1');
+      mkdirSync(sub, { recursive: true, mode: 0o700 });
+      const fifo = posix.join(sub, 'pipe.jsonl');
+      mkfifo(fifo);
+      expect(openContainedRegular(fifo, [root], uid)).toBeNull();
+    } finally {
+      t.cleanup();
     }
   });
 

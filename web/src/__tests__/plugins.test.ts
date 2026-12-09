@@ -17,7 +17,6 @@ import { resetAccessForTests, useAccess, type CallerCapabilities } from '../acce
 import {
   activePanels,
   activePlugins,
-  allPlugins,
   definePlugins,
   describeView,
   newTabGroups,
@@ -36,7 +35,8 @@ import { fakeSettingsApi } from './fakeSettings';
 import { NewTabGroup, type NewTabItem, type PluginDef } from '../plugins/api';
 import { FILES_PLUGIN, SCRATCH_KIND } from '../plugins/files/view';
 import { WHITEBOARD_PLUGIN } from '../plugins/whiteboard/view';
-import '../plugins';
+import { appPlugins } from '../plugins';
+import { withPlugins } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -75,11 +75,10 @@ const setValue = (key: string, value: boolean) =>
 describe('plugins', () => {
   let host: HTMLDivElement;
   let root: Root;
-  const saved = [...allPlugins()];
+  withPlugins([files, git]);
 
   beforeEach(() => {
     fakeSettingsApi();
-    definePlugins([files, git]);
     useSettings.setState({ values: {} });
     useStore.getState().setPanel(undefined);
     host = document.createElement('div');
@@ -91,7 +90,6 @@ describe('plugins', () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
-    definePlugins(saved);
     vi.unstubAllGlobals();
   });
 
@@ -122,7 +120,7 @@ describe('plugins', () => {
   });
 
   it('are on unless their setting is false; the built-in ones are listed', () => {
-    expect(saved.map((p) => p.id)).toEqual([
+    expect(appPlugins.map((p) => p.id)).toEqual([
       'transfers',
       'pdf',
       'gui',
@@ -147,7 +145,7 @@ describe('plugins', () => {
     expect(pluginOn(git)).toBe(false);
     expect(activePanels().map((p) => p.id)).toEqual(['files']);
     // A plugin with a setting of its own, and one that is always on.
-    const gui = saved.find((p) => p.id === 'gui')!;
+    const gui = appPlugins.find((p) => p.id === 'gui')!;
     setValue('gui.enabled', false);
     expect(pluginOn(gui)).toBe(false);
     expect(pluginSwitch(gui)).toBe(false);
@@ -158,7 +156,7 @@ describe('plugins', () => {
     }));
     expect(pluginOn(gui)).toBe(true);
     expect(pluginSwitch(gui)).toBe(false);
-    expect(pluginOn(saved.find((p) => p.id === 'transfers')!)).toBe(true);
+    expect(pluginOn(appPlugins.find((p) => p.id === 'transfers')!)).toBe(true);
     expect(() => definePlugins([files, files])).toThrow();
   });
 
@@ -422,14 +420,14 @@ describe('plugins', () => {
   });
 
   it('shows the scratchpad and the whiteboard together in the new-tab menu, before and after their plugins load', async () => {
-    definePlugins(saved);
+    definePlugins([...appPlugins]);
     const group = () =>
       newTabGroups('local')
         .find((g) => g.some((i) => i.id === SCRATCH_KIND))
         ?.map((i) => i.id);
     expect(group()).toEqual([SCRATCH_KIND, WHITEBOARD_PLUGIN]);
     const [{ filesPlugin }, { whiteboardPlugin }] = await Promise.all([import('../plugins/files'), import('../plugins/whiteboard')]);
-    definePlugins(saved.map((p) => (p.id === FILES_PLUGIN ? filesPlugin : p.id === WHITEBOARD_PLUGIN ? whiteboardPlugin : p)));
+    definePlugins(appPlugins.map((p) => (p.id === FILES_PLUGIN ? filesPlugin : p.id === WHITEBOARD_PLUGIN ? whiteboardPlugin : p)));
     expect(group()).toEqual([SCRATCH_KIND, WHITEBOARD_PLUGIN]);
   });
 });

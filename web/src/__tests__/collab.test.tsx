@@ -12,12 +12,10 @@ import { duration } from '../ui/time';
 import { locale, t } from '../i18n';
 import { useRevealable } from '../plugins/files/ops';
 import { definePlugins } from '../plugins/registry';
-import type { PluginDef } from '../plugins/api';
 import { useAccess } from '../access';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { stubPlugin } from './fixtures';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -113,7 +111,6 @@ describe('collab web plugin', () => {
     useTerms.setState({ machines: {} });
     useRevealable.setState({}, true);
     useAccess.setState({ capabilities: null });
-    definePlugins([]);
   });
 
   it('has complete English and Chinese i18n keys with no empty values', () => {
@@ -554,7 +551,7 @@ describe('collab web plugin', () => {
   it("shows the managed config repository and a node's active copy in Finder or the file explorer", async () => {
     useStore.setState({ machines: MACHINES as never, order: ['local', 'gpu'], machineId: 'local' });
     useAccess.setState({ loaded: true, rev: 1, capabilities: { canAdmin: true } as never });
-    definePlugins([{ id: 'files', title: 'files.title' } as PluginDef]);
+    definePlugins([stubPlugin('files', { title: 'files.title' })]);
     const repo = '/Users/me/.app/collab-config';
     const activePath = '/home/me/.app/collab-config/versions/v1-abc';
     const calls: Array<{ url: string; method?: string; body?: unknown }> = [];

@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -25,6 +24,43 @@ async function makeTarGz(files: Record<string, Uint8Array | string>): Promise<Ui
   return await new Bun.Archive(files, { compress: 'gzip' }).bytes();
 }
 
+/** Builds a POSIX ustar `.tar.gz` archive supporting regular files and symlinks without spawning `tar`. */
+function makeTarGzEntries(entries: Array<{ name: string; content?: Uint8Array | string; symlink?: string }>): Uint8Array {
+  const blocks: Uint8Array[] = [];
+  for (const e of entries) {
+    const hdr = new Uint8Array(512);
+    const data =
+      e.symlink !== undefined
+        ? new Uint8Array(0)
+        : typeof e.content === 'string'
+          ? Buffer.from(e.content)
+          : (e.content ?? new Uint8Array(0));
+    const put = (off: number, s: string) => hdr.set(Buffer.from(s, 'utf8'), off);
+    put(0, e.name);
+    put(100, e.symlink !== undefined ? '0000777\0' : '0000755\0');
+    put(108, '0000000\0');
+    put(116, '0000000\0');
+    put(124, data.byteLength.toString(8).padStart(11, '0') + '\0');
+    put(136, '00000000000\0');
+    put(148, '        ');
+    put(156, e.symlink !== undefined ? '2' : '0');
+    if (e.symlink !== undefined) put(157, e.symlink);
+    put(257, 'ustar\0');
+    put(263, '00');
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i]!;
+    put(148, sum.toString(8).padStart(6, '0') + '\0 ');
+    blocks.push(hdr);
+    if (data.byteLength > 0) {
+      const padded = new Uint8Array(Math.ceil(data.byteLength / 512) * 512);
+      padded.set(data);
+      blocks.push(padded);
+    }
+  }
+  blocks.push(new Uint8Array(1024));
+  return Bun.gzipSync(Buffer.concat(blocks));
+}
+
 function makeFakeRelease(platform: AiRuntimePlatform, bytes: Uint8Array, name?: string): AiRuntimeRelease {
   const ext = platform.startsWith('windows-') ? 'zip' : 'tar.gz';
   const fileName = name ?? `${SLUG}-ai-runtime-${platform}.${ext}`;
@@ -39,11 +75,10 @@ function makeFakeRelease(platform: AiRuntimePlatform, bytes: Uint8Array, name?: 
 
 function makeStreamFetch(
   bytes: Uint8Array,
-  opts: { chunkSize?: number; delayMs?: number; contentLength?: number; status?: number } = {},
+  opts: { chunkSize?: number; gate?: Promise<void>; contentLength?: number; status?: number } = {},
 ): { fetch: FetchLike; calls: string[] } {
   const calls: string[] = [];
   const chunkSize = opts.chunkSize ?? 64;
-  const delayMs = opts.delayMs ?? 0;
   const fn: FetchLike = async (input, init) => {
     const url = String(input);
     calls.push(url);
@@ -53,12 +88,17 @@ function makeStreamFetch(
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         try {
+          let first = true;
           for (let i = 0; i < bytes.byteLength; i += chunkSize) {
             if (init?.signal?.aborted) {
               controller.error(new Error('aborted'));
               return;
             }
-            if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+            if (!first && opts.gate) {
+              const aborted = new Promise<void>((resolve) => init?.signal?.addEventListener('abort', () => resolve(), { once: true }));
+              await Promise.race([opts.gate, aborted]);
+            }
+            first = false;
             if (init?.signal?.aborted) {
               controller.error(new Error('aborted'));
               return;
@@ -202,7 +242,8 @@ describe('Hub AI RuntimeManager & manifest', () => {
     try {
       const archive = await makeTarGz({ [`${SLUG}-llama-worker`]: 'x'.repeat(2048) });
       const release = makeFakeRelease(TEST_PLAT, archive);
-      const mock = makeStreamFetch(archive, { chunkSize: 32, delayMs: 25 });
+      const gate = Promise.withResolvers<void>();
+      const mock = makeStreamFetch(archive, { chunkSize: 32, gate: gate.promise });
       const mgr = new RuntimeManager({
         runtimeDir: '',
         cacheDir,
@@ -279,15 +320,12 @@ describe('Hub AI RuntimeManager & manifest', () => {
 
   test.skipIf(process.platform === 'win32')('rejects archive containing an escaping symlink and cleans up .tmp', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ai-rt-sym-'));
-    const src = join(root, 'src');
     const cacheDir = join(root, 'cache');
     try {
-      mkdirSync(src, { recursive: true });
-      writeFileSync(join(src, `${SLUG}-llama-worker`), 'bin');
-      symlinkSync('../../../etc/passwd', join(src, 'evil-link'));
-      const tgzPath = join(root, 'evil.tar.gz');
-      execFileSync('tar', ['-C', src, '-czf', tgzPath, '.']);
-      const bytes = readFileSync(tgzPath);
+      const bytes = makeTarGzEntries([
+        { name: `${SLUG}-llama-worker`, content: 'bin' },
+        { name: 'evil-link', symlink: '../../../etc/passwd' },
+      ]);
       const release = makeFakeRelease(TEST_PLAT, bytes);
       const logs: string[] = [];
 

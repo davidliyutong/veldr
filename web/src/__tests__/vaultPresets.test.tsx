@@ -7,16 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
-vi.mock('../lib/files', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../lib/files')>()),
-  listDir: vi.fn(async (_m: string, path: string) => ({
-    dir: { path: path === '~' ? '/home/u' : path, is_dir: true },
-    entries: [],
-  })),
-  formatSize: () => '0 B',
-}));
-
 import { useStore } from '../state/store';
 import { setTermModel, TermModel, terms, useTerms } from '../state/terms';
 import {
@@ -32,8 +22,10 @@ import { t } from '../i18n';
 import * as L from '../term/layout';
 import { TermConnection } from '../term/connection';
 import { inPanel } from './inPanel';
+import { withPlugins } from './fixtures';
 import { actions } from '../actions';
 import { isItem, useMenu } from '../contextMenu';
+import { vaultPlugin } from '../plugins/vault';
 import { VaultPanel } from '../plugins/vault/VaultPanel';
 import {
   endSession,
@@ -49,9 +41,6 @@ import {
 import { en as vaultEn } from '../plugins/vault/i18n/en';
 import { zhCN as vaultZh } from '../plugins/vault/i18n/zh-CN';
 import { newChat } from '../plugins/chat/ops';
-import '../plugins';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const PASS = 'right passphrase';
 const TOKEN = 'tok-presets';
@@ -85,6 +74,7 @@ interface Call {
 }
 
 describe('vault groups, presets and workspace linking UI', () => {
+  withPlugins([vaultPlugin]);
   let host: HTMLDivElement;
   let root: Root;
   let calls: Call[];
@@ -97,8 +87,6 @@ describe('vault groups, presets and workspace linking UI', () => {
   let nextId = 1;
 
   beforeEach(async () => {
-    // The panel's tab and the log's filters are remembered: each test starts afresh.
-    localStorage.clear();
     calls = [];
     nextId = 1;
     locked = false;
@@ -145,6 +133,13 @@ describe('vault groups, presets and workspace linking UI', () => {
       const headers = (init?.headers ?? {}) as Record<string, string>;
       const open = headers['X-Vault-Session'] === TOKEN;
 
+      if (url.startsWith('/api/m/m1/list') && method === 'GET') {
+        const reqPath = new URL(url, 'http://localhost').searchParams.get('path') ?? '/home/u';
+        return json({
+          dir: { name: '', path: reqPath === '~' ? '/home/u' : reqPath, is_dir: true, size: 0, mode: 0, mtime: 0 },
+          entries: [],
+        });
+      }
       if (url === '/api/p/vault' && method === 'GET') {
         return json({
           status: { mode: 'passphrase', locked },
@@ -443,7 +438,10 @@ describe('vault groups, presets and workspace linking UI', () => {
     });
     await act(async () => root.render(createElement(Dialogs)));
 
-    const pending = newWorkspaceDialog('m1', '/srv/app');
+    let pending!: ReturnType<typeof newWorkspaceDialog>;
+    act(() => {
+      pending = newWorkspaceDialog('m1', '/srv/app');
+    });
     await flush();
     const pickerBtn = document.querySelector<HTMLButtonElement>(`.picker-button[aria-label="${t('vault.workspace.presets')}"]`)!;
     expect(pickerBtn.disabled).toBe(false);
@@ -461,15 +459,20 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(await pending).toEqual({ cwd: '/srv/app', label: '', presets: ['p1'], passphrase: PASS });
 
     // When session is closed, picker is disabled in edit dialog.
-    syncVaultWorkspacePresets({
-      variables: [{ name: 'API_KEY' }],
-      presets: [{ id: 'p1', name: 'Prod API', variables: ['API_KEY'], groups: [] }],
-      workspaceLinks: [{ machine: 'm1', workspace: 'ws-1', presets: ['p1'] }],
-      locked: true,
-      session: false,
-      verifyEachAllow: false,
+    act(() => {
+      syncVaultWorkspacePresets({
+        variables: [{ name: 'API_KEY' }],
+        presets: [{ id: 'p1', name: 'Prod API', variables: ['API_KEY'], groups: [] }],
+        workspaceLinks: [{ machine: 'm1', workspace: 'ws-1', presets: ['p1'] }],
+        locked: true,
+        session: false,
+        verifyEachAllow: false,
+      });
     });
-    const edit = editWorkspaceDialog('m1', '/srv/app', 'Backend', 'ws-1');
+    let edit!: ReturnType<typeof editWorkspaceDialog>;
+    act(() => {
+      edit = editWorkspaceDialog('m1', '/srv/app', 'Backend', 'ws-1');
+    });
     await flush();
     const lockedBtn = document.querySelector<HTMLButtonElement>(`.picker-button[aria-label="${t('vault.workspace.presets')}"]`)!;
     expect(lockedBtn.disabled).toBe(true);
@@ -944,11 +947,13 @@ describe('vault groups, presets and workspace linking UI', () => {
     // Workspace preset saver wraps VaultError with localized error text (Nit #9).
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'vault_session' }), { status: 401 }));
     let caught: unknown;
-    try {
-      await saveWorkspacePresets('m1', 'ws-1', ['p1']);
-    } catch (e) {
-      caught = e;
-    }
+    await act(async () => {
+      try {
+        await saveWorkspacePresets('m1', 'ws-1', ['p1']);
+      } catch (e) {
+        caught = e;
+      }
+    });
     expect(caught).toBeInstanceOf(VaultError);
     expect((caught as VaultError).message).toBe(t('vault.error.vault_session'));
   });

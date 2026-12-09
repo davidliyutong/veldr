@@ -1,21 +1,22 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig } from 'vitest/config';
+import type { Plugin } from 'vite';
 import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import babel from '@rolldown/plugin-babel';
-import { APP_NAME } from './src/brand';
-import { katexWoff2, monacoWithoutMaps } from './vitePlugins';
-import { scopePdfViewerCss } from './src/plugins/pdf/scope';
-import { EXCALIDRAW_ASSET_PATH } from './src/plugins/whiteboard/excalidrawAssets';
+import { APP_NAME } from './src/brand.ts';
+import { katexWoff2, monacoWithoutMaps } from './vitePlugins.ts';
+import { scopePdfViewerCss } from './src/plugins/pdf/scope.ts';
+import { EXCALIDRAW_ASSET_PATH } from './src/plugins/whiteboard/excalidrawAssets.ts';
 import {
   localeOf,
   namesCdnFallback,
   withLocaleStrings,
   withLocalFontFallback,
   type LocaleStrings,
-} from './src/plugins/whiteboard/excalidrawPatch';
-import { EXCALIDRAW_ZH_CN } from './src/plugins/whiteboard/i18n/excalidraw.zh-CN';
+} from './src/plugins/whiteboard/excalidrawPatch.ts';
+import { EXCALIDRAW_ZH_CN } from './src/plugins/whiteboard/i18n/excalidraw.zh-CN.ts';
 
 // The dev server serves the desktop app's windows only (make dev-desktop,
 // scripts/dev-desktop.sh): its shell answers the UI's files from it.
@@ -355,5 +356,9 @@ export default defineConfig({
       host: '127.0.0.1',
       clientPort: desktopHmrPort,
     },
+  },
+  test: {
+    include: ['src/**/*.test.{ts,tsx}'],
+    setupFiles: ['src/__tests__/setup.ts'],
   },
 });

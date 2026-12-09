@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "name": "test-hygiene",
+  "description": "Shrink-only exceptions for standard unit tests flagged by backend/scripts/test-hygiene.ts (real-time waits or subprocess/env probes). Stays empty unless a tiny stub-based exception is explicitly justified.",
+  "owner": "backend/scripts/test-hygiene.ts",
+  "entries": []
+}

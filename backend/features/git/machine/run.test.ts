@@ -1,9 +1,9 @@
-import { afterAll, describe, expect, test } from 'bun:test';
-import { extended } from '#shared/testdata/extended.ts';
+import { afterAll, describe, expect, jest, test } from 'bun:test';
+import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
-import { tempHome } from '#machine/testing.ts';
+import { tempHome, until } from '#machine/testing.ts';
 import { GIT_TIMING, MAX_RUNS, Slots, execGit, findGit, type GitTiming, type Run } from './run.ts';
 import { script } from './testing.ts';
 
@@ -55,15 +55,54 @@ const alive = (pid: number) => {
   }
 };
 
-describe('a run of git', () => {
+describe('Slots and missing git (unit)', () => {
+  test('caps concurrency, queues waiters, rejects busy after waitMs, and handles cancellation', async () => {
+    jest.useFakeTimers();
+    try {
+      const slots = new Slots(2);
+      const sig = new AbortController().signal;
+      const r1 = await slots.take(50, sig, 'one');
+      const r2 = await slots.take(50, sig, 'two');
+      expect(slots.taken).toBe(2);
+
+      // Waiter cancelled before slot frees.
+      const cancelAc = new AbortController();
+      const cancelled = slots.take(50, cancelAc.signal, 'cancelled');
+      cancelAc.abort();
+      expect(await codeOf(cancelled)).toBe('cancelled');
+
+      // Waiter times out with busy when all slots stay taken.
+      const busy = slots.take(50, sig, 'busy');
+      jest.advanceTimersByTime(50);
+      expect(await codeOf(busy)).toBe('busy');
+
+      // Releasing a slot hands it directly to the next queued waiter.
+      const queued = slots.take(50, sig, 'queued');
+      r1();
+      const r3 = await queued;
+      expect(slots.taken).toBe(2);
+      r2();
+      r3();
+      expect(slots.taken).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('execGit fails git_missing when no git binary is configured', async () => {
+    const o = { timing: GIT_TIMING, git: () => null, slots: new Slots(MAX_RUNS) };
+    expect(await codeOf(execGit(o, {}, h.home, true, { args: ['status'] }, new AbortController().signal))).toBe('git_missing');
+  });
+});
+
+extendedDescribe('a run of git', () => {
   test('over its time is killed with its process group', async () => {
     const pids = join(h.home, 'timeout.pids');
     const f = fake(`sleep 30 & echo $! >> ${pids}\necho $$ >> ${pids}\nsleep 30\n`);
     const start = Date.now();
     expect(await codeOf(f.run({ args: ['status'], timeoutMs: 300 }))).toBe('timeout');
     expect(Date.now() - start).toBeLessThan(5000);
-    await new Promise((r) => setTimeout(r, 100));
-    for (const pid of pidsOf(pids)) expect(alive(pid)).toBe(false);
+    await until(() => pidsOf(pids).every((pid) => !alive(pid)), 'process group exited');
   });
 
   test('ends when the request does', async () => {
@@ -83,42 +122,38 @@ describe('a run of git', () => {
     expect(res.out.length).toBeLessThanOrEqual(1000);
   });
 
-  extended(
-    'a program git leaves holding its output does not hold the run, and keeps running (also in a session of its own)',
-    async () => {
-      const detach = Bun.which('setsid') ?? (Bun.which('perl') ? `${Bun.which('perl')} -MPOSIX -e 'POSIX::setsid(); exec @ARGV'` : '');
-      const cases: Record<string, string> = { 'same group': 'sleep 30' };
-      if (detach) cases['own session'] = `${detach} sleep 30`;
-      for (const [name, child] of Object.entries(cases)) {
-        const pids = join(h.home, `bg-${name.replace(' ', '-')}.pids`);
-        try {
-          const f = fake(`${child} &\necho $! > ${pids}\necho ok\n`, { waitDelayMs: 200 });
-          const start = Date.now();
-          const res = await f.run({ args: ['status'] });
-          expect([name, res.code, res.out.toString()]).toEqual([name, 0, 'ok\n']);
-          expect(Date.now() - start).toBeLessThan(10_000);
-          const [pid] = pidsOf(pids);
-          expect(alive(pid)).toBe(true);
-        } finally {
-          killAll(pids);
-        }
+  test('a program git leaves holding its output does not hold the run, and keeps running (also in a session of its own)', async () => {
+    const detach = Bun.which('setsid') ?? (Bun.which('perl') ? `${Bun.which('perl')} -MPOSIX -e 'POSIX::setsid(); exec @ARGV'` : '');
+    const cases: Record<string, string> = { 'same group': 'sleep 30' };
+    if (detach) cases['own session'] = `${detach} sleep 30`;
+    for (const [name, child] of Object.entries(cases)) {
+      const pids = join(h.home, `bg-${name.replace(' ', '-')}.pids`);
+      try {
+        const f = fake(`${child} &\necho $! > ${pids}\necho ok\n`, { waitDelayMs: 200 });
+        const start = Date.now();
+        const res = await f.run({ args: ['status'] });
+        expect([name, res.code, res.out.toString()]).toEqual([name, 0, 'ok\n']);
+        expect(Date.now() - start).toBeLessThan(10_000);
+        const [pid] = pidsOf(pids);
+        expect(alive(pid)).toBe(true);
+      } finally {
+        killAll(pids);
       }
-      if (detach) {
-        // Over its time it ends although a child that left the group keeps
-        // its output open.
-        const pids = join(h.home, 'bg-timeout.pids');
-        try {
-          const f = fake(`${detach} sleep 30 &\necho $! > ${pids}\nsleep 30\n`, { waitDelayMs: 200 });
-          const start = Date.now();
-          expect(await codeOf(f.run({ args: ['status'], timeoutMs: 300 }))).toBe('timeout');
-          expect(Date.now() - start).toBeLessThan(10_000);
-        } finally {
-          killAll(pids);
-        }
+    }
+    if (detach) {
+      // Over its time it ends although a child that left the group keeps
+      // its output open.
+      const pids = join(h.home, 'bg-timeout.pids');
+      try {
+        const f = fake(`${detach} sleep 30 &\necho $! > ${pids}\nsleep 30\n`, { waitDelayMs: 200 });
+        const start = Date.now();
+        expect(await codeOf(f.run({ args: ['status'], timeoutMs: 300 }))).toBe('timeout');
+        expect(Date.now() - start).toBeLessThan(10_000);
+      } finally {
+        killAll(pids);
       }
-    },
-    30_000,
-  );
+    }
+  }, 30_000);
 
   test('at most MAX_RUNS at once; another waits briefly, then fails busy; the slots are free again after', async () => {
     const pids = join(h.home, 'busy.pids');
@@ -126,11 +161,7 @@ describe('a run of git', () => {
       const f = fake(`echo $$ >> ${pids}\nexec sleep 30\n`, { slotWaitMs: 200 });
       const ac = new AbortController();
       const running = Array.from({ length: MAX_RUNS }, () => codeOf(f.run({ args: ['status'], timeoutMs: 60_000 }, ac.signal)));
-      const deadline = Date.now() + 5000;
-      while (f.o.slots.taken < MAX_RUNS) {
-        if (Date.now() > deadline) throw new Error(`${f.o.slots.taken} runs started`);
-        await new Promise((r) => setTimeout(r, 10));
-      }
+      await until(() => f.o.slots.taken === MAX_RUNS, `${MAX_RUNS} runs started`, 5000);
       expect(await codeOf(f.run({ args: ['status'] }))).toBe('busy');
       ac.abort();
       expect(await Promise.all(running)).toEqual(Array(MAX_RUNS).fill('cancelled'));

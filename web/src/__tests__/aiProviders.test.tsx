@@ -24,8 +24,6 @@ import { useDialog } from '../dialog';
 import { useStore } from '../state/store';
 import { settle } from './fakeTerms';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 let host: HTMLDivElement;
 let root: Root;
 let calls: { method: string; url: string; body?: unknown }[];
@@ -307,17 +305,21 @@ describe('AiPage', () => {
     expect(items.map((i) => i.label)).toEqual([t('ui.row.open'), t('ui.row.turnOff'), t('aiProviders.remove')]);
     await act(async () => items[1].run!());
     expect(calls.find((c) => c.method === 'PATCH')).toMatchObject({ url: '/api/p/providers/work', body: { enabled: false } });
-    void items[2].run!();
+    await act(async () => void items[2].run!());
     await flush();
     const req = useDialog.getState().current as { kind: string; resolve(ok: boolean): void };
     expect(req.kind).toBe('confirm');
-    useDialog.setState({ current: undefined });
-    await act(async () => req.resolve(true));
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      req.resolve(true);
+    });
     await flush();
     expect(calls.find((c) => c.method === 'DELETE')).toMatchObject({ url: '/api/p/providers/work' });
     // An operator's menu has no Remove.
-    useSettings.setState({ level: 'operate' });
-    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 1, section: () => null })));
+    await act(async () => {
+      useSettings.setState({ level: 'operate' });
+      root.render(createElement(AiPage, { viewOnly: false, visit: 1, section: () => null }));
+    });
     await act(
       async () =>
         void host
@@ -334,7 +336,7 @@ describe('AiPage', () => {
     await flush();
     expect(host.querySelector('.ai-purpose[data-key="purpose.ai.commit"]')).toBeTruthy();
     expect(host.querySelector('.ai-purpose[data-key="purpose.chat.claude"]')).toBeTruthy();
-    useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:work' });
+    await act(async () => useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:work' }));
     await flush();
     expect(host.querySelector('[data-provider-page=work]')).toBeTruthy();
     // An operator neither adds nor removes, nor edits the endpoint.
@@ -344,7 +346,7 @@ describe('AiPage', () => {
   it("keeps a provider's model list through the changes its boxes make, and reads it again when its endpoint changes", async () => {
     await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
     await flush();
-    useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:work' });
+    await act(async () => useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:work' }));
     await flush();
     const boxes = () => host.querySelectorAll('[data-provider-models] input[type=checkbox]');
     expect(boxes().length).toBeGreaterThan(0);
@@ -456,7 +458,7 @@ describe('a provider row’s status', () => {
       expect(badge?.getAttribute('data-status')).toBe('unavailable');
       expect(host.querySelector('.provider-row[data-provider=work] [data-reach]')).toBeNull();
     } finally {
-      off();
+      await act(async () => off());
     }
   });
 });

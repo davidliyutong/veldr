@@ -12,13 +12,13 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { MenuEntry, MenuItem } from '../contextMenu';
 import { t } from '../i18n';
-import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
+import { withPlugins } from './fixtures';
 
 // VS Code is a plugin, off by default: these tests have it on.
-definePlugins([vscodePlugin]);
-vscodeOn();
+withPlugins([vscodePlugin]);
+beforeEach(() => vscodeOn());
 
 /** Messages the page sent the hub. */
 const sent = vi.hoisted(() => [] as unknown[]);
@@ -548,8 +548,10 @@ describe('downloads panel', () => {
       if (req?.kind === 'confirm') req.resolve(true);
     });
     expect(sent.at(-1)).toEqual({ t: 'download.cancel', id: a });
-    download.downloadEvent({ id: a, state: 'cancelled', sent: 0 });
-    download.downloadEvent({ id: b, state: 'done', sent: 1, total: 1 });
+    await act(async () => {
+      download.downloadEvent({ id: a, state: 'cancelled', sent: 0 });
+      download.downloadEvent({ id: b, state: 'done', sent: 1, total: 1 });
+    });
     // No record of where it went: no Show or Open.
     expect(panel.querySelector('[data-download-reveal]')).toBeNull();
     expect(panel.querySelector('[data-download-open]')).toBeNull();

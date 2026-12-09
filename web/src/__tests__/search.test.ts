@@ -19,7 +19,7 @@ import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
-import { definePlugins } from '../plugins/registry';
+import { withPlugins } from './fixtures';
 import { filesPlugin } from '../plugins/files';
 import { searchPlugin } from '../plugins/search';
 import { vscodePlugin } from '../plugins/vscode';
@@ -32,9 +32,7 @@ import type { SearchParams, SearchResult } from '../plugins/search/api';
 import { inPanel } from './inPanel';
 import { readPersistent } from '../lib/persistentState';
 
-definePlugins([filesPlugin, searchPlugin, vscodePlugin]);
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+withPlugins([filesPlugin, searchPlugin, vscodePlugin]);
 
 const result: SearchResult = {
   engine: 'rg',
@@ -269,8 +267,7 @@ describe('the panel', () => {
     const v = L.pluginViews(ws(), 'files', 'editor')[0].view;
     expect([v.path, v.line, v.col, v.preview]).toEqual(['/home/u/w1/src/a.go', 3, 6, true]);
     const first = v.reveal;
-    // The same place again is asked for again.
-    await new Promise((r) => setTimeout(r, 2));
+    // The same place again is asked for again (nextReveal is strictly monotonic).
     await act(async () => openMatch('a', '/home/u/w1/src/a.go', 3, 6));
     await settle();
     expect(L.pluginViews(ws(), 'files', 'editor')[0].view.reveal).not.toBe(first);
@@ -307,7 +304,7 @@ describe('the panel', () => {
 
     // FindTarget focuses and selects query input when focus is inside the search panel.
     const resultsEl = host.querySelector<HTMLElement>('.search-results')!;
-    resultsEl.focus();
+    await act(async () => resultsEl.focus());
     const target = activeFindTarget();
     expect(target?.id).toBe(panelFindKey('search'));
     await act(async () => target!.open());

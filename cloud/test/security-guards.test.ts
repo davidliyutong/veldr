@@ -13,6 +13,7 @@ import { totpCode, verifyTotp } from '../src/core/totp';
 import { assertSafeOutboundUrl } from '../src/core/urlGuard';
 import type { FetchLike } from '../src/types';
 import { createTestAdmin, createTestHarness, createTestUser, type TestHarness } from './helpers';
+import { extendedDescribe } from './extended';
 
 const REPO_ROOT = resolve(import.meta.dir, '../..');
 
@@ -722,49 +723,54 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
     expect(cloudIgnore).toMatch(/^\.dev\.vars\.\*$/m);
     expect(checkSh).toContain('*.dev.vars*');
   });
+});
 
+extendedDescribe('Security Audit Regressions (#10 shell config scripts)', () => {
   // ---- Finding #10: Multiline newline/CR injection rejection in Cloudflare config scripts ----
-  test('#10 rejects multiline newline and CR inputs in scripts/cloud-cf-config.sh and scripts/mobile-cf-config.sh', () => {
-    const cloudScript = resolve(REPO_ROOT, 'scripts/cloud-cf-config.sh');
-    const mobileScript = resolve(REPO_ROOT, 'scripts/mobile-cf-config.sh');
+  test.skipIf(process.platform === 'win32')(
+    '#10 rejects multiline newline and CR inputs in scripts/cloud-cf-config.sh and scripts/mobile-cf-config.sh',
+    () => {
+      const cloudScript = resolve(REPO_ROOT, 'scripts/cloud-cf-config.sh');
+      const mobileScript = resolve(REPO_ROOT, 'scripts/mobile-cf-config.sh');
 
-    // cloud-cf-config.sh rejects LF and CR in any env var before touching wrangler.local.toml
-    for (const [envKey, badVal] of [
-      ['CF_D1_ID', '11111111-2222-3333-4444-555555555555\naccount_id = "evil"'],
-      ['CF_DOMAIN', 'cloud.example.com\r\nworkers_dev = true'],
-      ['PUBLIC_URL', 'https://cloud.example.com\n[vars]\nEVIL = "1"'],
-      ['COOKIE_DOMAIN', 'example.com\r'],
-    ] as const) {
-      const proc = Bun.spawnSync(['bash', cloudScript], {
-        env: {
-          PATH: process.env.PATH ?? '/usr/bin:/bin',
-          CF_D1_ID: '11111111-2222-3333-4444-555555555555',
-          [envKey]: badVal,
-        },
-        stderr: 'pipe',
-        stdout: 'pipe',
-      });
-      expect(proc.exitCode).not.toBe(0);
-      expect(proc.stderr.toString()).toContain('newline or carriage return');
-    }
+      // cloud-cf-config.sh rejects LF and CR in any env var before touching wrangler.local.toml
+      for (const [envKey, badVal] of [
+        ['CF_D1_ID', '11111111-2222-3333-4444-555555555555\naccount_id = "evil"'],
+        ['CF_DOMAIN', 'cloud.example.com\r\nworkers_dev = true'],
+        ['PUBLIC_URL', 'https://cloud.example.com\n[vars]\nEVIL = "1"'],
+        ['COOKIE_DOMAIN', 'example.com\r'],
+      ] as const) {
+        const proc = Bun.spawnSync(['bash', cloudScript], {
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            CF_D1_ID: '11111111-2222-3333-4444-555555555555',
+            [envKey]: badVal,
+          },
+          stderr: 'pipe',
+          stdout: 'pipe',
+        });
+        expect(proc.exitCode).not.toBe(0);
+        expect(proc.stderr.toString()).toContain('newline or carriage return');
+      }
 
-    // mobile-cf-config.sh rejects LF and CR in MOBILE_DOMAIN, CLOUD_URL, and WORKER_NAME
-    for (const [envKey, badVal] of [
-      ['MOBILE_DOMAIN', 'm.example.com\nname = "pwned"'],
-      ['MOBILE_DOMAIN', 'm.example.com\r'],
-      ['CLOUD_URL', 'https://cloud.example.com\n"injected": true'],
-      ['WORKER_NAME', 'my-worker\naccount_id = "evil"'],
-    ] as const) {
-      const proc = Bun.spawnSync(['bash', mobileScript], {
-        env: {
-          PATH: process.env.PATH ?? '/usr/bin:/bin',
-          [envKey]: badVal,
-        },
-        stderr: 'pipe',
-        stdout: 'pipe',
-      });
-      expect(proc.exitCode).not.toBe(0);
-      expect(proc.stderr.toString()).toContain('newline or carriage return');
-    }
-  });
+      // mobile-cf-config.sh rejects LF and CR in MOBILE_DOMAIN, CLOUD_URL, and WORKER_NAME
+      for (const [envKey, badVal] of [
+        ['MOBILE_DOMAIN', 'm.example.com\nname = "pwned"'],
+        ['MOBILE_DOMAIN', 'm.example.com\r'],
+        ['CLOUD_URL', 'https://cloud.example.com\n"injected": true'],
+        ['WORKER_NAME', 'my-worker\naccount_id = "evil"'],
+      ] as const) {
+        const proc = Bun.spawnSync(['bash', mobileScript], {
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            [envKey]: badVal,
+          },
+          stderr: 'pipe',
+          stdout: 'pipe',
+        });
+        expect(proc.exitCode).not.toBe(0);
+        expect(proc.stderr.toString()).toContain('newline or carriage return');
+      }
+    },
+  );
 });

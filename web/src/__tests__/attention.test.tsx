@@ -13,7 +13,6 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {} } })
 
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
-import { allPlugins, definePlugins } from '../plugins/registry';
 import { actions, attentionList, attentionName, attentionTitle, focusAttention } from '../actions';
 import { resetDismissed } from '../dismissedAttention';
 import { useDetachedTabs } from '../detachedWindow';
@@ -26,11 +25,12 @@ import { t } from '../i18n';
 import { isMac } from '../keys';
 import { agentKey, followSwipe, useSwipe, workspaceKey } from '../swipe';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
 import { dummyPlugin, resetViewStatuses, seenCalls, seenOpts, setUnopenedAgents, setViewStatus, thing } from './viewStatusPlugin';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const saved = [...allPlugins()];
+withPlugins([dummyPlugin]);
 let hub: FakeHub;
 
 beforeEach(async () => {
@@ -39,7 +39,6 @@ beforeEach(async () => {
   useDetachedTabs.setState({ records: {} });
   closeMenu(false);
   resetViewStatuses();
-  definePlugins([dummyPlugin]);
   useSettings.setState({ values: {} });
   hub = new FakeHub();
   hub.machine(
@@ -91,7 +90,6 @@ afterEach(() => {
   resetDismissed();
   useDetachedTabs.setState({ records: {} });
   closeMenu(false);
-  definePlugins(saved);
   useStore.getState().setPalette(undefined);
   vi.unstubAllGlobals();
 });
@@ -176,8 +174,10 @@ describe('views', () => {
     expect(open).toHaveBeenCalledTimes(1);
 
     // openAttention opens highest-priority unopened chat when pane v1 is idle
-    setViewStatus('v1', 'idle');
-    actions.openAttention();
+    await act(async () => {
+      setViewStatus('v1', 'idle');
+      actions.openAttention();
+    });
     expect(open).toHaveBeenCalledTimes(2);
 
     // Palette lists unopened chat and invokes open()
@@ -374,9 +374,11 @@ describe('views', () => {
     expect(host.querySelectorAll('.inbox-item')).toHaveLength(3);
 
     // Clicking a done view hosted in a detached window still forces viewSeen({ force: true }).
-    useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'm', initialPane: 'view:v2', panes: ['w', 'view:v2'] } } });
+    await act(async () => {
+      useDetachedTabs.setState({ records: { w1: { winId: 'w1', m: 'm', initialPane: 'view:v2', panes: ['w', 'view:v2'] } } });
+    });
     const v2Item = attentionList().find((i) => i.terminal === 'view:v2')!;
-    focusAttention(v2Item);
+    await act(async () => focusAttention(v2Item));
     expect(seenCalls).toEqual(['m:v2']);
     expect(seenOpts).toEqual([{ force: true }]);
 

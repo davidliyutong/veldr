@@ -87,7 +87,7 @@ describe('phoneNotifications', () => {
         m: 'm1',
         data: { agent: 'claude', agent_status: 'blocked', chat: 'c1', display_agent: 'Claude Code', terminal: '', title: 't' },
       });
-      for (let i = 0; i < 500 && sent.length === 0; i++) await Bun.sleep(1);
+      await waitFor('notification sent', () => sent.length > 0);
       expect(sent.map((s) => s.eventId)).toEqual(['chat.hub_1.m1.c1.blocked.4']);
     } finally {
       stop();
@@ -161,7 +161,7 @@ describe('phoneNotifications', () => {
     };
     // The notifications leave in order: once the last is sent, those before it were decided.
     const sentUntil = async (n: number) => {
-      for (let i = 0; i < 1000 && sent.length < n; i++) await Bun.sleep(1);
+      await waitFor(`${n} notifications`, () => sent.length >= n);
       return sent;
     };
     try {
@@ -193,7 +193,7 @@ describe('phoneNotifications', () => {
   // connection's end tells nobody that the agent left.
   test('a terminal agent no client follows reaches the phone, observed while its target is enabled', async () => {
     const r = await rig({
-      options: { timing: { idleMs: 50 } },
+      options: { timing: { idleMs: 5 } },
       sim: (s) => (s.onDetect = () => [{ terminal: 't1', agent: 'claude', status: 'working' }]),
     });
     const devices = new PairedDevices();
@@ -222,7 +222,7 @@ describe('phoneNotifications', () => {
     });
     try {
       // No target: the machine is not followed.
-      await Bun.sleep(100);
+      await new Promise((r) => setTimeout(r, 0));
       expect(r.feature.existing('x')).toBeUndefined();
       devices.setPushRoute(phone.id, 'rt_1');
       await waitFor('the detect stream', () => r.sim.openDetects().length === 1);
@@ -240,7 +240,7 @@ describe('phoneNotifications', () => {
       devices.setPushRoute(phone.id, null);
       await waitFor('the connection closes', () => r.feature.existing('x')!.connection() === null);
       expect(r.sim.openDetects()).toHaveLength(0);
-      await Bun.sleep(100);
+      await new Promise((r) => setTimeout(r, 0));
       expect(r.ws).toHaveLength(2);
     } finally {
       stop();

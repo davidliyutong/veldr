@@ -1,4 +1,6 @@
 import { afterAll, describe, expect, test } from 'bun:test';
+import { spawn } from 'node:child_process';
+import { extended } from '#shared/testdata/extended.ts';
 import {
   chmodSync,
   constants,
@@ -69,7 +71,7 @@ describe('processes', () => {
 
   // What a pid file records besides the number: it stays for the process,
   // across exec, and tells it from another one.
-  test.skipIf(!linux && !darwin)("a process's start tells it from another", async () => {
+  test.skipIf(!process.env.EXTENDED_TESTS || (!linux && !darwin))("a process's start tells it from another", async () => {
     const mine = startToken(process.pid);
     expect(mine).toBeString();
     expect(startToken(process.pid)).toBe(mine);
@@ -92,9 +94,8 @@ describe('processes', () => {
     expect(startToken(0)).toBeNull();
   });
 
-  // macOS: what lsof reads (libproc) and the environment a process
-  // started with (kern.procargs2), of the user's own processes.
-  test.skipIf(!darwin)("a process's open files and environment (macOS)", async () => {
+  // macOS: what lsof reads (libproc) for this process and absent/unowned PIDs.
+  test.skipIf(!darwin)("this process's open files and absent PIDs (macOS)", () => {
     const held = join(h.home, 'held.lock');
     writeFileSync(held, '');
     const fd = openSync(held, 'r');
@@ -106,36 +107,43 @@ describe('processes', () => {
     } finally {
       closeSync(fd);
     }
-    // Apple's own programs (/bin/sleep) show no environment: a program of
-    // the user's.
-    const child = Bun.spawn([process.execPath, '-e', 'setTimeout(() => {}, 30000)'], {
-      env: { PATH: '/bin', SESSIONS_TEST: 'a=b c' },
-      stdout: 'ignore',
-    });
-    try {
-      // Until the child has exec'd, the environment is the parent's.
-      for (let i = 0; i < 200 && environOf(child.pid, 1 << 20)?.get('SESSIONS_TEST') === undefined; i++) await Bun.sleep(5);
-      const env = environOf(child.pid, 1 << 20);
-      expect(env?.get('SESSIONS_TEST')).toBe('a=b c');
-      expect(env?.get('PATH')).toBe('/bin');
-      expect(argvOf(child.pid)).toEqual([process.execPath, '-e', 'setTimeout(() => {}, 30000)']);
-      expect(cwdOf(child.pid)).toBe(realpathSync(process.cwd()));
-      // Started without a controlling terminal: no foreground group.
-      expect(tpgidOf(child.pid)).toBeNull();
-    } finally {
-      child.kill();
-      await child.exited;
-    }
     expect(openFiles(2 ** 22 + 12345, 16)).toBeNull();
     expect(environOf(2 ** 22 + 12345, 1 << 20)).toBeNull();
     expect([argvOf(2 ** 22 + 12345), tpgidOf(2 ** 22 + 12345), cwdOf(2 ** 22 + 12345)]).toEqual([null, null, null]);
     // Another user's process (launchd's): not readable.
     expect(environOf(1, 1 << 20)).toBeNull();
   });
+
+  // macOS: kern.procargs2 environment, argv, cwd and tpgid of a detached child.
+  test.skipIf(!process.env.EXTENDED_TESTS || !darwin)("a child process's environment, argv, cwd and tpgid (macOS)", async () => {
+    // Apple's own programs (/bin/sleep) show no environment: a program of
+    // the user's. Spawn detached (setsid) so the child genuinely has no
+    // controlling terminal even when tests run inside an interactive PTY.
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+      env: { PATH: '/bin', SESSIONS_TEST: 'a=b c' },
+      stdio: 'ignore',
+      detached: true,
+    });
+    const exited = new Promise<void>((res) => child.once('exit', () => res()));
+    try {
+      // Until the child has exec'd, the environment is the parent's.
+      for (let i = 0; i < 200 && environOf(child.pid!, 1 << 20)?.get('SESSIONS_TEST') === undefined; i++) await Bun.sleep(5);
+      const env = environOf(child.pid!, 1 << 20);
+      expect(env?.get('SESSIONS_TEST')).toBe('a=b c');
+      expect(env?.get('PATH')).toBe('/bin');
+      expect(argvOf(child.pid!)).toEqual([process.execPath, '-e', 'setTimeout(() => {}, 30000)']);
+      expect(cwdOf(child.pid!)).toBe(realpathSync(process.cwd()));
+      // Detached in a new session without a controlling terminal: no foreground group.
+      expect(tpgidOf(child.pid!)).toBeNull();
+    } finally {
+      child.kill('SIGKILL');
+      await exited;
+    }
+  });
 });
 
 describe('locks', () => {
-  test('an exclusive lock is held against another process', () => {
+  extended('an exclusive lock is held against another process', () => {
     const p = join(h.home, 'lock');
     const fd = openSync(p, 'a+', 0o600);
     try {
@@ -195,7 +203,7 @@ describe('opening without links', () => {
 
 // The opens that wait in the runtime's pool, not on the node's thread.
 describe('opening without links, asynchronously', () => {
-  test('a link anywhere on the path is refused, the descriptor closed; a FIFO does not wait', async () => {
+  test('a link anywhere on the path is refused, the descriptor closed', async () => {
     const real = join(h.home, 'areal');
     mkdirSync(real);
     writeFileSync(join(real, 'f'), 'ok');
@@ -207,6 +215,10 @@ describe('opening without links, asynchronously', () => {
     await fh.close();
     await expect(openNoLinksAsync(join(h.home, 'aflink'), flags)).rejects.toThrow(/ELOOP/);
     await expect(openNoLinksAsync(join(h.home, 'alink', 'f'), flags)).rejects.toThrow(/ELOOP/);
+  });
+
+  extended('a FIFO opened with O_NONBLOCK does not wait', async () => {
+    const flags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
     expect(Bun.spawnSync(['mkfifo', join(h.home, 'afifo')]).exitCode).toBe(0);
     const fifo = await openNoLinksAsync(join(h.home, 'afifo'), flags);
     expect((await fifo.stat()).isFIFO()).toBe(true);
@@ -288,7 +300,7 @@ describe('execReplace', () => {
     expect(() => execReplace([join(h.home, 'no-such-binary')], {})).toThrow(/ENOENT/);
   });
 
-  test('searches a long PATH and preserves env/argv across execve and ENOEXEC fallback', () => {
+  extended('searches a long PATH and preserves env/argv across execve and ENOEXEC fallback', () => {
     const execMod = join(import.meta.dir, 'exec.ts');
     const dirGood = join(h.home, 'exec-good');
     const dirDenied = join(h.home, 'exec-denied');

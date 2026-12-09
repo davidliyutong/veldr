@@ -2,6 +2,7 @@
 // open.sock, on which `<slug> open` asks the hubs to show files.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
+import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -146,7 +147,7 @@ describe('open.sock', () => {
   });
 });
 
-describe("the command's link", () => {
+extendedDescribe("the command's link", () => {
   const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'clilink-')));
   /** A program at dir/name that says its name and arguments. */
   const programAt = (dir: string, name: string) => {

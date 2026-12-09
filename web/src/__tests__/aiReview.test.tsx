@@ -9,7 +9,6 @@ import { createRoot, type Root } from 'react-dom/client';
 import { builtinDefaults, useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { gitApi } from '../plugins/git/api';
-import { definePlugins } from '../plugins/registry';
 import { aiPlugin } from '../plugins/ai';
 import { BatchReviewButton, loadBatchBlobPair } from '../plugins/ai/BatchReview';
 import {
@@ -44,10 +43,11 @@ import {
 import { useAi } from '../plugins/ai/state';
 import { useProviders } from '../ai/providers';
 import { teardown } from './teardown';
+import { withPlugins } from './fixtures';
 import { useDialog } from '../dialog';
 import { t } from '../i18n';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+withPlugins([aiPlugin]);
 
 let host: HTMLDivElement;
 let root: Root;
@@ -59,13 +59,17 @@ const flush = async () => {
 };
 
 const waitUntil = async (fn: () => void) => {
-  await vi.waitFor(
-    async () => {
-      await flush();
+  let lastErr: unknown;
+  for (let i = 0; i < 200; i++) {
+    await flush();
+    try {
       fn();
-    },
-    { timeout: 5000 },
-  );
+      return;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr;
 };
 
 const ready = { ready: true, provider: 'openai' as const, model: 'gpt-4.1-mini', cloud: true };
@@ -227,7 +231,6 @@ const cachedItem = (h: ReviewHunk, summary: string, createdAt = Date.now() - 3 *
 });
 
 beforeEach(() => {
-  definePlugins([aiPlugin]);
   const values: Record<string, { value: unknown; source: 'default' | 'global' }> = {};
   for (const [k, v] of Object.entries(builtinDefaults)) values[k] = { value: v, source: 'default' };
   values['plugins.ai.enabled'] = { value: true, source: 'global' };
@@ -940,6 +943,7 @@ describe('hunk header rows', () => {
     });
     await act(async () => root.render(createElement(DiffHunkOverlay, { ctx: ctxOf(f, texts) })));
     await waitUntil(() => expect(f.diff.getModifiedEditor().revealLineInCenter).toHaveBeenCalledWith(10));
+    await flush();
   });
 });
 

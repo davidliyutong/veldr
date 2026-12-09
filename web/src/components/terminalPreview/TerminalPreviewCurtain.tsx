@@ -115,6 +115,8 @@ const noSwitch = {
   useEnabled: off,
   target: (): unknown => undefined,
   run: () => Promise.resolve(),
+  label: () => '',
+  title: () => '',
 };
 
 /** Where a release snaps among the forms offered: a split not offered goes
@@ -652,11 +654,11 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                   className="tp-action-btn"
                   disabled={switchingChat}
                   tabIndex={-1}
-                  title={t('agents.switchToChat.title', { agent: agentTitle })}
+                  title={switcher.title(agentTitle)}
                   onClick={handleSwitchToChat}
                 >
                   {switchingChat ? <Spinner /> : <MessagesSquare aria-hidden />}
-                  <span>{t('agents.switchToChat.label')}</span>
+                  <span>{switcher.label()}</span>
                 </button>
               )}
               {host.headerModes !== false && (

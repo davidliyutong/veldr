@@ -9,7 +9,7 @@ import { Reader } from '#shared/lib/streamio.ts';
 import { readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Caller } from '#kernel/access/caller.ts';
 import type { Channel } from '#kernel/channel.ts';
-import { waitFor } from '#kernel/testing.ts';
+import { TEST_INFO, waitFor } from '#kernel/testing.ts';
 import type { AgentStream } from '#kernel/machines/transport/session.ts';
 import type { WatchCommand } from './protocol.ts';
 import { filesHub } from './testdata/hub.ts';
@@ -160,7 +160,7 @@ describe('file watches', () => {
     const fw = hubWatches(n, { ready: () => ready });
     const a = page();
     fw.set(a.w, 'm1', ['/nfs/a.pdf']);
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 0));
     expect(n.streams.length).toBe(0);
     ready = true;
     fw.machineChanged('m1');
@@ -178,6 +178,7 @@ describe('the page channel', () => {
   test('files.watch follows a path for a page that may read it', async () => {
     const opened: Array<{ commands: WatchCommand[]; conn: AgentStream }> = [];
     const h = await filesHub({
+      info: { ...TEST_INFO, home: '/tmp/watch-home', data_dir: '/tmp/watch-data', upload_dir: '/tmp/watch-up' },
       plugin: async (action, _params, conn) => {
         if (action !== 'watch')
           return void (await writeLine(conn.stream, { ok: false, code: 'bad_params', error: 'unknown action' } satisfies Reply));

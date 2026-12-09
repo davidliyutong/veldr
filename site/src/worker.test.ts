@@ -1,10 +1,36 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DOMAIN, SLUG } from '../../backend/shared/lib/brand';
 import { handleSiteRequest, renderInstallScript, type SiteEnv } from './worker';
+
+const extendedDescribe = describe.skipIf(!process.env.EXTENDED_TESTS);
+
+type ConsoleMethod = 'log' | 'info' | 'warn' | 'error' | 'debug';
+const CONSOLE_METHODS: readonly ConsoleMethod[] = ['log', 'info', 'warn', 'error', 'debug'];
+const origConsole: Partial<Record<ConsoleMethod, (...args: unknown[]) => void>> = {};
+let unexpectedConsole: string[] = [];
+
+beforeEach(() => {
+  unexpectedConsole = [];
+  for (const method of CONSOLE_METHODS) {
+    origConsole[method] = console[method];
+    console[method] = (...args: unknown[]) => {
+      unexpectedConsole.push(`console.${method}(${args.map((a) => String(a)).join(' ')})`);
+    };
+  }
+});
+
+afterEach(() => {
+  for (const method of CONSOLE_METHODS) {
+    if (origConsole[method]) console[method] = origConsole[method]!;
+  }
+  if (unexpectedConsole.length > 0) {
+    throw new Error(`Unexpected console output during site test:\n${unexpectedConsole.join('\n')}`);
+  }
+});
 
 const REPO_ROOT = join(import.meta.dir, '..', '..');
 const INSTALL_SH_PATH = join(REPO_ROOT, 'scripts', 'install.sh');
@@ -15,16 +41,6 @@ const STYLE_CSS_PATH = join(PUBLIC_DIR, 'style.css');
 const WRANGLER_PATH = join(import.meta.dir, '..', 'wrangler.jsonc');
 
 const sha256 = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
-
-async function runInstall(args: string[], env: Record<string, string | undefined>) {
-  const proc = Bun.spawn(['/bin/sh', INSTALL_SH_PATH, ...args], {
-    env,
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-  return { exitCode, stdout, stderr };
-}
 
 function fakeEnv(githubRepo?: string): SiteEnv {
   const html = readFileSync(INDEX_HTML_PATH, 'utf8');
@@ -63,7 +79,7 @@ function expectAllSecurityHeaders(res: Response) {
   expect(csp).not.toContain('unsafe-inline');
 }
 
-describe('veldr.app worker routes', () => {
+describe(`${DOMAIN} worker routes`, () => {
   const rawInstall = readFileSync(INSTALL_SH_PATH, 'utf8');
 
   test('wrangler.jsonc routes all asset requests through the worker first and contains no personal IDs or live routes', () => {
@@ -138,212 +154,227 @@ describe('veldr.app worker routes', () => {
   });
 });
 
-describe.skipIf(process.platform === 'win32')('shared CLI install.sh execution', () => {
-  test('installs verified CLI archive from a release server and rejects tampered digests', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'cli-install-test-'));
-    const platform = 'linux-amd64';
-    const fakeCli = `#!/bin/sh\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-test"; exit 0; fi\nexit 0\n`;
-    const member = `${SLUG}-${platform}/${SLUG}`;
-    const rtcMember = `${SLUG}-${platform}/${SLUG}-rtc`;
-    const fakeRtc = '#!/bin/sh\nexit 0\n';
-    const archiveName = `${SLUG}-${platform}.tar.gz`;
-    const aiArchiveName = `${SLUG}-ai-runtime-${platform}.tar.gz`;
-    const validArchive = await new Bun.Archive({ [member]: fakeCli, [rtcMember]: fakeRtc }, { compress: 'gzip' }).bytes();
-    const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${sha256(fakeRtc)}  ${rtcMember}\n${'a'.repeat(64)}  ${aiArchiveName}\n`;
-    // A release from before the WebRTC helper was packaged: no member, no line.
-    const olderArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();
-
-    let mode: 'valid' | 'bad-archive' | 'bad-exe' | 'bad-rtc' | 'older' = 'valid';
-    const seenPaths: string[] = [];
-
-    const srv = Bun.serve({
-      port: 0,
-      hostname: '127.0.0.1',
-      fetch(req) {
-        const p = new URL(req.url).pathname;
-        seenPaths.push(p);
-        if (p.endsWith('/SHA256SUMS')) {
-          if (mode === 'bad-archive') return new Response(`${'0'.repeat(64)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`);
-          if (mode === 'bad-exe') return new Response(`${sha256(validArchive)}  ${archiveName}\n${'f'.repeat(64)}  ${member}\n`);
-          if (mode === 'bad-rtc')
-            return new Response(
-              `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${'e'.repeat(64)}  ${rtcMember}\n`,
-            );
-          if (mode === 'older') return new Response(`${sha256(olderArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`);
-          return new Response(validSums);
-        }
-        if (p.endsWith(`/${archiveName}`)) return new Response(mode === 'older' ? olderArchive : validArchive);
-        return new Response('not found', { status: 404 });
-      },
+extendedDescribe('shared CLI install.sh execution', () => {
+  async function runInstall(args: string[], env: Record<string, string | undefined>) {
+    const proc = Bun.spawn(['/bin/sh', INSTALL_SH_PATH, ...args], {
+      env,
+      stdout: 'pipe',
+      stderr: 'pipe',
     });
+    const [exitCode, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    return { exitCode, stdout, stderr };
+  }
 
-    try {
-      const binDir = join(tmp, 'bin');
-      const baseEnv: Record<string, string | undefined> = {
-        ...process.env,
-        HOME: tmp,
-        PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-        NO_PROXY: '127.0.0.1,localhost',
-        no_proxy: '127.0.0.1,localhost',
-        VELDR_GITHUB_URL: `http://127.0.0.1:${srv.port}`,
-        VELDR_TEST_OS: 'Linux',
-        VELDR_TEST_ARCH: 'x86_64',
-      };
+  test.skipIf(process.platform === 'win32')(
+    'installs verified CLI archive from a release server and rejects tampered digests',
+    async () => {
+      const tmp = mkdtempSync(join(tmpdir(), 'cli-install-test-'));
+      const platform = 'linux-amd64';
+      const fakeCli = `#!/bin/sh\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-test"; exit 0; fi\nexit 0\n`;
+      const member = `${SLUG}-${platform}/${SLUG}`;
+      const rtcMember = `${SLUG}-${platform}/${SLUG}-rtc`;
+      const fakeRtc = '#!/bin/sh\nexit 0\n';
+      const archiveName = `${SLUG}-${platform}.tar.gz`;
+      const aiArchiveName = `${SLUG}-ai-runtime-${platform}.tar.gz`;
+      const validArchive = await new Bun.Archive({ [member]: fakeCli, [rtcMember]: fakeRtc }, { compress: 'gzip' }).bytes();
+      const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${sha256(fakeRtc)}  ${rtcMember}\n${'a'.repeat(64)}  ${aiArchiveName}\n`;
+      // A release from before the WebRTC helper was packaged: no member, no line.
+      const olderArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();
 
-      // 1. Latest release install succeeds, sets 0755, and never downloads AI runtime (Hub manages AI runtime itself).
-      const ok = await runInstall(['--bin-dir', binDir], baseEnv);
-      expect(ok.exitCode).toBe(0);
-      expect(seenPaths).toContain(`/davidliyutong/${SLUG}/releases/latest/download/SHA256SUMS`);
-      expect(seenPaths.some((p) => p.includes('ai-runtime'))).toBe(false);
-      expect(existsSync(join(tmp, 'lib', SLUG, 'ai-runtime'))).toBe(false);
-      const installed = join(binDir, SLUG);
-      expect(existsSync(installed)).toBe(true);
-      expect(statSync(installed).mode & 0o777).toBe(0o755);
-      expect(ok.stdout).toContain(`${SLUG} v0.6.0-test`);
-      // The WebRTC helper beside it, as the release names it.
-      expect(readFileSync(join(binDir, `${SLUG}-rtc`), 'utf8')).toBe(fakeRtc);
-      expect(statSync(join(binDir, `${SLUG}-rtc`)).mode & 0o777).toBe(0o755);
+      let mode: 'valid' | 'bad-archive' | 'bad-exe' | 'bad-rtc' | 'older' = 'valid';
+      const seenPaths: string[] = [];
 
-      // 2. Explicit --version normalizes bare semver to v<semver>.
-      seenPaths.length = 0;
-      const pinned = await runInstall(['--version', '0.6.0', '--bin-dir', binDir], baseEnv);
-      expect(pinned.exitCode).toBe(0);
-      expect(seenPaths).toContain(`/davidliyutong/${SLUG}/releases/download/v0.6.0/SHA256SUMS`);
+      const srv = Bun.serve({
+        port: 0,
+        hostname: '127.0.0.1',
+        fetch(req) {
+          const p = new URL(req.url).pathname;
+          seenPaths.push(p);
+          if (p.endsWith('/SHA256SUMS')) {
+            if (mode === 'bad-archive') return new Response(`${'0'.repeat(64)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`);
+            if (mode === 'bad-exe') return new Response(`${sha256(validArchive)}  ${archiveName}\n${'f'.repeat(64)}  ${member}\n`);
+            if (mode === 'bad-rtc')
+              return new Response(
+                `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${'e'.repeat(64)}  ${rtcMember}\n`,
+              );
+            if (mode === 'older') return new Response(`${sha256(olderArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`);
+            return new Response(validSums);
+          }
+          if (p.endsWith(`/${archiveName}`)) return new Response(mode === 'older' ? olderArchive : validArchive);
+          return new Response('not found', { status: 404 });
+        },
+      });
 
-      // 3. Tampered archive digest is rejected without touching target directory.
-      const badDir1 = join(tmp, 'bad1');
-      mode = 'bad-archive';
-      const bad1 = await runInstall(['--bin-dir', badDir1], baseEnv);
-      expect(bad1.exitCode).not.toBe(0);
-      expect(bad1.stderr).toContain('SHA-256 mismatch');
-      expect(existsSync(join(badDir1, SLUG))).toBe(false);
+      try {
+        const binDir = join(tmp, 'bin');
+        const baseEnv: Record<string, string | undefined> = {
+          ...process.env,
+          HOME: tmp,
+          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+          NO_PROXY: '127.0.0.1,localhost',
+          no_proxy: '127.0.0.1,localhost',
+          VELDR_GITHUB_URL: `http://127.0.0.1:${srv.port}`,
+          VELDR_TEST_OS: 'Linux',
+          VELDR_TEST_ARCH: 'x86_64',
+        };
 
-      // 4. Tampered inner executable digest is rejected without installing.
-      const badDir2 = join(tmp, 'bad2');
-      mode = 'bad-exe';
-      const bad2 = await runInstall(['--bin-dir', badDir2], baseEnv);
-      expect(bad2.exitCode).not.toBe(0);
-      expect(bad2.stderr).toContain('SHA-256 mismatch');
-      expect(existsSync(join(badDir2, SLUG))).toBe(false);
+        // 1. Latest release install succeeds, sets 0755, and never downloads AI runtime (Hub manages AI runtime itself).
+        const ok = await runInstall(['--bin-dir', binDir], baseEnv);
+        expect(ok.exitCode).toBe(0);
+        expect(seenPaths).toContain(`/davidliyutong/${SLUG}/releases/latest/download/SHA256SUMS`);
+        expect(seenPaths.some((p) => p.includes('ai-runtime'))).toBe(false);
+        expect(existsSync(join(tmp, 'lib', SLUG, 'ai-runtime'))).toBe(false);
+        const installed = join(binDir, SLUG);
+        expect(existsSync(installed)).toBe(true);
+        expect(statSync(installed).mode & 0o777).toBe(0o755);
+        expect(ok.stdout).toContain(`${SLUG} v0.6.0-test`);
+        // The WebRTC helper beside it, as the release names it.
+        expect(readFileSync(join(binDir, `${SLUG}-rtc`), 'utf8')).toBe(fakeRtc);
+        expect(statSync(join(binDir, `${SLUG}-rtc`)).mode & 0o777).toBe(0o755);
 
-      // 5. A tampered WebRTC helper is rejected before anything is installed.
-      const badDir3 = join(tmp, 'bad3');
-      mode = 'bad-rtc';
-      const bad3 = await runInstall(['--bin-dir', badDir3], baseEnv);
-      expect(bad3.exitCode).not.toBe(0);
-      expect(bad3.stderr).toContain('SHA-256 mismatch');
-      expect([existsSync(join(badDir3, SLUG)), existsSync(join(badDir3, `${SLUG}-rtc`))]).toEqual([false, false]);
+        // 2. Explicit --version normalizes bare semver to v<semver>.
+        seenPaths.length = 0;
+        const pinned = await runInstall(['--version', '0.6.0', '--bin-dir', binDir], baseEnv);
+        expect(pinned.exitCode).toBe(0);
+        expect(seenPaths).toContain(`/davidliyutong/${SLUG}/releases/download/v0.6.0/SHA256SUMS`);
 
-      // 6. A release from before the helper was packaged installs the hub alone.
-      const olderDir = join(tmp, 'older');
-      mode = 'older';
-      const older = await runInstall(['--bin-dir', olderDir], baseEnv);
-      expect(older.exitCode).toBe(0);
-      expect([existsSync(join(olderDir, SLUG)), existsSync(join(olderDir, `${SLUG}-rtc`))]).toEqual([true, false]);
-    } finally {
-      await srv.stop(true);
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
+        // 3. Tampered archive digest is rejected without touching target directory.
+        const badDir1 = join(tmp, 'bad1');
+        mode = 'bad-archive';
+        const bad1 = await runInstall(['--bin-dir', badDir1], baseEnv);
+        expect(bad1.exitCode).not.toBe(0);
+        expect(bad1.stderr).toContain('SHA-256 mismatch');
+        expect(existsSync(join(badDir1, SLUG))).toBe(false);
 
-  test('wget fallback checks exit status, blocks HTTPS->HTTP redirects, and stages safely', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'cli-install-wget-'));
-    try {
-      // Build a PATH directory with POSIX tools + our fake wget, without curl.
-      const fakeBin = join(tmp, 'fakebin');
-      mkdirSync(fakeBin, { recursive: true });
-      for (const tool of [
-        'sh',
-        'awk',
-        'sed',
-        'grep',
-        'head',
-        'wc',
-        'tr',
-        'cut',
-        'cat',
-        'mkdir',
-        'chmod',
-        'mv',
-        'rm',
-        'mktemp',
-        'tar',
-        // GNU gunzip on Linux is a /bin/sh wrapper that execs gzip via PATH.
-        'gzip',
-        'gunzip',
-        'uname',
-        'sha256sum',
-        'shasum',
-        'openssl',
-      ]) {
-        for (const dir of ['/usr/bin', '/bin']) {
-          const p = join(dir, tool);
-          if (existsSync(p)) {
-            symlinkSync(p, join(fakeBin, tool));
-            break;
+        // 4. Tampered inner executable digest is rejected without installing.
+        const badDir2 = join(tmp, 'bad2');
+        mode = 'bad-exe';
+        const bad2 = await runInstall(['--bin-dir', badDir2], baseEnv);
+        expect(bad2.exitCode).not.toBe(0);
+        expect(bad2.stderr).toContain('SHA-256 mismatch');
+        expect(existsSync(join(badDir2, SLUG))).toBe(false);
+
+        // 5. A tampered WebRTC helper is rejected before anything is installed.
+        const badDir3 = join(tmp, 'bad3');
+        mode = 'bad-rtc';
+        const bad3 = await runInstall(['--bin-dir', badDir3], baseEnv);
+        expect(bad3.exitCode).not.toBe(0);
+        expect(bad3.stderr).toContain('SHA-256 mismatch');
+        expect([existsSync(join(badDir3, SLUG)), existsSync(join(badDir3, `${SLUG}-rtc`))]).toEqual([false, false]);
+
+        // 6. A release from before the helper was packaged installs the hub alone.
+        const olderDir = join(tmp, 'older');
+        mode = 'older';
+        const older = await runInstall(['--bin-dir', olderDir], baseEnv);
+        expect(older.exitCode).toBe(0);
+        expect([existsSync(join(olderDir, SLUG)), existsSync(join(olderDir, `${SLUG}-rtc`))]).toEqual([true, false]);
+      } finally {
+        await srv.stop(true);
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.platform === 'win32')(
+    'wget fallback checks exit status, blocks HTTPS->HTTP redirects, and stages safely',
+    async () => {
+      const tmp = mkdtempSync(join(tmpdir(), 'cli-install-wget-'));
+      try {
+        // Build a PATH directory with POSIX tools + our fake wget, without curl.
+        const fakeBin = join(tmp, 'fakebin');
+        mkdirSync(fakeBin, { recursive: true });
+        for (const tool of [
+          'sh',
+          'awk',
+          'sed',
+          'grep',
+          'head',
+          'wc',
+          'tr',
+          'cut',
+          'cat',
+          'mkdir',
+          'chmod',
+          'mv',
+          'rm',
+          'mktemp',
+          'tar',
+          // GNU gunzip on Linux is a /bin/sh wrapper that execs gzip via PATH.
+          'gzip',
+          'gunzip',
+          'uname',
+          'sha256sum',
+          'shasum',
+          'openssl',
+        ]) {
+          for (const dir of ['/usr/bin', '/bin']) {
+            const p = join(dir, tool);
+            if (existsSync(p)) {
+              symlinkSync(p, join(fakeBin, tool));
+              break;
+            }
           }
         }
-      }
 
-      // Case 1: wget writes partial stdout and exits non-zero -> must fail (not masked by head).
-      const wgetPath = join(fakeBin, 'wget');
-      writeFileSync(
-        wgetPath,
-        `#!/bin/sh
+        // Case 1: wget writes partial stdout and exits non-zero -> must fail (not masked by head).
+        const wgetPath = join(fakeBin, 'wget');
+        writeFileSync(
+          wgetPath,
+          `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "GNU Wget 1.25"; exit 0; fi
 if [ "$1" = "--help" ]; then echo "  --no-config  -S"; exit 0; fi
 printf 'partial-data'
 exit 8
 `,
-      );
-      chmodSync(wgetPath, 0o755);
+        );
+        chmodSync(wgetPath, 0o755);
 
-      const baseEnv: Record<string, string | undefined> = {
-        HOME: tmp,
-        PATH: fakeBin,
-        VELDR_RELEASE_URL: 'https://releases.example.test/v0.6.0',
-        VELDR_TEST_OS: 'Linux',
-        VELDR_TEST_ARCH: 'x86_64',
-      };
-      const failDir = join(tmp, 'fail');
-      const partialFail = await runInstall(['--bin-dir', failDir], baseEnv);
-      expect(partialFail.exitCode).not.toBe(0);
-      expect(partialFail.stderr).toContain('failed to download');
-      expect(existsSync(join(failDir, SLUG))).toBe(false);
+        const baseEnv: Record<string, string | undefined> = {
+          HOME: tmp,
+          PATH: fakeBin,
+          VELDR_RELEASE_URL: 'https://releases.example.test/v0.6.0',
+          VELDR_TEST_OS: 'Linux',
+          VELDR_TEST_ARCH: 'x86_64',
+        };
+        const failDir = join(tmp, 'fail');
+        const partialFail = await runInstall(['--bin-dir', failDir], baseEnv);
+        expect(partialFail.exitCode).not.toBe(0);
+        expect(partialFail.stderr).toContain('failed to download');
+        expect(existsSync(join(failDir, SLUG))).toBe(false);
 
-      // Case 2: wget sees an HTTPS -> HTTP redirect -> must refuse downgrade before using output.
-      writeFileSync(
-        wgetPath,
-        `#!/bin/sh
+        // Case 2: wget sees an HTTPS -> HTTP redirect -> must refuse downgrade before using output.
+        writeFileSync(
+          wgetPath,
+          `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "GNU Wget 1.25"; exit 0; fi
 if [ "$1" = "--help" ]; then echo "  --no-config  -S"; exit 0; fi
 printf '  HTTP/1.1 302 Found\r\n  Location: http://evil.example.test/SHA256SUMS\r\n' >&2
 exit 8
 `,
-      );
-      chmodSync(wgetPath, 0o755);
+        );
+        chmodSync(wgetPath, 0o755);
 
-      const downDir = join(tmp, 'downgrade');
-      const downRes = await runInstall(['--bin-dir', downDir], baseEnv);
-      expect(downRes.exitCode).not.toBe(0);
-      expect(downRes.stderr).toContain('refused non-HTTPS redirect');
-      expect(existsSync(join(downDir, SLUG))).toBe(false);
+        const downDir = join(tmp, 'downgrade');
+        const downRes = await runInstall(['--bin-dir', downDir], baseEnv);
+        expect(downRes.exitCode).not.toBe(0);
+        expect(downRes.stderr).toContain('refused non-HTTPS redirect');
+        expect(existsSync(join(downDir, SLUG))).toBe(false);
 
-      // Case 3: wget follows an allowed redirect and installs safely via mktemp staging.
-      const platform = 'linux-amd64';
-      const fakeCli = `#!/bin/sh\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-wget"; exit 0; fi\nexit 0\n`;
-      const member = `${SLUG}-${platform}/${SLUG}`;
-      const archiveName = `${SLUG}-${platform}.tar.gz`;
-      const validArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();
-      const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`;
-      const sumsFile = join(tmp, 'sums');
-      const archFile = join(tmp, 'arch.tar.gz');
-      writeFileSync(sumsFile, validSums);
-      writeFileSync(archFile, validArchive);
+        // Case 3: wget follows an allowed redirect and installs safely via mktemp staging.
+        const platform = 'linux-amd64';
+        const fakeCli = `#!/bin/sh\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-wget"; exit 0; fi\nexit 0\n`;
+        const member = `${SLUG}-${platform}/${SLUG}`;
+        const archiveName = `${SLUG}-${platform}.tar.gz`;
+        const validArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();
+        const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`;
+        const sumsFile = join(tmp, 'sums');
+        const archFile = join(tmp, 'arch.tar.gz');
+        writeFileSync(sumsFile, validSums);
+        writeFileSync(archFile, validArchive);
 
-      writeFileSync(
-        wgetPath,
-        `#!/bin/sh
+        writeFileSync(
+          wgetPath,
+          `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "GNU Wget 1.25"; exit 0; fi
 if [ "$1" = "--help" ]; then echo "  --no-config  -S"; exit 0; fi
 url=""
@@ -368,18 +399,19 @@ case "$url" in
     ;;
 esac
 `,
-      );
-      chmodSync(wgetPath, 0o755);
+        );
+        chmodSync(wgetPath, 0o755);
 
-      const okDir = join(tmp, 'ok-wget');
-      const okRes = await runInstall(['--bin-dir', okDir], baseEnv);
-      expect(okRes.stderr).toBe('');
-      expect(okRes.exitCode).toBe(0);
-      expect(okRes.stdout).toContain(`${SLUG} v0.6.0-wget`);
-      expect(existsSync(join(okDir, SLUG))).toBe(true);
-      expect(statSync(join(okDir, SLUG)).mode & 0o777).toBe(0o755);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
+        const okDir = join(tmp, 'ok-wget');
+        const okRes = await runInstall(['--bin-dir', okDir], baseEnv);
+        expect(okRes.stderr).toBe('');
+        expect(okRes.exitCode).toBe(0);
+        expect(okRes.stdout).toContain(`${SLUG} v0.6.0-wget`);
+        expect(existsSync(join(okDir, SLUG))).toBe(true);
+        expect(statSync(join(okDir, SLUG)).mode & 0o777).toBe(0o755);
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
 });

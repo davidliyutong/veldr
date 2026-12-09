@@ -541,6 +541,6 @@ test('VS Code hidden view ignores focus and frozen view awaits unfreeze before b
   // Showing a frozen view sets bounds first and waits for unfreeze before setVisible(true).
   f.host.place('main', 'gpu-1|c1', showRect);
   assert.equal(view.visible, false, 'stays hidden until unfreeze completes');
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setImmediate(r));
   assert.equal(view.visible, true, 'becomes visible after unfreeze resolves');
 });

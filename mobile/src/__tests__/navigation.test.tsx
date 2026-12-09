@@ -33,11 +33,9 @@ import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 import { paneHandle } from '../../../web/src/state/panes.ts';
 import { createFakeLink } from './fakeLink.ts';
-import { at, button, startAt, until } from './screens.ts';
+import { at, button, elapse, startAt, until, useFakeClock } from './screens.ts';
 import { stage } from './vtStage.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const CHAT: NavEntry = { page: 'chat', machineId: 'm1', chatId: 'c0123456789abcdef' };
 const TERM: NavEntry = { page: 'terminal', machineId: 'm1', terminal: 't1' };
@@ -318,6 +316,7 @@ describe('the app on the history', () => {
   });
 
   it('shows the place kept for the Hub at the next start, above the home list', async () => {
+    useFakeClock();
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     await store.savePairing({
       accountId: LOCAL_ACCOUNT_ID,
@@ -352,6 +351,7 @@ describe('the app on the history', () => {
       const sub = fake.sent.find((s) => s.op === 'terminal.subscribe')!;
       expect(sub.params).toMatchObject({ machineId: 'm1', terminal: 't1' });
       act(() => sub.resolve({ stream: 3, cols: 80, rows: 24 }));
+      await elapse(700);
       await until(() => !!paneHandle('m1', 't1')?.canSend?.());
       act(() => navigateBack());
       await until(() => useMobileStore.getState().nav.length === 1);

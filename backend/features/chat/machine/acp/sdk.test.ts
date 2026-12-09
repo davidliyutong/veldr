@@ -23,9 +23,8 @@ async function takenBySDK(params: unknown[]): Promise<number> {
   const readable = new ReadableStream<AnyMessage>({ start: (c) => void (ctl = c) });
   const conn = app.connect({ readable, writable: new WritableStream<AnyMessage>() });
   for (const p of params) ctl.enqueue({ jsonrpc: '2.0', method: 'session/update', params: p } as AnyMessage);
-  // The SDK dispatches asynchronously: let it.
-  for (let i = 0; i < 50; i++) await Bun.sleep(2);
-  conn.close();
+  ctl.close();
+  await conn.closed;
   return taken;
 }
 

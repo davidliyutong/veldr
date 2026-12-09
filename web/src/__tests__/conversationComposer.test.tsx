@@ -88,9 +88,9 @@ afterEach(async () => {
 
 const q = <E extends Element = HTMLElement>(sel: string) => host.querySelector<E>(sel as never) as E | null;
 const qa = <E extends Element = HTMLElement>(sel: string) => Array.from(host.querySelectorAll<E>(sel as never)) as E[];
-const settle = (ms = 0) =>
+const settle = () =>
   act(async () => {
-    await new Promise((r) => setTimeout(r, ms));
+    await new Promise((r) => setTimeout(r, 0));
   });
 async function show(source: ChatSource, viewOnly?: boolean, allowFull?: boolean) {
   await act(async () => root.render(createElement(Conversation, { source, kind: 'claude', viewOnly, allowFull })));
@@ -155,13 +155,11 @@ async function drop(files: File[]) {
 }
 /** Waits for the files to be read and drawn. */
 async function until(fn: () => unknown) {
-  await vi.waitFor(
-    async () => {
-      await settle();
-      expect(fn()).toBeTruthy();
-    },
-    { timeout: 3000 },
-  );
+  for (let i = 0; i < 100; i++) {
+    if (fn()) return;
+    await settle();
+  }
+  expect(fn()).toBeTruthy();
 }
 
 describe('a draft kept in the browser’s storage', () => {
@@ -1190,7 +1188,7 @@ describe('a read-only composer', () => {
     expect(q('.conv-stop')).toBeNull();
     expect(q('.conv-queued-item button')).toBeNull();
     await paste([png('a.png')]);
-    await settle(20);
+    await settle();
     expect(qa('.conv-attachment')).toHaveLength(0);
   });
 });
@@ -1879,7 +1877,8 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     // Paste and immediately unmount before FileReader finishes.
     await paste([png('fast-switch.png', 16)]);
     await act(async () => root.unmount());
-    await settle(20);
+    await settle();
+    await settle();
 
     // Returning to the chat restores the decoded image.
     root = createRoot(host);
@@ -1977,12 +1976,17 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
 
       // Rapid typing is throttled into one broadcast and never includes base64 image payloads.
       posted.length = 0;
-      await type('one');
-      await type('one two');
-      await type('one two three');
-      expect(posted).toHaveLength(0);
-      await settle(300);
-      expect(posted).toHaveLength(1);
+      vi.useFakeTimers();
+      try {
+        await type('one');
+        await type('one two');
+        await type('one two three');
+        expect(posted).toHaveLength(0);
+        await act(async () => void (await vi.advanceTimersByTimeAsync(300)));
+        expect(posted).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
       const msg = posted[0] as { type: string; draft: { text: string; attachments: unknown[] } };
       expect(msg.type).toBe('draft');
       expect(msg.draft.text).toBe('one two three');

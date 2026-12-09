@@ -26,7 +26,6 @@ import { useStore } from '../state/store';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const savedPlugins = [...allPlugins()];
 let host: HTMLDivElement;
 let root: Root;
 
@@ -41,7 +40,6 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
-  definePlugins(savedPlugins);
   resetBootstrapForTests();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();

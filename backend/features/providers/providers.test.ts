@@ -8,7 +8,7 @@ import { defineModule, Settings } from '#kernel/config/settings/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
-import { localSpec, memoryAudit, running, TEST_HOST, TEST_ORIGIN, testMachines, testPeer } from '#kernel/testing.ts';
+import { localSpec, memoryAudit, running, TEST_HOST, TEST_ORIGIN, testMachines, testPeer, waitFor } from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import { listModels, MAX_MODELS_ANSWER, readBoundedText } from './clients.ts';
 import { MAX_EXTERNAL_TEXT, sanitize } from '#shared/lib/redact.ts';
@@ -499,7 +499,7 @@ describe('file watch lifecycle', () => {
 
       const spy = spyAbortSignal();
       const done = filesService!(spy.sig);
-      await new Promise((r) => setTimeout(r, 40));
+      await waitFor('files service watcher and abort listener attached', () => opened === 1 && spy.added() === 1);
       expect(opened).toBe(1);
       expect(spy.added()).toBe(1);
       expect(spy.peak()).toBe(1);
@@ -545,7 +545,7 @@ describe('file watch lifecycle', () => {
 
     const spy = spyAbortSignal();
     const done = filesService!(spy.sig);
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor('abort listener attached', () => spy.added() === 1);
     expect(spy.added()).toBe(1);
     expect(spy.peak()).toBe(1);
     spy.ac.abort();
@@ -712,8 +712,7 @@ describe('routes', () => {
           providers: [{ id: 'mine', type: 'openai-compatible', name: 'Mine', baseUrl: 'http://localhost:1234/v1' }],
         }),
       );
-      const deadline = Date.now() + 3000;
-      while (changes === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      await waitFor('file change reloaded', () => changes > 0, 3000);
       expect(changes).toBeGreaterThan(0);
       const j = (await (await h.request('GET', '/')).json()) as { providers: { id: string }[] };
       expect(j.providers.map((p) => p.id)).toEqual(['mine']);

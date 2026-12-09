@@ -262,7 +262,8 @@ describe('runBatch', () => {
       [1, 2, 3, 4, 5, 6],
       async (n) => {
         most = Math.max(most, ++running);
-        await new Promise((res) => setTimeout(res, n % 2 ? 2 : 0));
+        await Promise.resolve();
+        if (n % 2) await Promise.resolve();
         running--;
         if (n === 3) throw new Error('no');
       },

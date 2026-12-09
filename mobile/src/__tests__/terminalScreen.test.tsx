@@ -44,11 +44,9 @@ import {
 import { KEYBAR_PAGE_KEY } from '../ui/KeyBar.tsx';
 import { TerminalScreen } from '../ui/TerminalScreen.tsx';
 import { createFakeLink, type FakeLink, type SentOp } from './fakeLink.ts';
-import { stage, view } from './vtStage.ts';
+import { resized, stage, view } from './vtStage.ts';
 import { teardown } from './teardown.ts';
 import { HINTS_KEY, resetHints } from '../ui/GestureHint.tsx';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const M = 'local';
 const T = 't1';
@@ -186,7 +184,6 @@ describe('a terminal another client sizes', () => {
     // The phone turns, the keyboard opens: nothing is resized.
     view.w = 844;
     view.h = 300;
-    const { resized } = await import('./vtStage.ts');
     resized(container!.querySelector('.m-term-view')!);
     await flush(300);
     // Another client resizes it: the emulator follows, the phone asks nothing.
@@ -265,7 +262,6 @@ describe('a terminal wider than the screen', () => {
     expect(viewEl().scrollLeft).toBeGreaterThan(moved);
     // The keyboard opens: the view shortens, the cursor's row stays in it.
     view.h = 200;
-    const { resized } = await import('./vtStage.ts');
     resized(viewEl());
     await flush(50);
     const top = Number.parseFloat(ta.style.top);
@@ -371,10 +367,14 @@ describe('the key bar', () => {
     await press('home');
     await press('ctrl');
     expect(container!.querySelector('.m-key[data-key="ctrl"]')!.getAttribute('aria-pressed')).toBe('true');
-    key(ta, { key: 'c', code: '' });
+    act(() => {
+      key(ta, { key: 'c', code: '' });
+    });
     await flush();
     // Held once: the next character goes plain.
-    key(ta, { key: 'c', code: '' });
+    act(() => {
+      key(ta, { key: 'c', code: '' });
+    });
     await press('shift');
     await press('tab');
     await flush();

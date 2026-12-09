@@ -14,11 +14,10 @@ import { StatusBar } from '../App';
 import { useMenu, isItem } from '../contextMenu';
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
-import { allPlugins, definePlugins } from '../plugins/registry';
 import { defaultEditorOptions } from '../plugins/monaco';
 import { t } from '../i18n';
 import type { PluginDef } from '../plugins/api';
-import '../plugins';
+import { withPlugins } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -35,10 +34,9 @@ const demoPlugin: PluginDef = {
 describe('status bar widget visibility and editor scroll', () => {
   let host: HTMLDivElement;
   let root: Root;
-  const saved = [...allPlugins()];
+  withPlugins([demoPlugin]);
 
   beforeEach(() => {
-    definePlugins([demoPlugin]);
     useSettings.setState({ values: {} });
     useMenu.setState({ menu: undefined });
     useStore.setState({
@@ -57,7 +55,6 @@ describe('status bar widget visibility and editor scroll', () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
-    definePlugins(saved);
     useMenu.setState({ menu: undefined });
     useStore.setState({ hiddenStatusWidgets: [] });
   });

@@ -96,6 +96,8 @@ import { resetWorkspacePresets, syncVaultWorkspacePresets } from '../state/works
 import { updateBadge } from '../notify';
 import { noteViewSeen } from '../seen';
 import { t } from '../i18n';
+import { definePlugins } from '../plugins/registry';
+import { flushMicrotasks, stubPlugin } from './fixtures';
 import { APP_NAME } from '../brand';
 import type * as L from '../term/layout';
 import '../commands';
@@ -839,7 +841,7 @@ describe('detached tab windows', () => {
     expect(commandEnabled('tab.close')).toBe(false);
   });
 
-  it('evicts detached panes from main-window keptPanes, CodeLayer, and BrowserLayer immediately (P1-17)', () => {
+  it('evicts detached panes from main-window keptPanes, CodeLayer, and BrowserLayer immediately (P1-17)', async () => {
     // 1. keptPanes: switch from tab 0 to tab 1 so t1 becomes kept, then detach t1 -> immediately unmounted.
     const getLayout = setLiveLayout(twoTabLayout());
     act(() => root.render(createElement(Workspace)));
@@ -870,12 +872,15 @@ describe('detached tab windows', () => {
         },
       ],
     };
-    setLiveLayout(codeLayout);
-    useDetachedTabs.setState({ records: {} });
-    useCodeFrames.setState({ frames: { 'local|c1': { m: 'local', id: 'c1', folder: '/tmp', hidden: Date.now(), load: 0 } }, shown: {} });
-    act(() => root.render(createElement(CodeLayer)));
+    await act(async () => {
+      setLiveLayout(codeLayout);
+      definePlugins([stubPlugin('vscode')]);
+      useDetachedTabs.setState({ records: {} });
+      useCodeFrames.setState({ frames: { 'local|c1': { m: 'local', id: 'c1', folder: '/tmp', hidden: Date.now(), load: 0 } }, shown: {} });
+      root.render(createElement(CodeLayer));
+    });
     expect(useCodeFrames.getState().frames['local|c1']).toBeDefined();
-    act(() => {
+    await act(async () => {
       useDetachedTabs.setState({ records: { wc: { winId: 'wc', m: 'local', initialPane: 'code:c1', panes: ['code:c1'] } } });
     });
     expect(useCodeFrames.getState().frames['local|c1']).toBeUndefined();
@@ -894,12 +899,14 @@ describe('detached tab windows', () => {
         },
       ],
     };
-    setLiveLayout(browserLayout);
-    useDetachedTabs.setState({ records: {} });
-    useBrowserFrames.setState({ frames: { 'local|b1': { m: 'local', id: 'b1', hidden: Date.now(), load: 0 } }, shown: {} });
-    act(() => root.render(createElement(BrowserLayer)));
+    await act(async () => {
+      setLiveLayout(browserLayout);
+      useDetachedTabs.setState({ records: {} });
+      useBrowserFrames.setState({ frames: { 'local|b1': { m: 'local', id: 'b1', hidden: Date.now(), load: 0 } }, shown: {} });
+      root.render(createElement(BrowserLayer));
+    });
     expect(useBrowserFrames.getState().frames['local|b1']).toBeDefined();
-    act(() => {
+    await act(async () => {
       useDetachedTabs.setState({ records: { wb: { winId: 'wb', m: 'local', initialPane: 'view:b1', panes: ['view:b1'] } } });
     });
     expect(useBrowserFrames.getState().frames['local|b1']).toBeUndefined();
@@ -925,6 +932,7 @@ describe('detached tab windows', () => {
 
   it('preserves late-loading vault preset links on Edit Workspace Save and submits passphrase on Enter (P1-19 + Nit #1)', async () => {
     // Vault presets not yet loaded when Edit Workspace opens.
+    definePlugins([stubPlugin('vault')]);
     resetWorkspacePresets();
     act(() => root.render(createElement(Dialogs)));
 
@@ -1011,13 +1019,18 @@ describe('detached tab windows', () => {
     expect(ghost?.textContent).not.toContain(t('window.returnToMain'));
 
     // Move over main window after throttle interval -> ghost updates to Return-to-main detach badge.
-    over = true;
-    await new Promise((r) => setTimeout(r, 50));
-    window.dispatchEvent(pointerMove(-30, 100, 500, 300));
-    await flush();
-    window.dispatchEvent(pointerMove(-35, 100, 505, 300));
-    expect(ghost?.classList.contains('detach')).toBe(true);
-    expect(ghost?.textContent).toContain(t('window.returnToMain'));
+    vi.useFakeTimers();
+    try {
+      over = true;
+      await vi.advanceTimersByTimeAsync(50);
+      window.dispatchEvent(pointerMove(-30, 100, 500, 300));
+      await flushMicrotasks();
+      window.dispatchEvent(pointerMove(-35, 100, 505, 300));
+      expect(ghost?.classList.contains('detach')).toBe(true);
+      expect(ghost?.textContent).toContain(t('window.returnToMain'));
+    } finally {
+      vi.useRealTimers();
+    }
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     btn.remove();

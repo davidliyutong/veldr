@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { PROVIDERS } from '../providers.ts';
+import type { run } from './run.ts';
 
 /** The providers, in the order the UIs list them (../providers.ts, from
  * the kinds of coding agents). OpenCode has spend only: it is a client of
@@ -140,6 +141,8 @@ export interface UsageEnv {
   signal: AbortSignal;
   /** Optional non-fatal diagnostic logger (never receives credentials or paths). */
   log?: (line: string) => void;
+  /** Program runner (defaults to run.ts; tests may stub in memory). */
+  run?: typeof run;
 }
 
 /** What the agent keeps between requests, which is costly to get again:

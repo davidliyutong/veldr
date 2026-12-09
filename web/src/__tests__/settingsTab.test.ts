@@ -165,6 +165,12 @@ const pickRow = (text: string) =>
       .find((r) => r.textContent === text)!
       .click(),
   );
+const until = async (cond: () => boolean) => {
+  for (let i = 0; i < 60 && !cond(); i++) {
+    await act(async () => void (await settle()));
+  }
+  expect(cond()).toBe(true);
+};
 
 describe('settings page', () => {
   it('offers its pages in a searchable list, which a phone shows instead of the navigation', async () => {
@@ -258,13 +264,16 @@ describe('settings page', () => {
   });
 
   it("lists the app's own pages among the sections, with the sections they show", async () => {
-    const off = registerCorePage({
-      id: 'assistant',
-      order: 40,
-      label: () => 'Assistant',
-      sections: ['notifications'],
-      component: ({ section, visit }) =>
-        createElement('div', { className: 'assistant-page', 'data-visit': visit }, section('notifications')),
+    let off!: () => void;
+    await act(async () => {
+      off = registerCorePage({
+        id: 'assistant',
+        order: 40,
+        label: () => 'Assistant',
+        sections: ['notifications'],
+        component: ({ section, visit }) =>
+          createElement('div', { className: 'assistant-page', 'data-visit': visit }, section('notifications')),
+      });
     });
     try {
       await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
@@ -286,7 +295,7 @@ describe('settings page', () => {
       await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
       expect(qa('.settings-nav button').map((b) => b.textContent)).not.toContain('Assistant');
     } finally {
-      off();
+      await act(async () => off());
     }
   });
 
@@ -374,12 +383,22 @@ describe('settings page', () => {
   });
 
   it('edits a string of several lines in a text area, saved with Cmd/Ctrl+Enter or when left', async () => {
-    useSettings.setState({
-      defs: [
-        ...defs,
-        { key: 'notifications.template', type: 'string', multiline: true, default: '', scope: 'app', section: 'notifications', order: 30 },
-      ],
-    });
+    await act(async () =>
+      useSettings.setState({
+        defs: [
+          ...defs,
+          {
+            key: 'notifications.template',
+            type: 'string',
+            multiline: true,
+            default: '',
+            scope: 'app',
+            section: 'notifications',
+            order: 30,
+          },
+        ],
+      }),
+    );
     await act(async () => useStore.getState().openSettings({ page: 'notifications' }));
     const area = q<HTMLTextAreaElement>('.setting[data-key="notifications.template"] textarea')!;
     expect(area).not.toBeNull();
@@ -524,7 +543,7 @@ describe('settings page', () => {
       expect(dlg.message).toContain('u@gpu-new');
       await act(async () => dlg.resolve(true));
     }
-    await vi.waitFor(() => expect(requests.some((r) => r.method === 'PUT' && r.url === '/api/m/gpu/target')).toBe(true));
+    await until(() => requests.some((r) => r.method === 'PUT' && r.url === '/api/m/gpu/target'));
     expect(requests.find((r) => r.url === '/api/m/gpu/target')?.body).toEqual({ target: 'u@gpu-new' });
     // Settings stayed on the replaced machine overview with the new id and target.
     expect(useStore.getState().order).toEqual(['local', 'gpu-new-id']);
@@ -532,14 +551,24 @@ describe('settings page', () => {
     expect(targetSetting().querySelector('code')?.textContent).toBe('u@gpu-new');
   });
   it('shows Local vs Hub owner badges on setting rows and dual file buttons when uiFile and file differ', async () => {
-    useSettings.setState({
-      file: '/remote/settings.json',
-      uiFile: '/local/settings.json',
-      defs: [
-        ...defs,
-        { key: 'chat.lastModel.claude', type: 'string', default: '', owner: 'backend', scope: 'app', section: 'notifications', order: 99 },
-      ],
-    });
+    await act(async () =>
+      useSettings.setState({
+        file: '/remote/settings.json',
+        uiFile: '/local/settings.json',
+        defs: [
+          ...defs,
+          {
+            key: 'chat.lastModel.claude',
+            type: 'string',
+            default: '',
+            owner: 'backend',
+            scope: 'app',
+            section: 'notifications',
+            order: 99,
+          },
+        ],
+      }),
+    );
     await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
     // One line says where the page's settings are saved: its rows carry no
     // badge of their own.
@@ -572,39 +601,41 @@ describe('settings page', () => {
   it('expands unified search across pages/domains, plugins, and keyboard shortcuts', async () => {
     const prevPlugins = [...allPlugins()];
     const prevKeys = useKeys.getState();
-    definePlugins([
-      {
-        id: 'browser',
-        title: 'browser.title',
-        description: 'browser.description',
-        icon: Globe,
-        settings: { section: 'browser' },
-      },
-    ]);
-    useSettings.setState((s) => ({
-      defs: [
-        ...s.defs,
+    await act(async () => {
+      definePlugins([
         {
-          key: 'browser.openLinks',
-          type: 'enum',
-          enum: ['loopback', 'all', 'external'],
-          default: 'loopback',
-          owner: 'ui',
-          scope: 'app',
-          section: 'browser',
-          order: 10,
+          id: 'browser',
+          title: 'browser.title',
+          description: 'browser.description',
+          icon: Globe,
+          settings: { section: 'browser' },
         },
-      ],
-      sections: [...s.sections, { id: 'browser', order: 65, plugin: 'browser' }],
-    }));
-    useKeys.setState({
-      sections: [{ id: 'pane', order: 10 }],
-      commands: [{ id: 'pane.splitRight', section: 'pane', when: 'terminal' }],
-      effective: [{ key: 'cmd+d', command: 'pane.splitRight', when: 'terminal' }],
-      user: [],
-      defaults: [{ key: 'cmd+d', command: 'pane.splitRight', when: 'terminal' }],
-      conflicts: [],
-      problems: [],
+      ]);
+      useSettings.setState((s) => ({
+        defs: [
+          ...s.defs,
+          {
+            key: 'browser.openLinks',
+            type: 'enum',
+            enum: ['loopback', 'all', 'external'],
+            default: 'loopback',
+            owner: 'ui',
+            scope: 'app',
+            section: 'browser',
+            order: 10,
+          },
+        ],
+        sections: [...s.sections, { id: 'browser', order: 65, plugin: 'browser' }],
+      }));
+      useKeys.setState({
+        sections: [{ id: 'pane', order: 10 }],
+        commands: [{ id: 'pane.splitRight', section: 'pane', when: 'terminal' }],
+        effective: [{ key: 'cmd+d', command: 'pane.splitRight', when: 'terminal' }],
+        user: [],
+        defaults: [{ key: 'cmd+d', command: 'pane.splitRight', when: 'terminal' }],
+        conflicts: [],
+        problems: [],
+      });
     });
     try {
       await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
@@ -631,8 +662,10 @@ describe('settings page', () => {
       await act(async () => q<HTMLButtonElement>('[data-open-shortcuts]')!.click());
       expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'keys', query: 'split right' });
     } finally {
-      definePlugins(prevPlugins);
-      useKeys.setState(prevKeys);
+      await act(async () => {
+        definePlugins(prevPlugins);
+        useKeys.setState(prevKeys);
+      });
     }
   });
 
@@ -700,42 +733,44 @@ describe('settings page', () => {
       requests.push({ method: init?.method ?? 'GET', url: u, body });
       return new Response(JSON.stringify({ values: useSettings.getState().values, problems: [] }), { status: 200 });
     });
-    useAccess.setState({ loaded: true, rev: 1, capabilities: { canAdmin: true } as never });
-    useSettings.setState((s) => ({
-      defs: [
-        ...s.defs,
-        {
-          key: 'deps.channel',
-          type: 'enum',
-          enum: ['pinned', 'stable', 'beta'],
-          default: 'pinned',
-          owner: 'backend',
-          admin: true,
-          scope: 'app',
-          section: 'deps',
-          group: 'depsChannel',
-          order: 10,
-        },
-        {
-          key: 'deps.autoCheck',
-          type: 'bool',
-          default: false,
-          owner: 'backend',
-          admin: true,
-          scope: 'app',
-          section: 'deps',
-          group: 'depsChannel',
-          order: 12,
-        },
-      ],
-      sections: [...s.sections, { id: 'deps', order: 92, domain: 'system' }],
-    }));
+    await act(async () => {
+      useAccess.setState({ loaded: true, rev: 1, capabilities: { canAdmin: true } as never });
+      useSettings.setState((s) => ({
+        defs: [
+          ...s.defs,
+          {
+            key: 'deps.channel',
+            type: 'enum',
+            enum: ['pinned', 'stable', 'beta'],
+            default: 'pinned',
+            owner: 'backend',
+            admin: true,
+            scope: 'app',
+            section: 'deps',
+            group: 'depsChannel',
+            order: 10,
+          },
+          {
+            key: 'deps.autoCheck',
+            type: 'bool',
+            default: false,
+            owner: 'backend',
+            admin: true,
+            scope: 'app',
+            section: 'deps',
+            group: 'depsChannel',
+            order: 12,
+          },
+        ],
+        sections: [...s.sections, { id: 'deps', order: 92, domain: 'system' }],
+      }));
+    });
 
     await act(async () => useStore.getState().openSettings({ page: 'deps' }));
     expect(q('[data-domain="system"] [data-page="deps"]')?.textContent).toBe('Dependencies');
     expect(q('.setting[data-key="deps.channel"]')).not.toBeNull();
     expect(q('.setting[data-key="deps.autoCheck"]')).not.toBeNull();
-    await vi.waitFor(() => expect(q('[data-deps-panel]')).not.toBeNull());
+    await until(() => q('[data-deps-panel]') !== null);
     expect(q('[data-deps-manifest-seq]')?.textContent).toBe('#7');
     expect(q('[data-dep-row="code-server"]')).not.toBeNull();
     expect(q('[data-deps-fallback-section]')).toBeNull();
@@ -762,13 +797,15 @@ describe('long lists of options', () => {
     section: 'codeServer',
     order: 20,
   };
-  beforeEach(() =>
-    useSettings.setState((st) => ({
-      defs: [...st.defs, many, modes],
-      sections: [...st.sections, { id: 'colors', order: 40 }],
-      values: { ...st.values, [many.key]: { value: 'default', source: 'default' }, [modes.key]: { value: 'a', source: 'default' } },
-    })),
-  );
+  beforeEach(async () => {
+    await act(async () =>
+      useSettings.setState((st) => ({
+        defs: [...st.defs, many, modes],
+        sections: [...st.sections, { id: 'colors', order: 40 }],
+        values: { ...st.values, [many.key]: { value: 'default', source: 'default' }, [modes.key]: { value: 'a', source: 'default' } },
+      })),
+    );
+  });
   const typeIn = (v: string) =>
     act(async () => {
       const search = document.body.querySelector<HTMLInputElement>('.picker-search')!;
@@ -880,15 +917,17 @@ describe('settings tab', () => {
     await settle();
     await act(async () => root.render(createElement(Workspace)));
   });
-  afterEach(() => {
-    useStore.getState().setViewOnly(false);
-    useMenu.setState({ menu: undefined });
+  afterEach(async () => {
+    await act(async () => {
+      useStore.getState().setViewOnly(false);
+      useMenu.setState({ menu: undefined });
+    });
   });
 
   /** Opens the settings tab and waits for its page (loaded on demand). */
   const open = async (view: Parameters<ReturnType<typeof useStore.getState>['openSettings']>[0] = {}) => {
     await act(async () => useStore.getState().openSettings(view));
-    await vi.waitFor(() => expect(q('[role="tabpanel"] .settings-page')).not.toBeNull());
+    await until(() => q('[role="tabpanel"] .settings-page') !== null);
   };
 
   it("is a tab of this browser after the layout's, shown in place of its selected tab, which stays mounted", async () => {
@@ -901,7 +940,7 @@ describe('settings tab', () => {
     expect(settingsTab()!.getAttribute('aria-selected')).toBe('true');
     expect(shownTabs()).toEqual(['settings']);
     // The layout's document is not changed: other clients see nothing.
-    await settle();
+    await act(settle);
     expect(hub.layout('local')!.workspaces[0]).toMatchObject({ selected: 0, tabs: [tab('t1'), tab('t2')] });
     expect(q('.tab-panes')!.hidden).toBe(true);
     expect(q('[role="tabpanel"]')!.getAttribute('aria-labelledby')).toBe('settings-tab');
@@ -914,7 +953,7 @@ describe('settings tab', () => {
     expect(settingsTab()!.getAttribute('aria-selected')).toBe('false');
     // Pressed, it is shown again at its page.
     await press(settingsTab()!, 'pointerdown');
-    await vi.waitFor(() => expect(q('.settings-nav button.on')?.textContent).toBe('Terminal'));
+    await until(() => q('.settings-nav button.on')?.textContent === 'Terminal');
   });
 
   it('keeps its search across a switch to another tab', async () => {
@@ -945,7 +984,7 @@ describe('settings tab', () => {
       await open();
       await act(async () => runCommand('pane.close'));
       expect(useStore.getState().settingsTab).toBeUndefined();
-      await settle();
+      await act(settle);
       expect(hub.layout('local')!.workspaces[0].tabs).toEqual([tab('t1'), tab('t2')]);
       // A viewer may close it too, though not the layout's tabs.
       await act(async () => useStore.getState().setViewOnly(true));
@@ -1020,7 +1059,7 @@ describe('settings tab', () => {
     expect(q('.workspace-body.empty')).not.toBeNull();
     expect(q('.tabbar')!.classList.contains('tabbar-empty')).toBe(false);
     await press(settingsTab()!, 'pointerdown');
-    await vi.waitFor(() => expect(q('[role="tabpanel"] .settings-page')).not.toBeNull());
+    await until(() => q('[role="tabpanel"] .settings-page') !== null);
     expect(q('.workspace-body.empty')).toBeNull();
     // Closed, the bar is empty but for the sidebar's toggle.
     await act(async () => runCommand('tab.close'));

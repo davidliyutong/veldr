@@ -32,8 +32,8 @@ import {
   type SlashCommand,
   type TaskKind,
   type TaskStatus,
-} from '../../conversation/model';
-import { ClientCode } from '../../lib/api';
+} from '../../conversation/model/types';
+import { ClientCode } from '../../lib/clientCode';
 
 // What a session of the chat host carries is the conversation's own
 // (conversation/model/types.ts): the view, the terminal preview and the

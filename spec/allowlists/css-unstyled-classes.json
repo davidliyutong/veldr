@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "name": "css-unstyled-classes",
+  "description": "Component classes in a styled namespace that no stylesheet defines (web/src/__tests__/cssOwnership.test.ts). Shrink-only: stays empty.",
+  "owner": "web/src/__tests__/cssOwnership.test.ts",
+  "entries": []
+}

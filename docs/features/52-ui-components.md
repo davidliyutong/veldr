@@ -17,7 +17,7 @@ Vite splits CSS by chunk, so a plugin's stylesheet loads with the plugin's chunk
 
 ### Styles belong to their components
 
-A component imports the stylesheet that styles it (its plugin's own `*.css`, or the kit's global one), so it is styled wherever it renders. `web/src/__tests__/cssOwnership.test.ts` enforces this over the import graph, and also refuses classes no stylesheet defines and the kit's classes or a native `<select>` outside the kit; its baselines (`testdata/unstyled-classes.json`, `testdata/kit-classes.json`) are empty and stay so. Hooks for tests are data attributes, not classes. Rejected: CSS modules or CSS-in-JS, which would change every component at once; a lint rule, which would need the import graph and the stylesheets the test already reads.
+A component imports the stylesheet that styles it (its plugin's own `*.css`, or the kit's global one), so it is styled wherever it renders. `web/src/__tests__/cssOwnership.test.ts` enforces this over the import graph, and also refuses classes no stylesheet defines, plugin CSS prefixes referenced outside their owning plugin, and the kit's classes or a native `<select>` outside the kit; its shrink-only baselines (`spec/allowlists/css-unstyled-classes.json`, `spec/allowlists/css-kit-classes.json`, `spec/allowlists/plugin-core-css.json`) are empty and stay so. Hooks for tests are data attributes, not classes. Rejected: CSS modules or CSS-in-JS, which would change every component at once; a lint rule, which would need the import graph and the stylesheets the test already reads.
 
 ### Sizes come from the tokens
 

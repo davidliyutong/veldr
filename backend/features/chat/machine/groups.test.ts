@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, uti
 import * as fsp from 'node:fs/promises';
 import { join } from 'node:path';
 import * as chat from '#shared/proto/chatproto/index.ts';
-import { extended } from '#shared/testdata/extended.ts';
+import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { pgidOf, startToken } from '#machine/sys/proc.ts';
 import { discard } from '#shared/lib/log.ts';
@@ -268,10 +268,41 @@ describe('records', () => {
         .sort((a, b) => a - b),
     ).toEqual([100, 102, 103]);
   });
+
+  test('chatMachine.housekeep sweeps stale group records in <run>/chat-agents', async () => {
+    const home = tempDir('cg-hk-');
+    const run = join(home, 'r');
+    const base = join(home, 'b');
+    mkdirSync(run, { mode: 0o700 });
+    mkdirSync(base, { mode: 0o700 });
+    const records = join(run, GROUPS_DIR);
+    writeRecord(records, record({}));
+    const ac = new AbortController();
+    const envObj: MachineEnv = {
+      instance: '',
+      home,
+      base,
+      host: join(base, 'host'),
+      run,
+      hcSocket: join(run, 'hc.sock'),
+      logger: discard,
+      expand: (p) => p,
+      environ: () => ({}),
+      coreKind: async () => null,
+      runHidden: async () => {},
+      killHidden: async () => false,
+      sessions: () => [],
+      signal: ac.signal,
+    };
+    const feat = chatMachine({ groupsTiming: { termMs: 100, pollMs: 10 } }).start(envObj);
+    expect(feat.housekeep).toBeDefined();
+    await feat.housekeep!(new Date());
+    expect(readdirSync(records)).toEqual([]);
+  });
 });
 
-describe('what a host that was killed left', () => {
-  extended('a process that has the recorded number but started at another time is not signalled', async () => {
+extendedDescribe('what a host that was killed left', () => {
+  test('a process that has the recorded number but started at another time is not signalled', async () => {
     const dir = join(tempDir('groups-'), GROUPS_DIR);
     const other = detached('sleep 30', tempDir('groups-'));
     const pid = other.pid!;
@@ -284,7 +315,7 @@ describe('what a host that was killed left', () => {
     expect(log.join('\n')).toContain('left alone');
   });
 
-  extended('a group whose program is gone is ended through a process on record, and left alone when none of its processes is', async () => {
+  test('a group whose program is gone is ended through a process on record, and left alone when none of its processes is', async () => {
     const work = tempDir('groups-');
     const dir = join(tempDir('groups-'), GROUPS_DIR);
     for (const onRecord of [false, true]) {
@@ -312,7 +343,7 @@ describe('what a host that was killed left', () => {
     }
   });
 
-  extended('a host that runs keeps its groups, even provable ones', async () => {
+  test('a host that runs keeps its groups, even provable ones', async () => {
     const dir = join(tempDir('groups-'), GROUPS_DIR);
     const p = detached('sleep 30', tempDir('groups-'));
     const file = writeRecord(
@@ -324,7 +355,7 @@ describe('what a host that was killed left', () => {
     expect(existsSync(file)).toBe(true);
   });
 
-  extended("the host's look puts what the program left in its group on record, and the record goes with the group", async () => {
+  test("the host's look puts what the program left in its group on record, and the record goes with the group", async () => {
     const work = tempDir('groups-');
     const dir = join(tempDir('groups-'), GROUPS_DIR);
     const ledger = new GroupLedger({ dir, logger: () => {}, lookMs: 50 });
@@ -409,7 +440,7 @@ describe('what a host that was killed left', () => {
       return { run, cwd, records: join(run, GROUPS_DIR) };
     }
 
-    extended('the next host ends what its agent left in its group after the agent ended on its input', async () => {
+    test('the next host ends what its agent left in its group after the agent ended on its input', async () => {
       const { run, cwd, records } = setup();
       const { host, pid } = await hostWithAgent(run, cwd, `sleep 300 & echo $! > ${cwd}/bg; cat > /dev/null`);
       const bg = own(await pidIn(join(cwd, 'bg')));
@@ -458,7 +489,7 @@ describe('what a host that was killed left', () => {
       expect(readdirSync(records)).toEqual([]);
     });
 
-    extended('the next host ends an agent that ignores its input and SIGTERM, SIGKILL after the grace', async () => {
+    test('the next host ends an agent that ignores its input and SIGTERM, SIGKILL after the grace', async () => {
       const { run, cwd, records } = setup();
       const { host, pid } = await hostWithAgent(run, cwd, null);
       await killed(host);

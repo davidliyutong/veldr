@@ -34,7 +34,7 @@ import { useStore } from '../state/store';
 import * as L from '../term/layout';
 import { definePlugins, setPanelCommand } from './registry';
 import { lazyPlugin } from './lazy';
-import { NewTabGroup } from './api';
+import { NewTabGroup, type PluginDef } from './api';
 import { togglePanel } from '../components/RightBar';
 import { transfersPlugin } from './transfers';
 import { guiPlugin } from './gui';
@@ -292,6 +292,7 @@ const chatPlugin = lazyPlugin(
       chat: {
         icon: BotMessageSquare,
         title: (_m, v) => (typeof v.title === 'string' && v.title ? v.title.slice(0, 500) : t('chat.pane')),
+        showIconOnNamedTab: true,
         keepMounted: (v) => (typeof v.chat === 'string' && v.chat ? 'conversation' : undefined),
       },
     },
@@ -440,8 +441,7 @@ const pdfPlugin = lazyPlugin(
   () => import('./pdf').then((m) => m.pdfPlugin),
 );
 
-setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
-definePlugins([
+export const appPlugins: readonly PluginDef[] = [
   transfersPlugin,
   pdfPlugin,
   guiPlugin,
@@ -460,4 +460,7 @@ definePlugins([
   whiteboardPlugin,
   databasesPlugin,
   collabPlugin,
-]);
+];
+
+setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
+definePlugins([...appPlugins]);

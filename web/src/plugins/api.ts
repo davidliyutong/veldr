@@ -111,6 +111,9 @@ export interface PaneViewDef {
   useTabIndicator?(m: string, view: PluginView): TabIndicator | undefined;
   /** Entries the menus of the pane's header and tab start with. */
   menu?(m: string, view: PluginView): MenuEntry[];
+  /** Whether the pane keeps its icon on a tab that has a custom user-assigned
+   * name (e.g. a chat pane's agent brand mark). */
+  showIconOnNamedTab?: boolean;
   /** Whether the pane stays mounted while hidden, so that it shows at once
    * when shown again, and with which (KeepMounted); absent or undefined, it
    * is drawn afresh. Never one that plays audio or video. */

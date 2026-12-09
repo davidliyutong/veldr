@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
+import { waitFor } from '#kernel/testing.ts';
 import { compareVersions, createBunSubscriptionRunner, DEFAULT_SUBSCRIPTION_GATE, parseCliVersion } from '#hosts/bun/ai-subscriptions.ts';
 import { AgentProcesses } from './agentproc.ts';
 import { runAcpOneshot } from './acp/oneshot.ts';
@@ -276,23 +277,30 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
       expect(readdirSync(scratchRoot)).toEqual([]);
 
       // Early abort during initialize must not leave unhandled rejection or leaked scratch dir.
-      const fakeHang = writeScript(dir, 'fake-codex-hang.ts', `process.stdin.resume();`);
+      const hangStarted = join(dir, 'hang-started');
+      const fakeHang = writeScript(
+        dir,
+        'fake-codex-hang.ts',
+        `import { writeFileSync } from 'node:fs';
+         process.stdin.once('data', () => writeFileSync(${JSON.stringify(hangStarted)}, '1'));
+         process.stdin.resume();`,
+      );
       const ac = new AbortController();
-      setTimeout(() => ac.abort(new Error('early-abort')), 30);
-      await expect(
-        runCodexOneshot({
-          argv: [process.execPath, 'run', fakeHang],
-          spec: chatSpec('codex')!,
-          userEnv: codexUserEnv,
-          procs,
-          client: { name: 'test', version: '0.0.0' },
-          system: 's',
-          user: 'u',
-          scratchRoot,
-          logger: discard,
-          signal: ac.signal,
-        }),
-      ).rejects.toThrow();
+      const abortRun = runCodexOneshot({
+        argv: [process.execPath, 'run', fakeHang],
+        spec: chatSpec('codex')!,
+        userEnv: codexUserEnv,
+        procs,
+        client: { name: 'test', version: '0.0.0' },
+        system: 's',
+        user: 'u',
+        scratchRoot,
+        logger: discard,
+        signal: ac.signal,
+      });
+      await waitFor('fakeHang received initialize', () => existsSync(hangStarted));
+      ac.abort(new Error('early-abort'));
+      await expect(abortRun).rejects.toThrow();
       expect(readdirSync(scratchRoot)).toEqual([]);
 
       // Spawn failure cleans up scratchDir.

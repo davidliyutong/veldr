@@ -68,7 +68,8 @@ test('a seed is verified by its sidecar', async () => {
 // A FIFO under a seed's or a sidecar's name would block whatever opened
 // it until something wrote to it (and with it a thread of the hub's file
 // I/O): it is passed over as a file that is not there.
-test.skipIf(process.platform === 'win32')('FIFOs in a seed are passed over, never waited on', async () => {
+extended('FIFOs in a seed are passed over, never waited on', async () => {
+  if (process.platform === 'win32') return;
   const seed = join(dir, 'seed');
   const cache = join(dir, 'cache');
   mkdirSync(seed);

@@ -63,7 +63,7 @@ describe('performance', () => {
     document.body.append(host);
     const root: Root = createRoot(host);
     await act(async () => root.render(createElement(Performance)));
-    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
     const rows = [...host.querySelectorAll('.perf-table tbody tr')].map((r) => (r as HTMLElement).dataset.kind);
     expect(rows).toEqual(['page', 'hub']);
     expect(host.querySelector('tr[data-kind="hub"]')?.textContent).toContain('64 MB');

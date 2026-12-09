@@ -64,9 +64,9 @@ afterEach(async () => {
 
 const q = <E extends Element = HTMLElement>(sel: string) => host.querySelector<E>(sel as never) as E | null;
 const qa = <E extends Element = HTMLElement>(sel: string) => Array.from(host.querySelectorAll<E>(sel as never)) as E[];
-const settle = (ms = 0) =>
+const settle = () =>
   act(async () => {
-    await new Promise((r) => setTimeout(r, ms));
+    await new Promise((r) => setTimeout(r, 0));
   });
 type OnSide = (question: string) => Promise<void>;
 async function show(source: ChatSource, onSideChat?: OnSide, viewOnly?: boolean) {

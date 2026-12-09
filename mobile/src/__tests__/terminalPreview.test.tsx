@@ -41,8 +41,6 @@ import { at, startAt } from './screens.ts';
 import { stage, view } from './vtStage.ts';
 import { teardown } from './teardown.ts';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 const M = 'local';
 const T = 't1';
 const S = '0193a4f2-7c1e-7d40-9b2a-5e8f6a1c3d70';
@@ -380,7 +378,7 @@ describe('an agent’s terminal', () => {
     expect(shownForm()).toBe(CurtainMode.Fullscreen);
     expect($('[data-preview-switch]')?.getAttribute('data-held')).toBeNull();
     // A hold lasts while its page shows.
-    useTerminalPreviewState.getState().hold(M, T, true);
+    act(() => useTerminalPreviewState.getState().hold(M, T, true));
     await act(async () => root!.unmount());
     root = null;
     container!.remove();

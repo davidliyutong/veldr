@@ -37,8 +37,6 @@ import { inPanel } from './inPanel';
  * there are several). */
 const shownRepo = (host: HTMLElement) => host.querySelector<HTMLElement>('.git-branch')?.dataset.repo?.split('/').pop();
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 const ROOT = '/home/u/repo';
 const STASH = 'a'.repeat(40);
 const commit = (hash: string, ...parents: string[]) => ({ hash, parents, author: 'A', email: 'a@x', date: 1, subject: `commit ${hash}` });
@@ -60,6 +58,15 @@ describe('a remote’s web page', () => {
     expect(remoteWebUrl('/srv/git/r.git')).toBeUndefined();
     expect(remoteWebUrl('file:///srv/git/r.git')).toBeUndefined();
     expect(remoteWebUrl(undefined)).toBeUndefined();
+  });
+
+  it('says how long ago a commit was', () => {
+    const now = 1_000_000;
+    expect(ago(now - 30, now)).toBe('1m');
+    expect(ago(now - 3 * 3600, now)).toBe('3h');
+    expect(ago(now - 2 * 86400, now)).toBe('2d');
+    expect(ago(now - 30 * 86400, now)).toBe('4w');
+    expect(ago(now - 800 * 86400, now)).toBe('2y');
   });
 });
 
@@ -660,8 +667,8 @@ describe('GitPanel', () => {
       if (skip === 1 && !release) await new Promise<void>((r) => (release = r));
       return new Response(body);
     };
-    useGit.setState({ repos: {} });
     await act(async () => root.unmount());
+    useGit.setState({ repos: {} });
     root = createRoot(host);
     await act(async () => root.render(inPanel(GitPanel)));
     await flush();
@@ -1021,11 +1028,13 @@ describe('GitPanel', () => {
 
   it('asks before aborting a merge, naming what is lost', async () => {
     // Through the hub's answer: a repository in the middle of a merge.
-    useGit.setState((s) => {
-      const k = Object.keys(s.repos)[0];
-      const r = s.repos[k];
-      return { repos: { ...s.repos, [k]: { ...r, status: { ...r.status!, state: 'merge' } } } };
-    });
+    await act(async () =>
+      useGit.setState((s) => {
+        const k = Object.keys(s.repos)[0];
+        const r = s.repos[k];
+        return { repos: { ...s.repos, [k]: { ...r, status: { ...r.status!, state: 'merge' } } } };
+      }),
+    );
     await flush();
     await act(async () => button(t('git.abort'))!.click());
     const req = useDialog.getState().current as { message: string; danger?: boolean; resolve(ok: boolean): void };
@@ -1043,11 +1052,12 @@ describe('GitPanel', () => {
   it('fetches every remote now and then when told to, pausing while hidden and resuming when visible', async () => {
     await act(async () => root.unmount());
     useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 1, source: 'global' } } }));
-    const setVis = (hidden: boolean) => {
-      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
-      Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
-      document.dispatchEvent(new Event('visibilitychange'));
-    };
+    const setVis = (hidden: boolean) =>
+      act(async () => {
+        Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+        Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
     vi.useFakeTimers();
     try {
       root = createRoot(host);
@@ -1058,19 +1068,19 @@ describe('GitPanel', () => {
       expect(posts).toEqual([{ action: 'fetch', body: { all: true, prune: true, repo: ROOT } }]);
 
       // Hide page: pauses autoFetch (and watch timers) cleanly -> zero fetches while hidden.
-      setVis(true);
+      await setVis(true);
       expect(vi.getTimerCount()).toBe(0);
       await act(async () => void (await vi.advanceTimersByTimeAsync(5 * 60_000)));
       expect(posts).toHaveLength(1);
 
       // Show page: resumes autoFetch cleanly on its 1-minute cadence.
-      setVis(false);
+      await setVis(false);
       await act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
       expect(posts).toHaveLength(2);
     } finally {
-      setVis(false);
+      await setVis(false);
       vi.useRealTimers();
-      useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 0, source: 'global' } } }));
+      await act(async () => useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 0, source: 'global' } } })));
     }
   });
 
@@ -1108,15 +1118,6 @@ describe('GitPanel', () => {
     await key(list, 'Enter');
     await flush();
     expect(shownRepo(host)).toBe('sub');
-  });
-
-  it('says how long ago a commit was', () => {
-    const now = 1_000_000;
-    expect(ago(now - 30, now)).toBe('1m');
-    expect(ago(now - 3 * 3600, now)).toBe('3h');
-    expect(ago(now - 2 * 86400, now)).toBe('2d');
-    expect(ago(now - 30 * 86400, now)).toBe('4w');
-    expect(ago(now - 800 * 86400, now)).toBe('2y');
   });
 
   describe('amend commit message prefill', () => {

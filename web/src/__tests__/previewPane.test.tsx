@@ -142,7 +142,7 @@ describe('PreviewPane binary transition', () => {
       expect(host.textContent).toContain('two!');
       expect(asked).toHaveLength(3);
     } finally {
-      definePlugins([]);
+      await act(async () => definePlugins([]));
     }
   });
 

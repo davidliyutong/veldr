@@ -59,6 +59,7 @@ import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import { extended } from './extended';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -352,6 +353,7 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
 });
 
 describe('TerminalPreviewCurtain component behavior', () => {
+  withPlugins([agentsPlugin]);
   let host: HTMLDivElement;
   let root: Root;
   let hub: FakeHub;
@@ -506,11 +508,24 @@ describe('TerminalPreviewCurtain component behavior', () => {
       setter.call(input, 'ship it');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await act(async () => {
-      sendBtn.click();
-      await new Promise((r) => setTimeout(r, 30));
-    });
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        sendBtn.click();
+        await vi.advanceTimersByTimeAsync(30);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
+  });
+
+  it('hides the curtain when the agents plugin is not registered (explicit usePluginOn)', async () => {
+    await act(async () => definePlugins([]));
+    await act(async () => {
+      root.render(createElement(TerminalPreviewCurtain, { m: 'm', terminal: 't1', focused: true, shown: true }));
+    });
+    expect(host.querySelector('.tp-layer')).toBeNull();
   });
 
   // The transcript's files open as the chat pane's do, from the terminal's
@@ -564,10 +579,10 @@ describe('TerminalPreviewCurtain component behavior', () => {
         await act(async () => {
           useTerminalPreviewState.getState().setMode('m', 't1', mode);
         });
-        await vi.waitFor(async () => {
+        for (let i = 0; i < 60 && host.querySelectorAll('.conv-agent a[data-file-path]').length !== 2; i++) {
           await act(settle);
-          expect(host.querySelectorAll('.conv-agent a[data-file-path]')).toHaveLength(2);
-        });
+        }
+        expect(host.querySelectorAll('.conv-agent a[data-file-path]')).toHaveLength(2);
         const [homeLink, relLink] = [...host.querySelectorAll<HTMLElement>('.conv-agent a[data-file-path]')];
         await act(async () => void homeLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
         expect(openSpy).toHaveBeenLastCalledWith('m', '/home/u/notes.md', { line: 12, col: 4, from: 't1' });
@@ -576,7 +591,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       }
     } finally {
       openSpy.mockRestore();
-      useStore.setState({ machines: before });
+      await act(async () => useStore.setState({ machines: before }));
     }
   });
 
@@ -622,11 +637,17 @@ describe('TerminalPreviewCurtain component behavior', () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input(), v);
         input().dispatchEvent(new Event('input', { bubbles: true }));
       });
-    const send = () =>
-      act(async () => {
-        sendButton(host).click();
-        await new Promise((r) => setTimeout(r, 30));
-      });
+    const send = async () => {
+      vi.useFakeTimers();
+      try {
+        await act(async () => {
+          sendButton(host).click();
+          await vi.advanceTimersByTimeAsync(30);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    };
     const press = async (key: string) => {
       const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
       await act(async () => void input().dispatchEvent(ev));
@@ -714,34 +735,39 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(sendInput(host).value).toBe('ship it');
 
     // An Enter that ends an IME composition sends nothing.
-    const ime = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-    Object.defineProperty(ime, 'keyCode', { value: 229 });
-    await act(async () => void sendInput(host).dispatchEvent(ime));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    expect(sentChunks).toEqual([]);
+    vi.useFakeTimers();
+    try {
+      const ime = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      Object.defineProperty(ime, 'keyCode', { value: 229 });
+      await act(async () => void sendInput(host).dispatchEvent(ime));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(sentChunks).toEqual([]);
 
-    // Away from the transcript's end, a message sent takes it back there.
-    const log = host.querySelector<HTMLElement>('[role="log"]')!;
-    let top = 0;
-    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 2000 });
-    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
-    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
-    await act(async () => void log.dispatchEvent(new Event('scroll')));
-    expect(host.querySelector('.conv-jump')).not.toBeNull();
-    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-    await act(async () => void sendInput(host).dispatchEvent(enter));
-    expect(enter.defaultPrevented).toBe(true);
-    expect(top).toBe(2000);
-    expect(host.querySelector('.conv-jump')).toBeNull();
-    // The field keeps the keyboard while the message goes (read-only, not disabled).
-    expect(sendInput(host).disabled).toBe(false);
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
-    expect(sendInput(host).value).toBe('');
+      // Away from the transcript's end, a message sent takes it back there.
+      const log = host.querySelector<HTMLElement>('[role="log"]')!;
+      let top = 0;
+      Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 2000 });
+      Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+      Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
+      expect(host.querySelector('.conv-jump')).not.toBeNull();
+      const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      await act(async () => void sendInput(host).dispatchEvent(enter));
+      expect(enter.defaultPrevented).toBe(true);
+      expect(top).toBe(2000);
+      expect(host.querySelector('.conv-jump')).toBeNull();
+      // The field keeps the keyboard while the message goes (read-only, not disabled).
+      expect(sendInput(host).disabled).toBe(false);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
+      expect(sendInput(host).value).toBe('');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // What the agent holds in its own queue (a message sent while it works,
@@ -861,67 +887,74 @@ describe('TerminalPreviewCurtain component behavior', () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(sendInput(host), v);
         sendInput(host).dispatchEvent(new Event('input', { bubbles: true }));
       });
-    const wait = (ms: number) => act(async () => void (await new Promise((r) => setTimeout(r, ms))));
+    vi.useFakeTimers();
+    try {
+      const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 
-    // Nothing of a chat's turn: the field sends, as when the agent is idle.
-    await setValue('and the docs');
-    expect(bar.querySelector('.conv-stop')).toBeNull();
-    expect(bar.querySelector('.conv-steer')).toBeNull();
-    expect(bar.querySelector('.conv-queued')).toBeNull();
-    expect(sendButton(host).getAttribute('aria-label')).toBe(t('conversation.send'));
-    expect(sendButton(host).disabled).toBe(false);
-    await act(async () => void sendButton(host).click());
-    // The paste is in the terminal at once; Enter follows its delay.
-    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`]);
-    await wait(30);
-    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`, '\r']);
-    expect(sendInput(host).value).toBe('');
-    expect(bar.querySelector('.conv-queued')).toBeNull();
-    // The agent going idle sends nothing again.
-    hub.event('m', 'agent', 't1', {
-      agent: 'opencode',
-      agent_status: 'idle',
-      agent_session: 'ses_live1234',
-      agent_session_source: 'start',
-    });
-    await wait(30);
-    expect(sentChunks).toHaveLength(2);
+      // Nothing of a chat's turn: the field sends, as when the agent is idle.
+      await setValue('and the docs');
+      expect(bar.querySelector('.conv-stop')).toBeNull();
+      expect(bar.querySelector('.conv-steer')).toBeNull();
+      expect(bar.querySelector('.conv-queued')).toBeNull();
+      expect(sendButton(host).getAttribute('aria-label')).toBe(t('conversation.send'));
+      expect(sendButton(host).disabled).toBe(false);
+      await act(async () => void sendButton(host).click());
+      // The paste is in the terminal at once; Enter follows its delay.
+      expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`]);
+      await wait(30);
+      expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`, '\r']);
+      expect(sendInput(host).value).toBe('');
+      expect(bar.querySelector('.conv-queued')).toBeNull();
+      // The agent going idle sends nothing again.
+      await act(async () => {
+        hub.event('m', 'agent', 't1', {
+          agent: 'opencode',
+          agent_status: 'idle',
+          agent_session: 'ses_live1234',
+          agent_session_source: 'start',
+        });
+      });
+      await wait(30);
+      expect(sentChunks).toHaveLength(2);
 
-    // A pane that would drop the bytes (not attached) refuses them: the
-    // draft stays, said in the preview's words.
-    unreg?.();
-    unreg = registerPane('m', 't1', {
-      focus: () => {},
-      type: (t) => sentChunks.push(t),
-      paste: (t) => sentChunks.push(t),
-      send: (b) => sentChunks.push(dec.decode(b)),
-      canSend: () => false,
-      openFind: () => {},
-      screenText: () => '',
-    });
-    await setValue('one more');
-    await act(async () => void sendButton(host).click());
-    await wait(30);
-    expect(sentChunks).toHaveLength(2);
-    expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
-    expect(sendInput(host).value).toBe('one more');
+      // A pane that would drop the bytes (not attached) refuses them: the
+      // draft stays, said in the preview's words.
+      unreg?.();
+      unreg = registerPane('m', 't1', {
+        focus: () => {},
+        type: (t) => sentChunks.push(t),
+        paste: (t) => sentChunks.push(t),
+        send: (b) => sentChunks.push(dec.decode(b)),
+        canSend: () => false,
+        openFind: () => {},
+        screenText: () => '',
+      });
+      await setValue('one more');
+      await act(async () => void sendButton(host).click());
+      await wait(30);
+      expect(sentChunks).toHaveLength(2);
+      expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
+      expect(sendInput(host).value).toBe('one more');
 
-    // A write that throws is said the same way, the draft kept.
-    unreg();
-    unreg = registerPane('m', 't1', {
-      focus: () => {},
-      type: () => {},
-      paste: () => {},
-      send: () => {
-        throw new Error('closed');
-      },
-      openFind: () => {},
-      screenText: () => '',
-    });
-    await act(async () => void sendButton(host).click());
-    await wait(30);
-    expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
-    expect(sendInput(host).value).toBe('one more');
+      // A write that throws is said the same way, the draft kept.
+      unreg();
+      unreg = registerPane('m', 't1', {
+        focus: () => {},
+        type: () => {},
+        paste: () => {},
+        send: () => {
+          throw new Error('closed');
+        },
+        openFind: () => {},
+        screenText: () => '',
+      });
+      await act(async () => void sendButton(host).click());
+      await wait(30);
+      expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
+      expect(sendInput(host).value).toBe('one more');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // The pull pill and the curtain's bottom handle ride the curtain's edge:
@@ -1403,22 +1436,26 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(urls[1]).toContain('~5&wait=5000');
 
     // Transition to done -> aborts wait=5000 long-poll, runs one wait=0 catch-up, renders final text, and suspends!
-    await act(async () => {
-      hub.event('m', 'agent', 't1', {
-        agent: 'opencode',
-        agent_status: 'done',
-        agent_session: 'ses_live1234',
-        agent_session_source: 'start',
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+    try {
+      await act(async () => {
+        hub.event('m', 'agent', 't1', {
+          agent: 'opencode',
+          agent_status: 'done',
+          agent_session: 'ses_live1234',
+          agent_session_source: 'start',
+        });
+        await vi.advanceTimersByTimeAsync(0);
       });
-      await settle();
-    });
-    for (let i = 0; i < 4; i++) await act(settle);
-    expect(urls).toHaveLength(3);
-    expect(urls[2]).not.toContain('wait=');
-    await vi.waitFor(async () => {
-      await act(async () => void (await new Promise((r) => requestAnimationFrame(r))));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(urls).toHaveLength(3);
+      expect(urls[2]).not.toContain('wait=');
       expect(host.textContent).toContain('Final answer');
-    });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // Switch Agent Preview Layout (agents.preview.cycle; Cmd+Shift+V in the
@@ -1429,7 +1466,6 @@ describe('TerminalPreviewCurtain component behavior', () => {
     const savedKeys = useKeys.getState();
     afterEach(() => {
       useKeys.setState(savedKeys);
-      definePlugins([]);
     });
 
     it('steps through the forms, the keyboard going with them', async () => {

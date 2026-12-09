@@ -20,6 +20,8 @@ import { viewScrollStorageKey, type StorageLike } from '../lib/viewScroll';
 import type { EditorViewState } from '../plugins/monaco';
 import { codeDocView, markdownDocView, type CodeDocViewState, type MarkdownDocViewState } from '../plugins/files/editor/viewState';
 import { isValidPdfScaleValue, pdfDocView, type PdfDocViewState } from '../plugins/pdf/viewState';
+import { previewDocView } from '../components/PreviewPane';
+import legacyVector from '../../../spec/vectors/docViewState/v1-legacy.json';
 
 /** A kind of the tests' own: where a list was scrolled to. */
 interface ListDocViewState {
@@ -331,5 +333,96 @@ describe('DocViewStateStore', () => {
     expect(docViewState.tier1Size).toBe(0);
     expect(docViewState.tier2Size).toBe(0);
     expect(docViewState.get({ m: 'm1', path: '/singleton.txt' }, listDocView)).toBeUndefined();
+  });
+
+  it('hydrates legacy v1 storage vector accurately across all kinds and safely rejects corrupt/tampered entries', () => {
+    const backing = memoryStorage();
+    const storageKey = viewScrollStorageKey(legacyVector.namespace);
+    backing.data.set(storageKey, JSON.stringify(legacyVector.envelope));
+
+    const store = createDocViewStateStore({
+      namespace: legacyVector.namespace,
+      storage: backing,
+      debounceMs: 0,
+      attachLifecycle: false,
+    });
+
+    // All valid legacy entries hydrate accurately through their refactored DocViewKinds.
+    expect(store.get({ m: 'local', path: '/Users/dev/project/src/index.ts' }, codeDocView)).toEqual({
+      kind: 'code',
+      scrollTop: 480.25,
+      scrollLeft: 16,
+      line: 42,
+      col: 7,
+    });
+    expect(store.get({ m: 'local', path: '/Users/dev/project/minimal.ts' }, codeDocView)).toEqual({
+      kind: 'code',
+      scrollTop: 120,
+      scrollLeft: 0,
+    });
+    expect(store.get({ m: 'ssh-gpu', path: '/srv/app/README.md' }, markdownDocView)).toEqual({
+      kind: 'markdown',
+      mode: 'split',
+      topLine: 18.375,
+      scrollTop: 512.5,
+      previewScrollTop: 740,
+    });
+    expect(store.get({ m: 'ssh-gpu', path: '/srv/app/notes with spaces/guide.md' }, markdownDocView)).toEqual({
+      kind: 'markdown',
+      mode: 'source',
+      topLine: 1,
+    });
+    expect(store.get({ m: 'local', path: '/Users/dev/papers/architecture.pdf' }, pdfDocView)).toEqual({
+      kind: 'pdf',
+      page: 11,
+      scaleValue: 'page-width',
+      scrollTopRatio: 0.625,
+      scrollLeftRatio: 0.05,
+    });
+    expect(store.get({ m: 'ssh-gpu', path: '/data/reports/2026-q1.pdf' }, pdfDocView)).toEqual({
+      kind: 'pdf',
+      page: 3,
+      scaleValue: '1.25',
+      scrollTopRatio: 0,
+      scrollLeftRatio: 0,
+    });
+    expect(store.get({ m: 'local', path: '/Users/dev/logs/server.log' }, previewDocView)).toEqual({
+      kind: 'preview',
+      scrollTop: 1920,
+      scrollLeft: 40,
+      ratio: 0.8125,
+    });
+
+    // Cross-kind lookups on valid entries return undefined.
+    expect(store.get({ m: 'local', path: '/Users/dev/papers/architecture.pdf' }, codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/Users/dev/logs/server.log' }, markdownDocView)).toBeUndefined();
+
+    // Every corrupt or tampered entry in the legacy vector is rejected safely.
+    expect(store.get({ m: 'local', path: '/tampered/code-with-viewstate.ts' }, codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/code-negative-scroll.ts' }, codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/code-zero-line.ts' }, codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/markdown-bad-mode.md' }, markdownDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/markdown-zero-line.md' }, markdownDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/pdf-xss-scale.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/pdf-huge-scale.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/pdf-bad-ratio.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/pdf-zero-page.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/preview-bad-ratio.txt' }, previewDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/unknown-kind.bin' }, previewDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/not-an-object.txt' }, previewDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/missing-kind.txt' }, previewDocView)).toBeUndefined();
+
+    // Malformed top-level envelopes fail closed (empty store, never throwing).
+    for (const raw of legacyVector.malformedPayloads) {
+      const badBacking = memoryStorage();
+      badBacking.data.set(storageKey, raw);
+      const badStore = createDocViewStateStore({
+        namespace: legacyVector.namespace,
+        storage: badBacking,
+        debounceMs: 0,
+        attachLifecycle: false,
+      });
+      expect(badStore.tier2Size).toBe(0);
+    }
   });
 });

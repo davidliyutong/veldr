@@ -1,10 +1,11 @@
 // The sign-in the hub answers ssh's prompts of: what each prompt is, that
 // ssh's answers come only through the sign-in's socket and token, that a
 // host key is never answered, and how a sign-in's end is told.
-import { describe, expect, test } from 'bun:test';
+import { expect, test } from 'bun:test';
 import { readdirSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
+import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Askpass, classifyPrompt, dialWithLogin, unknownHost, type Prompt } from './askpass.ts';
 import { AuthRequiredError } from './ssh.ts';
@@ -77,7 +78,26 @@ test('a dial signs in with a saved secret at most once', async () => {
   expect(await run([auth(), 'session'], yes, stopped.signal)).toEqual(['AuthRequiredError', 1, 0]);
 });
 
-describe.skipIf(process.platform === 'win32')('sign-in', () => {
+test('tells a question about a key never seen from every other', () => {
+  const q = (fp = HOST_KEY_FINGERPRINT) =>
+    `The authenticity of host '[gpu]:2222 ([10.0.0.1]:2222)' can't be established.\nED25519 key fingerprint is ${fp}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?`;
+  expect(unknownHost(q())).toEqual({ host: '[gpu]:2222 ([10.0.0.1]:2222)', fingerprint: HOST_KEY_FINGERPRINT });
+  expect(unknownHost(q('MD5:aa:bb'))).toBeUndefined();
+  // A key of another type for a host whose key is known.
+  expect(
+    unknownHost(
+      `The authenticity of host 'gpu (10.0.0.1)' can't be established\nbut keys of different type are already known for this host.\nECDSA key fingerprint is ${HOST_KEY_FINGERPRINT}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?`,
+    ),
+  ).toBeUndefined();
+  expect(unknownHost(`${q()}\nRSA key fingerprint is SHA256:${'b'.repeat(43)}.`)).toBeUndefined();
+  expect(
+    unknownHost(
+      `Warning: the ECDSA host key for 'gpu' differs from the key for the IP address '10.0.0.1'\nOffending key for IP in /k:1\nMatching host key in /k:2\nAre you sure you want to continue connecting (yes/no)?`,
+    ),
+  ).toBeUndefined();
+});
+
+extendedDescribe.skipIf(process.platform === 'win32')('sign-in', () => {
   const setup = () => {
     const dir = tempDir('askpass-');
     const ssh = fakeSSH(tempDir('fakessh-'));
@@ -162,25 +182,6 @@ describe.skipIf(process.platform === 'win32')('sign-in', () => {
     asked = [];
     r = await askpass.login({ target: 'u@gpu', hostKeys: true, ask: async (p) => (asked.push(p), 'yes') });
     expect([r.ok, r.code, asked]).toEqual([false, 'host_key', []]);
-  });
-
-  test('tells a question about a key never seen from every other', () => {
-    const q = (fp = HOST_KEY_FINGERPRINT) =>
-      `The authenticity of host '[gpu]:2222 ([10.0.0.1]:2222)' can't be established.\nED25519 key fingerprint is ${fp}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?`;
-    expect(unknownHost(q())).toEqual({ host: '[gpu]:2222 ([10.0.0.1]:2222)', fingerprint: HOST_KEY_FINGERPRINT });
-    expect(unknownHost(q('MD5:aa:bb'))).toBeUndefined();
-    // A key of another type for a host whose key is known.
-    expect(
-      unknownHost(
-        `The authenticity of host 'gpu (10.0.0.1)' can't be established\nbut keys of different type are already known for this host.\nECDSA key fingerprint is ${HOST_KEY_FINGERPRINT}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?`,
-      ),
-    ).toBeUndefined();
-    expect(unknownHost(`${q()}\nRSA key fingerprint is SHA256:${'b'.repeat(43)}.`)).toBeUndefined();
-    expect(
-      unknownHost(
-        `Warning: the ECDSA host key for 'gpu' differs from the key for the IP address '10.0.0.1'\nOffending key for IP in /k:1\nMatching host key in /k:2\nAre you sure you want to continue connecting (yes/no)?`,
-      ),
-    ).toBeUndefined();
   });
 
   test('a skipped passphrase, then the password; a one-time code after it', async () => {

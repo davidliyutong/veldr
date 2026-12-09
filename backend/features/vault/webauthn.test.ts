@@ -89,7 +89,7 @@ describe('assertions', () => {
       );
       expect(r).toBeInstanceOf(WebAuthnError);
     }
-    expect(verifyAssertion(ES256, randomBytes(91), good, E)).rejects.toBeInstanceOf(WebAuthnError);
+    await expect(verifyAssertion(ES256, randomBytes(91), good, E)).rejects.toBeInstanceOf(WebAuthnError);
   });
 });
 

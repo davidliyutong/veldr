@@ -7,6 +7,7 @@ import { describe, expect, test } from 'bun:test';
 import { createHmac, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { deployCode } from './errors.ts';
 import { findSSH, HubSSH, requireSSH, resolveTargets, sshConfigText } from './hubssh.ts';
@@ -142,7 +143,7 @@ describe.skipIf(process.platform === 'win32')("the hub's ssh configuration", () 
     chmodSync(control, 0o700);
   });
 
-  test("resolves the machines' targets and jump hosts as the user's ssh does, and imports their lines once", async () => {
+  extended("resolves the machines' targets and jump hosts as the user's ssh does, and imports their lines once", async () => {
     const dir = tempDir('resolve-');
     const user = join(dir, 'user_known_hosts');
     writeFileSync(user, [`10.0.0.5 ${KEY}`, `[jump.example]:2222 ${KEY}`, `other ${KEY}`].join('\n'));
@@ -174,12 +175,16 @@ esac
     expect(existsSync(hub)).toBe(true);
   });
 
-  test('-F comes first in every ssh the hub runs: a script, a stop, the terminal sign-in and the prompted one', async () => {
+  test('-F comes first in every ssh arg builder: a script, a stop, and the terminal sign-in', () => {
     const config = ['-F', '/state/ssh_config'];
     const o = { controlDir: '/c', target: 'u@gpu', config };
     expect(runArgs(o, 'true').slice(0, 3)).toEqual(['-T', ...config]);
     expect(stopArgs(o).slice(0, 2)).toEqual(config);
     expect(authCommand('/c', 'u@gpu', config).slice(0, 3)).toEqual(['ssh', ...config]);
+  });
+
+  extended('-F comes first in the prompted askpass ssh run', async () => {
+    const config = ['-F', '/state/ssh_config'];
     const ssh = fakeSSH(tempDir('fakessh-'));
     ssh.server('none');
     const askpass = new Askpass({ dir: tempDir('askpass-'), ssh: ssh.ssh, hubSSH: { args: () => config, ready: async () => {} } });

@@ -7,7 +7,7 @@ function feed(...parts: string[]): PassThrough {
   (async () => {
     for (const s of parts) {
       p.write(s);
-      await Bun.sleep(1);
+      await new Promise((r) => setTimeout(r, 0));
     }
     p.end();
   })();
@@ -58,7 +58,7 @@ test('release hands on what was read ahead, also after the stream ended', async 
   const r2 = new Reader(live);
   expect(await r2.line(10)).toBe('head');
   const s = r2.release();
-  setTimeout(() => live.end('second'), 5);
+  setTimeout(() => live.end('second'), 0);
   got = '';
   for await (const c of s) got += c;
   expect(got).toBe('first second');

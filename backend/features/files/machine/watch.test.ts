@@ -89,14 +89,15 @@ describe('watch session', () => {
     const d = home();
     const p = join(d, 'paper.pdf');
     writeFileSync(p, 'one');
-    const { s, sent, fake } = session();
+    const { s, sent, fake, stats } = session();
     await s.add(p);
     expect(sent).toEqual([entry(p)]);
     // Another file of the directory, and an event that changes nothing.
     writeFileSync(join(d, 'paper.aux'), 'x');
     fake.fire(d, 'paper.aux');
     fake.fire(d, 'paper.pdf');
-    await new Promise((r) => setTimeout(r, 20));
+    await until(() => stats() === 2, 'unchanged re-stat');
+    await new Promise((r) => setTimeout(r, 0));
     expect(sent.length).toBe(1);
     writeFileSync(p, 'two, longer');
     fake.fire(d, 'paper.pdf');
@@ -237,13 +238,21 @@ describe('watch session', () => {
     const p = join(d, 'a.png');
     writeFileSync(p, 'x');
     let fail = false;
+    let failedStats = 0;
     const { s, sent, fake } = session({
-      stat: async (x) => (fail ? { path: x, exists: false, size: 0, mtime: 0, error: 'timeout' } : entry(x)),
+      stat: async (x) => {
+        if (fail) {
+          failedStats++;
+          return { path: x, exists: false, size: 0, mtime: 0, error: 'timeout' };
+        }
+        return entry(x);
+      },
     });
     await s.add(p);
     fail = true;
     fake.fire(d, 'a.png');
-    await new Promise((r) => setTimeout(r, 20));
+    await until(() => failedStats === 1, 'failed stat attempted');
+    await new Promise((r) => setTimeout(r, 0));
     expect(sent.length).toBe(1);
     s.close();
   });

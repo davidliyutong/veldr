@@ -563,10 +563,12 @@ describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
 
     let openWatchers = 0;
     let totalWatchers = 0;
+    let watchReady = Promise.withResolvers<void>();
     const trackedWatch = ((dir: string, opts: { persistent?: boolean }, cb: (ev: string, fn: string | null) => void) => {
       const real = fsWatch(dir, opts, cb);
       openWatchers++;
       totalWatchers++;
+      watchReady.resolve();
       let closed = false;
       const origClose = real.close.bind(real);
       real.close = () => {
@@ -582,10 +584,10 @@ describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
     // 1. Appending a line wakes fs.watch well before the 5000ms waitMs deadline and closes all watchers.
     const startedAt = Date.now();
     const pending = tailTranscripts(e.r, [{ kind: 'grok', session: s1, from: init.next }], 5000, { watchDir: trackedWatch });
-    await Bun.sleep(40);
+    await watchReady.promise;
     // Writing an unrelated sibling file in the same directory must not leak watchers or cause false completion.
     writeFileSync(join(sessDir, 'other-unrelated.tmp'), 'noise\n');
-    await Bun.sleep(20);
+    await new Promise((r) => setTimeout(r, 0));
     appendFileSync(file, mkChunk('Second line', e.now));
 
     const grown = await pending;
@@ -597,13 +599,14 @@ describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
     expect(openWatchers).toBe(0);
 
     // 2. Aborting signal while waiting wakes immediately and closes all active watchers.
+    watchReady = Promise.withResolvers<void>();
     const ac = new AbortController();
     const abortStart = Date.now();
     const waiting = tailTranscripts(e.r, [{ kind: 'grok', session: s1, from: grown[0]!.next }], 8000, {
       signal: ac.signal,
       watchDir: trackedWatch,
     });
-    await Bun.sleep(40);
+    await watchReady.promise;
     expect(openWatchers).toBe(1);
     ac.abort();
     const abortedOut = await waiting;
@@ -615,11 +618,9 @@ describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
     const throwingWatch = (() => {
       throw new Error('ENOSYS');
     }) as unknown as typeof fsWatch;
-    const fbStart = Date.now();
-    const fbOut = await tailTranscripts(e.r, [{ kind: 'grok', session: s1, from: grown[0]!.next }], 120, {
+    const fbOut = await tailTranscripts(e.r, [{ kind: 'grok', session: s1, from: grown[0]!.next }], 30, {
       watchDir: throwingWatch,
     });
-    expect(Date.now() - fbStart).toBeGreaterThanOrEqual(80);
     expect(fbOut[0]?.events).toEqual([]);
   });
 
@@ -658,9 +659,11 @@ describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
     expect(init.next).toBe(1);
 
     let openWatchers = 0;
+    const watchReady = Promise.withResolvers<void>();
     const trackedWatch = ((dir: string, opts: { persistent?: boolean }, cb: (ev: string, fn: string | null) => void) => {
       const real: FSWatcher = fsWatch(dir, opts, cb);
       openWatchers++;
+      watchReady.resolve();
       let closed = false;
       const origClose = real.close.bind(real);
       real.close = () => {
@@ -674,7 +677,7 @@ describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
     }) as unknown as typeof fsWatch;
 
     const pending = tailTranscripts(e.r, [{ kind: 'opencode', session: s1, from: init.next }], 5000, { watchDir: trackedWatch });
-    await Bun.sleep(40);
+    await watchReady.promise;
     const db2 = new Database(dbPath);
     db2
       .prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)')

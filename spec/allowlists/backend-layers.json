@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "name": "backend-layers",
+  "description": "Pre-existing backend imports that cross layer or feature boundaries (backend/scripts/layers.ts). Shrink-only: entries may only be removed.",
+  "owner": "backend/scripts/layers.ts",
+  "entries": [
+    {
+      "key": "features/deps/doctor.ts -> features/ai/models/catalog.ts",
+      "reason": "Dependency Doctor inspects AI model catalog directly"
+    },
+    {
+      "key": "features/deps/doctor.ts -> features/chat/claudesdk.ts",
+      "reason": "Dependency Doctor checks Claude SDK installation directly"
+    },
+    {
+      "key": "features/deps/doctor.ts -> features/vscode/artifacts.ts",
+      "reason": "Dependency Doctor inspects pinned VS Code artifacts directly"
+    },
+    {
+      "key": "features/deps/fetch.ts -> features/chat/claudesdk.ts",
+      "reason": "Dependency fetcher provisions Claude SDK directly"
+    },
+    {
+      "key": "features/deps/hub.ts -> features/chat/claudesdk.ts",
+      "reason": "Dependency hub routes read Claude SDK state directly"
+    },
+    {
+      "key": "features/deps/hub.ts -> features/vscode/artifacts.ts",
+      "reason": "Dependency hub routes read VS Code artifact pins directly"
+    },
+    {
+      "key": "features/terminals/hub.ts -> features/machines/settings.ts",
+      "reason": "Terminals hub reads machine settings helper directly"
+    }
+  ]
+}

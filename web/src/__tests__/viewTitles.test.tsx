@@ -19,10 +19,11 @@ vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
-import { allPlugins, definePlugins, onViewChange } from '../plugins/registry';
+import { definePlugins, onViewChange } from '../plugins/registry';
 import type { PluginDef } from '../plugins/api';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
 import { Sidebar } from '../components/Sidebar';
 import { Workspace } from '../components/Workspace';
 import * as L from '../term/layout';
@@ -62,13 +63,12 @@ const named: PluginDef = {
 };
 
 const thing = (id: string): L.PluginLeaf => ({ view: { id, plugin: 'named', kind: 'thing' } });
-const saved = [...allPlugins()];
+withPlugins([named]);
 let hub: FakeHub;
 
 beforeEach(async () => {
   vi.stubGlobal('fetch', () => Promise.resolve(new Response('{}', { status: 200 })));
   useNamed.setState({ names: { v1: 'Draft' }, dirs: { v1: '/srv/alpha' }, folder: {} }, true);
-  definePlugins([named]);
   useSettings.setState({ values: {} });
   hub = new FakeHub();
   // A workspace without a name or directory of its own, its selected tab the
@@ -99,7 +99,6 @@ beforeEach(async () => {
   await settle();
 });
 afterEach(() => {
-  definePlugins(saved);
   vi.unstubAllGlobals();
 });
 

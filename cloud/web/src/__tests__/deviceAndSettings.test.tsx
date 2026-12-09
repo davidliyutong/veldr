@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ADMIN_USER,
   BASE_INFO,
+  TEST_NOW,
   click,
   installFetchMock,
   mountPortal,
@@ -48,8 +49,8 @@ describe('Device-code authorization and personal Settings flows', () => {
             client_name: 'mac-studio-hub',
             device_class: 'desktop',
             status: 'pending',
-            created_at: Date.now() - 10_000,
-            expires_at: Date.now() + 300_000,
+            created_at: TEST_NOW - 10_000,
+            expires_at: TEST_NOW + 300_000,
           },
         };
       }
@@ -78,17 +79,17 @@ describe('Device-code authorization and personal Settings flows', () => {
         id: 'sess_cur',
         kind: 'web',
         name: 'Chrome macOS',
-        created_at: Date.now() - 3600_000,
-        last_used_at: Date.now() - 1000,
-        expires_at: Date.now() + 86_400_000,
+        created_at: TEST_NOW - 3600_000,
+        last_used_at: TEST_NOW - 1000,
+        expires_at: TEST_NOW + 86_400_000,
         current: true,
       },
       {
         id: 'sess_cli',
         kind: 'cli',
         name: 'Workstation Hub',
-        created_at: Date.now() - 7200_000,
-        last_used_at: Date.now() - 60_000,
+        created_at: TEST_NOW - 7200_000,
+        last_used_at: TEST_NOW - 60_000,
         expires_at: null,
         current: false,
       },
@@ -100,8 +101,8 @@ describe('Device-code authorization and personal Settings flows', () => {
         deviceClass: 'mobile',
         pubkey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
         revokedAt: null as number | null,
-        lastSeenAt: Date.now() - 5000,
-        createdAt: Date.now() - 86_400_000,
+        lastSeenAt: TEST_NOW - 5000,
+        createdAt: TEST_NOW - 86_400_000,
       },
     ];
     let hubs = [
@@ -112,7 +113,7 @@ describe('Device-code authorization and personal Settings flows', () => {
         published: false,
         online: true,
         version: '1.2.3',
-        lastSeenAt: Date.now() - 2000,
+        lastSeenAt: TEST_NOW - 2000,
       },
     ];
 
@@ -141,7 +142,7 @@ describe('Device-code authorization and personal Settings flows', () => {
       }
       if (method === 'GET' && path === '/v1/devices') return { json: { devices } };
       if (method === 'POST' && path === '/v1/devices/dev_1/revoke') {
-        devices = devices.map((d) => (d.id === 'dev_1' ? { ...d, revokedAt: Date.now() } : d));
+        devices = devices.map((d) => (d.id === 'dev_1' ? { ...d, revokedAt: TEST_NOW } : d));
         return { json: { ok: true } };
       }
       if (method === 'GET' && path === '/v1/hubs') return { json: { hubs } };
@@ -225,8 +226,8 @@ describe('Device-code authorization and personal Settings flows', () => {
             client_name: 'remote-cli',
             device_class: 'cli',
             status: 'pending',
-            created_at: Date.now() - 5000,
-            expires_at: Date.now() + 300_000,
+            created_at: TEST_NOW - 5000,
+            expires_at: TEST_NOW + 300_000,
           },
         };
       }
@@ -249,8 +250,8 @@ describe('Device-code authorization and personal Settings flows', () => {
                 id: 'sess_1',
                 kind: 'web',
                 name: 'Safari',
-                created_at: Date.now() - 1000,
-                last_used_at: Date.now(),
+                created_at: TEST_NOW - 1000,
+                last_used_at: TEST_NOW,
                 expires_at: null,
                 current: true,
               },

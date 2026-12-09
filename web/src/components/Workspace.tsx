@@ -22,7 +22,15 @@ import { FileTitle, LeafIcon, PluginPane, TabIndicatorMark, ViewTitle } from './
 
 const PreviewPane = lazy(() => import('./PreviewPane').then((m) => ({ default: m.PreviewPane })));
 const SettingsPage = lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
-import { describeView, newTabGroups, useActivePlugins, useViewsOf, useViewStatusOf, viewActive } from '../plugins/registry';
+import {
+  describeView,
+  newTabGroups,
+  useActivePlugins,
+  useViewsOf,
+  useViewStatusOf,
+  viewActive,
+  viewShowsIconOnNamedTab,
+} from '../plugins/registry';
 import { StatusDot } from './StatusDot';
 import { backendText, machineCodeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
 import { t } from '../i18n';
@@ -383,7 +391,7 @@ const TabItem = memo(function TabItem({
         />
       ) : tb.name ? (
         <>
-          {leafView && L.isPluginLeaf(leafView) && leafView.view.plugin === 'chat' ? (
+          {leafView && L.isPluginLeaf(leafView) && viewShowsIconOnNamedTab(leafView.view) ? (
             <LeafIcon m={m} leaf={leafView} className="tab-kind" />
           ) : !leafView ? (
             <TerminalTabAgentIcon m={m} tab={tb} />

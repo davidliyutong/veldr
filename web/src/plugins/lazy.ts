@@ -61,6 +61,8 @@ export interface LazyPaneViewStub {
   /** As PaneViewDef.subscribe, for what the stub's members read. */
   subscribe?(fn: () => void): () => void;
   useTabIndicator?(m: string, view: PluginView): TabIndicator | undefined;
+  /** PaneViewDef.showIconOnNamedTab, known before the plugin loads. */
+  showIconOnNamedTab?: boolean;
   /** PaneViewDef.keepMounted, known before the plugin loads. */
   keepMounted?(view: PluginView): KeepMounted | undefined;
 }
@@ -246,6 +248,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
               : {}),
             ...(v.subscribe ? { subscribe: v.subscribe } : {}),
             ...(v.useTabIndicator ? { useTabIndicator: (m, view) => v.useTabIndicator!(m, view) } : {}),
+            ...(v.showIconOnNamedTab ? { showIconOnNamedTab: true } : {}),
             ...(v.keepMounted ? { keepMounted: v.keepMounted } : {}),
             menu: (m, view) =>
               safeInvoke(

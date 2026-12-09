@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { GUIEnc, parseFrameHeader, type GUIStatus, type Info } from '#shared/proto/agentproto/index.ts';
-import { agentDialer, localSpec, memoryAudit, running, sleep, sshSpec, TEST_INFO, testMachines, waitFor } from '#kernel/testing.ts';
+import { agentDialer, localSpec, memoryAudit, running, sshSpec, TEST_INFO, testMachines, waitFor } from '#kernel/testing.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
 import { Display } from './display.ts';
 import { EnableError, type Shells } from './enable.ts';
@@ -40,7 +40,7 @@ function setup(o: SetupOptions = {}) {
     logger: (l) => void logs.push(l),
     publish: (st) => void states.push(st),
     encoder: o.encoder,
-    timing: { retryMinMs: 30, retryMaxMs: 200, detachMs: 300, interruptPauseMs: 1, pendingMs: 50 },
+    timing: { retryMinMs: 10, retryMaxMs: 100, detachMs: 300, interruptPauseMs: 1, pendingMs: 10 },
   });
   stops.push(running(machines), running(mgr));
   const m1 = () => machines.get('m1')!;
@@ -197,7 +197,7 @@ describe('preparing a display', () => {
     t.mgr.terminalReady(m, false);
     t.mgr.terminalReady(m, true);
     await waitFor('keep', () => t.disp.count('keep') === 3);
-    await sleep(30);
+    await new Promise((r) => setTimeout(r, 0));
     expect(t.disp.count('keep')).toBe(3);
   });
 
@@ -334,7 +334,7 @@ describe('settings and machines', () => {
     expect(t.disp.actions.filter((a) => a.startsWith('start'))).toEqual(['start auto', 'start xvfb']);
     // The same kind again changes nothing.
     t.settings.set('gui.display', '', 'xvfb');
-    await sleep(30);
+    await new Promise((r) => setTimeout(r, 0));
     expect(t.disp.attaches.length).toBe(2);
   });
 

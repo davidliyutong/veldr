@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { duplexPair, PassThrough } from 'node:stream';
 import { Op, readLine, writeLine, type Header, type Reply } from './agentproto/index.ts';
@@ -264,6 +264,10 @@ describe('QuicMux binary framing', () => {
   });
 });
 
+afterEach(() => {
+  jest.useRealTimers();
+});
+
 describe('QuicMux lifecycle & streams', () => {
   test('start captures localSpkiSha256 (both before and after start())', async () => {
     // Ready emitted before start()
@@ -279,7 +283,7 @@ describe('QuicMux lifecycle & streams', () => {
     const h2 = makeFakeHelper();
     const m2 = new QuicMux({ process: h2.proc });
     const starting = m2.start();
-    setTimeout(() => h2.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_B }), 5);
+    setTimeout(() => h2.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_B }), 0);
     const info2 = await starting;
     expect(info2).toEqual({ version: 1, spkiSha256: SPKI_B });
     expect(m2.localSpkiSha256).toBe(SPKI_B);
@@ -421,7 +425,7 @@ describe('QuicMux lifecycle & streams', () => {
     const s5 = await mux.open();
     closeStream(s5);
     h.emitFrame({ type: QuicFrameType.StreamFin, streamId: s5.id, body: Buffer.alloc(0) });
-    await Bun.sleep(10);
+    await new Promise((r) => setTimeout(r, 0));
     expect(mux.numStreams).toBe(0);
 
     mux.close();
@@ -573,6 +577,7 @@ describe('QuicMux lifecycle & streams', () => {
     let closeCalls = 0;
     m1.onClose(() => closeCalls++);
 
+    jest.useFakeTimers();
     m1.close();
     m1.close(); // idempotent
 
@@ -587,18 +592,21 @@ describe('QuicMux lifecycle & streams', () => {
     m1.onClose(() => lateCalls++);
     expect(lateCalls).toBe(1);
 
-    await Bun.sleep(80);
+    jest.advanceTimersByTime(80);
     expect(h1.kills.length).toBe(0);
+    jest.useRealTimers();
 
     // Unresponsive helper ignores shutdown -> killed after shutdownGraceMs
     const h2 = makeFakeHelper();
     const m2 = new QuicMux({ process: h2.proc, shutdownGraceMs: 25 });
     h2.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
     await m2.start();
+    jest.useFakeTimers();
     m2.close();
     expect(h2.kills.length).toBe(0);
-    await Bun.sleep(60);
+    jest.advanceTimersByTime(60);
     expect(h2.kills.length).toBe(1);
+    jest.useRealTimers();
 
     // Helper-initiated closed event tears down cleanly
     const h3 = makeFakeHelper();

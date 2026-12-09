@@ -15,8 +15,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const connMock = vi.hoisted(() => ({ setTheme: () => {}, api: () => Promise.resolve({}), retry: vi.fn(), stop: vi.fn() }));
 vi.mock('../lib/conn', () => ({ conn: connMock }));
-vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
-vi.mock('../components/PaneHeader', () => ({ PaneHeader: () => null }));
 
 import { notifyAccessChanged, resetAccessForTests, useAccess, type CallerCapabilities } from '../access';
 import type { AccessAdminSnapshot } from '../accessApi';
@@ -501,9 +499,11 @@ describe('Settings › Remote Access', () => {
     await act(async () => notifyAccessChanged({ rev: 5, kind: 'remote' }));
     await settle();
     // The hub reports a setting a flag fixes with the flag's value, locked.
-    useSettings.setState({
-      values: { ...defaultSettingValues(), 'remote.wss.listen': { value: '[::]:9443', source: 'flag', locked: true } },
-    });
+    await act(async () =>
+      useSettings.setState({
+        values: { ...defaultSettingValues(), 'remote.wss.listen': { value: '[::]:9443', source: 'flag', locked: true } },
+      }),
+    );
     await settle();
     expect(q('[data-testid="remote-wss-locked"]')).not.toBeNull();
     expect(sw().disabled).toBe(true);

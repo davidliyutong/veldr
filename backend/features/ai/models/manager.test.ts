@@ -289,6 +289,7 @@ describe('ModelManager & pinned catalog', () => {
       },
     ];
     let rejectFirst!: (e: Error) => void;
+    let firstAborted = false;
     let releaseSecond!: () => void;
     let attempt = 0;
     const removedModels: string[] = [];
@@ -301,11 +302,11 @@ describe('ModelManager & pinned catalog', () => {
         fetch: async (_u, init) => {
           attempt++;
           if (attempt === 1) {
-            // Delay abort rejection slightly to reproduce the cancel + immediate-retry race.
+            // Hold abort rejection until after run2 starts to deterministically test the cancel + immediate-retry race.
             return new Promise<Response>((_resolve, reject) => {
               rejectFirst = reject;
               init?.signal?.addEventListener('abort', () => {
-                setTimeout(() => reject(new DOMException('Aborted', 'AbortError')), 25);
+                firstAborted = true;
               });
             });
           }
@@ -322,6 +323,7 @@ describe('ModelManager & pinned catalog', () => {
       });
 
       mgr.startInstall('qwen2.5-coder-1.5b-fim');
+      await waitFor('attempt 1 fetch started', () => attempt === 1);
       expect(() => mgr.startInstall('qwen2.5-coder-1.5b-fim')).toThrow(/already downloading/);
       try {
         mgr.startInstall('qwen2.5-coder-1.5b-fim');
@@ -332,11 +334,14 @@ describe('ModelManager & pinned catalog', () => {
 
       // Cancel run1 and IMMEDIATELY start run2 before run1's delayed catch executes!
       expect(mgr.cancelInstall('qwen2.5-coder-1.5b-fim')).toBe(true);
+      expect(firstAborted).toBe(true);
       const retryView = mgr.startInstall('qwen2.5-coder-1.5b-fim');
       expect(retryView.state).toBe('downloading');
 
-      // Wait past run1's delayed catch (25ms); run2 must STILL be active & tracked!
-      await new Promise((r) => setTimeout(r, 50));
+      // Now deliver run1's late abort rejection and flush turns; run2 must STILL be active & tracked!
+      rejectFirst(new DOMException('Aborted', 'AbortError'));
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
       expect(mgr.list()[0]?.state).toBe('downloading');
       expect(() => mgr.startInstall('qwen2.5-coder-1.5b-fim')).toThrow(/already downloading/);
 
@@ -344,7 +349,6 @@ describe('ModelManager & pinned catalog', () => {
       await waitFor('retry install done', () => mgr.list()[0]?.state === 'installed');
       expect(events.at(-1)?.state).toBe('installed');
       expect(readdirSync(join(dir, '.tmp'))).toEqual([]);
-      void rejectFirst;
 
       const installedPath = mgr.installedFile('qwen2.5-coder-1.5b-fim')!.path;
       expect(await mgr.remove('qwen2.5-coder-1.5b-fim')).toBe(true);

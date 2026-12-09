@@ -28,6 +28,7 @@ import { createHub } from '../hub.ts';
 import { Guard } from '../http/guard.ts';
 import { Machines } from '../machines/manager.ts';
 import { Registry } from '../machines/registry.ts';
+import { waitFor } from '../testing.ts';
 import { sendHublinkRequest } from './bridge.ts';
 import {
   HubCloudConnector,
@@ -57,14 +58,7 @@ const tempDir = () => {
   return d;
 };
 
-async function waitUntil(pred: () => boolean, timeoutMs = 2_000, label = 'condition'): Promise<void> {
-  const end = Date.now() + timeoutMs;
-  while (Date.now() < end) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  throw new Error(`timed out waiting for ${label}`);
-}
+const waitUntil = (pred: () => boolean, timeoutMs = 2_000, label = 'condition'): Promise<void> => waitFor(label, pred, timeoutMs);
 
 /** Deterministic in-memory mock WebSocket for signaling tests. */
 class FakeWebSocket implements CloudWebSocketLike {
@@ -949,7 +943,7 @@ describe('Cloud publishing, signaling WebSocket, WebRTC answerer bridge & Noise 
     ).toBe(true);
 
     // Give any accidental async HTTP revoke call a chance to fire and confirm none did.
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 0));
     expect(revokeHttpCalls).toEqual([]);
   });
 });

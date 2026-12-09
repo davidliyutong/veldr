@@ -256,6 +256,7 @@ describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud C
   });
 
   it('polls GET /v1/pairing/sessions/:id until confirmed and stops cleanly on expired, cancelled, or AbortSignal', async () => {
+    vi.useFakeTimers();
     const now = 1_700_000_000_000;
     const hubPubkey = base64UrlEncode(new Uint8Array(32).fill(0x33));
 
@@ -290,13 +291,19 @@ describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud C
       },
     });
 
-    const confirmed = await waitForPairingConfirmation({
+    const confirmPromise = waitForPairingConfirmation({
       cloud: cloudConfirm,
       sessionId: 'pair_poll_1',
       expiresAt: now + 60_000,
-      pollIntervalMs: 10,
+      pollIntervalMs: 1_000,
       now: () => now,
     });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pollCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(pollCount).toBe(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const confirmed = await confirmPromise;
     expect(pollCount).toBe(3);
     expect(confirmed.status).toBe('confirmed');
     expect(confirmed.confirmedDeviceId).toBe('dev_confirmed_1');
@@ -332,7 +339,7 @@ describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud C
         cloud: cloudCancelled,
         sessionId: 'pair_poll_2',
         expiresAt: now + 60_000,
-        pollIntervalMs: 10,
+        pollIntervalMs: 1_000,
         now: () => now,
       }),
     ).rejects.toMatchObject({ code: 'pairing_cancelled' });
@@ -343,7 +350,7 @@ describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud C
         cloud: cloudConfirm,
         sessionId: 'pair_poll_3',
         expiresAt: now - 1,
-        pollIntervalMs: 10,
+        pollIntervalMs: 1_000,
         now: () => now,
       }),
     ).rejects.toMatchObject({ code: 'pairing_expired' });
@@ -356,7 +363,7 @@ describe('QR Pairing Claim + PoP Flow & Password/MFA Cookie Auth against Cloud C
         cloud: cloudConfirm,
         sessionId: 'pair_poll_4',
         expiresAt: now + 60_000,
-        pollIntervalMs: 10,
+        pollIntervalMs: 1_000,
         now: () => now,
         signal: ac.signal,
       }),

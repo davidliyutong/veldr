@@ -78,8 +78,8 @@ export function ChatSettingsExtra({ viewOnly, machine }: PluginSettingsProps) {
     <div className="chat-manage" data-chat-manage>
       {/* Each machine's own: another machine starts over, and what was
           asked of the one before cannot land. */}
-      <Hosts key={machine ?? ''} viewOnly={viewOnly} machine={machine} />
-      {machine ? <Trusted key={machine} viewOnly={viewOnly} machine={machine} /> : <TrustedElsewhere />}
+      <Hosts key={`hosts:${machine ?? ''}`} viewOnly={viewOnly} machine={machine} />
+      {machine ? <Trusted key={`trusted:${machine}`} viewOnly={viewOnly} machine={machine} /> : <TrustedElsewhere />}
     </div>
   );
 }

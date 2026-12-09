@@ -13,17 +13,15 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}), retry: () => {} } }));
 
 import { SettingsPage } from '../components/SettingsPage';
-import { ensurePluginLoaded } from '../plugins/registry';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
+import { usagePlugin } from '../plugins/usage';
 import { providerPages } from '../plugins/usage/SettingsPage';
 import { parsePrices, serializePrices } from '../plugins/usage/PricesEditor';
 import { useUsage } from '../plugins/usage/state';
 import { fakeSettingsApi } from './fakeSettings';
-import '../plugins';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { withPlugins } from './fixtures';
 
 const usage = (key: string, type: SettingDef['type'], group: string, order: number, extra: Partial<SettingDef> = {}): SettingDef => ({
   key,
@@ -61,6 +59,7 @@ const state = (): Record<string, SettingState> => {
 };
 
 describe('the AI usage settings page', () => {
+  withPlugins([usagePlugin]);
   let host: HTMLElement;
   let root: Root;
   const q = <T extends Element = HTMLElement>(s: string) => host.querySelector<T>(s);
@@ -72,7 +71,6 @@ describe('the AI usage settings page', () => {
   const switchOf = (p: string) => providerRow(p).querySelector('[role="switch"]')?.getAttribute('aria-checked');
 
   const open = async (view: { page?: string; row?: string }, values = state(), viewOnly = false) => {
-    await ensurePluginLoaded('usage');
     useSettings.setState({
       loaded: true,
       viewOnly,
@@ -99,6 +97,7 @@ describe('the AI usage settings page', () => {
     await act(async () => useStore.getState().openSettings(false));
     await act(async () => root.unmount());
     host.remove();
+    useUsage.setState({ cost: undefined });
     applySettings({ values: state(), problems: [] });
     vi.unstubAllGlobals();
   });
@@ -250,7 +249,6 @@ describe('the AI usage settings page', () => {
         .click(),
     );
     expect(saved()).toEqual(['kimi-k9 2 2 8']);
-    useUsage.setState({ cost: undefined });
   });
 
   it('reads and writes the prices’ lines', () => {

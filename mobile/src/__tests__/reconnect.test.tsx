@@ -2,7 +2,8 @@
 // backoff after a drop or a failed first connection, never back to a Hub it
 // left, across the page going to the background and back, and attaching
 // again to what the Hub ended while the session went on. Time is the fake
-// clock of vitest (advancing with real time for the in-process Hub).
+// clock of vitest (timers and Date frozen; real setImmediate flushes React,
+// IndexedDB, WebCrypto, and in-process Hub microtasks without wall-clock drift).
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -30,11 +31,9 @@ import { LAST_CHOSEN_HUB_KEY, writeLastChosenHubId } from '../app/helpers.ts';
 import { navigate } from '../app/navigation.ts';
 import { createFakeLink } from './fakeLink.ts';
 import { hubRig, type Cleanups, type HubRig } from './hubRig.ts';
-import { button, row, startAt } from './screens.ts';
+import { button, elapse, flushAct, row, startAt, until, useFakeClock } from './screens.ts';
 import { teardown } from './teardown.ts';
 import { currentRun, stillRunning } from './testRun.ts';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -45,7 +44,7 @@ let run = 0;
 
 beforeEach(() => {
   run = currentRun();
-  vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+  useFakeClock();
 });
 
 let visibility: DocumentVisibilityState = 'visible';
@@ -71,6 +70,7 @@ afterEach(() =>
       await teardown(...cleanups.splice(0).reverse());
     },
     () => vi.useRealTimers(),
+    () => vi.restoreAllMocks(),
     () => localStorage.removeItem(LAST_CHOSEN_HUB_KEY),
     () => void delete (document as { visibilityState?: unknown }).visibilityState,
   ),
@@ -89,26 +89,6 @@ async function fire(target: EventTarget, type: string): Promise<void> {
   stillRunning(run);
   await act(async () => {
     target.dispatchEvent(new Event(type));
-  });
-}
-
-async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {
-  const deadline = performance.now() + timeoutMs;
-  const mine = run;
-  while (!check()) {
-    stillRunning(mine);
-    if (performance.now() > deadline) throw new Error('timed out waiting for condition');
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 10));
-    });
-  }
-}
-
-/** Moves the fake clock on by ms, letting what it starts run. */
-async function elapse(ms: number): Promise<void> {
-  stillRunning(run);
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(ms);
   });
 }
 
@@ -291,14 +271,14 @@ describe('connecting again with backoff', () => {
     });
 
     // Full: the Hub drops the handshake with max_sessions, which WSS carries.
-    await until(() => attempts() === 1 && state().statusMessage === t('status.closed.maxSessions'));
+    await until(() => attempts() === 1 && dropped === 1 && state().statusMessage === t('status.closed.maxSessions'));
     expect(state().connectionStatus).toBe('reconnecting');
     await elapse(1_000);
-    await until(() => attempts() === 2);
+    await until(() => attempts() === 2 && dropped === 2 && state().connectionStatus === 'reconnecting');
     await elapse(1_500);
     expect(attempts()).toBe(2);
     await elapse(500);
-    await until(() => attempts() === 3 && dropped === 3);
+    await until(() => attempts() === 3 && dropped === 3 && state().connectionStatus === 'reconnecting');
 
     // A slot frees: the next attempt gets in.
     desk.close('desk gone');
@@ -308,23 +288,7 @@ describe('connecting again with backoff', () => {
     expect(state().statusMessage).toBeNull();
   });
 
-  it('keeps retrying an unreachable Hub without end, at most 30 s apart', { timeout: 15_000 }, async () => {
-    // Pure in-memory store and rejected connectWss: disable wall-clock drift so
-    // parallel CPU load cannot shift the exact backoff timer schedule, and flush
-    // real macrotasks (setImmediate) for React/IDB/Promise turns without moving
-    // the fake clock.
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
-    const flushUntil = async (check: () => boolean) => {
-      const deadline = performance.now() + 5_000;
-      const mine = run;
-      while (!check()) {
-        stillRunning(mine);
-        if (performance.now() > deadline) throw new Error('timed out waiting for condition');
-        await act(async () => {
-          await new Promise<void>((r) => setImmediate(r));
-        });
-      }
-    };
+  it('keeps retrying an unreachable Hub without end, at most 30 s apart', async () => {
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     const keys = await generateMobileDeviceKeyBundle(LOCAL_ACCOUNT_ID);
     await store.saveDeviceKeys(keys);
@@ -346,18 +310,16 @@ describe('connecting again with backoff', () => {
       attempts++;
       return Promise.reject(new Error('tls_or_network_error'));
     });
-    await flushUntil(() => attempts === 1 && state().connectionStatus === 'reconnecting');
+    await until(() => attempts === 1 && state().connectionStatus === 'reconnecting');
     expect(state().statusMessage).toBe(t('status.hubUnreachable'));
     // 1, 2, 4, 8, 16, then 30 s apart.
     for (const [i, wait] of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000].entries()) {
       await elapse(wait);
-      await flushUntil(() => attempts === i + 2 && state().connectionStatus === 'reconnecting');
+      await until(() => attempts === i + 2 && state().connectionStatus === 'reconnecting');
     }
     expect(attempts).toBe(9);
     await elapse(29_000);
-    await act(async () => {
-      await new Promise<void>((r) => setImmediate(r));
-    });
+    await flushAct();
     expect(attempts).toBe(9);
     expect(state().connectionStatus).toBe('reconnecting');
   });
@@ -367,11 +329,17 @@ describe('connecting again with backoff', () => {
     const phone = await phonePairedWith([['lab', lab]]);
     // The Hub reads the first message under another key: it closes without a word.
     const other = hubRig(cleanups);
-    await mount(phone.store, (url) => other.connectTransport(url));
-    await until(() => state().statusMessage === t('status.closedByHub'));
+    let dropped = 0;
+    await mount(phone.store, async (url) => {
+      const transport = await other.connectTransport(url);
+      transport.onClose(() => dropped++);
+      return transport;
+    });
+    await until(() => dropped === 1 && state().statusMessage === t('status.closedByHub'));
     await elapse(1_000);
+    await until(() => dropped === 2 && state().connectionStatus === 'reconnecting');
     await elapse(2_000);
-    await until(() => state().statusMessage === t('status.keyMaybeChanged'));
+    await until(() => dropped === 3 && state().statusMessage === t('status.keyMaybeChanged'));
     expect(state().connectionStatus).toBe('reconnecting');
     // Retrying may not fix it: the notice leads to the Hub's page too.
     const notice = container!.querySelector('[data-connection="reconnecting"]')!;
@@ -518,7 +486,8 @@ describe('a cloud pairing over WebRTC', () => {
     expect(document.activeElement?.textContent).toBe(t('dialog.cancel'));
     await act(async () => (dialog.querySelector('button.danger') as HTMLButtonElement).click());
 
-    await until(() => unsubscribed === 1);
+    await until(() => unsubscribed === 1 && state().pairings.length === 0);
+    await flushAct();
     expect(lab.devices.pushOf(phone.device.id)).toMatchObject({ routingId: null, enabled: false });
     expect(phone.requests).toContain('DELETE /v1/push/subscriptions/rt_phone');
     expect(await phone.store.listAllPairings()).toEqual([]);
@@ -721,12 +690,12 @@ describe('a terminal agent the Hub says is gone', () => {
     // Again moments later: read lately, it is not.
     await away();
     expect(reads).not.toHaveBeenCalled();
-    act(() =>
+    await act(async () => {
       lab.hub.machines.publishAgent({
         m: 'm1',
         data: { agent: null, agent_status: null, display_agent: null, terminal: 't9', title: '' },
-      }),
-    );
+      });
+    });
     await elapse(200);
     expect(agent()).toBe('claude');
     expect(reads).not.toHaveBeenCalled();
@@ -737,28 +706,35 @@ describe('a terminal agent the Hub says is gone', () => {
 
   it('with agent_left is gone', async () => {
     const { lab, agent } = await phoneWithAgent();
-    act(() =>
+    await act(async () => {
       lab.hub.machines.publishAgent({
         m: 'm1',
         data: { agent: null, agent_status: null, display_agent: null, terminal: 't9', title: '', agent_left: true },
-      }),
-    );
+      });
+    });
     await until(() => agent() === undefined);
+    await flushAct();
     expect(state().terminalRecords.m1?.t9).toMatchObject({ address: 't9', state: 'live' });
   });
 });
 
 describe('attaching again to what the Hub ended', () => {
   it('a chat the Hub detached is attached again with backoff while it is shown', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
     const lab = hubRig(cleanups);
     const phone = await phonePairedWith([['lab', lab]]);
     let subscribes = 0;
+    let settled = 0;
     await mount(phone.store, phone.connectWss, {
       onOpsClientReady: (c) => {
         const subscribe = c.subscribeChat.bind(c);
         c.subscribeChat = (...args) => {
           subscribes++;
-          return subscribe(...args);
+          const res = subscribe(...args);
+          void res.promise.finally(() => {
+            settled++;
+          });
+          return res;
         };
       },
     });
@@ -768,11 +744,11 @@ describe('attaching again to what the Hub ended', () => {
     await act(async () => {
       window.dispatchEvent(new CustomEvent('mobile:open-target', { detail: { machineId: 'm1', chatId: 'c0123456789abcdef' } }));
     });
-    await until(() => subscribes === 1);
+    await until(() => subscribes === 1 && settled === 1);
     await elapse(1_000);
-    await until(() => subscribes === 2);
+    await until(() => subscribes === 2 && settled === 2);
     await elapse(2_000);
-    await until(() => subscribes === 3);
+    await until(() => subscribes === 3 && settled === 3);
 
     // Away from the chat: nothing more.
     act(() => state().setNav(HOME_STACK));

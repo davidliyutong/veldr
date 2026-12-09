@@ -7,6 +7,7 @@ import { SLUG, validInstance } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Session as Yamux } from '#shared/proto/yamux.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { checkPrivateDir, controlName } from './controldir.ts';
 import { Session, setReplyTimeout } from './session.ts';
@@ -42,12 +43,12 @@ describe('session', () => {
     const p1 = pair(() => void lost++);
     p1.s.close();
     await p1.s.done();
-    await Bun.sleep(100);
+    await new Promise((r) => setTimeout(r, 0));
     expect(lost).toBe(0);
 
     const p2 = pair(() => void lost++);
     p2.peer.destroy();
-    await Promise.race([p2.s.done(), Bun.sleep(5000)]);
+    await p2.s.done();
     expect(p2.s.closed).toBe(true);
     expect(lost).toBe(1);
   });
@@ -58,21 +59,25 @@ describe('session', () => {
   // caller's when it gives one, also a longer one: actions that answer
   // after their work (a scan, a push) are not cut short.
   test('open waits for the caller’s timeout', async () => {
-    setReplyTimeout(100);
+    setReplyTimeout(20);
     const { s, srv } = pair();
+    const release = Promise.withResolvers<void>();
     (async () => {
       for (;;) {
         const st = await srv.accept().catch(() => null);
         if (!st) return;
         (async () => {
           await readLine<Header>(new Reader(st));
-          await Bun.sleep(300);
+          await release.promise;
           await writeLine(st, { ok: true }).catch(() => {});
         })();
       }
     })();
-    expect(s.request({ op: Op.Hello })).rejects.toThrow('no reply in time');
-    expect((await s.request({ op: Op.Hello }, { timeoutMs: 2000 })).ok).toBe(true);
+    const timedOut = s.request({ op: Op.Hello });
+    const waited = s.request({ op: Op.Hello }, { timeoutMs: 2000 });
+    await expect(timedOut).rejects.toThrow('no reply in time');
+    release.resolve();
+    expect((await waited).ok).toBe(true);
     s.close();
   });
 
@@ -154,7 +159,8 @@ describe('ssh', () => {
 
   // The control master is told to take no new sessions (not to exit, which
   // would end every session through it), with this hub's control path.
-  test.skipIf(process.platform === 'win32')('stop master arguments', async () => {
+  extended('stop master arguments', async () => {
+    if (process.platform === 'win32') return;
     const bin = tempDir('ssh-bin-');
     const out = join(tempDir('ssh-out-'), 'args');
     writeFileSync(join(bin, 'ssh'), `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a"; done > ${out}\n`);
@@ -187,19 +193,18 @@ describe('ssh', () => {
     expect(stops).toBe(1);
   });
 
-  test.skipIf(process.platform === 'win32')(
-    'run stops the control master on timeout and installTS rethrows SSHTimeoutError on download timeout',
-    async () => {
-      const bin = tempDir('ssh-timeout-');
-      const log = join(bin, 'calls.log');
-      // Fake ssh:
-      // - "-O stop" logs STOP
-      // - probe prints linux/amd64
-      // - the builds' listing returns none (not installed)
-      // - download/sleep commands either hang (when cmd contains HANG) or exit 255 with timed out
-      writeFileSync(
-        join(bin, 'ssh'),
-        `#!/bin/sh
+  extended('run stops the control master on timeout and installTS rethrows SSHTimeoutError on download timeout', async () => {
+    if (process.platform === 'win32') return;
+    const bin = tempDir('ssh-timeout-');
+    const log = join(bin, 'calls.log');
+    // Fake ssh:
+    // - "-O stop" logs STOP
+    // - probe prints linux/amd64
+    // - the builds' listing returns none (not installed)
+    // - download/sleep commands either hang (when cmd contains HANG) or exit 255 with timed out
+    writeFileSync(
+      join(bin, 'ssh'),
+      `#!/bin/sh
 case "$*" in
   *"-O stop"*) echo STOP >> ${log}; exit 0 ;;
 esac
@@ -214,61 +219,61 @@ case "$cmd" in
 esac
 exit 0
 `,
-      );
-      chmodSync(join(bin, 'ssh'), 0o755);
-      // Warm up the newly written script so macOS assessment doesn't race with short timeouts.
-      Bun.spawnSync([join(bin, 'ssh'), 'noop']);
-      const prevPath = process.env.PATH;
-      process.env.PATH = `${bin}:${prevPath}`;
-      try {
-        const baseOpts = {
-          target: 'user@gpu',
-          controlDir: '/tmp/ctl',
-          logger: discard,
-          builds: async () => {
-            throw new Error('no build');
+    );
+    chmodSync(join(bin, 'ssh'), 0o755);
+    // Warm up the newly written script so macOS assessment doesn't race with short timeouts.
+    Bun.spawnSync([join(bin, 'ssh'), 'noop']);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${bin}:${prevPath}`;
+    try {
+      const baseOpts = {
+        target: 'user@gpu',
+        controlDir: '/tmp/ctl',
+        logger: discard,
+        builds: async () => {
+          throw new Error('no build');
+        },
+        instance: 'dev',
+      };
+
+      // (1) run() timing out stops the control master and throws SSHTimeoutError(timedOut=true).
+      const err = await run(baseOpts, 'HANG', { timeoutMs: 200 }).catch((e) => e);
+      expect(err).toBeInstanceOf(SSHTimeoutError);
+      expect((err as SSHTimeoutError).timedOut).toBe(true);
+      expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['RUN', 'STOP']);
+
+      // (2) Caller abort does NOT stop the control master.
+      writeFileSync(log, '');
+      const ac = new AbortController();
+      const pending = run(baseOpts, 'HANG', { timeoutMs: 5000, signal: ac.signal });
+      const started = Date.now() + 2000;
+      while (Date.now() < started && !readFileSync(log, 'utf8').includes('RUN')) await Bun.sleep(10);
+      ac.abort(new Error('cancelled'));
+      await expect(pending).rejects.toThrow('cancelled');
+      expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['RUN']);
+
+      // (3) installTS download() rethrows SSHTimeoutError instead of falling through to upload (b.load).
+      let loaded = 0;
+      const dlErr = await dialSSH({
+        ...baseOpts,
+        builds: async () => ({
+          key: 'linux-amd64',
+          url: 'https://example.invalid/build.tar.gz',
+          digests: async () => ({ exe: 'a'.repeat(64), archive: 'b'.repeat(64), source: 'test' }),
+          load: async () => {
+            loaded++;
+            return { kind: 'archive', bytes: Buffer.alloc(0) };
           },
-          instance: 'dev',
-        };
+        }),
+      }).catch((e) => e);
+      expect(dlErr).toBeInstanceOf(SSHTimeoutError);
+      expect(loaded).toBe(0);
 
-        // (1) run() timing out stops the control master and throws SSHTimeoutError(timedOut=true).
-        const err = await run(baseOpts, 'HANG', { timeoutMs: 200 }).catch((e) => e);
-        expect(err).toBeInstanceOf(SSHTimeoutError);
-        expect((err as SSHTimeoutError).timedOut).toBe(true);
-        expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['RUN', 'STOP']);
-
-        // (2) Caller abort does NOT stop the control master.
-        writeFileSync(log, '');
-        const ac = new AbortController();
-        const pending = run(baseOpts, 'HANG', { timeoutMs: 5000, signal: ac.signal });
-        const started = Date.now() + 2000;
-        while (Date.now() < started && !readFileSync(log, 'utf8').includes('RUN')) await Bun.sleep(10);
-        ac.abort(new Error('cancelled'));
-        await expect(pending).rejects.toThrow('cancelled');
-        expect(readFileSync(log, 'utf8').trim().split('\n')).toEqual(['RUN']);
-
-        // (3) installTS download() rethrows SSHTimeoutError instead of falling through to upload (b.load).
-        let loaded = 0;
-        const dlErr = await dialSSH({
-          ...baseOpts,
-          builds: async () => ({
-            key: 'linux-amd64',
-            url: 'https://example.invalid/build.tar.gz',
-            digests: async () => ({ exe: 'a'.repeat(64), archive: 'b'.repeat(64), source: 'test' }),
-            load: async () => {
-              loaded++;
-              return { kind: 'archive', bytes: Buffer.alloc(0) };
-            },
-          }),
-        }).catch((e) => e);
-        expect(dlErr).toBeInstanceOf(SSHTimeoutError);
-        expect(loaded).toBe(0);
-
-        // (4) Closing a dialSSH session with SSHTimeoutError (Op.Hello timeout) stops the control master.
-        writeFileSync(log, '');
-        writeFileSync(
-          join(bin, 'ssh'),
-          `#!/bin/sh
+      // (4) Closing a dialSSH session with SSHTimeoutError (Op.Hello timeout) stops the control master.
+      writeFileSync(log, '');
+      writeFileSync(
+        join(bin, 'ssh'),
+        `#!/bin/sh
 case "$*" in
   *"-O stop"*) echo STOP >> ${log}; exit 0 ;;
 esac
@@ -281,25 +286,24 @@ case "$cmd" in
 esac
 exit 0
 `,
-        );
-        chmodSync(join(bin, 'ssh'), 0o755);
-        const { session } = await dialSSH({
-          ...baseOpts,
-          builds: async () => ({
-            key: 'linux-amd64',
-            digests: async () => ({ exe: 'a'.repeat(64), source: 'test' }),
-            load: async () => ({ kind: 'gz', bytes: Buffer.alloc(0) }),
-          }),
-        });
-        await session.finish(new SSHTimeoutError('hello: no reply in time'));
-        const deadline = Date.now() + 2000;
-        while (Date.now() < deadline && !readFileSync(log, 'utf8').includes('STOP')) await Bun.sleep(20);
-        expect(readFileSync(log, 'utf8').trim()).toBe('STOP');
-      } finally {
-        process.env.PATH = prevPath;
-      }
-    },
-  );
+      );
+      chmodSync(join(bin, 'ssh'), 0o755);
+      const { session } = await dialSSH({
+        ...baseOpts,
+        builds: async () => ({
+          key: 'linux-amd64',
+          digests: async () => ({ exe: 'a'.repeat(64), source: 'test' }),
+          load: async () => ({ kind: 'gz', bytes: Buffer.alloc(0) }),
+        }),
+      });
+      await session.finish(new SSHTimeoutError('hello: no reply in time'));
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && !readFileSync(log, 'utf8').includes('STOP')) await Bun.sleep(20);
+      expect(readFileSync(log, 'utf8').trim()).toBe('STOP');
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
 });
 
 describe.skipIf(process.platform === 'win32')('control directory', () => {

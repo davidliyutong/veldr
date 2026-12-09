@@ -3,6 +3,8 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { captureStderr } from '#shared/testdata/console-guard.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { survivors } from '#features/vault/machine/testdata/procs.ts';
 import { mcpCommand } from './mcp.ts';
 
@@ -25,9 +27,15 @@ async function pidsIn(dir: string, ...names: string[]): Promise<number[]> {
 
 describe('the mcp command', () => {
   test('a wrong command line is refused with status 2', async () => {
-    expect(await mcpCommand('mcp', ['--nope'])).toBe(2);
-    expect(await mcpCommand('mcp', ['extra'])).toBe(2);
-    expect(await mcpCommand('mcp', ['--instance', 'Not Valid'])).toBe(2);
+    const nope = await captureStderr(() => mcpCommand('mcp', ['--nope']));
+    expect(nope.result).toBe(2);
+    expect(nope.stderr).toContain('usage:');
+    const extra = await captureStderr(() => mcpCommand('mcp', ['extra']));
+    expect(extra.result).toBe(2);
+    expect(extra.stderr).toContain('usage:');
+    const badInst = await captureStderr(() => mcpCommand('mcp', ['--instance', 'Not Valid']));
+    expect(badInst.result).toBe(2);
+    expect(badInst.stderr).toContain('--instance');
   });
 
   // TestSignalEndsCommands: a server ended by a signal kills the commands
@@ -35,7 +43,7 @@ describe('the mcp command', () => {
   // SIGINT and SIGHUP) ends it in order, and SIGKILL, which it cannot see,
   // ends them through the watcher in their group.
   for (const sig of ['SIGTERM', 'SIGHUP', 'SIGKILL'] as const)
-    test(`${sig} ends the server and the commands it runs`, async () => {
+    extended(`${sig} ends the server and the commands it runs`, async () => {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), 'mcpsig-')));
       // The helper's hub makes its socket's directory in dir, which goes
       // with the test also when SIGKILL ends the helper before it removes it.

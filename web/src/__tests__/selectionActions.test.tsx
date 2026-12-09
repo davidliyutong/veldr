@@ -214,6 +214,14 @@ describe('a chat transcript’s menu', () => {
     act(() => void el.dispatchEvent(ev));
     return ev;
   };
+  const until = async (cond: () => boolean) => {
+    for (let i = 0; i < 60 && !cond(); i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+    expect(cond()).toBe(true);
+  };
 
   it('offers message copy actions even with an empty selection, plus selection, code block and file link actions', async () => {
     const writeText = vi.fn(async () => {});
@@ -226,7 +234,7 @@ describe('a chat transcript’s menu', () => {
       await act(async () =>
         root.render(createElement(Conversation, { source, kind: 'claude', base: { m: 'box', dir: '/proj' }, onOpenFile })),
       );
-      await vi.waitFor(() => expect(host.querySelector('.conv-scroll .md-code')).not.toBeNull(), { timeout: 5000 });
+      await until(() => host.querySelector('.conv-scroll .md-code') !== null);
       const scroll = host.querySelector('.conv-scroll')!;
       const p = scroll.querySelector('.conv-agent p')!;
 
@@ -306,7 +314,7 @@ describe('a chat transcript’s menu', () => {
       other.remove();
     } finally {
       off();
-      definePlugins([]);
+      await act(async () => definePlugins([]));
       vi.unstubAllGlobals();
     }
   });
@@ -347,7 +355,7 @@ describe('a chat transcript’s menu', () => {
       await act(async () =>
         root.render(createElement(Conversation, { source: src, kind: 'claude', base: { m: 'box', dir: '/proj' }, onFork })),
       );
-      await vi.waitFor(() => expect(host.querySelector('.conv-agent a[href^="https://"]')).not.toBeNull(), { timeout: 5000 });
+      await until(() => host.querySelector('.conv-agent a[href^="https://"]') !== null);
       const pick = (label: string) =>
         useMenu
           .getState()
@@ -364,8 +372,7 @@ describe('a chat transcript’s menu', () => {
       expect(writeText).toHaveBeenLastCalledWith('https://example.com/report');
 
       // Quote in Reply puts the message, quoted, into the composer.
-      pick(t('conversation.menu.quote')).run!();
-      await act(async () => {});
+      await act(async () => pick(t('conversation.menu.quote')).run!());
       expect(host.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
         '> All green, see [the report](https://example.com/report).\n\n',
       );

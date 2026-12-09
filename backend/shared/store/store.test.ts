@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { DB, DEFAULT_BUSY_TIMEOUT, NewerError, UnsafeError, open } from './index.ts';
 
 // v1 and v2 are a schema's two versions; each records that it ran.
@@ -104,7 +105,7 @@ test('TestNewerOpensReadOnly', () => {
 // Two programs opening one database at once (an old host and the new one
 // at a handover) migrate it once, and all write. The programs are
 // processes: a process's calls to SQLite are synchronous.
-test('TestConcurrentOpen', async () => {
+extended('TestConcurrentOpen', async () => {
   const path = join(temp(), 'chat.db');
   const n = 4;
   const index = join(import.meta.dir, 'index.ts');

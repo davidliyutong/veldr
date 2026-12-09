@@ -22,7 +22,7 @@ import type { PluginDef } from '../plugins/api';
 import type { MachineState } from '../lib/machine';
 import { t } from '../i18n';
 import { fakeSettingsApi } from './fakeSettings';
-import '../plugins';
+import { appPlugins } from '../plugins';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -58,7 +58,7 @@ const machines: MachineState[] = [
 describe("plugins' settings pages", () => {
   let host: HTMLElement;
   let root: Root;
-  const saved = [...allPlugins()];
+  const saved = [...appPlugins];
   const nav = () => [...host.querySelectorAll<HTMLButtonElement>('.settings-nav button')];
   const navButton = (label: string) => nav().find((b) => b.textContent === label)!;
 
@@ -143,11 +143,17 @@ describe("plugins' settings pages", () => {
     expect(host.querySelector('[data-plugins-page] [data-plugin="git"] .plugin-settings')).toBeNull();
     await act(async () => open.click());
     expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('usage.title'));
-    await vi.waitFor(() => expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull());
+    for (let i = 0; i < 60 && !host.querySelector('[data-key="usage.claudeKeychain"]'); i++) {
+      await act(async () => new Promise((r) => setTimeout(r, 0)));
+    }
+    expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull();
     const header = host.querySelector<HTMLElement>('.plugin-header[data-plugin="usage"]')!;
     expect(header.querySelector('[data-plugin-off]')).toBeNull();
     await act(async () => header.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
-    await vi.waitFor(() => expect(useSettings.getState().values['plugins.usage.enabled']?.value).toBe(false));
+    for (let i = 0; i < 60 && useSettings.getState().values['plugins.usage.enabled']?.value !== false; i++) {
+      await act(async () => new Promise((r) => setTimeout(r, 0)));
+    }
+    expect(useSettings.getState().values['plugins.usage.enabled']?.value).toBe(false);
     expect(header.querySelector('[data-plugin-off]')?.textContent).toBe(t('plugins.page.off', { plugin: t('usage.title') }));
     expect(navButton(t('usage.title')).classList.contains('off')).toBe(true);
     // Its settings stay where they are.
@@ -176,13 +182,15 @@ describe("plugins' settings pages", () => {
   });
 
   it('shows a working Settings gear button for gui even when its backend section omits plugin metadata', async () => {
-    useSettings.setState((s) => ({
-      defs: [
-        ...s.defs,
-        { key: 'gui.enabled', type: 'bool', default: true, owner: 'backend', scope: 'remote-machine', section: 'gui', order: 10 },
-      ],
-      sections: [...s.sections, { id: 'gui', order: 70, advanced: true }],
-    }));
+    await act(async () => {
+      useSettings.setState((s) => ({
+        defs: [
+          ...s.defs,
+          { key: 'gui.enabled', type: 'bool', default: true, owner: 'backend', scope: 'remote-machine', section: 'gui', order: 10 },
+        ],
+        sections: [...s.sections, { id: 'gui', order: 70, advanced: true }],
+      }));
+    });
     await act(async () => navButton('Plugins').click());
     const guiRow = host.querySelector('[data-plugins-page] [data-plugin="gui"]')!;
     const gear = guiRow.querySelector<HTMLButtonElement>('.plugin-settings');

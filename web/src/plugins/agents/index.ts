@@ -14,6 +14,7 @@ import { Bot } from 'lucide-react';
 import { actions } from '../../actions';
 import { cyclePreview, hasCurtain, PREVIEW_CYCLE_COMMAND } from '../../components/terminalPreview/cycle';
 import { setTerminalPreviewHost } from '../../components/terminalPreview/host';
+import { t } from '../../i18n';
 import { terms } from '../../state/terms';
 import type { PluginDef } from '../api';
 import { usePluginOn } from '../registry';
@@ -41,6 +42,8 @@ export const agentsPlugin: PluginDef = {
         useEnabled: () => usePluginOn('chat'),
         target: activeChatTarget,
         run: (m, terminal, target) => switchActiveCliToChat(m, terminal, target as { kind: string; session: string }),
+        label: () => t('agents.switchToChat.label'),
+        title: (agent) => t('agents.switchToChat.title', { agent }),
       },
     });
     ctx.onDeactivate(() => setTerminalPreviewHost({ switchToChat: undefined }));

@@ -288,7 +288,7 @@ describe('Admin user management, last-admin guard, disabling/deleting cascade & 
   });
 
   test('admin settings encrypts OIDC client_secret at rest, exposes redirect_uri, and tests discovery', async () => {
-    const idp = await createMockOidcIdp({ alg: 'RS256' });
+    const idp = await createMockOidcIdp({ alg: 'RS256', now: () => harness!.clock.now() });
     harness = await createTestHarness({
       fetchImpl: idp.createFetch(),
       config: { publicUrl: 'https://cloud.example.test' },

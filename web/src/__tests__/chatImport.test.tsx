@@ -29,16 +29,14 @@ import type { MachineState } from '../lib/machine';
 import { setLocale, t } from '../i18n';
 import { isItem, useMenu } from '../contextMenu';
 import * as L from '../term/layout';
-import { allPlugins, definePlugins, TerminalHeaderActions } from '../plugins/registry';
-import type { PluginDef } from '../plugins/api';
+import { TerminalHeaderActions } from '../plugins/registry';
 import { agentsPlugin } from '../plugins/agents';
 import { chatTarget, ContinueInChat } from '../plugins/agents/ContinueInChat';
 import { chatSessions, importSession, sessionChat } from '../plugins/chat/imports';
 import { listedDirectory, PastSessions } from '../plugins/chat/Sessions';
 import { applyStates, useChats } from '../plugins/chat/state';
 import type { ChatState } from '../plugins/chat/protocol';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { stubPlugin, withPlugins } from './fixtures';
 
 const S1 = '11111111-1111-4111-8111-111111111111';
 const S2 = '22222222-2222-4222-8222-222222222222';
@@ -51,12 +49,9 @@ const DIR = '/home/u/proj';
 
 /** A chat plugin as the page has it: its id, and a pane that works in
  * the directory of its chat (all of them in DIR here). */
-const chatPlugin: PluginDef = {
-  id: 'chat',
-  title: 'chat.title',
-  icon: BotMessageSquare,
+const chatPlugin = stubPlugin('chat', {
   paneViews: { chat: { icon: BotMessageSquare, title: () => 'Chat', directory: () => DIR, component: () => null } },
-};
+});
 
 interface Req {
   method: string;
@@ -116,7 +111,8 @@ class FakeChats {
 let host: HTMLDivElement | undefined;
 let root: Root | undefined;
 let chats: FakeChats;
-const saved = [...allPlugins()];
+
+withPlugins([agentsPlugin, chatPlugin]);
 
 beforeAll(() => setLocale('en'));
 
@@ -124,7 +120,6 @@ beforeEach(() => {
   chats = new FakeChats();
   chats.install();
   useSettings.setState({ values: {} });
-  definePlugins([agentsPlugin, chatPlugin]);
   useStore.setState({ toasts: [] });
   useStore.getState().setViewOnly(false);
   useChats.setState({ states: {}, full: {}, deleted: {}, agents: {}, live: {} });
@@ -134,7 +129,6 @@ afterEach(async () => {
   if (root) await act(async () => root!.unmount());
   host?.remove();
   host = root = undefined;
-  definePlugins(saved);
   vi.unstubAllGlobals();
 });
 
@@ -539,7 +533,11 @@ describe('the chat panel’s earlier sessions', () => {
     expect(chats.requests).toEqual([]);
     expect(chatViews(model)).toHaveLength(1);
     // A chat is shown all the same.
-    expect(await importSession('m', { kind: 'codex', session: C1, cwd: DIR, chat: CHAT })).toBe(CHAT);
+    let shown: string | undefined;
+    await act(async () => {
+      shown = await importSession('m', { kind: 'codex', session: C1, cwd: DIR, chat: CHAT });
+    });
+    expect(shown).toBe(CHAT);
     for (let i = 0; i < 3; i++) await act(settle);
     expect(L.focusedPane(model.layout('m')!)).toBe('view:v1');
   });
@@ -638,12 +636,14 @@ describe('Continue in Chat in a terminal’s header', () => {
       return host!.querySelector('button[data-agents-continue]');
     };
     expect(await draw()).not.toBeNull();
-    useStore.getState().setViewOnly(true);
+    await act(async () => useStore.getState().setViewOnly(true));
     expect(await draw()).toBeNull();
-    useStore.getState().setViewOnly(false);
-    useSettings.setState({ values: { 'plugins.chat.enabled': { value: false, source: 'global' } } as never });
+    await act(async () => {
+      useStore.getState().setViewOnly(false);
+      useSettings.setState({ values: { 'plugins.chat.enabled': { value: false, source: 'global' } } as never });
+    });
     expect(await draw()).toBeNull();
-    useSettings.setState({ values: {} });
+    await act(async () => useSettings.setState({ values: {} }));
     expect(await draw()).not.toBeNull();
   });
 });

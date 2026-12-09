@@ -8,7 +8,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
 vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 
 import { useStore } from '../state/store';
@@ -23,9 +22,8 @@ import { browserPlugin } from '../plugins/browser';
 import { t } from '../i18n';
 import { FakeHub, settle } from './fakeTerms';
 import { vscodeOn } from './fakeSettings';
+import { stubPlugin, withPlugins } from './fixtures';
 import type { PluginDef } from '../plugins/api';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let hub: FakeHub;
 let host: HTMLDivElement;
@@ -37,12 +35,13 @@ const labels = (entries: MenuEntry[]) => entries.map((e) => (isItem(e) ? e.label
 const menu = () => useMenu.getState().menu?.entries ?? [];
 const tabs = () => hub.model.layout('m')!.workspaces[0].tabs;
 
+withPlugins([vscodePlugin, browserPlugin]);
+
 beforeEach(async () => {
   vi.stubGlobal(
     'fetch',
     vi.fn(async () => new Response('{}', { status: 200 })),
   );
-  definePlugins([vscodePlugin, browserPlugin]);
   vscodeOn();
   set('plugins.browser.enabled', true);
   hub = new FakeHub();
@@ -69,7 +68,6 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
-  definePlugins([]);
 });
 
 describe('the new-tab button', () => {
@@ -100,13 +98,13 @@ describe('the new-tab button', () => {
   });
 
   it('drops the item of a plugin that is off, and the chevron when none is left', async () => {
-    set('plugins.browser.enabled', false);
+    act(() => set('plugins.browser.enabled', false));
     await act(async () =>
       button().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
     );
     expect(labels(menu())).toEqual([t('tab.newKind.terminal'), '-', 'VS Code']);
     act(() => closeMenu(false));
-    set('plugins.vscode.enabled', false);
+    act(() => set('plugins.vscode.enabled', false));
     await act(async () => void (await settle()));
     expect(host.querySelector('.new-tab-kinds')).toBeNull();
     // Only Terminal is left: the menu has one item.
@@ -131,13 +129,12 @@ describe('the new-tab button', () => {
 
   it('takes any number of items and groups, in plugin order', async () => {
     const icon = () => null;
-    const extra = (id: string, ...titles: string[]): PluginDef => ({
-      id,
-      title: 'browser.title',
-      icon,
-      newTabItems: () => titles.map((x, i) => ({ id: `${id}${i}`, title: x as 'browser.title', icon, run() {} })),
-    });
-    definePlugins([vscodePlugin, extra('aa', 'command.tab.new', 'command.tab.close'), browserPlugin, extra('bb')]);
+    const extra = (id: string, ...titles: string[]): PluginDef =>
+      stubPlugin(id, {
+        title: 'browser.title',
+        newTabItems: () => titles.map((x, i) => ({ id: `${id}${i}`, title: x as 'browser.title', icon, run() {} })),
+      });
+    act(() => definePlugins([vscodePlugin, extra('aa', 'command.tab.new', 'command.tab.close'), browserPlugin, extra('bb')]));
     await act(async () =>
       button().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
     );

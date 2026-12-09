@@ -251,7 +251,7 @@ test('the creation window', async () => {
   setRec(core, hiddenRec('t2'), 't2');
   await expect(sh.shell('t2')).rejects.toThrow('not_found');
   await expect(sh.send('t2', 'exit\r')).rejects.toThrow();
-  await Bun.sleep(20);
+  await new Promise((r) => setTimeout(r, 0));
   expect(core.calls.some((x) => x.method === 'terminal.attach')).toBe(false);
 
   // A name is looked up, and the call names the terminal by its address.

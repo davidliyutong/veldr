@@ -24,10 +24,10 @@ import { Files, GitBranch, Search } from 'lucide-react';
 import { isMac } from '../keys';
 import { actions } from '../actions';
 import type { PluginDef } from '../plugins/api';
-import { allPlugins, definePlugins } from '../plugins/registry';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import { useSettings } from '../settings';
+import { withPlugins } from './fixtures';
 import {
   agentKey,
   agentOfKey,
@@ -137,7 +137,7 @@ const shownTab = () => {
 };
 
 describe('the swipe', () => {
-  const saved = [...allPlugins()];
+  withPlugins([plugin('git', GitBranch), plugin('files'), plugin('search', Search)]);
   const mod = isMac ? { metaKey: true } : { altKey: true };
   const key = isMac ? 'Meta' : 'Alt';
   const haptic = vi.fn();
@@ -177,7 +177,6 @@ describe('the swipe', () => {
   }
 
   beforeEach(() => {
-    definePlugins([plugin('git', GitBranch), plugin('files'), plugin('search', Search)]);
     useStore.setState({ railOrder: ['git', 'files', 'search'], hiddenRailPanels: [], panel: 'git', lastPanel: 'git' });
     bridge.shell = { haptic };
     haptic.mockClear();
@@ -196,7 +195,6 @@ describe('the swipe', () => {
     useStore.setState({ railOrder: [], hiddenRailPanels: [], panel: undefined, lastPanel: undefined, machineId: undefined });
     useTerms.setState({ machines: {} });
     useSettings.setState({ values: {} });
-    definePlugins(saved);
     bridge.shell = undefined;
   });
 

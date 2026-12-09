@@ -22,13 +22,14 @@ import { commandEnabled, keyHint, runCommand } from '../keymap';
 import '../commands';
 import { useDialog } from '../dialog';
 import { ContextMenu } from '../components/ContextMenu';
-import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
+import { expectConsole } from './consoleGuard';
+import { withPlugins } from './fixtures';
 
 // VS Code is a plugin, off by default: these tests have it on.
-definePlugins([vscodePlugin]);
-vscodeOn();
+withPlugins([vscodePlugin]);
+beforeEach(() => vscodeOn());
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -749,6 +750,7 @@ describe('machineMenu', () => {
   const ssh = (status: string) => ({ id: 'gpu', label: 'gpu', kind: 'ssh', status }) as unknown as MachineState;
 
   it('moves a machine up or down among the machines, and puts it back when the hub refuses', async () => {
+    expectConsole(['warn']);
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve(new Response('{}', { status: 200 })));
     vi.stubGlobal('fetch', fetchMock);
     try {
@@ -949,6 +951,7 @@ describe('machineMenu', () => {
   });
 
   it('removes an SSH machine after asking, and reports why it could not', async () => {
+    expectConsole(['warn']);
     const { useDialog } = await import('../dialog');
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve(new Response('{}', { status: 200 })));
     vi.stubGlobal('fetch', fetchMock);
@@ -1029,6 +1032,7 @@ describe('machineMenu', () => {
   });
 
   it('renames an SSH machine in place, and says why it could not', async () => {
+    expectConsole(['warn']);
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve(new Response('{}', { status: 200 })));
     vi.stubGlobal('fetch', fetchMock);
     const toast = vi.spyOn(useStore.getState(), 'toast');
@@ -1065,6 +1069,7 @@ describe('machineMenu', () => {
   });
 
   it('adds a machine, and opens the authentication terminal when it needs a login', async () => {
+    expectConsole(['warn']);
     const reply = (body: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(body), { status }));
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => reply({ id: 'n1', status: 'connecting' }, 201));
     vi.stubGlobal('fetch', fetchMock);

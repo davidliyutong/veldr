@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
 import { SessionFrom, type DetectEvent } from '#shared/proto/agentproto/index.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { waitFor } from '#kernel/testing.ts';
 import { checkSession, detectEvent } from './agents.ts';
 import { rig, type Rig } from './testing.ts';
@@ -274,7 +275,7 @@ test('detected again', async () => {
 // the clients are told so then, /ws with agent_left. What it said of one
 // whose screen it had not read by then (unknown) is what is told.
 test('not detected again', async () => {
-  const r = await start({ options: { timing: { redetectGraceMs: 100 } } });
+  const r = await start({ options: { timing: { redetectGraceMs: 30 } } });
   const c = await r.client();
   await c.ready();
   const b = r.backend();
@@ -351,7 +352,7 @@ test('a switch notifies once', async () => {
     r.tc.setSetting('plugins.agents.enabled', on);
     await redetected(r, i + 2);
     expect((await record(r)).agent_status).toBe('done');
-    await Bun.sleep(100);
+    await new Promise((res) => setTimeout(res, 0));
     expect([i, r.ws]).toEqual([i, [expect.objectContaining({ agent: 'claude', agent_status: 'done' })]]);
   }
 });
@@ -377,7 +378,7 @@ test('changing the plugin interrupts a detect retry delay', async () => {
 // records of the next one too, until its detection reports them again:
 // the same agent and status is no news; one it does not report within the
 // grace is gone, and only then are the clients told.
-test('agents outlive a lost connection until the next one', async () => {
+extended('agents outlive a lost connection until the next one', async () => {
   let words = [ev('codex', 'working')];
   const r = await start({ options: { timing: { redetectGraceMs: 300 } }, sim: (s) => (s.onDetect = () => words) });
   const c = await r.client();
@@ -407,7 +408,7 @@ test('agents outlive a lost connection until the next one', async () => {
 
 // While the hub cannot observe the machine (its connection lost, the core
 // gone), the agents stand agentsStaleMs, then they are gone.
-test('agents the hub cannot observe for long are gone', async () => {
+extended('agents the hub cannot observe for long are gone', async () => {
   const r = await start({
     options: { timing: { agentsStaleMs: 300 } },
     sim: (s) => (s.onDetect = () => [ev('codex', 'blocked')]),

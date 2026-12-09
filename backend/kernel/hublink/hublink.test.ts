@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +30,7 @@ import { createHub } from '../hub.ts';
 import { Guard } from '../http/guard.ts';
 import { Machines } from '../machines/manager.ts';
 import { Registry } from '../machines/registry.ts';
+import { waitFor } from '../testing.ts';
 import { describedFeatures, hostRoutes } from '#hosts/common/compose.ts';
 import {
   AUX_CHUNK,
@@ -50,6 +51,7 @@ import {
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
+  jest.useRealTimers();
   while (cleanups.length > 0) {
     const fn = cleanups.pop()!;
     await fn();
@@ -368,7 +370,7 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
     const { disconnected } = rig.devices.revoke(viewerDev.id);
     expect(disconnected).toBe(1);
     await sess1Closed;
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('wsClosed', () => wsClosed);
     expect(wsClosed).toBe(true);
     expect(rig.server.activeSessionCount).toBe(1);
 
@@ -466,7 +468,7 @@ describe('Hublink sessions: auth mapping, device class, revocation, limits, and 
 
     // Closing one frees a slot.
     opened.pop()!.close();
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('session count drops to 7', () => rig.server.activeSessionCount === 7);
     expect(rig.server.activeSessionCount).toBe(7);
     const [c10, s10] = memoryTransportPair();
     const acc10 = rig.server.acceptTransport(s10, { relayed: true });
@@ -964,8 +966,10 @@ describe('pairing codes over a hublink session', () => {
     const rig = codeRig({ pairingIdleMs: 250 });
     const { view, secret } = rig.access.issuePairCode({ user: 'owner', deviceClass: 'mobile', issuer: 'admin' });
     // Without a claim the idle timeout ends a pairing-only session.
+    jest.useFakeTimers();
     const idle = dial(rig, generateX25519KeyPair(), 'wss');
     await idle.opening;
+    jest.advanceTimersByTime(300);
     expect(await idle.closed).toBe(HublinkCloseReason.PairingTimeout);
 
     const d = dial(rig, generateX25519KeyPair(), 'wss');
@@ -974,8 +978,9 @@ describe('pairing codes over a hublink session', () => {
     const pendingSeen = new Promise<void>((r) => (waited = r));
     const reply = submitPairCode(sess, pairRequest(secret), { timeoutMs: 10_000, onPending: () => waited() });
     await pendingSeen;
-    await new Promise((r) => setTimeout(r, 750));
+    jest.advanceTimersByTime(750);
     expect(rig.server.activeSessionCount).toBe(1);
+    jest.useRealTimers();
     await rig.access.approvePairCode(view.id);
     expect(await reply).toMatchObject({ ok: true, status: 'approved' });
   });
@@ -1083,20 +1088,24 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
 
     // Revoking device tears down the active forward stream immediately.
     rig.devices.revoke(opDev.id);
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('forward signal aborted', () => lastSignal?.aborted === true);
     expect(lastSignal?.aborted).toBe(true);
   });
 
   test('enforces live maxConcurrentForwards cap while tunnels remain open and frees slots on close', async () => {
     const access = new Access([{ subject: 'op', tag: 'machine:m1', level: 'operate' }]);
     let dialCalls = 0;
+    let closedCount = 0;
     const dialForward: ForwardDialer = async () => {
       dialCalls++;
       const echo = new PassThrough();
       return {
         readable: echo,
         writable: echo,
-        close: () => echo.destroy(),
+        close: () => {
+          closedCount++;
+          echo.destroy();
+        },
       };
     };
 
@@ -1143,7 +1152,7 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
 
     // Closing fw1 frees a slot so a new forward succeeds.
     fw1.cancel(CancelCode.CANCELLED, 'client done');
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('fw1 closed', () => closedCount === 1);
     const fw4 = openHublinkForward(sess, 'm1', 5176);
     await echoOnce(fw4, 'four');
     expect(dialCalls).toBe(3);
@@ -1179,10 +1188,7 @@ describe('Remote port forwarding over bulk-lane forward stream', () => {
     }
 
     // Drain microtasks/event loop so both sides finish FIN retirement.
-    for (let attempt = 0; attempt < 50; attempt++) {
-      if (sess.mux.stats().openStreams === 0 && rig.server.openStreamCount === 0) break;
-      await new Promise((r) => setTimeout(r, 5));
-    }
+    await waitFor('streams retired', () => sess.mux.stats().openStreams === 0 && rig.server.openStreamCount === 0);
     expect(sess.mux.stats().openStreams).toBe(0);
     expect(rig.server.openStreamCount).toBe(0);
   });

@@ -25,10 +25,11 @@ const errorOf = async (res: Response) => ((await res.clone().json()) as { error:
 async function ready(vc: VSCodeHub, desktop = false): Promise<void> {
   expect((await vc.request('POST', '/api/m/local/code/start', { desktop })).status).toBe(202);
   await waitFor('ready', () => vc.agent.headers.some((h) => h.action === 'start'));
-  for (let i = 0; i < 400; i++) {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
     const s = (await (await vc.request('GET', '/api/m/local/code/status', { desktop })).json()) as { ready: boolean };
     if (s.ready) return;
-    await sleep(5);
+    await new Promise((r) => setTimeout(r, 0));
   }
   throw new Error('not ready');
 }
@@ -178,7 +179,7 @@ test('the install mode is the machine setting', async () => {
 });
 
 test('bridge commands', async () => {
-  const vc = await newHub({ timing: { bridgeWindowMs: 500, bridgeGraceMs: 50, bridgePollMs: 10 } });
+  const vc = await newHub({ timing: { bridgeWindowMs: 80, bridgeGraceMs: 20, bridgePollMs: 5 } });
   // No window: code-server is prepared, then the command fails.
   const none = await vc.request('POST', '/api/m/local/bridge', { body: JSON.stringify({ cmd: 'gitGraph', repo: '/srv', folder: '/srv' }) });
   expect([none.status, await errorOf(none)]).toEqual([503, 'no_window']);
@@ -223,7 +224,7 @@ extended('idle code-servers are released', async () => {
 
 // Event-driven per-machine idle timer fires after idleMs (without waiting for
 // the old 60 s idleCheckMs poll) and is cancelled while a connection is open.
-test('per-machine idle timer arms when refs drop to 0 and cancels on new connection', async () => {
+extended('per-machine idle timer arms when refs drop to 0 and cancels on new connection', async () => {
   const vc = await newHub({ idle: 80, timing: { idleCheckMs: 60_000 } });
   await ready(vc);
   const ws = await vc.websocket('/m/local/code/stable');
@@ -236,7 +237,7 @@ test('per-machine idle timer arms when refs drop to 0 and cancels on new connect
 
 // The browsers' WebSocket channel holds code-server back while it is
 // behind: code-server's stream is not read until the channel drains.
-test('backpressure', async () => {
+extended('backpressure', async () => {
   const vc = await newHub();
   await ready(vc);
   // Behind until drained once.

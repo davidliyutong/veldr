@@ -101,7 +101,7 @@ function makeDoctor(overrides: Partial<DependencyDoctorReport> = {}): Dependency
 
 async function flush(): Promise<void> {
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 0));
   });
 }
 

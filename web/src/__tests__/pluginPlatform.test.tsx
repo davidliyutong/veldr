@@ -54,7 +54,6 @@ import {
   activeOverlays,
   activePanels,
   activePlugins,
-  allPlugins,
   commandOfOffPlugin,
   definePlugins,
   describeView,
@@ -453,7 +452,6 @@ describe('PluginManifest, capabilities & PluginHost lifecycle', () => {
 describe('registry, lazyPlugin, overlays & PluginBoundary integration', () => {
   let domHost: HTMLDivElement;
   let root: Root;
-  const saved = [...allPlugins()];
 
   beforeEach(() => {
     fakeSettingsApi();
@@ -470,7 +468,6 @@ describe('registry, lazyPlugin, overlays & PluginBoundary integration', () => {
     act(() => root.unmount());
     domHost.remove();
     resetPluginHost();
-    definePlugins(saved);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });

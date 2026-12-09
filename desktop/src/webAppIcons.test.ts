@@ -348,7 +348,7 @@ test("electronIconFetcher follows no redirect, sends the credentials it is told 
   const fetcher = electronIconFetcher(request);
 
   const redirected = fetcher('https://app.example.com/', {
-    signal: AbortSignal.timeout(5_000),
+    signal: new AbortController().signal,
     credentials: 'include',
     headers: { Accept: 'text/html' },
   });
@@ -364,7 +364,7 @@ test("electronIconFetcher follows no redirect, sends the credentials it is told 
   assert.equal(res.headers.get('location'), 'http://127.0.0.1/admin');
   assert.equal(r.followed, false);
 
-  const icon = fetcher('https://cdn.test/i.png', { signal: AbortSignal.timeout(5_000), credentials: 'omit' });
+  const icon = fetcher('https://cdn.test/i.png', { signal: new AbortController().signal, credentials: 'omit' });
   const i = made[1]!;
   assert.equal(i.options.credentials, 'omit');
   const body = new PassThrough();

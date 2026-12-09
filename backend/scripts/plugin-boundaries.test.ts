@@ -2,7 +2,14 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { checkCoreImports, checkPluginBoundaries, extractImports } from './plugin-boundaries.ts';
+import {
+  checkCoreImports,
+  checkCorePluginIds,
+  checkPluginBoundaries,
+  checkPluginCssBoundaries,
+  checkPluginI18nBoundaries,
+  extractImports,
+} from './plugin-boundaries.ts';
 
 const REPO_ROOT = resolve(dirname(import.meta.path), '../..');
 
@@ -180,5 +187,123 @@ describe('checkCoreImports', () => {
     const report = checkCoreImports(REPO_ROOT);
     expect(report.violations).toEqual([]);
     expect(report.stale).toEqual([]);
+  });
+});
+
+describe('string-level plugin boundaries (P3 #9)', () => {
+  const dirs: string[] = [];
+  const makeRepo = (files: Record<string, string>): string => {
+    const root = mkdtempSync(join(tmpdir(), 'veldr-plugin-strings-'));
+    dirs.push(root);
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = join(root, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, 'utf8');
+    }
+    return root;
+  };
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('enforces plugin i18n key prefix ownership and exempts owner, catalogs, and plugins/index', () => {
+    const root = makeRepo({
+      'web/src/i18n/index.ts': 'export const t = (k: string) => k;\n',
+      'web/src/i18n/en.ts': "export const en = { 'pdf.nextPage': 'Next' };\n",
+      'web/src/plugins/index.ts': "import { t } from '../i18n';\nexport const label = t('pdf.nextPage');\n",
+      'web/src/plugins/pdf/i18n/en.ts': "export const en = { 'pdf.nextPage': 'Next', 'pdf.failed': 'Failed' } as const;\n",
+      'web/src/plugins/pdf/PdfView.tsx': "import { t } from '../../i18n';\nexport const x = t('pdf.nextPage');\n",
+      'web/src/plugins/pdf/__tests__/pdfView.test.tsx': "import { t } from '../../../i18n';\nexport const x = t('pdf.failed');\n",
+      'web/src/plugins/git/DiffPane.tsx': "import { t } from '../../i18n';\nexport const bad = t('pdf.failed');\n",
+      'web/src/components/Curtain.tsx': "import { t } from '../i18n';\nexport const leak = t('pdf.nextPage');\n",
+      // Non-i18n file (no web/src/i18n import) should not false-positive on coincidental strings.
+      'web/src/host/contract/ipc.ts': "export const OP = 'pdf.nextPage';\n",
+    });
+
+    const report = checkPluginI18nBoundaries(root, new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.value}`)).toEqual([
+      'web/src/components/Curtain.tsx:2 -> pdf.nextPage',
+      'web/src/plugins/git/DiffPane.tsx:2 -> pdf.failed',
+    ]);
+    expect(report.stale).toEqual([]);
+
+    const withKnown = checkPluginI18nBoundaries(
+      root,
+      new Set(['web/src/components/Curtain.tsx -> pdf.nextPage', 'web/src/stale.ts -> pdf.old']),
+    );
+    expect(withKnown.violations.map((v) => v.key)).toEqual(['web/src/plugins/git/DiffPane.tsx -> pdf.failed']);
+    expect(withKnown.stale).toEqual(['web/src/stale.ts -> pdf.old']);
+  });
+
+  it('enforces plugin CSS class prefix ownership across selectors, classList, and className without dotfile false positives', () => {
+    const root = makeRepo({
+      'web/src/styles/base.css': '.ai-logo { display: inline; }\n',
+      'web/src/plugins/pdf/pdf.css': '.pdf-view { inset: 0; }\n.pdf-next { visibility: hidden; }\n',
+      'web/src/plugins/git/git.css': '.git-row { display: flex; }\n',
+      'web/src/plugins/pdf/PdfView.tsx': 'export const ok = \'<div className="pdf-next">\';\n',
+      'web/src/plugins/pdf/__tests__/pdfView.test.tsx': "export const okTest = document.querySelector('.pdf-next');\n",
+      'web/src/selectionScope.ts': "export const HIDDEN = '[hidden], .pdf-next';\n",
+      'web/src/components/CoreLeak.tsx': [
+        'export function Bad(el: HTMLElement) {',
+        "  el.classList.contains('pdf-view');",
+        "  el.closest('.pdf-future');",
+        '  return <div className="git-row ai-logo" />;',
+        '}',
+      ].join('\n'),
+      'web/src/fileIcons.tsx': "export const DOTFILE = '.git-blame-ignore-revs';\n",
+    });
+
+    const report = checkPluginCssBoundaries(root, new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.value}`)).toEqual([
+      'web/src/components/CoreLeak.tsx:2 -> pdf-view',
+      'web/src/components/CoreLeak.tsx:3 -> pdf-future',
+      'web/src/components/CoreLeak.tsx:4 -> git-row',
+      'web/src/selectionScope.ts:1 -> pdf-next',
+    ]);
+  });
+
+  it('flags core plugin-ID string literals while exempting plugin dirs and tests', () => {
+    const root = makeRepo({
+      'web/src/plugins/chat/index.ts': "export const id = 'chat';\n",
+      'web/src/plugins/pdf/index.ts': "export const id = 'pdf';\n",
+      'web/src/plugins/chat/ChatPane.tsx': "export const ok = usePluginOn('chat');\n",
+      'web/src/components/Workspace.tsx': [
+        "export const a = view.plugin === 'chat';",
+        "export const b = usePluginOn('pdf');",
+        "export const c = 'plugins.chat.enabled';",
+        "export const d = { plugin: 'pdf' };",
+      ].join('\n'),
+      'web/src/__tests__/workspace.test.tsx': "export const ok = view.plugin === 'chat';\n",
+    });
+
+    const report = checkCorePluginIds(root, new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.plugin}`)).toEqual([
+      'web/src/components/Workspace.tsx:1 -> chat',
+      'web/src/components/Workspace.tsx:2 -> pdf',
+      'web/src/components/Workspace.tsx:3 -> chat',
+      'web/src/components/Workspace.tsx:4 -> pdf',
+    ]);
+  });
+
+  it('passes all string-level plugin boundary checks on the live repository with zero leaks in Workspace/TerminalPreviewCurtain/selectionScope', () => {
+    const i18n = checkPluginI18nBoundaries(REPO_ROOT);
+    const css = checkPluginCssBoundaries(REPO_ROOT);
+    const ids = checkCorePluginIds(REPO_ROOT);
+
+    expect(i18n.violations).toEqual([]);
+    expect(i18n.stale).toEqual([]);
+    expect(css.violations).toEqual([]);
+    expect(css.stale).toEqual([]);
+    expect(ids.violations).toEqual([]);
+    expect(ids.stale).toEqual([]);
+
+    // Regression checks for the 3 fixed leaks:
+    expect(css.findings).toEqual([]);
+    expect(ids.findings.some((f) => f.file === 'web/src/components/Workspace.tsx')).toBe(false);
+    expect(
+      i18n.findings.some(
+        (f) => f.file === 'web/src/components/terminalPreview/TerminalPreviewCurtain.tsx' && f.value.startsWith('agents.switchToChat.'),
+      ),
+    ).toBe(false);
   });
 });

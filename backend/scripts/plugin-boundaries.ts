@@ -11,19 +11,42 @@
 // 2. The app's core (web/src outside plugins/, tests aside) and the Mobile
 //    PWA reach a plugin only through the plugin host: the modules directly
 //    under web/src/plugins/ and platform/. The message catalogs
-//    (web/src/i18n) gather every plugin's i18n/. What a plugin and the core
-//    both need belongs to the core; what the core asks of a plugin is a
-//    PluginDef member or a service of platform/contracts.ts.
+//    (web/src/i18n) gather every plugin's i18n/. Pre-existing exceptions are
+//    tracked in `spec/allowlists/plugin-core-imports.json` (shrink-only).
+// 3. String-level plugin boundaries (P3 #9):
+//    a) Plugin i18n prefix ownership: `<pluginId>.*` message keys defined in
+//       `web/src/plugins/<pluginId>/i18n/en.ts` may only be referenced inside
+//       that plugin, `web/src/i18n/`, or `web/src/plugins/index.ts`. Exceptions:
+//       `spec/allowlists/plugin-core-i18n.json` (shrink-only).
+//    b) Plugin CSS prefix ownership: CSS classes owned by a plugin's prefix
+//       (`<pluginId>-` or declared extra prefix) and not defined in core
+//       component stylesheets may only be referenced (selectors, `classList`,
+//       `className`) inside that plugin. Exceptions:
+//       `spec/allowlists/plugin-core-css.json` (shrink-only, 0 entries).
+//    c) Core plugin-ID string literals: core code (`web/src` outside `plugins/`,
+//       `mobile/src`) must not hardcode plugin IDs in plugin host API calls,
+//       `plugin === '<id>'` checks, `{ plugin: '<id>' }` descriptors, or
+//       `'plugins.<id>.enabled'` setting keys. Exceptions:
+//       `spec/allowlists/plugin-core-ids.json` (shrink-only).
 //
 // Usage:
 //   bun backend/scripts/plugin-boundaries.ts --check
 //   bun backend/scripts/plugin-boundaries.ts --check --root <repo-root>
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { loadAllowlist, reconcileAllowlist } from './allowlists.ts';
+import { extractImports as extractAllImports, tokenize, type Token } from './import-graph.ts';
 
 export const PLUGINS_REL_ROOT = 'web/src/plugins';
 export const PLATFORM_DIR = 'platform';
+
+export const CORE_IMPORTS_ALLOWLIST = 'plugin-core-imports';
+export const CORE_I18N_ALLOWLIST = 'plugin-core-i18n';
+export const CORE_CSS_ALLOWLIST = 'plugin-core-css';
+export const CORE_IDS_ALLOWLIST = 'plugin-core-ids';
+
+const DEFAULT_REPO_ROOT = resolve(dirname(import.meta.path), '../..');
 
 /** Shared host modules directly under web/src/plugins/ that plugins may import. */
 export const ALLOWED_HOST_FILES: ReadonlySet<string> = new Set([
@@ -35,6 +58,31 @@ export const ALLOWED_HOST_FILES: ReadonlySet<string> = new Set([
   'monacoLocales',
   'monacoMenu',
   'saveKey',
+]);
+
+/** Extra plugin-owned CSS class prefixes beyond `<pluginId>-`. */
+export const PLUGIN_EXTRA_CSS_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+  browser: ['forwards-', 'webapps-'],
+  databases: ['db-'],
+  files: ['qd-'],
+  transfers: ['transfer-'],
+};
+
+/** Global theme-override stylesheets that style plugin surfaces without owning
+ * their class prefixes. */
+const THEME_OVERRIDE_SHEETS = new Set(['web/src/styles/material.css', 'web/src/styles/narrow.css']);
+
+/** Plugin-host API functions whose string literal argument names a plugin ID. */
+const PLUGIN_API_FNS = new Set([
+  'usePluginOn',
+  'isPluginOn',
+  'ensurePluginLoaded',
+  'setPluginSwitch',
+  'isPluginPending',
+  'isPluginSuspended',
+  'findPanel',
+  'paneView',
+  'canUsePlugin',
 ]);
 
 export interface ImportRef {
@@ -60,384 +108,95 @@ export interface BoundaryReport {
 /** Where the core's modules are (rule 2), from the repository's root. */
 export const CORE_ROOTS: readonly string[] = ['web/src', 'mobile/src'];
 
-/** Imports of a plugin's own modules by core modules, from before rule 2:
- * `<importer> -> <module under web/src/plugins, without extension>`. The
- * list may only shrink: an entry that no longer occurs fails the check too. */
-export const KNOWN_CORE_IMPORTS: ReadonlySet<string> = new Set([
-  // The browser plugin's layer, web apps and command ids in the shell.
-  'web/src/App.tsx -> browser/BrowserLayer',
-  'web/src/App.tsx -> browser/view',
-  'web/src/App.tsx -> browser/webApps',
-  'web/src/App.tsx -> files/scratch',
-  'web/src/App.tsx -> files/view',
-  // VS Code's native views in the shell.
-  'web/src/components/CodeLayer.tsx -> vscode/native',
-  'web/src/components/DetachedTabApp.tsx -> browser/BrowserLayer',
-  'web/src/components/DetachedTabApp.tsx -> browser/frames',
-  'web/src/components/DetachedTabApp.tsx -> browser/view',
-  'web/src/components/DetachedTabApp.tsx -> browser/webApps',
-  'web/src/detachedWindow.ts -> browser/view',
-  'web/src/keymap.ts -> browser/view',
-  'web/src/terminal/openLink.ts -> browser/api',
-  'web/src/terminal/openLink.ts -> browser/view',
-  // The Mobile PWA's chats, through the chat plugin's client.
-  'mobile/src/chat/connection.ts -> chat/chatSource',
-  'mobile/src/chat/connection.ts -> chat/connection',
-  'mobile/src/chat/connection.ts -> chat/protocol',
-  'mobile/src/chat/source.ts -> chat/chatSource',
-  'mobile/src/chat/source.ts -> chat/connection',
-  'mobile/src/chat/source.ts -> chat/protocol',
-]);
+/** Loads the shrink-only allowlist of known core->plugin imports from
+ * `spec/allowlists/plugin-core-imports.json`. */
+export function loadKnownCoreImports(repoRoot: string = DEFAULT_REPO_ROOT): ReadonlySet<string> {
+  return loadAllowlist(repoRoot, CORE_IMPORTS_ALLOWLIST).keys;
+}
+
+/** Pre-existing core->plugin imports loaded from `spec/allowlists/plugin-core-imports.json`. */
+export const KNOWN_CORE_IMPORTS: ReadonlySet<string> = loadKnownCoreImports(DEFAULT_REPO_ROOT);
 
 export interface CoreReport {
   files: number;
   violations: BoundaryViolation[];
-  /** KNOWN_CORE_IMPORTS entries that no longer occur. */
+  /** Allowlisted entries that no longer occur. */
   stale: string[];
+  allowlistedCount: number;
 }
 
-interface Token {
-  kind: 'ident' | 'string' | 'punct' | 'other';
-  value: string;
+export interface StringViolation {
+  file: string;
   line: number;
+  plugin: string;
+  value: string;
+  key: string;
+  reason: string;
 }
 
-const REGEX_PREV_KEYWORDS = new Set([
-  'return',
-  'case',
-  'throw',
-  'yield',
-  'await',
-  'typeof',
-  'void',
-  'delete',
-  'in',
-  'of',
-  'new',
-  'else',
-  'do',
-]);
-const REGEX_PREV_PUNCT = new Set(['(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>']);
-
-function canStartRegex(prev: Token | undefined): boolean {
-  if (!prev) return true;
-  if (prev.kind === 'punct') return REGEX_PREV_PUNCT.has(prev.value);
-  if (prev.kind === 'ident') return REGEX_PREV_KEYWORDS.has(prev.value);
-  return false;
-}
-
-/** Lightweight JS/TS lexer that strips line/block comments, skips string &
- * template contents (scanning `${...}` expressions), skips regex literals, and
- * emits tokens with exact 1-based line numbers. */
-function tokenize(src: string): Token[] {
-  const tokens: Token[] = [];
-  const len = src.length;
-  let i = 0;
-  let line = 1;
-  // Stack of remaining template-expression brace depths for nested `${...}`.
-  const templateBraceDepths: number[] = [];
-
-  const readTemplateChunk = () => {
-    while (i < len) {
-      const c = src[i]!;
-      if (c === '\\') {
-        if (src[i + 1] === '\n') line++;
-        i += 2;
-        continue;
-      }
-      if (c === '\n') {
-        line++;
-        i++;
-        continue;
-      }
-      if (c === '`') {
-        i++;
-        return;
-      }
-      if (c === '$' && src[i + 1] === '{') {
-        i += 2;
-        templateBraceDepths.push(0);
-        return;
-      }
-      i++;
-    }
-  };
-
-  while (i < len) {
-    const ch = src[i]!;
-    if (ch === '\n') {
-      line++;
-      i++;
-      continue;
-    }
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\f' || ch === '\v') {
-      i++;
-      continue;
-    }
-    const next = src[i + 1];
-    // Line comment
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < len && src[i] !== '\n') i++;
-      continue;
-    }
-    // Block comment
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < len && !(src[i] === '*' && src[i + 1] === '/')) {
-        if (src[i] === '\n') line++;
-        i++;
-      }
-      i += 2;
-      continue;
-    }
-    // Regex literal
-    if (ch === '/' && canStartRegex(tokens[tokens.length - 1])) {
-      const startLine = line;
-      let j = i + 1;
-      let inClass = false;
-      let closed = false;
-      while (j < len) {
-        const c = src[j]!;
-        if (c === '\n' || c === '\r') break;
-        if (c === '\\') {
-          j += 2;
-          continue;
-        }
-        if (c === '[') inClass = true;
-        else if (c === ']') inClass = false;
-        else if (c === '/' && !inClass) {
-          j++;
-          while (j < len && /[a-z]/i.test(src[j]!)) j++;
-          closed = true;
-          break;
-        }
-        j++;
-      }
-      if (closed) {
-        tokens.push({ kind: 'other', value: src.slice(i, j), line: startLine });
-        i = j;
-        continue;
-      }
-    }
-    // Quoted string literal
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      const startLine = line;
-      i++;
-      let val = '';
-      while (i < len) {
-        const c = src[i]!;
-        if (c === '\\') {
-          if (i + 1 < len) {
-            if (src[i + 1] === '\n') line++;
-            val += src[i + 1]!;
-            i += 2;
-          } else {
-            i++;
-          }
-          continue;
-        }
-        if (c === quote) {
-          i++;
-          break;
-        }
-        if (c === '\n') line++;
-        val += c;
-        i++;
-      }
-      tokens.push({ kind: 'string', value: val, line: startLine });
-      continue;
-    }
-    // Template literal
-    if (ch === '`') {
-      const startLine = line;
-      i++;
-      readTemplateChunk();
-      tokens.push({ kind: 'other', value: '`', line: startLine });
-      continue;
-    }
-    // Track closing brace of `${...}` template interpolation
-    if (templateBraceDepths.length > 0) {
-      if (ch === '{') {
-        templateBraceDepths[templateBraceDepths.length - 1]!++;
-      } else if (ch === '}') {
-        const depth = templateBraceDepths[templateBraceDepths.length - 1]!;
-        if (depth === 0) {
-          templateBraceDepths.pop();
-          i++;
-          readTemplateChunk();
-          continue;
-        }
-        templateBraceDepths[templateBraceDepths.length - 1] = depth - 1;
-      }
-    }
-    // Identifier / keyword
-    if (/[A-Za-z_$]/.test(ch)) {
-      const start = i;
-      const startLine = line;
-      i++;
-      while (i < len && /[A-Za-z0-9_$]/.test(src[i]!)) i++;
-      tokens.push({ kind: 'ident', value: src.slice(start, i), line: startLine });
-      continue;
-    }
-    // Single punctuation token
-    tokens.push({ kind: 'punct', value: ch, line });
-    i++;
-  }
-  return tokens;
+export interface StringBoundaryReport {
+  files: number;
+  findings: StringViolation[];
+  violations: StringViolation[];
+  stale: string[];
+  allowlistedCount: number;
 }
 
 /** Extracts all static, type-only, side-effect, re-export, dynamic `import()`,
  * `import('...').Type`, and `require()` module specifiers with exact 1-based lines. */
 export function extractImports(src: string): ImportRef[] {
-  const tokens = tokenize(src);
-  const out: ImportRef[] = [];
-  const n = tokens.length;
-
-  for (let i = 0; i < n; i++) {
-    const tok = tokens[i]!;
-    const prev = tokens[i - 1];
-    // Ignore property accesses like `obj.import(...)` or `obj.require(...)`.
-    if (prev?.kind === 'punct' && prev.value === '.') continue;
-
-    if (tok.kind === 'ident' && tok.value === 'require') {
-      const t1 = tokens[i + 1];
-      const t2 = tokens[i + 2];
-      const t3 = tokens[i + 3];
-      if (t1?.kind === 'punct' && t1.value === '(' && t2?.kind === 'string' && t3?.kind === 'punct' && t3.value === ')') {
-        out.push({ specifier: t2.value, line: t2.line });
-        i += 3;
-      }
-      continue;
-    }
-
-    if (tok.kind === 'ident' && tok.value === 'import') {
-      const t1 = tokens[i + 1];
-      if (!t1) continue;
-      // import('...') or TS import('...').Foo
-      if (t1.kind === 'punct' && t1.value === '(') {
-        const t2 = tokens[i + 2];
-        if (t2?.kind === 'string') {
-          out.push({ specifier: t2.value, line: t2.line });
-          i += 2;
-        }
-        continue;
-      }
-      // Side-effect import '...'
-      if (t1.kind === 'string') {
-        out.push({ specifier: t1.value, line: t1.line });
-        i += 1;
-        continue;
-      }
-      // import.meta
-      if (t1.kind === 'punct' && t1.value === '.') continue;
-      // Static import ... from '...' or import x = require('...')
-      let braceDepth = 0;
-      for (let j = i + 1; j < n; j++) {
-        const cur = tokens[j]!;
-        if (cur.kind === 'punct' && cur.value === '{') braceDepth++;
-        else if (cur.kind === 'punct' && cur.value === '}') braceDepth = Math.max(0, braceDepth - 1);
-        else if (braceDepth === 0) {
-          if (cur.kind === 'ident' && cur.value === 'from') {
-            const spec = tokens[j + 1];
-            if (spec?.kind === 'string') {
-              out.push({ specifier: spec.value, line: spec.line });
-              i = j + 1;
-            }
-            break;
-          }
-          if (cur.kind === 'ident' && cur.value === 'require') {
-            const lp = tokens[j + 1];
-            const spec = tokens[j + 2];
-            if (lp?.kind === 'punct' && lp.value === '(' && spec?.kind === 'string') {
-              out.push({ specifier: spec.value, line: spec.line });
-              i = j + 2;
-            }
-            break;
-          }
-          if (cur.kind === 'punct' && cur.value === ';') break;
-          if (cur.kind === 'ident' && (cur.value === 'import' || cur.value === 'export') && j > i + 1) break;
-        }
-      }
-      continue;
-    }
-
-    if (tok.kind === 'ident' && tok.value === 'export') {
-      let j = i + 1;
-      if (tokens[j]?.kind === 'ident' && tokens[j]!.value === 'type') j++;
-      const head = tokens[j];
-      if (!head) continue;
-      // Only `export * ... from '...'` and `export { ... } from '...'` can re-export from a module.
-      if (head.kind === 'punct' && head.value === '*') {
-        // export * from '...' or export * as ns from '...'
-        for (let k = j + 1; k < n; k++) {
-          const cur = tokens[k]!;
-          if (cur.kind === 'ident' && cur.value === 'from') {
-            const spec = tokens[k + 1];
-            if (spec?.kind === 'string') {
-              out.push({ specifier: spec.value, line: spec.line });
-              i = k + 1;
-            }
-            break;
-          }
-          if (cur.kind === 'punct' && cur.value === ';') break;
-        }
-      } else if (head.kind === 'punct' && head.value === '{') {
-        let depth = 1;
-        let k = j + 1;
-        while (k < n && depth > 0) {
-          const cur = tokens[k]!;
-          if (cur.kind === 'punct' && cur.value === '{') depth++;
-          else if (cur.kind === 'punct' && cur.value === '}') depth--;
-          k++;
-        }
-        const after = tokens[k];
-        const spec = tokens[k + 1];
-        if (after?.kind === 'ident' && after.value === 'from' && spec?.kind === 'string') {
-          out.push({ specifier: spec.value, line: spec.line });
-          i = k + 1;
-        }
-      }
-    }
-  }
-
-  return out;
+  return extractAllImports(src).map(({ specifier, line }) => ({ specifier, line }));
 }
 
 function stripExt(name: string): string {
   return name.replace(/\.(?:[cm]?[jt]sx?|css)$/i, '');
 }
 
-function collectSourceFiles(dir: string): string[] {
+const isTestFile = (rel: string) => /(^|\/)__tests__\//.test(rel) || /\.test\.tsx?$/.test(rel) || /(^|\/)testdata\//.test(rel);
+
+function collectSourceFiles(dir: string, extRe: RegExp = /\.(?:ts|tsx)$/): string[] {
   const out: string[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules') continue;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') continue;
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...collectSourceFiles(full));
-    else if (/\.(?:ts|tsx)$/.test(entry.name)) out.push(full);
+    if (entry.isDirectory()) out.push(...collectSourceFiles(full, extRe));
+    else if (extRe.test(entry.name) && !entry.name.endsWith('.d.ts')) out.push(full);
   }
   return out.sort();
 }
 
-/** Checks every `.ts`/`.tsx` file under `<root>/web/src/plugins/<pluginId>/`
+/** Discovers plugin directory IDs under `<root>/web/src/plugins/`. */
+export function discoverPluginIds(root: string): string[] {
+  const pluginsRoot = resolve(root, PLUGINS_REL_ROOT);
+  let entries;
+  try {
+    entries = readdirSync(pluginsRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((e) => e.isDirectory() && e.name !== PLATFORM_DIR && e.name !== 'node_modules')
+    .map((e) => e.name)
+    .sort();
+}
+
+/** Checks every non-test `.ts`/`.tsx` file under `<root>/web/src/plugins/<pluginId>/`
  * and `<root>/web/src/plugins/platform/` for forbidden cross-plugin imports. */
 export function checkPluginBoundaries(root: string): BoundaryReport {
   const pluginsRoot = resolve(root, PLUGINS_REL_ROOT);
   const violations: BoundaryViolation[] = [];
   let files = 0;
 
-  let entries;
-  try {
-    entries = readdirSync(pluginsRoot, { withFileTypes: true });
-  } catch {
+  const pluginDirs = discoverPluginIds(root);
+  if (pluginDirs.length === 0 && !existsSync(join(pluginsRoot, PLATFORM_DIR))) {
     return { files: 0, plugins: [], violations: [] };
   }
-
-  const pluginDirs = entries
-    .filter((e) => e.isDirectory() && e.name !== PLATFORM_DIR && e.name !== 'node_modules')
-    .map((e) => e.name)
-    .sort();
   const pluginSet = new Set(pluginDirs);
 
   const checkDir = (owner: string, isPlatform: boolean) => {
@@ -451,8 +210,9 @@ export function checkPluginBoundaries(root: string): BoundaryReport {
     if (!st.isDirectory()) return;
 
     for (const absFile of collectSourceFiles(dirPath)) {
-      files++;
       const relFile = relative(root, absFile).replaceAll('\\', '/');
+      if (isTestFile(relFile)) continue;
+      files++;
       const src = readFileSync(absFile, 'utf8');
       for (const ref of extractImports(src)) {
         const spec = ref.specifier;
@@ -525,22 +285,17 @@ export function checkPluginBoundaries(root: string): BoundaryReport {
   return { files, plugins: pluginDirs, violations };
 }
 
-const isTestFile = (rel: string) => /(^|\/)__tests__\//.test(rel) || /\.test\.tsx?$/.test(rel);
-
-/** Checks rule 2 over the core's modules (CORE_ROOTS); known is
- * KNOWN_CORE_IMPORTS but for tests. */
-export function checkCoreImports(root: string, known: ReadonlySet<string> = KNOWN_CORE_IMPORTS): CoreReport {
+/** Checks rule 2 over the core's modules (CORE_ROOTS); known defaults to
+ * `spec/allowlists/plugin-core-imports.json`. */
+export function checkCoreImports(root: string, known?: ReadonlySet<string>): CoreReport {
+  const allowed = known ?? loadKnownCoreImports(root);
   const pluginsRoot = resolve(root, PLUGINS_REL_ROOT);
-  const violations: BoundaryViolation[] = [];
-  const seen = new Set<string>();
+  const foundKeys = new Set<string>();
+  const allFindings: Array<BoundaryViolation & { key: string }> = [];
   let files = 0;
+
   for (const coreRoot of CORE_ROOTS) {
-    let sources: string[];
-    try {
-      sources = collectSourceFiles(resolve(root, coreRoot));
-    } catch {
-      continue;
-    }
+    const sources = collectSourceFiles(resolve(root, coreRoot));
     for (const absFile of sources) {
       const relFile = relative(root, absFile).replaceAll('\\', '/');
       if (relFile.startsWith(`${PLUGINS_REL_ROOT}/`) || isTestFile(relFile)) continue;
@@ -556,22 +311,442 @@ export function checkCoreImports(root: string, known: ReadonlySet<string> = KNOW
         if (inCatalog && segments[1] === 'i18n') continue;
         const target = stripExt(relToPlugins);
         const key = `${relFile} -> ${target}`;
-        if (known.has(key)) {
-          seen.add(key);
-          continue;
-        }
-        violations.push({
+        foundKeys.add(key);
+        allFindings.push({
           file: relFile,
           line: ref.line,
           plugin: segments[0]!,
           specifier: ref.specifier,
           target: relToPlugins,
           reason: `the core imports plugin '${segments[0]}'s own module (use a PluginDef member or a plugins/platform service, or move what both need into the core)`,
+          key,
         });
       }
     }
   }
-  return { files, violations, stale: [...known].filter((k) => !seen.has(k)).sort() };
+
+  const reconciled = reconcileAllowlist(allowed, foundKeys);
+  const unexpectedSet = new Set(reconciled.unexpected);
+  const violations: BoundaryViolation[] = allFindings
+    .filter((f) => unexpectedSet.has(f.key))
+    .map(({ file, line, plugin, specifier, target, reason }) => ({ file, line, plugin, specifier, target, reason }));
+  return {
+    files,
+    violations,
+    stale: reconciled.stale,
+    allowlistedCount: reconciled.matched.length,
+  };
+}
+
+/** Extracts `<pluginId>.*` message keys defined in `web/src/plugins/<pluginId>/i18n/en.ts`. */
+function collectPluginOwnedI18nKeys(root: string, pluginIds: readonly string[]): Map<string, string> {
+  const owned = new Map<string, string>();
+  const pluginsRoot = resolve(root, PLUGINS_REL_ROOT);
+  for (const id of pluginIds) {
+    const enPath = join(pluginsRoot, id, 'i18n', 'en.ts');
+    if (!existsSync(enPath)) continue;
+    const toks = tokenize(readFileSync(enPath, 'utf8'));
+    for (let i = 0; i < toks.length - 1; i++) {
+      const tok = toks[i]!;
+      const next = toks[i + 1]!;
+      if (tok.kind === 'string' && next.kind === 'punct' && next.value === ':' && tok.value.startsWith(`${id}.`)) {
+        owned.set(tok.value, id);
+      }
+    }
+  }
+  return owned;
+}
+
+/** Returns true if `src` imports `web/src/i18n` (resolved relative to `absFile`). */
+function importsWebI18n(absFile: string, src: string, webI18nDir: string): boolean {
+  for (const ref of extractAllImports(src)) {
+    if (!ref.specifier.startsWith('.')) continue;
+    const resolved = resolve(dirname(absFile), ref.specifier);
+    const rel = relative(webI18nDir, resolved).replaceAll('\\', '/');
+    if (rel === '' || rel === 'index' || rel === 'index.ts' || (!rel.startsWith('..') && !rel.startsWith('shell'))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Checks Rule 3a: `<pluginId>.*` i18n keys defined by a plugin may only be
+ * referenced inside `web/src/plugins/<pluginId>/`, `web/src/i18n/`, or
+ * `web/src/plugins/index.ts`. */
+export function checkPluginI18nBoundaries(root: string, known?: ReadonlySet<string>): StringBoundaryReport {
+  const pluginIds = discoverPluginIds(root);
+  const ownedKeys = collectPluginOwnedI18nKeys(root, pluginIds);
+  const webSrcRoot = resolve(root, 'web/src');
+  const webI18nDir = resolve(webSrcRoot, 'i18n');
+  const findings: StringViolation[] = [];
+  let files = 0;
+
+  for (const absFile of collectSourceFiles(webSrcRoot)) {
+    const relFile = relative(root, absFile).replaceAll('\\', '/');
+    if (isTestFile(relFile)) continue;
+    if (relFile.startsWith('web/src/i18n/') || relFile === 'web/src/plugins/index.ts') continue;
+    files++;
+
+    const src = readFileSync(absFile, 'utf8');
+    if (!importsWebI18n(absFile, src, webI18nDir)) continue;
+
+    const pm = relFile.match(/^web\/src\/plugins\/([^/]+)\//);
+    const fileOwner = pm && pm[1] !== PLATFORM_DIR ? pm[1] : undefined;
+    const toks = tokenize(src);
+    for (const tok of toks) {
+      if (tok.kind !== 'string') continue;
+      const owner = ownedKeys.get(tok.value);
+      if (!owner || owner === fileOwner) continue;
+      const key = `${relFile} -> ${tok.value}`;
+      findings.push({
+        file: relFile,
+        line: tok.line,
+        plugin: owner,
+        value: tok.value,
+        key,
+        reason: `references plugin '${owner}' i18n key '${tok.value}' outside web/src/plugins/${owner}/`,
+      });
+    }
+  }
+
+  const allowed = known ?? loadAllowlist(root, CORE_I18N_ALLOWLIST).keys;
+  const reconciled = reconcileAllowlist(
+    allowed,
+    findings.map((f) => f.key),
+  );
+  const unexpectedSet = new Set(reconciled.unexpected);
+  return {
+    files,
+    findings,
+    violations: findings.filter((f) => unexpectedSet.has(f.key)),
+    stale: reconciled.stale,
+    allowlistedCount: reconciled.matched.length,
+  };
+}
+
+/** Extracts all class names appearing in CSS selectors of `cssText`. */
+export function extractCssSelectorClasses(cssText: string): string[] {
+  const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(['"])(?:\\.|(?!\1).)*\1/g, '""');
+  const out: string[] = [];
+  for (const m of clean.matchAll(/([^{};]*)\{/g)) {
+    if (m[1]!.trim().startsWith('@')) continue;
+    for (const k of m[1]!.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)) out.push(k[1]!);
+  }
+  return out;
+}
+
+/** Computes plugin CSS prefix ownership from `web/src/**\/*.css` and `mobile/src/**\/*.css`:
+ * - `prefixOwners`: prefix (`<pluginId>-` plus `PLUGIN_EXTRA_CSS_PREFIXES`) -> pluginId,
+ *   for every plugin prefix defined in that plugin's CSS.
+ * - `pluginDefinedClasses`: class -> pluginId for classes defined exclusively in one plugin's CSS.
+ * - `coreCssClasses`: classes defined in core/mobile component stylesheets (exempt from plugin
+ *   ownership, e.g. `.ai-logo` in `components/agentIcon.css`, `.chat-page` in `mobile/src/styles/`).
+ * - `multiPluginClasses`: classes defined by more than one plugin (not exclusively owned). */
+export function collectPluginCssOwnership(
+  root: string,
+  pluginIds: readonly string[],
+): {
+  prefixOwners: Map<string, string>;
+  pluginDefinedClasses: Map<string, string>;
+  coreCssClasses: Set<string>;
+  multiPluginClasses: Set<string>;
+} {
+  const coreCssClasses = new Set<string>();
+  const pluginCss = new Map<string, Set<string>>();
+
+  for (const coreRoot of CORE_ROOTS) {
+    for (const absFile of collectSourceFiles(resolve(root, coreRoot), /\.css$/)) {
+      const rel = relative(root, absFile).replaceAll('\\', '/');
+      if (THEME_OVERRIDE_SHEETS.has(rel)) continue;
+      const classes = extractCssSelectorClasses(readFileSync(absFile, 'utf8'));
+      const pm = rel.match(/^web\/src\/plugins\/([^/]+)\//);
+      if (pm && pm[1] !== PLATFORM_DIR) {
+        for (const c of classes) {
+          if (!pluginCss.has(c)) pluginCss.set(c, new Set());
+          pluginCss.get(c)!.add(pm[1]!);
+        }
+      } else {
+        for (const c of classes) coreCssClasses.add(c);
+      }
+    }
+  }
+
+  const multiPluginClasses = new Set<string>();
+  const pluginDefinedClasses = new Map<string, string>();
+  for (const [cls, owners] of pluginCss) {
+    if (owners.size > 1) multiPluginClasses.add(cls);
+    else if (owners.size === 1 && !coreCssClasses.has(cls)) pluginDefinedClasses.set(cls, [...owners][0]!);
+  }
+
+  const prefixOwners = new Map<string, string>();
+  for (const id of pluginIds) {
+    const candidates = [`${id}-`, ...(PLUGIN_EXTRA_CSS_PREFIXES[id] ?? [])];
+    for (const pfx of candidates) {
+      const usedInPlugin = [...pluginCss.entries()].some(([cls, owners]) => cls.startsWith(pfx) && owners.has(id));
+      if (usedInPlugin) prefixOwners.set(pfx, id);
+    }
+  }
+
+  return { prefixOwners, pluginDefinedClasses, coreCssClasses, multiPluginClasses };
+}
+
+/** DOM selector helper names whose string arguments are CSS selectors even for
+ * classes not yet defined in a stylesheet. */
+const DOM_SELECTOR_FNS = new Set(['querySelector', 'querySelectorAll', 'closest', 'matches']);
+
+function isInsideDomSelectorCall(toks: Token[], strIdx: number): boolean {
+  let depth = 0;
+  for (let k = strIdx - 1; k >= Math.max(0, strIdx - 16); k--) {
+    const t = toks[k]!;
+    if (t.kind === 'punct' && t.value === ')') depth++;
+    else if (t.kind === 'punct' && t.value === '(') {
+      if (depth === 0) {
+        const fn = toks[k - 1];
+        if (fn?.kind === 'ident' && DOM_SELECTOR_FNS.has(fn.value)) return true;
+        // Handle generic `querySelector<HTMLElement>('...')`
+        if (fn?.kind === 'punct' && fn.value === '>') {
+          let angle = 1;
+          for (let g = k - 2; g >= Math.max(0, k - 12); g--) {
+            if (toks[g]?.kind === 'punct' && toks[g]?.value === '>') angle++;
+            else if (toks[g]?.kind === 'punct' && toks[g]?.value === '<') {
+              angle--;
+              if (angle === 0) {
+                const gfn = toks[g - 1];
+                return gfn?.kind === 'ident' && DOM_SELECTOR_FNS.has(gfn.value);
+              }
+            }
+          }
+        }
+        return false;
+      }
+      depth--;
+    }
+  }
+  return false;
+}
+
+/** Returns the owning plugin of `cls` if `cls` belongs exclusively to a plugin CSS prefix. */
+function ownerOfCssClass(
+  cls: string,
+  prefixOwners: ReadonlyMap<string, string>,
+  coreCssClasses: ReadonlySet<string>,
+  multiPluginClasses: ReadonlySet<string>,
+): string | undefined {
+  if (coreCssClasses.has(cls) || multiPluginClasses.has(cls)) return undefined;
+  for (const [pfx, owner] of prefixOwners) {
+    if (cls.startsWith(pfx)) return owner;
+  }
+  return undefined;
+}
+
+/** Checks Rule 3b: no core module or other plugin may reference a plugin's owned
+ * CSS class prefix via selectors (`.pdf-next`), `classList.*`, or `className`. */
+export function checkPluginCssBoundaries(root: string, known?: ReadonlySet<string>): StringBoundaryReport {
+  const pluginIds = discoverPluginIds(root);
+  const { prefixOwners, pluginDefinedClasses, coreCssClasses, multiPluginClasses } = collectPluginCssOwnership(root, pluginIds);
+  const findings: StringViolation[] = [];
+  let files = 0;
+
+  for (const coreRoot of CORE_ROOTS) {
+    for (const absFile of collectSourceFiles(resolve(root, coreRoot))) {
+      const relFile = relative(root, absFile).replaceAll('\\', '/');
+      if (isTestFile(relFile)) continue;
+      files++;
+
+      const pm = relFile.match(/^web\/src\/plugins\/([^/]+)\//);
+      const fileOwner = pm && pm[1] !== PLATFORM_DIR ? pm[1] : undefined;
+      const toks = tokenize(readFileSync(absFile, 'utf8'));
+      const seenInFile = new Set<string>();
+
+      const record = (cls: string, line: number, how: string) => {
+        const owner = ownerOfCssClass(cls, prefixOwners, coreCssClasses, multiPluginClasses);
+        if (!owner || owner === fileOwner) return;
+        const dedup = `${line}:${cls}`;
+        if (seenInFile.has(dedup)) return;
+        seenInFile.add(dedup);
+        const key = `${relFile} -> ${cls}`;
+        findings.push({
+          file: relFile,
+          line,
+          plugin: owner,
+          value: cls,
+          key,
+          reason: `references plugin '${owner}' CSS class '${cls}' via ${how} outside web/src/plugins/${owner}/`,
+        });
+      };
+
+      for (let i = 0; i < toks.length; i++) {
+        const tok = toks[i]!;
+        if (tok.kind !== 'string' && tok.kind !== 'template') continue;
+
+        // 1. Selector `.cls` inside string or template literal (e.g. `.pdf-next`, `.git-row`).
+        //    To avoid false positives on dotfiles like `.git-blame-ignore-revs`, require
+        //    either that `cls` is actually defined in a plugin stylesheet OR that the string
+        //    is passed to a DOM selector API (`querySelector`, `closest`, `matches`).
+        const inSelectorApi = isInsideDomSelectorCall(toks, i);
+        for (const m of tok.value.matchAll(/(?:^|[^A-Za-z0-9_-])\.([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![A-Za-z0-9_-])/g)) {
+          const cls = m[1]!;
+          if (inSelectorApi || pluginDefinedClasses.has(cls)) {
+            record(cls, tok.line, 'CSS selector');
+          }
+        }
+
+        // 2. `classList.add/remove/toggle/contains('cls')`
+        if (
+          tok.kind === 'string' &&
+          i >= 4 &&
+          toks[i - 1]?.kind === 'punct' &&
+          toks[i - 1]?.value === '(' &&
+          toks[i - 2]?.kind === 'ident' &&
+          ['add', 'remove', 'toggle', 'contains'].includes(toks[i - 2]!.value) &&
+          toks[i - 3]?.kind === 'punct' &&
+          toks[i - 3]?.value === '.' &&
+          toks[i - 4]?.kind === 'ident' &&
+          toks[i - 4]?.value === 'classList'
+        ) {
+          record(tok.value, tok.line, `classList.${toks[i - 2]!.value}`);
+        }
+
+        // 3. `className="..."` / `className: "..."` / `className={...}`
+        if (
+          i >= 2 &&
+          toks[i - 1]?.kind === 'punct' &&
+          (toks[i - 1]?.value === '=' || toks[i - 1]?.value === ':') &&
+          toks[i - 2]?.kind === 'ident' &&
+          toks[i - 2]?.value === 'className'
+        ) {
+          for (const word of tok.value.split(/\s+/)) {
+            if (/^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(word)) record(word, tok.line, 'className');
+          }
+        }
+      }
+    }
+  }
+
+  const allowed = known ?? loadAllowlist(root, CORE_CSS_ALLOWLIST).keys;
+  const reconciled = reconcileAllowlist(
+    allowed,
+    findings.map((f) => f.key),
+  );
+  const unexpectedSet = new Set(reconciled.unexpected);
+  return {
+    files,
+    findings,
+    violations: findings.filter((f) => unexpectedSet.has(f.key)),
+    stale: reconciled.stale,
+    allowlistedCount: reconciled.matched.length,
+  };
+}
+
+const isTok = (t: Token | undefined, kind: Token['kind'], value?: string): boolean =>
+  t !== undefined && t.kind === kind && (value === undefined || t.value === value);
+
+/** Checks Rule 3c: core code (`web/src` outside `plugins/`, `mobile/src`) must
+ * not hardcode plugin IDs in plugin-host calls, `plugin === '<id>'` checks,
+ * `{ plugin: '<id>' }` literals, or `'plugins.<id>.enabled'` setting keys. */
+export function checkCorePluginIds(root: string, known?: ReadonlySet<string>): StringBoundaryReport {
+  const pluginIds = new Set(discoverPluginIds(root));
+  const findings: StringViolation[] = [];
+  let files = 0;
+
+  for (const coreRoot of CORE_ROOTS) {
+    for (const absFile of collectSourceFiles(resolve(root, coreRoot))) {
+      const relFile = relative(root, absFile).replaceAll('\\', '/');
+      if (relFile.startsWith(`${PLUGINS_REL_ROOT}/`) || isTestFile(relFile)) continue;
+      files++;
+
+      const toks = tokenize(readFileSync(absFile, 'utf8'));
+      const n = toks.length;
+      for (let i = 0; i < n; i++) {
+        const tok = toks[i]!;
+        if (tok.kind !== 'string') continue;
+        const val = tok.value;
+
+        let matchedPlugin: string | undefined;
+        let context = '';
+
+        // 1. `'plugins.<id>.enabled'` setting key literal
+        const sm = val.match(/^plugins\.([a-z][a-z0-9]*)\.enabled$/);
+        if (sm && pluginIds.has(sm[1]!)) {
+          matchedPlugin = sm[1]!;
+          context = `setting '${val}'`;
+        } else if (pluginIds.has(val)) {
+          // 2. Direct plugin API call: `usePluginOn('<id>')`, `isPluginOn('<id>')`, etc.
+          if (isTok(toks[i - 1], 'punct', '(') && toks[i - 2]?.kind === 'ident' && PLUGIN_API_FNS.has(toks[i - 2]!.value)) {
+            matchedPlugin = val;
+            context = `${toks[i - 2]!.value}('${val}')`;
+          } else if (
+            // `canUsePlugin(caps, '<id>')` (2nd arg)
+            isTok(toks[i - 1], 'punct', ',') &&
+            toks[i - 2]?.kind === 'ident' &&
+            isTok(toks[i - 3], 'punct', '(') &&
+            isTok(toks[i - 4], 'ident', 'canUsePlugin')
+          ) {
+            matchedPlugin = val;
+            context = `canUsePlugin(..., '${val}')`;
+          } else {
+            // 3. `plugin === '<id>'` / `plugin !== '<id>'` / `pluginId === '<id>'` / `'<id>' === x.plugin`
+            const isPluginIdent = (t: Token | undefined) => isTok(t, 'ident', 'plugin') || isTok(t, 'ident', 'pluginId');
+            const eqLeft =
+              (isTok(toks[i - 1], 'punct', '=') &&
+                isTok(toks[i - 2], 'punct', '=') &&
+                isTok(toks[i - 3], 'punct', '=') &&
+                isPluginIdent(toks[i - 4])) ||
+              (isTok(toks[i - 1], 'punct', '=') &&
+                isTok(toks[i - 2], 'punct', '=') &&
+                isTok(toks[i - 3], 'punct', '!') &&
+                isPluginIdent(toks[i - 4])) ||
+              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '=') && isPluginIdent(toks[i - 3])) ||
+              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '!') && isPluginIdent(toks[i - 3]));
+
+            const eqRight =
+              (isTok(toks[i + 1], 'punct', '=') &&
+                isTok(toks[i + 2], 'punct', '=') &&
+                isTok(toks[i + 3], 'punct', '=') &&
+                (isPluginIdent(toks[i + 4]) || (isTok(toks[i + 5], 'punct', '.') && isPluginIdent(toks[i + 6])))) ||
+              (isTok(toks[i + 1], 'punct', '!') &&
+                isTok(toks[i + 2], 'punct', '=') &&
+                isTok(toks[i + 3], 'punct', '=') &&
+                (isPluginIdent(toks[i + 4]) || (isTok(toks[i + 5], 'punct', '.') && isPluginIdent(toks[i + 6]))));
+
+            if (eqLeft || eqRight) {
+              matchedPlugin = val;
+              context = `plugin comparison with '${val}'`;
+            } else if (isTok(toks[i - 1], 'punct', ':') && isPluginIdent(toks[i - 2])) {
+              // 4. `{ plugin: '<id>' }` / `{ pluginId: '<id>' }`
+              matchedPlugin = val;
+              context = `${toks[i - 2]!.value}: '${val}'`;
+            }
+          }
+        }
+
+        if (!matchedPlugin) continue;
+        const key = `${relFile} -> ${matchedPlugin}`;
+        findings.push({
+          file: relFile,
+          line: tok.line,
+          plugin: matchedPlugin,
+          value: context,
+          key,
+          reason: `core hardcodes plugin id '${matchedPlugin}' (${context}; prefer a declarative PluginDef flag or platform service)`,
+        });
+      }
+    }
+  }
+
+  const allowed = known ?? loadAllowlist(root, CORE_IDS_ALLOWLIST).keys;
+  const reconciled = reconcileAllowlist(
+    allowed,
+    findings.map((f) => f.key),
+  );
+  const unexpectedSet = new Set(reconciled.unexpected);
+  return {
+    files,
+    findings,
+    violations: findings.filter((f) => unexpectedSet.has(f.key)),
+    stale: reconciled.stale,
+    allowlistedCount: reconciled.matched.length,
+  };
 }
 
 if (import.meta.main) {
@@ -584,17 +759,48 @@ if (import.meta.main) {
     strict: true,
     allowPositionals: false,
   });
-  const root = values.root ? resolve(values.root) : resolve(dirname(import.meta.path), '../..');
+  const root = values.root ? resolve(values.root) : DEFAULT_REPO_ROOT;
   const report = checkPluginBoundaries(root);
   const core = checkCoreImports(root);
-  for (const v of [...report.violations, ...core.violations]) console.error(`${v.file}:${v.line} -> ${v.specifier} (${v.reason})`);
-  for (const k of core.stale) console.error(`KNOWN_CORE_IMPORTS: ${k} no longer occurs: remove it from the list`);
-  const failed = report.violations.length + core.violations.length + core.stale.length;
+  const i18n = checkPluginI18nBoundaries(root);
+  const css = checkPluginCssBoundaries(root);
+  const ids = checkCorePluginIds(root);
+
+  for (const v of [...report.violations, ...core.violations]) {
+    console.error(`${v.file}:${v.line} -> ${v.specifier} (${v.reason})`);
+  }
+  for (const v of [...i18n.violations, ...css.violations, ...ids.violations]) {
+    console.error(`${v.file}:${v.line} -> ${v.value} (${v.reason})`);
+  }
+  for (const k of core.stale) {
+    console.error(`spec/allowlists/${CORE_IMPORTS_ALLOWLIST}.json: '${k}' no longer occurs — remove it`);
+  }
+  for (const k of i18n.stale) {
+    console.error(`spec/allowlists/${CORE_I18N_ALLOWLIST}.json: '${k}' no longer occurs — remove it`);
+  }
+  for (const k of css.stale) {
+    console.error(`spec/allowlists/${CORE_CSS_ALLOWLIST}.json: '${k}' no longer occurs — remove it`);
+  }
+  for (const k of ids.stale) {
+    console.error(`spec/allowlists/${CORE_IDS_ALLOWLIST}.json: '${k}' no longer occurs — remove it`);
+  }
+
+  const failed =
+    report.violations.length +
+    core.violations.length +
+    core.stale.length +
+    i18n.violations.length +
+    i18n.stale.length +
+    css.violations.length +
+    css.stale.length +
+    ids.violations.length +
+    ids.stale.length;
+
   if (failed > 0) {
     console.error(`plugin-boundaries: ${failed} problem(s) across ${report.files + core.files} files`);
     process.exit(1);
   }
   console.log(
-    `plugin-boundaries: checked ${report.files} files across ${report.plugins.length} plugins and ${core.files} core files (0 violations)`,
+    `plugin-boundaries: checked ${report.files} plugin files (${report.plugins.length} plugins) and ${core.files} core files (0 violations; allowlisted: imports=${core.allowlistedCount}, i18n=${i18n.allowlistedCount}, css=${css.allowlistedCount}, ids=${ids.allowlistedCount})`,
   );
 }

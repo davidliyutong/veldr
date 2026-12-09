@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from 'bun:test';
+import { extended } from '#shared/testdata/extended.ts';
 import {
   existsSync,
   lstatSync,
@@ -254,7 +255,7 @@ describe('Full Disk Access', () => {
     expect(filesAccess([join(h.home, 'f1')])).toBe(Access.Unknown);
   });
 
-  test('the script tells an open folder, a refused one and none', () => {
+  extended('the script tells an open folder, a refused one and none', () => {
     const run = (...dirs: string[]) => Bun.spawnSync(['/bin/sh', '-c', FDA_SCRIPT, 'sh', ...dirs]).exitCode;
     expect(run(join(h.home, 'none'), h.home)).toBe(0);
     expect(run(join(h.home, 'none'))).toBe(3);

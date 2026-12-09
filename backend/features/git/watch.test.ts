@@ -67,10 +67,10 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
         recFire = onEvent;
         return { close: () => void (recClosed = true) };
       },
-      metaCoalesceMs: 5,
-      metaThrottleMs: 5,
-      worktreeCoalesceMs: 5,
-      worktreeThrottleMs: 5,
+      metaCoalesceMs: 0,
+      metaThrottleMs: 0,
+      worktreeCoalesceMs: 0,
+      worktreeThrottleMs: 0,
     });
 
     await s.add(root);
@@ -81,7 +81,7 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     // Ignored recursive working-tree paths (.git, node_modules) raise no event.
     recFire?.('.git/index.lock');
     recFire?.('node_modules/pkg/index.js');
-    await new Promise((r) => setTimeout(r, 25));
+    await new Promise((r) => setTimeout(r, 0));
     expect(sent).toHaveLength(1);
 
     // Working-tree source edit increments worktreeRev.

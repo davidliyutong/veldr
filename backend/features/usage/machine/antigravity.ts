@@ -255,7 +255,7 @@ export async function antigravityAccounts(e: UsageEnv, o: LimitsOptions): Promis
  * command-line truncation on Linux/macOS so --csrf_token is preserved). */
 async function languageServers(e: UsageEnv): Promise<{ procs: LSProcess[]; error?: string }> {
   try {
-    const r = await run(await systemTool(e.programs.ps), ['-axww', '-o', 'uid=,pid=,command='], {
+    const r = await (e.run ?? run)(await systemTool(e.programs.ps), ['-axww', '-o', 'uid=,pid=,command='], {
       env: e.env,
       ms: e.t.psMs,
       signal: e.signal,
@@ -321,7 +321,7 @@ async function listeningPorts(e: UsageEnv, pid: number): Promise<{ addrs: Loopba
     return { addrs };
   }
   try {
-    const r = await run(await systemTool(e.programs.lsof), ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'], {
+    const r = await (e.run ?? run)(await systemTool(e.programs.lsof), ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'], {
       env: e.env,
       ms: e.t.psMs,
       signal: e.signal,
@@ -567,7 +567,7 @@ async function agyUsage(e: UsageEnv, o: LimitsOptions, stamp: string): Promise<A
   let out = '';
   let ok = false;
   try {
-    const r = await run(bin, ['-p', '/usage', '--output-format', 'json'], {
+    const r = await (e.run ?? run)(bin, ['-p', '/usage', '--output-format', 'json'], {
       env: { ...e.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true', NO_COLOR: '1' },
       ms: e.t.agyMs,
       signal: e.signal,

@@ -185,35 +185,43 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
       expect(() => new SdkProvision({ registry, cacheDir: '/nonexistent', logger: () => {} })).toThrow(/user information|query|fragment/);
   });
 
+  // A directory or absent file under the pinned name in an operator's
+  // directory is not a regular copy.
+  test('readRegular refuses directories and returns null when absent', async () => {
+    const dir = tempDir('sdkp-reg-');
+    const sub = join(dir, 'subdir');
+    mkdirSync(sub);
+    expect(await failure(readRegular(sub, 1 << 20))).toEqual({ code: '', message: 'not a regular file' });
+    expect(await readRegular(join(dir, 'absent.tgz'), 1 << 20)).toBeNull();
+  });
+
   // A FIFO (or another file that is not a regular one) under the pinned
   // name in an operator's directory is refused at once, never waited on:
   // the next source is used.
-  test.skipIf(process.platform === 'win32')("a FIFO in an operator's directory is refused at once; the next source is used", async () => {
-    const { f, reg, p, seedDir, logs, audits, audit } = await setup({ refuse: isCurl });
-    const fifo = join(seedDir, f.pin.file);
-    expect(spawnSync('/usr/bin/mkfifo', [fifo]).status).toBe(0);
-    const started = Date.now();
-    expect(await failure(readRegular(fifo, 1 << 20))).toEqual({ code: '', message: 'not a regular file' });
-    const { m, base } = await sdkMachine(f.pin);
-    await p.ensure(m, AbortSignal.timeout(10_000), { audit });
-    expect(Date.now() - started).toBeLessThan(10_000);
-    expect(installed(base, f)).toBe(true);
-    expect(reg.hits.filter((ua) => !isCurl(ua))).toHaveLength(1);
-    expect(logs.join('\n')).toContain('not a regular file');
-    expect(audits.at(-1)).toMatchObject({ source: 'download', ok: true });
-    // A directory under the name is no copy either.
-    rmSync(fifo);
-    mkdirSync(fifo);
-    expect(await failure(readRegular(fifo, 1 << 20))).toEqual({ code: '', message: 'not a regular file' });
-    expect(await readRegular(join(seedDir, 'absent.tgz'), 1 << 20)).toBeNull();
-  });
+  test.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')(
+    "a FIFO in an operator's directory is refused at once; the next source is used",
+    async () => {
+      const { f, reg, p, seedDir, logs, audits, audit } = await setup({ refuse: isCurl });
+      const fifo = join(seedDir, f.pin.file);
+      expect(spawnSync('/usr/bin/mkfifo', [fifo]).status).toBe(0);
+      const started = Date.now();
+      expect(await failure(readRegular(fifo, 1 << 20))).toEqual({ code: '', message: 'not a regular file' });
+      const { m, base } = await sdkMachine(f.pin);
+      await p.ensure(m, AbortSignal.timeout(10_000), { audit });
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(installed(base, f)).toBe(true);
+      expect(reg.hits.filter((ua) => !isCurl(ua))).toHaveLength(1);
+      expect(logs.join('\n')).toContain('not a regular file');
+      expect(audits.at(-1)).toMatchObject({ source: 'download', ok: true });
+    },
+  );
 
   // The hub's load of its tarball, which every machine that needs it
   // shares, is bounded: one that does not settle (a download that hangs)
   // is dropped, and the next ask loads it anew.
   test("the hub's load that does not settle is dropped; the next ask loads it anew", async () => {
     let hang = true;
-    const { f, reg, p } = await setup({ refuse: isCurl, hang: () => hang, loadMs: 500 });
+    const { f, reg, p } = await setup({ refuse: isCurl, hang: () => hang, loadMs: 80 });
     const { m, base } = await sdkMachine(f.pin);
     const e = await failure(p.ensure(m, sig()));
     expect(e.code).toBe('sdk_unavailable');

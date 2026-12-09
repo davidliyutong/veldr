@@ -1,9 +1,21 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { NAME } from '../../backend/shared/lib/brand';
 import kek from '../../spec/vectors/vault-unlock/kek.json';
-import { enclaveFor, HELPER_MAX_OUTPUT, HELPER_NAME, HELPER_TIMEOUT_MS, helperPath, runBounded, type RunHelper } from './enclave';
+import {
+  enclaveFor,
+  HELPER_MAX_OUTPUT,
+  HELPER_NAME,
+  HELPER_TIMEOUT_MS,
+  helperPath,
+  runBounded,
+  type RunHelper,
+  type RunOptions,
+} from './enclave';
+import { extended } from './extended';
 
 const pub = Buffer.from(kek.enclave.sePub, 'base64url');
 const peer = Buffer.from(kek.enclave.ephPub, 'base64url');
@@ -134,22 +146,100 @@ test('one prompt at a time: a second agree or create while one runs fails withou
   assert.deepEqual(await next, { ok: false, error: 'cancel' });
 });
 
-const node = process.execPath;
 const opts = { timeoutMs: 5000, maxOutput: 1024 };
 
-test('runBounded runs an absolute path only, with stdin, and answers its stdout', async () => {
-  await assert.rejects(runBounded('node', ['-e', ''], '', opts), /absolute/);
-  const out = await runBounded(node, ['-e', 'process.stdin.pipe(process.stdout)'], '{"op":"available"}\n', opts);
+interface FakeSpawnedChild extends EventEmitter {
+  stdin: PassThrough;
+  stdout: PassThrough;
+  killedWith: string[];
+  kill(signal?: string): boolean;
+}
+
+function makeFakeSpawn(onSpawn: (child: FakeSpawnedChild, file: string, args: readonly string[], options: unknown) => void) {
+  let spawnCount = 0;
+  const spawn = ((file: string, args: readonly string[], options: unknown) => {
+    spawnCount++;
+    const killedWith: string[] = [];
+    const child: FakeSpawnedChild = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      killedWith,
+      kill(signal?: string) {
+        killedWith.push(signal ?? 'SIGTERM');
+        return true;
+      },
+    });
+    onSpawn(child, file, args, options);
+    return child;
+  }) as unknown as NonNullable<RunOptions['spawn']>;
+  return { spawn, count: () => spawnCount };
+}
+
+test('runBounded runs an absolute path only, pipes stdin, collects stdout, and fails on exit, output limit, error or timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const unused = makeFakeSpawn(() => assert.fail('must not spawn relative paths'));
+  await assert.rejects(runBounded('node', ['-e', ''], '', { ...opts, spawn: unused.spawn }), /absolute/);
+  assert.equal(unused.count(), 0);
+
+  // Echoes stdin to stdout and resolves on exit 0; verifies shell: false and windowsHide: true.
+  let seenOptions: Record<string, unknown> | undefined;
+  const echo = makeFakeSpawn((child, _file, _args, options) => {
+    seenOptions = options as Record<string, unknown>;
+    const chunks: Buffer[] = [];
+    child.stdin.on('data', (d: Buffer) => chunks.push(d));
+    child.stdin.on('end', () => {
+      child.stdout.end(Buffer.concat(chunks));
+      child.emit('close', 0);
+    });
+  });
+  const out = await runBounded('/usr/bin/helper', ['--flag'], '{"op":"available"}\n', { ...opts, spawn: echo.spawn });
   assert.equal(out, '{"op":"available"}\n');
+  assert.equal(seenOptions?.shell, false);
+  assert.equal(seenOptions?.windowsHide, true);
+
+  // Non-zero exit rejects and kills child.
+  let exitChild!: FakeSpawnedChild;
+  const nonZero = makeFakeSpawn((child) => {
+    exitChild = child;
+    setImmediate(() => child.emit('close', 3));
+  });
+  await assert.rejects(runBounded('/usr/bin/helper', [], '', { ...opts, spawn: nonZero.spawn }), /exit 3/);
+  assert.deepEqual(exitChild.killedWith, ['SIGKILL']);
+
+  // Oversized stdout rejects and kills child.
+  let loudChild!: FakeSpawnedChild;
+  const tooMuch = makeFakeSpawn((child) => {
+    loudChild = child;
+    setImmediate(() => child.stdout.write(Buffer.alloc(opts.maxOutput + 1, 0x78)));
+  });
+  await assert.rejects(runBounded('/usr/bin/helper', [], '', { ...opts, spawn: tooMuch.spawn }), /too much output/);
+  assert.deepEqual(loudChild.killedWith, ['SIGKILL']);
+
+  // Spawn error rejects.
+  const failing = makeFakeSpawn((child) => {
+    setImmediate(() => child.emit('error', new Error('ENOENT')));
+  });
+  await assert.rejects(runBounded('/nonexistent/helper', [], '', { ...opts, spawn: failing.spawn }), /ENOENT/);
+
+  // Timeout rejects deterministically via fake timer and kills child.
+  let hungChild!: FakeSpawnedChild;
+  const hung = makeFakeSpawn((child) => {
+    hungChild = child;
+  });
+  const pending = runBounded('/usr/bin/helper', [], '', { ...opts, timeoutMs: 200, spawn: hung.spawn });
+  t.mock.timers.tick(200);
+  await assert.rejects(pending, /timeout/);
+  assert.deepEqual(hungChild.killedWith, ['SIGKILL']);
 });
 
-test('runBounded fails on a non-zero exit, too much output and a timeout', async () => {
+extended('runBounded runs a real process with stdin/stdout and enforces non-zero exit, output limit and timeout', async () => {
+  const node = process.execPath;
+  const out = await runBounded(node, ['-e', 'process.stdin.pipe(process.stdout)'], '{"op":"available"}\n', opts);
+  assert.equal(out, '{"op":"available"}\n');
   await assert.rejects(runBounded(node, ['-e', 'process.exit(3)'], '', opts), /exit 3/);
   await assert.rejects(
     runBounded(node, ['-e', 'process.stdout.write("x".repeat(5000)); setTimeout(() => {}, 5000)'], '', opts),
     /too much output/,
   );
-  const started = Date.now();
-  await assert.rejects(runBounded(node, ['-e', 'setTimeout(() => {}, 30000)'], '', { ...opts, timeoutMs: 200 }), /timeout/);
-  assert.ok(Date.now() - started < 5000);
+  await assert.rejects(runBounded(node, ['-e', 'setTimeout(() => {}, 30000)'], '', { ...opts, timeoutMs: 100 }), /timeout/);
 });

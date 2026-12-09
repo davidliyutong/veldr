@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { download, downloadURL } from './artifacts.ts';
 import { lookPath } from './programs.ts';
 
@@ -55,7 +56,7 @@ describe("the machine's downloads", () => {
   const curl = lookPath('curl');
   const wget = lookPath('wget');
 
-  test('curl reads no .curlrc', async () => {
+  extended('curl reads no .curlrc', async () => {
     const real = await curl;
     if (!real) return;
     const home = hostileHome();
@@ -64,7 +65,7 @@ describe("the machine's downloads", () => {
     expect(readFileSync(s.file).equals(PAYLOAD)).toBe(true);
   });
 
-  test('wget reads no .wgetrc', async () => {
+  extended('wget reads no .wgetrc', async () => {
     const real = await wget;
     if (!real) return;
     const home = hostileHome();
@@ -108,7 +109,7 @@ exit 0
     { name: 'wget', help: '       --no-config               do not read any config file', want: ['--no-config', '-q', '-O'] },
     { name: 'wget', help: 'BusyBox v1.36.1 multi-call binary.', want: ['-q', '-O'] },
   ])
-    test(`${tc.name} ${tc.help ? `(${tc.help.trim().split(' ')[0]})` : ''} is given no configuration`.trim(), async () => {
+    extended(`${tc.name} ${tc.help ? `(${tc.help.trim().split(' ')[0]})` : ''} is given no configuration`.trim(), async () => {
       const { dir, log } = standIn(tc.name, tc.help);
       const home = hostileHome();
       const url = 'https://mirror.example/npm/x.tgz';
@@ -149,7 +150,7 @@ exit 0
   });
 
   // What a failed download says names the URL by its origin and path only.
-  test("a failure's message names the URL by its origin and path", async () => {
+  extended("a failure's message names the URL by its origin and path", async () => {
     const dir = tempDir();
     mkdirSync(join(dir, 'bin'));
     writeFileSync(

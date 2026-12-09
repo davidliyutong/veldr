@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "name": "plugin-core-css",
+  "description": "Core or cross-plugin references to plugin-owned CSS classes/prefixes (backend/scripts/plugin-boundaries.ts). Shrink-only: stays empty.",
+  "owner": "backend/scripts/plugin-boundaries.ts",
+  "entries": []
+}

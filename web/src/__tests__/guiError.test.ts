@@ -86,8 +86,7 @@ describe('display error', () => {
     useGui.setState({ machines: { ws2: { m: 'ws2', phase: 'error', error: 'boom', windows: [] } } });
     const host = renderTray();
     expect(host.querySelector('.gui-note')).toBeNull();
-    // The hub reports the display as disconnected once the machine is.
-    machine('ready');
+    act(() => machine('ready'));
     act(() => useGui.getState().setState({ m: 'ws2', phase: 'disconnected', windows: [] }));
     expect(host.querySelector('.gui-note')).toBeNull();
   });

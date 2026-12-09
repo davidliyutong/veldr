@@ -2,7 +2,7 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { gzipSync } from 'node:zlib';
 import { canonicalManifestBytes, signManifestBytes, type DepsManifestV1, type ManifestPublicKey } from '#shared/artifacts/manifest.ts';
 import { sha256Hex, sha512Sri } from '#shared/artifacts/store.ts';
@@ -459,36 +459,49 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     const sig = signManifestBytes(raw, kp.privatePem);
     let hits = 0;
 
-    const { deps, settingsStore } = makeDepsHub({
-      settings: { [DepsKey.Channel]: 'pinned', [DepsKey.AutoCheck]: true },
-      deps: {
-        pubkeys: [kp.pubkey],
-        now: () => Date.parse('2026-12-05T00:00:00Z'),
-        autoCheckIntervalMs: 100,
-        fetch: async (url) => {
-          hits++;
-          return String(url).endsWith('.sig') ? new Response(sig, { status: 200 }) : new Response(raw, { status: 200 });
+    jest.useFakeTimers();
+    try {
+      const { deps, settingsStore } = makeDepsHub({
+        settings: { [DepsKey.Channel]: 'pinned', [DepsKey.AutoCheck]: true },
+        deps: {
+          pubkeys: [kp.pubkey],
+          now: () => Date.parse('2026-12-05T00:00:00Z'),
+          autoCheckIntervalMs: 100,
+          fetch: async (url) => {
+            hits++;
+            return String(url).endsWith('.sig') ? new Response(sig, { status: 200 }) : new Response(raw, { status: 200 });
+          },
         },
-      },
-    });
+      });
 
-    // Wait >1 interval while channel is pinned: zero network calls allowed
-    await new Promise((r) => setTimeout(r, 150));
-    expect(hits).toBe(0);
-    expect(deps.effectiveCodeServer().source).toBe('compiled');
+      // Advance >1 interval while channel is pinned: zero network calls allowed
+      jest.advanceTimersByTime(150);
+      await Promise.resolve();
+      expect(hits).toBe(0);
+      expect(deps.effectiveCodeServer().source).toBe('compiled');
 
-    // Opt into stable channel: timer arms and fetches signed manifest
-    settingsStore.set(DepsKey.Channel, '', 'stable');
-    await new Promise((r) => setTimeout(r, 180));
-    expect(hits).toBeGreaterThanOrEqual(2);
-    expect(deps.effectiveCodeServer().version).toBe('4.155.0');
-    expect(deps.effectiveCodeServer().source).toBe('manifest');
+      // Opt into stable channel: timer arms and fetches signed manifest
+      const updated = Promise.withResolvers<void>();
+      const unsub = deps.onChange(() => {
+        if (deps.effectiveCodeServer().source === 'manifest') updated.resolve();
+      });
+      settingsStore.set(DepsKey.Channel, '', 'stable');
+      jest.advanceTimersByTime(100);
+      await updated.promise;
+      unsub();
+      expect(hits).toBeGreaterThanOrEqual(2);
+      expect(deps.effectiveCodeServer().version).toBe('4.155.0');
+      expect(deps.effectiveCodeServer().source).toBe('manifest');
 
-    // Switch back to pinned: timer disarms immediately and stops hitting network
-    settingsStore.set(DepsKey.Channel, '', 'pinned');
-    const hitsAfterDisarm = hits;
-    await new Promise((r) => setTimeout(r, 160));
-    expect(hits).toBe(hitsAfterDisarm);
+      // Switch back to pinned: timer disarms immediately and stops hitting network
+      settingsStore.set(DepsKey.Channel, '', 'pinned');
+      const hitsAfterDisarm = hits;
+      jest.advanceTimersByTime(500);
+      await Promise.resolve();
+      expect(hits).toBe(hitsAfterDisarm);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('Dependency Doctor returns full read-only matrix without probing subscriptions or spawning agy', async () => {

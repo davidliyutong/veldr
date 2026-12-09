@@ -4,7 +4,7 @@
 #   - fetches (or reuses from dist/hc) the pinned herdr-core for this host
 #     into dist/it/ unless HC_TEST_BIN is already set (IT_SKIP_FETCH=1
 #     disables auto-fetching);
-#   - runs the terminals' integration test on the node's own core (with
+#   - runs the compiled hub/node integration test on the node's own core (with
 #     dist/native's pty-holder) and the four herdr-core integration tests;
 #   - runs program windows' integration test natively on Linux with Xvfb, or
 #     inside Docker via scripts/gui-it.sh on macOS / Xvfb-less Linux
@@ -12,6 +12,7 @@
 #   - runs VS Code's integration test when E2E_CODE_SERVER_SEED is set, or
 #     seeds it automatically with IT_WITH_VSCODE=1.
 set -euo pipefail
+export INTEGRATION_TESTS=1
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/load-env.sh
 source "$PWD/scripts/load-env.sh"
@@ -55,10 +56,10 @@ fi
 
 echo "==> terminal core integration tests: the node's own core"
 [[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release pty-holder
-(cd backend && IT_CORE=internal bun test features/terminals/integration.test.ts)
+(cd backend && IT_CORE=internal bun test hosts/bun/integration.test.ts)
 
 echo "==> herdr-core integration tests"
-(cd backend && bun test features/terminals/integration.test.ts)
+(cd backend && bun test hosts/bun/integration.test.ts)
 (cd backend && bun test features/history/integration.test.ts)
 (cd backend && bun test features/agents/integration.test.ts)
 (cd backend && bun test machine/integration.test.ts)

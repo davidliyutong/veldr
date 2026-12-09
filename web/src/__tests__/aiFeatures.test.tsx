@@ -81,10 +81,10 @@ import { startSpeechSession } from '../plugins/ai/speechClient';
 import { useAi } from '../plugins/ai/state';
 import { UsagePanel } from '../plugins/usage/UsagePanel';
 import { useUsage } from '../plugins/usage/state';
-import { definePlugins } from '../plugins/registry';
 import { aiPlugin } from '../plugins/ai';
+import { withPlugins } from './fixtures';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+withPlugins([aiPlugin]);
 
 let host: HTMLDivElement;
 let root: Root;
@@ -97,9 +97,9 @@ const flush = async () => {
 
 const waitUntil = async (fn: () => void) => {
   let lastErr: unknown;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 200; i++) {
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 5));
+      await new Promise((r) => setTimeout(r, 0));
     });
     try {
       fn();
@@ -153,7 +153,6 @@ const fullStatus = {
 };
 
 beforeEach(() => {
-  definePlugins([aiPlugin]);
   seedSettings({
     'plugins.ai.enabled': true,
     'ai.commit.provider': 'openai',

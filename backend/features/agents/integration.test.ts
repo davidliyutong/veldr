@@ -19,7 +19,7 @@ import { machineOf, rig, type Rig } from '#machine/testing.ts';
 import { agentsMachine } from './machine.ts';
 import { agentsProtocol } from './protocol.ts';
 
-const bin = process.env.HC_TEST_BIN || Bun.which('hc') || '';
+const bin = process.env.HC_TEST_BIN || '';
 const SESSION = '5e551011-0000-4000-8000-000000000001';
 let r: Rig | undefined;
 let core: (...args: string[]) => { status: number | null; out: string };

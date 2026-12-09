@@ -5,7 +5,7 @@
 // replaced (`pushsubscriptionchange`); a pairing forgotten on the phone
 // (Remove, Sign out) has its Hub told, its Cloud registration ended (or kept
 // to be ended later) and the browser's subscription ended once none needs it.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CloudApiError, MobileCloudClient } from '../auth/cloudClient.ts';
 import { HubOpsLink, MobileOpsClient } from '../ops/index.ts';
 import {
@@ -268,8 +268,11 @@ describe('a pairing forgotten on the phone (Remove, Sign out)', () => {
   });
 
   it('gives up on a Hub that does not answer in time', async () => {
+    vi.useFakeTimers();
     const silent = { invoke: () => ({ promise: new Promise<{ ok: boolean }>(() => {}) }) };
-    expect(await clearHubTarget(silent, 20)).toBe(false);
+    const pending = clearHubTarget(silent, 20);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(await pending).toBe(false);
     expect(await clearHubTarget({ invoke: () => ({ promise: Promise.resolve({ ok: false, error: 'x' }) }) })).toBe(false);
     expect(await clearHubTarget(null)).toBe(false);
   });

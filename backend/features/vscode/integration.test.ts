@@ -22,7 +22,8 @@ import { probe } from './machine/server.ts';
 
 setDefaultTimeout(300_000);
 
-const SEED = process.env.E2E_CODE_SERVER_SEED ?? '';
+const ENABLED = Boolean(process.env.INTEGRATION_TESTS);
+const SEED = ENABLED ? (process.env.E2E_CODE_SERVER_SEED ?? '') : '';
 const asset = platformAsset(process.platform, process.arch === 'x64' ? 'amd64' : process.arch);
 const file =
   SEED && existsSync(SEED)

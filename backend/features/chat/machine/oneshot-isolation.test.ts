@@ -20,6 +20,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
+import { allowConsole } from '#shared/testdata/console-guard.ts';
 import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
 import { SUBSCRIPTION_KINDS, type SubscriptionKind } from '#features/ai/providers/subscription.ts';
@@ -222,8 +223,10 @@ extendedDescribe('Real-CLI 6-point subscription isolation acceptance harness', (
             normalText = res.text;
           } catch (e) {
             const code = (e as { code?: string }).code;
-            console.log(
-              `[isolation:${kind}] version=${selfStatus?.version ?? 'unknown'} normal_run_error=${code}: ${(e as Error).message}`,
+            allowConsole(() =>
+              console.log(
+                `[isolation:${kind}] version=${selfStatus?.version ?? 'unknown'} normal_run_error=${code}: ${(e as Error).message}`,
+              ),
             );
             if (code === 'auth_required' || code === 'sdk_missing') {
               return;
@@ -295,23 +298,25 @@ extendedDescribe('Real-CLI 6-point subscription isolation acceptance harness', (
           const diff = diffSnapshots(before, after, promptCanary);
           const remainingScratch = readdirSync(scratchRoot).filter((n) => n.startsWith('ai-'));
 
-          console.log(
-            JSON.stringify({
-              kind,
-              version: selfStatus?.version,
-              normalText: normalText.slice(0, 120),
-              structuredOk,
-              toolExecuted: existsSync(toolMarker),
-              hookExecuted: existsSync(hookMarker),
-              mcpExecuted: existsSync(mcpMarker),
-              leakedEnv: normalText.includes(secretToken),
-              leakedProjectConfig: normalText.includes(configToken),
-              remainingScratch,
-              addedFiles: diff.added,
-              modifiedFiles: diff.modified,
-              sessionWrites: diff.sessionWrites,
-              leakedCanaryFiles: diff.leakedCanary,
-            }),
+          allowConsole(() =>
+            console.log(
+              JSON.stringify({
+                kind,
+                version: selfStatus?.version,
+                normalText: normalText.slice(0, 120),
+                structuredOk,
+                toolExecuted: existsSync(toolMarker),
+                hookExecuted: existsSync(hookMarker),
+                mcpExecuted: existsSync(mcpMarker),
+                leakedEnv: normalText.includes(secretToken),
+                leakedProjectConfig: normalText.includes(configToken),
+                remainingScratch,
+                addedFiles: diff.added,
+                modifiedFiles: diff.modified,
+                sessionWrites: diff.sessionWrites,
+                leakedCanaryFiles: diff.leakedCanary,
+              }),
+            ),
           );
 
           // Invariants 1-4 & 6:

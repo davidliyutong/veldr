@@ -17,18 +17,16 @@ import * as L from '../term/layout';
 import { resetFrames, setNativeFocused, useFrames } from '../codeFrames';
 import { FakeHub, settle } from './fakeTerms';
 import { resetClosed } from '../closedPanes';
-import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
+import { withPlugins } from './fixtures';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { useClosable } from '../dialogClose';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 // VS Code is a plugin, off by default: these tests have it on.
-definePlugins([vscodePlugin]);
-vscodeOn();
+withPlugins([vscodePlugin]);
+beforeEach(() => vscodeOn());
 
 describe('keyName', () => {
   it('names a key after its character on the current layout', () => {

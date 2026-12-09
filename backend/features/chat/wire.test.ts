@@ -1,9 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { REPO_ROOT } from '#shared/lib/repo.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
+import * as webConv from '../../../web/src/conversation/model/types.ts';
+import * as webProto from '../../../web/src/plugins/chat/protocol.ts';
 import { auditText, MAX_AUDIT } from './audit.ts';
 import { statusOf } from './errors.ts';
 import { NOT_RUNNING } from './protocol.ts';
@@ -13,6 +12,7 @@ import {
   ack,
   attached,
   clientMessage,
+  COMMAND_OPS,
   commandLine,
   HubCode,
   detached,
@@ -22,6 +22,8 @@ import {
   MAX_SUBS,
   MAX_SUBS_PER_MACHINE,
   stateOf,
+  type StatesData,
+  type StatesSnapshot,
 } from './wire.ts';
 
 describe('wire', () => {
@@ -148,61 +150,99 @@ describe('wire', () => {
     expect(odd.startsWith(auditText(odd).slice(0, -1))).toBe(true);
   });
 
+  // Structural type contract between the backend wire protocol and the web
+  // mirror (web/src/plugins/chat/protocol.ts & web/src/conversation/model/types.ts),
+  // checked at compile time by `pnpm -C backend typecheck` (tsconfig.bun.json)
+  // without fragile raw-source string or indentation matching.
+  type AssertEqual<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : never;
+  type AssertExtends<A extends B, B> = [A, B];
+  type AssertSameKeys<A, B> = AssertEqual<keyof A, keyof B>;
+
+  // Exported via `void` type reference below so `noUnusedLocals` stays satisfied
+  // while TypeScript verifies every structural contract on every typecheck.
+  type WireMirrorTypeContracts = [
+    // ConfigValue (including `full?: boolean`)
+    AssertExtends<chat.ConfigValue, webConv.ConfigValue>,
+    AssertExtends<webConv.ConfigValue, chat.ConfigValue>,
+    AssertSameKeys<chat.ConfigValue, webConv.ConfigValue>,
+    AssertEqual<webConv.ConfigValue['full'], boolean | undefined>,
+    // HostSettings (including `allowFull?: boolean`)
+    AssertSameKeys<chat.HostSettings, webProto.HostSettings>,
+    AssertExtends<webProto.HostSettings, chat.HostSettings>,
+    AssertEqual<webProto.HostSettings['allowFull'], boolean | undefined>,
+    // Shared wire shapes
+    AssertSameKeys<chat.ChatState, webProto.ChatState>,
+    AssertExtends<chat.ChatState, webProto.ChatState>,
+    AssertExtends<webProto.ChatState, chat.ChatState>,
+    AssertSameKeys<StatesData, webProto.StatesData>,
+    AssertExtends<StatesData, webProto.StatesData>,
+    AssertExtends<webProto.StatesData, StatesData>,
+    AssertSameKeys<StatesSnapshot, webProto.StatesSnapshot>,
+    AssertExtends<StatesSnapshot, webProto.StatesSnapshot>,
+    AssertExtends<webProto.StatesSnapshot, StatesSnapshot>,
+    AssertSameKeys<chat.Capabilities, webConv.Capabilities>,
+    AssertExtends<chat.Capabilities, webConv.Capabilities>,
+    AssertExtends<webConv.Capabilities, chat.Capabilities>,
+    AssertSameKeys<chat.BackgroundTask, webConv.BackgroundTask>,
+    AssertExtends<chat.BackgroundTask, webConv.BackgroundTask>,
+    AssertExtends<webConv.BackgroundTask, chat.BackgroundTask>,
+    AssertSameKeys<chat.ModelOption, webProto.ModelOption>,
+    AssertExtends<chat.ModelOption, webProto.ModelOption>,
+    AssertExtends<webProto.ModelOption, chat.ModelOption>,
+    AssertSameKeys<chat.AgentStatus, webProto.AgentStatus>,
+    AssertExtends<chat.AgentStatus, webProto.AgentStatus>,
+    AssertExtends<webProto.AgentStatus, chat.AgentStatus>,
+    AssertSameKeys<chat.TrustedFolder, webProto.TrustedFolder>,
+    AssertExtends<chat.TrustedFolder, webProto.TrustedFolder>,
+    AssertExtends<webProto.TrustedFolder, chat.TrustedFolder>,
+    AssertSameKeys<chat.ChatError, webConv.ChatError>,
+    AssertExtends<chat.ChatError, webConv.ChatError>,
+    AssertExtends<webConv.ChatError, chat.ChatError>,
+    AssertSameKeys<chat.SlashCommand, webConv.SlashCommand>,
+    AssertExtends<chat.SlashCommand, webConv.SlashCommand>,
+    AssertExtends<webConv.SlashCommand, chat.SlashCommand>,
+    AssertSameKeys<chat.Limit, webConv.Limit>,
+    AssertExtends<chat.Limit, webConv.Limit>,
+    AssertExtends<webConv.Limit, chat.Limit>,
+    AssertSameKeys<chat.Question, webConv.Question>,
+    AssertExtends<chat.Question, webConv.Question>,
+    AssertExtends<webConv.Question, chat.Question>,
+    AssertSameKeys<chat.Options, webProto.Options>,
+    AssertExtends<chat.Options, webProto.Options>,
+    AssertExtends<webProto.Options, chat.Options>,
+    AssertSameKeys<chat.Command, webProto.Command>,
+  ];
+  const _typeContractsChecked: WireMirrorTypeContracts | undefined = undefined;
+  void _typeContractsChecked;
+
   // The page's mirror of the protocol (the chat plugin's protocol.ts, and
   // what a session carries in the conversation's types) lists every code an
   // error it receives may have, by where it comes from, and the bounds it
   // relies on.
   test("the page's mirror", () => {
-    const src = ['web/src/plugins/chat/protocol.ts', 'web/src/conversation/model/types.ts']
-      .map((f) => readFileSync(join(REPO_ROOT, f), 'utf8'))
-      .join('\n');
-    const list = (name: string) => {
-      const m = new RegExp(`export const ${name} = \\[([^\\]]*)\\]`).exec(src);
-      if (!m) throw new Error(`${name} not found`);
-      return [...m[1].matchAll(/'([^']*)'/g)].map((x) => x[1]);
-    };
-    expect(list('HOST_CODES')).toEqual([
-      chat.Code.BadRequest,
-      chat.Code.UnknownChat,
-      chat.Code.TooMany,
-      chat.Code.Busy,
-      chat.Code.ProbeBusy,
-      chat.Code.NotFound,
-      chat.Code.StartFailed,
-      chat.Code.Protocol,
-      chat.Code.AuthRequired,
-      chat.Code.Unsupported,
-      chat.Code.TooLarge,
-      chat.Code.Ended,
-      chat.Code.Failed,
-      chat.Code.InTerminal,
-      chat.Code.HandedOff,
-      chat.Code.Sleeping,
-      chat.Code.NotAllowed,
-      chat.Code.UnsafeFolder,
-      chat.Code.SdkUnavailable,
-    ]);
-    expect(list('MACHINE_CODES')).toEqual([NOT_RUNNING, 'upgrading', 'no_terminal_core', 'start_failed', 'transport']);
-    expect(list('HUB_CODES')).toEqual([
-      HubCode.Forbidden,
-      HubCode.Offline,
-      HubCode.UnknownSub,
-      HubCode.TooMany,
-      HubCode.NotAttached,
-      HubCode.Lost,
-      HubCode.PluginDisabled,
-      HubCode.Timeout,
-    ]);
-    for (const want of [
-      'export const MAX_STDERR = 2 << 10;',
-      `export const MAX_SUBS = ${MAX_SUBS};`,
-      `export const MAX_SUBS_PER_MACHINE = ${MAX_SUBS_PER_MACHINE};`,
-      `export const MAX_PAGE_ID = ${MAX_PAGE_ID};`,
-      '  full?: boolean;',
-      '  allowFull?: boolean;',
-    ])
-      expect(src).toContain(want);
-    expect(chat.MAX_STDERR).toBe(2 << 10);
+    expect([...webProto.HOST_CODES]).toEqual(Object.values(chat.Code));
+    expect([...webProto.MACHINE_CODES]).toEqual([NOT_RUNNING, 'upgrading', 'no_terminal_core', 'start_failed', 'transport']);
+    expect([...webProto.HUB_CODES]).toEqual(Object.values(HubCode));
+    expect(webProto.PROTO).toBe(chat.PROTO);
+    expect(webProto.MAX_STDERR).toBe(chat.MAX_STDERR);
+    expect(webProto.MAX_PROMPT).toBe(chat.MAX_PROMPT);
+    expect(webProto.MAX_IMAGE).toBe(chat.MAX_IMAGE);
+    expect(webProto.MAX_SUBS).toBe(MAX_SUBS);
+    expect(webProto.MAX_SUBS_PER_MACHINE).toBe(MAX_SUBS_PER_MACHINE);
+    expect(webProto.MAX_PAGE_ID).toBe(MAX_PAGE_ID);
+    expect(webProto.MAX_CLIENT_MESSAGE).toBe(MAX_CLIENT_MESSAGE);
+    expect([...webProto.MODES]).toEqual([...chat.MODES]);
+    expect([...webProto.DELIVERIES]).toEqual(Object.values(chat.Delivery));
+    expect([...webProto.TASK_KINDS]).toEqual(Object.values(chat.TaskKind));
+    expect([...webProto.TASK_STATUSES]).toEqual(Object.values(chat.TaskStatus));
+    expect([...webProto.COMMAND_OPS] as string[]).toEqual([...COMMAND_OPS]);
+    expect(webProto.STATE_DELETED).toBe(chat.State.Deleted);
+    expect([...webProto.CHAT_STATES]).toEqual(Object.values(chat.State).filter((s) => s !== chat.State.Deleted));
+    expect([...webProto.CHAT_STATUSES]).toEqual(Object.values(chat.Status));
+    expect(webProto.CATEGORY_MODE).toBe(chat.Category.Mode);
+    expect(webProto.CATEGORY_MODEL).toBe(chat.Category.Model);
+    expect(webProto.CATEGORY_THOUGHT_LEVEL).toBe(chat.Category.ThoughtLevel);
+    expect([...webConv.PERMISSION_KINDS]).toEqual(Object.values(chat.PermissionKind));
   });
 });
 

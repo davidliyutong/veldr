@@ -32,22 +32,23 @@ import {
 import type { DesktopShell } from '../host/contract';
 import { useSettings, type SettingValue } from '../settings';
 import { useStore } from '../state/store';
-import { allPlugins, definePlugins } from '../plugins/registry';
+import { definePlugins } from '../plugins/registry';
 import { applySnapshot, useUsage } from '../plugins/usage/state';
 import { SettingsPage } from '../components/SettingsPage';
 import { setLocale, t } from '../i18n';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
 import { dummyPlugin, resetViewStatuses, thing } from './viewStatusPlugin';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const savedPlugins = [...allPlugins()];
 const set = (key: string, value: SettingValue) =>
   useSettings.setState({ values: { ...useSettings.getState().values, [key]: { value, source: 'global' } } });
 
 describe('unified notification dispatcher', () => {
+  withPlugins([dummyPlugin]);
   let hub: FakeHub;
   let hasFocus = false;
   const shownWeb: Array<{ title: string; body?: string; tag?: string; silent?: boolean | null; closed: number; n: FakeNotification }> = [];
@@ -86,7 +87,6 @@ describe('unified notification dispatcher', () => {
     setLocale('en');
     resetNotifyForTests();
     resetViewStatuses();
-    definePlugins([dummyPlugin]);
     useSettings.setState({ values: {}, loaded: true, sections: [{ id: 'notifications', order: 1 }], defs: [] });
     webPermission = 'granted';
     requestCalls = 0;
@@ -125,7 +125,6 @@ describe('unified notification dispatcher', () => {
   afterEach(() => {
     setHostForTest(undefined);
     resetNotifyForTests();
-    definePlugins(savedPlugins);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });

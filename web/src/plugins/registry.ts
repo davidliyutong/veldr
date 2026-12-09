@@ -359,6 +359,7 @@ function wrapPaneView(plugin: string, kind: string, raw: PaneViewDef): PaneViewD
         : {}),
       ...(raw.useTabIndicator ? { useTabIndicator: raw.useTabIndicator } : {}),
       ...(raw.menu ? { menu: (m, view) => safeInvoke(plugin, `paneViews.${kind}.menu`, () => raw.menu!(m, view), []) } : {}),
+      ...(raw.showIconOnNamedTab ? { showIconOnNamedTab: true } : {}),
       ...(raw.keepMounted
         ? { keepMounted: (view) => safeInvoke(plugin, `paneViews.${kind}.keepMounted`, () => raw.keepMounted!(view), undefined) }
         : {}),
@@ -374,6 +375,11 @@ export function paneView(plugin: string, kind: string): { def?: PaneViewDef; on:
   const p = plugins.find((x) => x.id === plugin);
   const raw = p?.paneViews?.[kind] ?? (kind === PANEL_VIEW && p?.panels?.length ? panelView(p) : undefined);
   return { def: raw ? wrapPaneView(plugin, kind, raw) : undefined, on: !!p && pluginOn(p) };
+}
+
+/** Whether a plugin pane's view keeps its icon on a custom-named tab. */
+export function viewShowsIconOnNamedTab(view: PluginView): boolean {
+  return paneView(view.plugin, view.kind).def?.showIconOnNamedTab === true;
 }
 
 /** The handler of a command that a plugin that is on runs. */

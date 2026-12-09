@@ -1,10 +1,15 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Fail } from '../fail.ts';
-import { agentDialer, localSpec, running, sleep, sshSpec, testMachines, waitFor, TEST_INFO } from '../testing.ts';
+import { agentDialer, localSpec, running, sshSpec, testMachines, waitFor, TEST_INFO } from '../testing.ts';
+
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+afterEach(() => {
+  jest.useRealTimers();
+});
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { DEFAULT_TIMING, Machine, type Dialer, type StreamHandler } from './machine.ts';
 import { SSHTimeoutError } from './transport/ssh.ts';
@@ -248,7 +253,7 @@ describe('machines', () => {
     mg.setEnabled('bad', true);
     mg.get('bad')!.wake();
     mg.setLabel('bad', 'old box');
-    await sleep(50);
+    await flush();
     st = mg.get('bad')!.state();
     expect([st.status, st.code, st.enabled, st.label]).toEqual(['error', 'invalid_target', true, 'old box']);
     expect(reg.get('bad')).toEqual({ id: 'bad', label: 'old box', kind: 'ssh', target: 'h$(id)', enabled: true });
@@ -265,7 +270,7 @@ describe('machines', () => {
     const stop = running(mg);
     await waitFor('the SSH machine to be dialed', () => (dials.get('gpu') ?? 0) > 0);
     mg.get(LOCAL_ID)!.wake();
-    await sleep(50);
+    await flush();
     await stop();
     const st = mg.get(LOCAL_ID)!.state();
     expect([st.status, st.code]).toEqual(['error', 'local_unsupported']);
@@ -340,7 +345,10 @@ describe('machines', () => {
     m.stop();
     await waitFor('parked stopped', () => m.state().status === 'error' && m.state().stopped === true);
     expect([dialAborted, m.state().enabled, m.state().retrying, m.state().error]).toEqual([true, true, undefined, undefined]);
-    await sleep(60);
+    jest.useFakeTimers();
+    jest.advanceTimersByTime(100);
+    jest.useRealTimers();
+    await flush();
     expect(dials).toBe(1);
 
     // (2) Wake resumes, then stop interrupts an automatic retry wait keeping the last error.
@@ -351,7 +359,10 @@ describe('machines', () => {
     await waitFor('stopped after error', () => m.state().stopped === true && m.state().retrying === undefined);
     const stoppedCount = dials;
     expect(m.state().error).toBe('connection refused');
-    await sleep(80);
+    jest.useFakeTimers();
+    jest.advanceTimersByTime(100);
+    jest.useRealTimers();
+    await flush();
     expect(dials).toBe(stoppedCount);
 
     // (3) Wake connects, and stop while ready is a no-op.
@@ -360,7 +371,7 @@ describe('machines', () => {
     await waitFor('ready', () => m.ready);
     expect([m.state().stopped, m.state().retrying]).toEqual([undefined, undefined]);
     m.stop();
-    await sleep(40);
+    await flush();
     expect(m.ready).toBe(true);
     ac.abort();
     await done;
@@ -389,14 +400,20 @@ describe('machines', () => {
     expect(m.state().error).toBe('ssh: connect to host x port 22: Operation timed out');
     expect(logs.at(-1)).toContain('waiting for retry');
     // Much longer than backoffMaxMs: still no automatic retry.
-    await sleep(80);
+    jest.useFakeTimers();
+    jest.advanceTimersByTime(100);
+    jest.useRealTimers();
+    await flush();
     expect(dials).toBe(1);
     expect(m.state().status).toBe('error');
     expect(m.state().retrying).toBeUndefined();
     // Manual retry wakes it immediately, and a second timeout stops again.
     m.wake();
     await waitFor('the manual retry', () => dials === 2 && m.state().status === 'error');
-    await sleep(60);
+    jest.useFakeTimers();
+    jest.advanceTimersByTime(100);
+    jest.useRealTimers();
+    await flush();
     expect(dials).toBe(2);
     ac.abort();
     await done;
@@ -432,7 +449,10 @@ describe('machines', () => {
     expect(m.state().error).toContain('no reply in time');
     // Session ends with SSHTimeoutError so dialSSH's closer can stop a dead ControlMaster.
     expect(lastSession?.err).toBeInstanceOf(SSHTimeoutError);
-    await sleep(80);
+    jest.useFakeTimers();
+    jest.advanceTimersByTime(100);
+    jest.useRealTimers();
+    await flush();
     expect(dials).toBe(1);
     m.wake();
     await waitFor('the manual retry', () => dials === 2 && m.state().status === 'error');
@@ -458,7 +478,7 @@ describe('machines', () => {
       publish: () => {},
       streams: () => undefined,
       localSupported: true,
-      timing: { sessionRetryMs: 10, backoffMinMs: 15, backoffMaxMs: 25, rebootRetryMs: 300 },
+      timing: { sessionRetryMs: 10, backoffMinMs: 10, backoffMaxMs: 15, rebootRetryMs: 80 },
     });
     const ac = new AbortController();
     const done = m.run(ac.signal);
@@ -476,9 +496,12 @@ describe('machines', () => {
     mode = 'timeout';
     agent.agents[1].kill();
     await waitFor('bounded retries during window', () => timeoutDials >= 2);
-    await sleep(360);
+    await waitFor('parked after reboot window', () => m.state().status === 'error' && m.state().retrying === undefined);
     const parkedCount = timeoutDials;
-    await sleep(80);
+    jest.useFakeTimers();
+    jest.advanceTimersByTime(100);
+    jest.useRealTimers();
+    await flush();
     expect(timeoutDials).toBe(parkedCount);
     expect(m.state().status).toBe('error');
     expect(m.state().retrying).toBeUndefined();
@@ -599,7 +622,7 @@ describe('machines', () => {
     const ac = new AbortController();
     const done = m.run(ac.signal);
     await waitFor('ready', () => m.ready);
-    await sleep(300);
+    await flush();
     const st = m.state();
     expect([st.status, st.platform, st.info]).toEqual(['ready', 'test/test', TEST_INFO]);
     expect(m.live()).toBe(dial.agents[0].session);
@@ -622,7 +645,7 @@ describe('machines', () => {
       publish: () => {},
       streams: () => undefined,
       localSupported: true,
-      timing: { sessionRetryMs: 10 },
+      timing: { sessionRetryMs: 10, backoffMinMs: 10 },
     });
     const ac = new AbortController();
     const done = m.run(ac.signal);
@@ -646,7 +669,7 @@ describe('machines', () => {
       publish: () => {},
       streams: () => undefined,
       localSupported: true,
-      timing: { drainGraceMs: 50 },
+      timing: { drainGraceMs: 20 },
     });
     const ac = new AbortController();
     const done = m.run(ac.signal);
@@ -683,7 +706,7 @@ describe('machines', () => {
       publish: (st) => void states.push(st.status),
       streams: () => undefined,
       localSupported: true,
-      timing: { drainGraceMs: 50 },
+      timing: { drainGraceMs: 20 },
     });
     const ac = new AbortController();
     const done = m.run(ac.signal);
@@ -695,7 +718,8 @@ describe('machines', () => {
     expect(m.ready).toBe(true);
     expect(states.every((s) => s === 'ready')).toBe(true);
     expect(logs).toEqual(['machine x: moved to the node of its new build']);
-    await sleep(50);
+    await flush();
+    await flush();
     expect(dial.agents).toHaveLength(2);
     ac.abort();
     await done;
@@ -704,9 +728,13 @@ describe('machines', () => {
   test('drain without a node to move to keeps the session', async () => {
     const dial = agentDialer();
     let fail = false;
+    const failedDial = Promise.withResolvers<void>();
     const m = new Machine(sshSpec('x'), {
       dial: async (s, signal, progress) => {
-        if (fail) throw new Error('refused');
+        if (fail) {
+          failedDial.resolve();
+          throw new Error('refused');
+        }
         return dial(s, signal, progress);
       },
       logger: () => {},
@@ -720,7 +748,8 @@ describe('machines', () => {
     fail = true;
     const conn = await dial.agents[0].open({ op: Op.NodeDrain });
     expect(await readLine<Reply>(conn.reader)).toEqual({ ok: true });
-    await sleep(50);
+    await failedDial.promise;
+    await flush();
     expect([m.ready, m.live() === dial.agents[0].session]).toEqual([true, true]);
     ac.abort();
     await done;
@@ -781,7 +810,8 @@ describe('machines', () => {
     mg.setEnabled('x', false);
     await first.done();
     expect(failCode(() => m.live())).toBe('offline');
-    await sleep(100);
+    await waitFor('disabled', () => m.state().status === 'disabled');
+    await flush();
     let st = m.state();
     expect([st.status, st.enabled, dial.agents.length]).toEqual(['disabled', false, 1]);
     expect(Registry.open(path).specs()[0].enabled).toBe(false);
@@ -839,7 +869,8 @@ describe('machines', () => {
     await sess.done();
     expect(mg.get('x')).toBeUndefined();
     expect(mg.states().length).toBe(1);
-    await sleep(50);
+    await flush();
+    await flush();
     expect(afterRemove).toBe(0);
     expect(readFileSync(path, 'utf8')).not.toContain('"x"');
     expect(await asyncFailCode(mg.remove('x'))).toBe('unknown');

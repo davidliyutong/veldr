@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import * as chat from '#shared/proto/chatproto/index.ts';
-import { sleep, waitFor } from '#kernel/testing.ts';
+import { waitFor } from '#kernel/testing.ts';
 import { backoff, MAX_FAILURES } from './watch.ts';
 import { chatState, rig, type Rig, type RigOptions } from './testing.ts';
 import type { StatesData } from './wire.ts';
+
+const flush = async () => {
+  for (let i = 0; i < 6; i++) await new Promise<void>((r) => setTimeout(r, 0));
+};
 
 const rigs: Rig[] = [];
 const start = async (o: RigOptions = {}) => {
@@ -102,7 +106,7 @@ describe('watch', () => {
     await waitFor('the states again', () => states(r) === n + 1);
     r.host.change({ ...c, title: 'renamed' });
     await waitFor('the change', () => states(r) === n + 2);
-    await sleep(30);
+    await flush();
     expect(r.notes.length).toBe(2);
   });
 
@@ -120,7 +124,7 @@ describe('watch', () => {
     expect(last(r)).toMatchObject({ full: true, rev: 2 });
     await waitFor("the done chat's notification", () => r.notes.length === 2);
     expect(r.notes[1]).toMatchObject({ chat: c.id, agent_status: 'done' });
-    await sleep(50);
+    await flush();
     expect(r.notes.length).toBe(2);
   });
 
@@ -131,7 +135,9 @@ describe('watch', () => {
     const r = await start({ host: (h) => (h.running = false) });
     r.start();
     await waitFor("the watch's try", () => r.host.opens.length === 1);
-    await sleep(50);
+    await waitFor('the watch try settled', () => !r.board.watch.record('gpu').running);
+    expect(r.board.watch.nextDeadline()).toBeNull();
+    await flush();
     expect(r.host.opens).toEqual([false]);
     expect(r.host.running).toBe(false);
     expect(states(r)).toBe(0);
@@ -159,12 +165,16 @@ describe('watch', () => {
     r.host.change({ ...working });
     await waitFor('the change', () => states(r) === 2);
     r.advance(120_000);
-    await sleep(30);
+    r.board.watch.poke();
+    await flush();
+    expect(r.board.watch.nextDeadline()).toBeNull();
     expect(r.host.watchers.size).toBe(1);
     r.host.change({ ...working, state: chat.State.Sleeping, status: chat.Status.Idle });
     await waitFor('the watch to end', () => r.host.watchers.size === 0);
+    await waitFor('the watch settled', () => !r.board.watch.record('gpu').running);
     const n = r.host.opens.length;
-    await sleep(30);
+    expect(r.board.watch.nextDeadline()).toBeNull();
+    await flush();
     expect(r.host.opens.length).toBe(n);
     // A use of the host makes the hub watch it again.
     expect((await r.call('GET', '/api/m/gpu/p/chat/chats'))[0]).toBe(200);
@@ -183,7 +193,7 @@ describe('watch', () => {
     await waitFor('a configure', () => r.host.count('configure') === 3);
     expect(r.host.requests.at(-1)?.settings).toMatchObject({ maxLive: 3, defaultMode: 'plan' });
     r.settings.set('chat.maxLive', 'box', 4);
-    await sleep(30);
+    await flush();
     expect(r.host.count('configure')).toBe(3);
   });
 
@@ -206,7 +216,9 @@ describe('watch', () => {
     const o = await start({ host: (h) => (h.openErr = 'unknown_plugin') });
     o.start();
     await waitFor('a try', () => o.host.opens.length === 1);
-    await sleep(50);
+    await waitFor('marked noChat', () => o.board.watch.record('gpu').noChat && !o.board.watch.record('gpu').running);
+    expect(o.board.watch.nextDeadline()).toBeNull();
+    await flush();
     expect(o.host.opens.length).toBe(1);
     await o.setEnabled('gpu', false);
     await o.setEnabled('gpu', true);
@@ -217,10 +229,11 @@ describe('watch', () => {
   // after MAX_FAILURES until the host is used.
   test('retries', async () => {
     expect([backoff(1000, 1), backoff(1000, 3), backoff(1000, 20)]).toEqual([1000, 4000, 300_000]);
-    const r = await start({ host: (h) => (h.openErr = 'transport') });
+    const r = await start({ timing: { retryMs: 2 }, host: (h) => (h.openErr = 'transport') });
     r.start();
     await waitFor('the tries', () => r.host.opens.length === MAX_FAILURES);
-    await sleep(50);
+    await waitFor('gave up retrying', () => !r.board.watch.record('gpu').running && r.board.watch.nextDeadline() === null);
+    await flush();
     expect(r.host.opens.length).toBe(MAX_FAILURES);
     r.host.openErr = '';
     await r.call('GET', '/api/m/gpu/p/chat/chats');
@@ -304,18 +317,21 @@ describe('watch', () => {
     const r = await start({ host: (h) => (h.states = [working]) });
     r.start();
     await waitFor('initial states', () => states(r) === 1);
-    await sleep(20);
+    await waitFor('no pending deadline', () => r.board.watch.nextDeadline() === null);
+    await flush();
 
     // Active working chat -> no retryAt and not quiet -> nextDeadline() is null (zero idle wakeup timers!).
     expect(r.board.watch.nextDeadline()).toBeNull();
     const stepSpy = spyOn(r.board.watch, 'step');
     try {
-      await sleep(80);
+      await flush();
       expect(stepSpy).toHaveBeenCalledTimes(0);
 
       // poke() wakes the sleeping watcher immediately.
       r.board.watch.poke();
       await waitFor('poke wakes step immediately', () => stepSpy.mock.calls.length >= 1);
+      await flush();
+      expect(stepSpy).toHaveBeenCalledTimes(1);
     } finally {
       stepSpy.mockRestore();
     }

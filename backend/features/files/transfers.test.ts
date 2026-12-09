@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
-import { sleep, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { ERROR_CODE_HEADER, offline } from '#kernel/fail.ts';
 import { fileTransfersFeature, statStatus } from './hub.ts';
 import { serveFile, TransferFail } from './serve.ts';
@@ -18,6 +18,10 @@ import { filesHub, testPage, type FilesHub } from './testdata/hub.ts';
 const REMOTE = '/test-files';
 let dir: string;
 let fc: FilesHub;
+
+// Avoid /home/... in TEST_INFO: on macOS /home is autofs, so local hub-state
+// path checks stall ~35 ms per path probing nonexistent /home/u.
+const LOCAL_INFO = { ...TEST_INFO, home: REMOTE, data_dir: `${REMOTE}/.data`, upload_dir: `${REMOTE}/uploads` };
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), 'files-transfers-'));
@@ -32,7 +36,7 @@ beforeAll(async () => {
   writeFileSync(join(dir, 'bigdir', 'big.bin'), '');
   truncateSync(join(dir, 'bigdir', 'big.bin'), 64 << 20);
   mkdirSync(join(dir, 'uploads'));
-  fc = await filesHub({ root: { posix: REMOTE, local: dir }, info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` } });
+  fc = await filesHub({ root: { posix: REMOTE, local: dir }, info: LOCAL_INFO });
 });
 
 afterAll(async () => {
@@ -71,7 +75,7 @@ async function readRest(reader: BodyReader, got: number): Promise<{ error: boole
       const { done, value } = await reader.read();
       if (done) return { error: false, got };
       got += value.length;
-      await sleep(1);
+      await new Promise((r) => setTimeout(r, 0));
     }
   } catch {
     return { error: true, got };
@@ -123,8 +127,8 @@ describe('download', () => {
   // A download is a read of files, as showing them is: one who operates
   // downloads; a viewer, who is shown no files, is refused it.
   test('one who operates downloads, as it is shown files; a viewer does not', async () => {
-    const op = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'operate' });
-    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'view' });
+    const op = await filesHub({ root: { posix: REMOTE, local: dir }, info: LOCAL_INFO, level: 'operate' });
+    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, info: LOCAL_INFO, level: 'view' });
     try {
       let res = await fetch(`${op.url}/api/m/local/download?${query({ path: at('proj/a.txt') })}`);
       expect([res.status, await res.text()]).toEqual([200, 'alpha']);
@@ -302,7 +306,7 @@ describe('upload', () => {
   });
 
   test('refused to a viewer', async () => {
-    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'view' });
+    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, info: LOCAL_INFO, level: 'view' });
     try {
       const res = await fetch(`${ro.url}/api/m/local/upload?${query({ name: 'x', dir: at('up') })}`, { method: 'POST', body: 'x' });
       expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
@@ -318,7 +322,7 @@ describe('upload', () => {
     mkdirSync(diskInto);
     const capped = await filesHub({
       root: { posix: REMOTE, local: dir },
-      info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` },
+      info: LOCAL_INFO,
       maxUpload: 64,
     });
     try {
@@ -432,7 +436,7 @@ describe('downloads panel', () => {
     await fetchAll('', at('proj/a.txt'));
     await fetchAll('bad id!', at('proj/a.txt'));
     await get('head-0001', [at('proj')], { method: 'HEAD' });
-    await sleep(100);
+    await new Promise((r) => setTimeout(r, 0));
     expect(page.sent.slice(before).filter((m) => m.t === 'download')).toEqual([]);
     // Other pages hear nothing of downloads they do not follow.
     expect(other.sent.filter((m) => m.t === 'download')).toEqual([]);

@@ -56,6 +56,9 @@ export interface TerminalPreviewHost {
     /** What the switch continues: undefined when the agent cannot be. */
     target(record: TerminalRecord | undefined): unknown;
     run(m: string, terminal: string, target: unknown): Promise<unknown>;
+    /** Button label and tooltip, supplied by the plugin owning the action. */
+    label(): string;
+    title(agent: string): string;
   };
   /** Reads a page of a transcript (GET /api/m/{m}/p/agents/tail?s=<s>&wait=);
    * absent, from the client's own origin. */
