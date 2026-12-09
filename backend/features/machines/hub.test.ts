@@ -592,6 +592,50 @@ describe('ssh login', () => {
     expect(spawned).toEqual([authCommand('/tmp/ctl', 'u@gpu', ['-o', 'StrictHostKeyChecking=yes'])]);
     p.b.close();
   });
+
+  // A process that stays silent for >100 ms before exiting (for example ssh
+  // connecting to a refusing port on a busy host) still has its buffered PTY
+  // output drained when data arrives shortly after exited resolves.
+  test('drains PTY output arriving shortly after a delayed exit', async () => {
+    const spawn: SpawnPty = () => {
+      const listeners: Array<(d: Uint8Array) => void> = [];
+      const exited = new Promise<number>((resolve) => {
+        setTimeout(() => {
+          resolve(255);
+          setTimeout(() => {
+            const bytes = new TextEncoder().encode('ssh: connect to host 127.0.0.1 port 9: Connection refused\r\n');
+            for (const fn of listeners) fn(bytes);
+          }, 30);
+        }, 120);
+      });
+      return {
+        write: () => {},
+        resize: () => {},
+        kill: () => {},
+        onData: (fn) => void listeners.push(fn),
+        exited,
+      };
+    };
+    const machines = testMachines([sshSpec('gpu', 'u@gpu')]);
+    const t = testHub({
+      features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl', pty: spawn, ptyDrainMs: 500 })],
+      machines,
+    });
+    const { a, b } = channelPair();
+    const out: Message[] = [];
+    let closed: [number, string] | undefined;
+    b.adopt(() => ({ message: (m) => void out.push(m), close: (code, reason) => void (closed = [code, reason]) }));
+    const res = await t.request('GET', '/api/m/gpu/auth?cols=80&rows=24', {
+      upgrade: (open: ChannelOpen) => {
+        a.adopt(open);
+        return new Response(null);
+      },
+    });
+    expect(res.status).toBe(200);
+    await waitFor('the channel to close', () => closed !== undefined, 3000);
+    expect(Buffer.concat(out.map((d) => Buffer.from(d))).toString()).toMatch(/Connection refused/);
+    expect(closed).toEqual([CloseCode.Normal, 'done']);
+  });
 });
 
 describe('pages', () => {

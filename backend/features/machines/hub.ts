@@ -418,9 +418,11 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
           });
           void pty.exited.then(async () => {
             // The last output may still be in the terminal: forward it until
-            // it is quiet, but do not wait long for descendants that keep it
-            // open.
-            const until = Date.now() + (o.ptyDrainMs ?? 2000);
+            // it is quiet after exit (resetting the quiet clock on exit so a
+            // process that exited after >100 ms of silence still drains its
+            // final PTY buffer), capped by ptyDrainMs for lingering descendants.
+            last = Date.now();
+            const until = last + (o.ptyDrainMs ?? 2000);
             while (Date.now() - last < 100 && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
             ch.close(CloseCode.Normal, 'done');
             m.wake();

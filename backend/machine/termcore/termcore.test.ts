@@ -29,7 +29,7 @@ import { FakeCore } from '../testdata/fakehc.ts';
 import { EventBus } from './events.ts';
 import { execInHolder } from './holder.ts';
 import { InternalCoreServer } from './server.ts';
-import { VtTracker } from './vt.ts';
+import { VtTracker, sameForeground } from './vt.ts';
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 const BUILD_SH = posix.join(REPO_ROOT, 'native/build.sh');
@@ -120,7 +120,7 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
       holderBin = posix.join(tmpRoot, 'pty-holder');
       execFileSync(BUILD_SH, ['host', 'pty-holder', holderBin], { stdio: 'pipe' });
     }
-  });
+  }, 60_000);
 
   afterEach(async () => {
     for (const c of cleanupCores.splice(0)) await c.stop({ killTerminals: true }).catch(() => {});
@@ -239,13 +239,15 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
       await nextMatchingEvent(events, (n) => n.type === 'keep' && n.terminal === 't1');
 
       // Attach and emit visible output, OSC 0 title, and OSC 7501 status transitions.
+      // Emit working and wait for its event before emitting done: a PTY may coalesce
+      // back-to-back writes into a single DATA chunk, and VtTracker.feed emits only
+      // the final status snapshot of a chunk.
       const { stream } = await conn.attach({ terminal: 't1', cols: 80, rows: 24 });
       stream.write(
         Buffer.from(
           'printf "SCREEN_MARKER_42\\n"\n' +
             'printf "\\033]0;MyBuildTitle\\007"\n' +
-            'printf "\\033]7501;state=working;app=agent;msg=compiling;progress=50\\033\\\\"\n' +
-            'printf "\\033]7501;state=done;app=agent;msg=ready\\033\\\\"\n',
+            'printf "\\033]7501;state=working;app=agent;msg=compiling;progress=50\\033\\\\"\n',
         ),
       );
 
@@ -258,6 +260,8 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
       );
       expect((statusWorking.data as { status: { app: string; progress: number }; reported: boolean }).status.app).toBe('agent');
       expect((statusWorking.data as { status: { progress: number } }).status.progress).toBe(50);
+
+      stream.write(Buffer.from('printf "\\033]7501;state=done;app=agent;msg=ready\\033\\\\"\n'));
 
       const statusDone = await nextMatchingEvent(
         events,
@@ -480,6 +484,17 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
       expect(res.code).toBe(3);
       expect(res.timed_out).toBe(false);
       expect(res.stdout).toContain('probe-ok');
+
+      // Startup + delayed output arrives once each without duplication.
+      const mixed = await conn.call<{ code: number | null; stdout: string; timed_out: boolean }>('machine.exec', {
+        argv: ['/bin/sh', '-c', 'echo START_TOKEN; sleep 0.05; echo END_TOKEN'],
+        timeout: 10,
+      });
+      expect(mixed.code).toBe(0);
+      expect(mixed.timed_out).toBe(false);
+      expect(mixed.stdout.match(/START_TOKEN/g)).toHaveLength(1);
+      expect(mixed.stdout.match(/END_TOKEN/g)).toHaveLength(1);
+      expect(mixed.stdout.indexOf('START_TOKEN')).toBeLessThan(mixed.stdout.indexOf('END_TOKEN'));
     } finally {
       conn.close();
     }
@@ -799,5 +814,78 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
     expect(joined).toContain('"method":"missed"');
     expect(joined).toContain('"address":"t1"');
     sub.close();
+  });
+
+  test('unit: sameForeground compares argv element-by-element alongside pid, name and cwd', () => {
+    const base = { pid: 42, name: 'sh', argv: ['/bin/sh', '-c', 'exec /tmp/claude'], cwd: '/tmp' };
+    expect(sameForeground(null, null)).toBe(true);
+    expect(sameForeground(base, null)).toBe(false);
+    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '-c', 'exec /tmp/claude'] })).toBe(true);
+    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '/tmp/claude'] })).toBe(false);
+    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '-c', 'exec /tmp/codex'] })).toBe(false);
+    expect(sameForeground(base, { ...base, argv: null })).toBe(false);
+    expect(sameForeground({ ...base, argv: null }, { ...base, argv: null })).toBe(true);
+    expect(sameForeground({ ...base, argv: [] }, { ...base, argv: null })).toBe(false);
+    expect(sameForeground(base, { ...base, pid: 43 })).toBe(false);
+    expect(sameForeground(base, { ...base, name: 'bash' })).toBe(false);
+    expect(sameForeground(base, { ...base, cwd: '/var' })).toBe(false);
+  });
+
+  test('same-pid exec changing argv emits a foreground event via poll and terminal.get', async () => {
+    for (const mode of ['poll', 'get'] as const) {
+      const dirs = nextDirs(`fg-${mode}`);
+      const go = posix.join(dirs.home, 'go');
+      const ready = posix.join(dirs.home, 'ready');
+      const script = posix.join(dirs.home, 'target-agent');
+      writeFileSync(script, `#!/bin/sh\necho ready > '${ready}'\nsleep 30\n`, { mode: 0o755 });
+      const core = new InternalCoreServer({
+        dirs,
+        session: `sess-fg-${mode}`,
+        ptyHolderBin: holderBin,
+        heartbeatMs: 0,
+        foregroundPollMs: mode === 'poll' ? 40 : 0,
+      });
+      cleanupCores.push(core);
+      await core.start();
+      const { conn } = await dialCore(core.socketPath);
+      try {
+        const { events } = await conn.subscribe({});
+        const wrapperArgv = ['/bin/sh', '-c', `while [ ! -e '${go}' ]; do sleep 0.02; done; exec /bin/sh '${script}'`];
+        const term = await conn.call<Terminal>('terminal.run', {
+          argv: wrapperArgv,
+          cwd: dirs.home,
+        });
+        await nextMatchingEvent(events, (n) => n.type === 'created' && n.terminal === term.address);
+        const pid = term.pid!;
+        expect(pid).toBeGreaterThan(0);
+        // Confirm the initial foreground is still the `-c` wrapper before releasing `go`.
+        const before = await conn.call<Terminal>('terminal.get', { terminal: term.address });
+        expect(before.foreground?.pid).toBe(pid);
+        expect(before.foreground?.argv).toEqual(wrapperArgv);
+
+        writeFileSync(go, '');
+        await waitFor(() => existsSync(ready), 5000, 'exec target ready');
+        if (mode === 'get') {
+          await conn.call<Terminal>('terminal.get', { terminal: term.address });
+        }
+        const fgEv = await nextMatchingEvent(events, (n) => {
+          if (n.type !== 'foreground' || n.terminal !== term.address) return false;
+          const fg = n.data as { pid?: number; argv?: string[] | null } | null;
+          return (
+            fg !== null &&
+            fg.pid === pid &&
+            Array.isArray(fg.argv) &&
+            fg.argv.length === 2 &&
+            fg.argv[0] === '/bin/sh' &&
+            fg.argv[1] === script
+          );
+        });
+        expect((fgEv.data as { pid: number; argv: string[] }).pid).toBe(pid);
+        expect((fgEv.data as { pid: number; argv: string[] }).argv).toEqual(['/bin/sh', script]);
+        events.close();
+      } finally {
+        conn.close();
+      }
+    }
   });
 });

@@ -80,7 +80,7 @@ describe.skipIf(process.platform === 'win32')('pty-holder ownership', () => {
       holderBin = posix.join(tmpRoot, 'pty-holder');
       execFileSync(BUILD_SH, ['host', 'pty-holder', holderBin], { stdio: 'pipe' });
     }
-  });
+  }, 60_000);
   afterEach(async () => {
     for (const c of cores.splice(0)) await c.stop({ killTerminals: true }).catch(() => {});
     for (const s of servers.splice(0)) s.close();

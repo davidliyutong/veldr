@@ -104,20 +104,27 @@ export class AgentProcess {
 
   /** @internal Use AgentProcesses.spawn; stopped is called once stop has
    * ended the group. */
-  constructor(child: ChildProcess, stopped: () => void = () => {}) {
+  constructor(child: ChildProcess, stopped: () => void = () => {}, earlyExit?: { code: number | null; signal: NodeJS.Signals | null }) {
     this.child = child;
     this.stopped = stopped;
     this.pid = child.pid ?? 0;
-    this.exited = new Promise((resolve) =>
-      child.once('exit', (code, signal) => {
-        this.hasExited = true;
-        this.exitCode = code;
-        this.exitSignal = signal;
-        resolve();
-      }),
-    );
+    if (earlyExit || child.exitCode !== null || child.signalCode !== null) {
+      this.hasExited = true;
+      this.exitCode = earlyExit ? earlyExit.code : child.exitCode;
+      this.exitSignal = earlyExit ? earlyExit.signal : child.signalCode;
+      this.exited = Promise.resolve();
+    } else {
+      this.exited = new Promise((resolve) =>
+        child.once('exit', (code, signal) => {
+          this.hasExited = true;
+          this.exitCode = code;
+          this.exitSignal = signal;
+          resolve();
+        }),
+      );
+    }
     this.drained = new Promise((resolve) => {
-      if (!child.stderr) return resolve();
+      if (!child.stderr || child.stderr.destroyed || child.stderr.readableEnded) return resolve();
       child.stderr.on('data', (b: Buffer) => this.tail.write(b));
       child.stderr.once('close', () => resolve());
       child.stderr.once('error', () => resolve());
@@ -146,9 +153,17 @@ export class AgentProcess {
     return `exit status ${this.exitCode ?? 0}`;
   }
 
-  /** Sends sig to the program's group. */
+  /** Sends sig to the program's group, falling back to the direct child if
+   * signaling the group fails while the child has not exited yet. */
   signal(sig: NodeJS.Signals): void {
-    signalGroup(this.pid, sig);
+    const sent = signalGroup(this.pid, sig);
+    if (!sent && !this.hasExited) {
+      try {
+        this.child.kill(sig);
+      } catch {
+        // already gone
+      }
+    }
   }
 
   /** Whether a process of the program's group is still there. */
@@ -215,17 +230,30 @@ export class AgentProcesses {
       } catch (e) {
         return reject(e as Error);
       }
-      // Every error after the start (a signal to a process gone) is passed
-      // over: the process's end is what tells.
-      child.on('error', (e) => reject(e));
-      child.once('spawn', () => {
+      let settled = false;
+      let earlyExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
         // Kept while its group may hold what it started.
-        const p: AgentProcess = new AgentProcess(child, () => this.settle(p));
+        const p: AgentProcess = new AgentProcess(child, () => this.settle(p), earlyExit);
         this.live.add(p);
         this.ledger?.add(p);
         void p.exited.then(() => this.settle(p));
         resolve(p);
+      };
+      // Every error after the start (a signal to a process gone) is passed
+      // over: the process's end is what tells.
+      child.on('error', (e) => {
+        if (settled) return;
+        settled = true;
+        reject(e);
       });
+      child.once('exit', (code, signal) => {
+        earlyExit = { code, signal };
+        if (!settled && child.pid) finish();
+      });
+      child.once('spawn', finish);
     });
   }
 

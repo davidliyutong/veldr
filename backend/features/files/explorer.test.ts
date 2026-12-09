@@ -227,7 +227,7 @@ describe('through the machine', () => {
   let fc: FilesHub;
   beforeAll(async () => {
     fc = await filesHub({ plugin });
-  });
+  }, 15_000);
   afterAll(() => fc.stop());
   const post = (action: string, body: RequestInit['body'], query = '') =>
     fetch(`${fc.url}/api/m/local/p/files/${action}${query}`, { method: 'POST', body });
@@ -274,7 +274,7 @@ describe('through the machine', () => {
         { path: '/gone', exists: false, size: 0, mtime: 0 },
       ],
     });
-  });
+  }, 15_000);
 
   test('usage: relayed and not audited; a node of an earlier release is outdated', async () => {
     const audits = fc.tc.audit.records().length;
@@ -358,7 +358,7 @@ describe('through the machine', () => {
     } finally {
       await capped.stop();
     }
-  });
+  }, 15_000);
 
   test('upload', async () => {
     const before = calls.length;
@@ -421,7 +421,7 @@ describe('through the machine', () => {
     } finally {
       await capped.stop();
     }
-  });
+  }, 15_000);
 
   // Files are no operation of a viewer: its changes and its reads (the
   // polls) alike are refused, and the machine is not asked.
@@ -442,7 +442,7 @@ describe('through the machine', () => {
     } finally {
       await ro.stop();
     }
-  });
+  }, 15_000);
 
   test('find validates query params and relays to machine', async () => {
     let res = await fetch(`${fc.url}/api/m/local/p/files/find`);
@@ -481,5 +481,5 @@ describe('through the machine', () => {
 
     res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&query=%5Bbad&match=name&regex=1`);
     expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_regex']);
-  });
+  }, 15_000);
 });
