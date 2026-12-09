@@ -39,7 +39,7 @@ Mobile PWA ──────────────hublink over WSS/WebRTC─�
 - `site/`: the website's Worker, which serves the installer.
 - `scripts/`: builds, packaging and the repository checks; `e2e/`: end-to-end tests, test machines and the documentation screenshots.
 
-The packages meet at named modules only (`scripts/check.sh`): the renderer imports nothing of the hub, the shell or the Mobile PWA (`spec/`'s JSON aside); the hub imports nothing of the renderer or the shell; the shell takes from the renderer only the host contract, `keys`, `lib/portSocket` and `i18n/shell`; the Mobile PWA may import the renderer's modules, never the shell's.
+The packages meet at named modules only (`scripts/check.sh` and `backend/scripts/plugin-boundaries.ts`): the renderer imports nothing of the hub, the shell or the Mobile PWA (`spec/`'s JSON aside); the hub imports nothing of the renderer or the shell; the shell takes from the renderer only the host contract, `keys`, `lib/portSocket` and `i18n/shell`; the Mobile PWA may import shared renderer modules (UI kit, terminal emulation, conversation protocol and source core, general `lib/` utilities), never the shell's, `web/src/plugins/**`, `lib/portSocket`, or `lib/transport`.
 
 ## The hub's two halves
 

@@ -1,22 +1,26 @@
 // Database Viewer plugin (backend/features/databases, docs/features/50-database-viewer.md):
 // default OFF, provides a Database Explorer tab for PostgreSQL, MySQL,
 // MongoDB and machine-side SQLite files opened from the File Explorer.
+import { useCallback, useSyncExternalStore } from 'react';
 import { Database } from 'lucide-react';
 import { actions } from '../../actions';
-import { t } from '../../i18n';
 import type { PluginView } from '../../term/layout';
 import type { PluginDef } from '../api';
-import { DatabasesService, FileExplorerService, useService } from '../platform';
+import { DatabasesService, FileWatchService, useService } from '../platform';
 import { databasesServiceApi, openDatabaseTab } from './api';
 import { DatabasePane } from './DatabasePane';
 import { databasesMessage } from './state';
 import { DATABASES_OPEN_COMMAND, DATABASES_PLUGIN, DATABASES_VIEW, databaseViewTitle, sqlitePathOf } from './view';
 
 function useDatabaseSqliteGone(m: string, v: PluginView): string | undefined {
-  const explorer = useService(FileExplorerService);
+  const watch = useService(FileWatchService);
   const p = sqlitePathOf(v) ?? '';
-  const gone = explorer?.useFileGone ? explorer.useFileGone(m, p) : false;
-  return p && gone ? t('files.gone') : undefined;
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => (watch?.subscribeFileGone && p ? watch.subscribeFileGone(m, p, onStoreChange) : () => {}),
+    [watch, m, p],
+  );
+  const getSnapshot = useCallback(() => (watch?.getFileGoneLabel && p ? watch.getFileGoneLabel(m, p) : undefined), [watch, m, p]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 export const databasesPlugin: PluginDef = {

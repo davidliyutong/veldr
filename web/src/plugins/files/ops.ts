@@ -5,7 +5,6 @@
 // files is offered when view only.
 
 import {
-  Code as CodeIcon,
   Copy,
   CopyPlus,
   Download,
@@ -24,8 +23,7 @@ import {
 } from 'lucide-react';
 import { showPanel } from '../../panelPanes';
 import { createElement } from 'react';
-import { create as createStore } from 'zustand';
-import { actions, current } from '../../actions';
+import { current, paneDirectory } from '../../actions';
 import { confirmDialog } from '../../dialog';
 import { confirmOrStopAsking } from '../../askAgain';
 import { canDownload, startDownload, useDownloads } from '../../download';
@@ -44,16 +42,16 @@ import { COMPARE_VIEW, EDITOR_VIEW, FILES_PLUGIN } from './view';
 import { compareEntries } from './compare';
 import { ConflictError, errorText, filesApi, FilesError, type Result } from './api';
 import { decorationsOf } from './decorations';
-import { followFile, recheckGone, useFileGone } from './gone';
+import { recheckGone } from './gone';
 import { noteMoved } from './moved';
 import { showProperties } from './properties';
 import { quickDiff } from './quickDiff';
-import { isPluginOn } from '../registry';
+import { isPluginOn, pluginMenuEntries } from '../registry';
 import { hasSqliteExtension } from '../../lib/sqliteSniff';
-import { DatabasesService, FileExplorerService, resolveService, SearchService, serviceRegistry, type FileExplorerApi } from '../platform';
-import { paneDirectory } from '../../actions';
+import { DatabasesService, resolveService, SearchService, serviceRegistry, type FileExplorerApi, type FileMenuOptions } from '../platform';
 import { recentSpots } from '../../paneHistory';
 import { settingValue } from '../../settings';
+import { attachExplorerOps, loadRevealable, openEditor, openFiles, openFolder, revealInSystem, useRevealable } from './opener';
 import {
   chooseFiles,
   clipboardLocalPaths,
@@ -173,37 +171,7 @@ export function badName(name: string): string | undefined {
 
 // ---- opening ----
 
-/** Opens a file in the editor, as VS Code does, in a tab of the workspace
- * as terminals open: a preview (a single click) shows it in the
- * workspace's preview editor, which the next preview replaces unless it
- * has unsaved changes; otherwise (a double click, Enter) it stays open. An
- * editor that shows the file already is shown, and kept (no longer a
- * preview) unless this is a preview too. With side, the editor opens
- * split beside the focused pane instead (Open to the Side), unless that
- * pane's tab shows the file already. Media files show in the same editor,
- * as Quick Look shows them. With line (1-based), col and optional endLine /
- * endCol, the editor shows that place with the cursor/selection there. */
-export function openEditor(
-  m: string,
-  path: string,
-  o: {
-    preview?: boolean;
-    side?: boolean;
-    line?: number;
-    col?: number;
-    endLine?: number;
-    endCol?: number;
-    from?: string;
-    focus?: boolean;
-  } = {},
-) {
-  return actions.openEditor(m, path, o);
-}
-
-/** Opens files in editors to keep, one after the other (a selection's). */
-export async function openFiles(m: string, paths: readonly string[]) {
-  for (const p of paths) await openEditor(m, p);
-}
+export { loadRevealable, openEditor, openFiles, openFolder, revealInSystem, useRevealable };
 
 /** Open to the Side: the file in an editor to keep, split beside the
  * focused pane, as VS Code's; an editor of that tab that shows it already
@@ -278,42 +246,15 @@ export function openFolderInExplorer(m: string, dir: string) {
   else showRoot(m, dir);
 }
 
-/** A link to path (PluginDef.openFolder): when the machine says it is a
- * folder, the explorer reveals it and expands it, and this resolves true;
- * a file, a path not there or a stat that fails resolves false, for the
- * caller to open it as a file (whose pane then says what went wrong). */
-export async function openFolder(m: string, path: string): Promise<boolean> {
-  if (!isPluginOn('files')) return false;
-  let entry;
-  try {
-    [entry] = await filesApi.stat(m, [path]);
-  } catch {
-    return false;
-  }
-  if (!entry?.exists || !entry.is_dir || entry.error) return false;
-  revealInExplorer(m, entry.path);
-  setExpanded(entry.path, true);
-  return true;
-}
-
-/** Whether Reveal in Finder is offered for each machine's paths here, as
- * the hub said: only for its own machine, to a page on its computer
- * (backend/features/files revealable). Unknown until asked (loadRevealable). */
-export const useRevealable = createStore<Record<string, boolean>>(() => ({}));
-const askingRevealable = new Set<string>();
-
-/** Asks the hub, once per page, whether machine m's paths can be shown in
- * the system's file manager; another machine than the hub's own cannot. */
-export function loadRevealable(m: string | undefined) {
-  if (!m || m in useRevealable.getState() || askingRevealable.has(m)) return;
-  if (useStore.getState().machines[m]?.kind !== 'local') return useRevealable.setState({ [m]: false });
-  askingRevealable.add(m);
-  filesApi
-    .revealAvailable(m)
-    .then((ok) => useRevealable.setState({ [m]: ok }))
-    .catch(() => {})
-    .finally(() => askingRevealable.delete(m));
-}
+attachExplorerOps({
+  revealInExplorer,
+  openFolderInExplorer,
+  revealAndExpand: (m, path) => {
+    revealInExplorer(m, path);
+    setExpanded(path, true);
+  },
+  openFileMenu,
+});
 
 /** Reveal in Finder (Reveal in File Manager elsewhere) for path, when the
  * hub offers it for m: the system's file manager of the hub's computer
@@ -329,14 +270,6 @@ export function revealEntries(m: string, path: string): MenuEntry[] {
       run: () => void revealInSystem(m, path),
     },
   ];
-}
-
-export async function revealInSystem(m: string, path: string) {
-  try {
-    await filesApi.reveal(m, path);
-  } catch (e) {
-    toast(errorText(e));
-  }
 }
 
 // ---- changes ----
@@ -859,20 +792,7 @@ export async function copyText(text: string) {
 /** The directory new entries and pastes go into for a target row. */
 export const dirOf = (path: string, dir: boolean) => (dir ? path : parentOf(path));
 
-/** How fileMenuEntries treats paths. */
-export interface FileMenuOptions {
-  /** Whether a path is a folder: Open and Open Preview leave folders out,
-   * Open in VS Code opens a folder as one, Open in Terminal starts in it
-   * (a file's folder otherwise). Every path is a file by default. */
-  isDir?(p: string): boolean;
-  /** What Copy Relative Path is relative to: the explorer's root by
-   * default. */
-  root?: string;
-  /** Where the keyboard goes back to after Open Preview (the list). */
-  el?: HTMLElement | null;
-  /** Leave out Reveal in Explorer (the explorer's own menu). */
-  reveal?: boolean;
-}
+export type { FileMenuOptions };
 
 /** The entries that open paths: Open (the files among them, several at
  * once), Open to the Side, Open Preview (one file), Open in Database Viewer
@@ -885,7 +805,7 @@ function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
   const one = paths.length === 1 ? paths[0] : undefined;
   const out: MenuEntry[] = [];
   if (files.length) {
-    out.push({ label: t('files.open'), hint: treeKeys.open(), run: () => void openFiles(m, files) });
+    if (!o.omitOpen) out.push({ label: t('files.open'), hint: treeKeys.open(), run: () => void openFiles(m, files) });
     out.push({
       label: t('files.openToSide'),
       run: () => void files.reduce((p, f) => p.then(() => openToSide(m, f)), Promise.resolve<unknown>(undefined)),
@@ -902,8 +822,7 @@ function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
       },
     });
   }
-  if (one && isPluginOn('vscode'))
-    out.push({ label: t('files.openInCode'), run: () => void (isDir(one) ? actions.openCode(m, one) : actions.openInCode(m, one)) });
+  if (one) out.push(...pluginMenuEntries('filePath', { m, path: one, isDir: isDir(one), includeMedia: true }));
   if (one) out.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, dirOf(one, isDir(one))) });
   return out;
 }
@@ -967,8 +886,7 @@ export function openFileMenu(m: string, path: string): MenuEntry[] {
   if (!path) return [];
   const ro = viewOnly();
   const out: MenuEntry[] = [];
-  if (isPluginOn('vscode') && !ro)
-    out.push({ label: t('files.openInCode'), icon: createElement(CodeIcon), run: () => void actions.openInCode(m, path) });
+  if (!ro) out.push(...pluginMenuEntries('filePath', { m, path, includeMedia: true }));
   if (!ro)
     out.push({ label: t('files.openInTerminal'), icon: createElement(SquareTerminal), run: () => void openTerminal(m, parentOf(path)) });
   if (changed(m, path))
@@ -1018,7 +936,7 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
   } else {
     // The tree's background: its root.
     out.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, root) });
-    if (isPluginOn('vscode') && !ro) out.push({ label: t('files.openInCode'), run: () => void actions.openCode(m, root) });
+    if (!ro) out.push(...pluginMenuEntries('filePath', { m, path: root, isDir: true, includeMedia: true }));
     out.push(...revealEntries(m, root));
   }
   // Find in Folder: Project Search over the folder (the row's, else the root).
@@ -1157,14 +1075,6 @@ export function attachFollowedDir(followed: () => string | undefined, recent: ()
 }
 
 export const fileExplorerApi: FileExplorerApi = {
-  openEditor,
-  openFiles,
-  reveal,
-  revealInExplorer,
-  openFolderInExplorer,
-  revealInSystem,
-  loadRevealable,
-  useRevealable,
   fileMenuEntries,
   followedDir: () => followedDirHook(),
   recentDirectory: () => recentDirectoryHook(),
@@ -1174,8 +1084,4 @@ export const fileExplorerApi: FileExplorerApi = {
   errorText,
   isConflictError: (err): err is ConflictError => err instanceof ConflictError,
   isPartialWriteError: (err) => err instanceof FilesError && err.code === 'partial_write',
-  followFile: (m, path, listener, opts) => followFile(m, path, listener, opts),
-  useFileGone,
 };
-
-serviceRegistry.provide(FileExplorerService, fileExplorerApi);

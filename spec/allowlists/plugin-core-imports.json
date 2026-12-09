@@ -3,18 +3,5 @@
   "name": "plugin-core-imports",
   "description": "Pre-existing core/mobile imports of plugin-internal modules (backend/scripts/plugin-boundaries.ts). Shrink-only: entries may only be removed.",
   "owner": "backend/scripts/plugin-boundaries.ts",
-  "entries": [
-    {
-      "key": "web/src/App.tsx -> files/scratch",
-      "reason": "App shell handles files scratchpad directly"
-    },
-    {
-      "key": "web/src/App.tsx -> files/view",
-      "reason": "App shell reads files view helpers directly"
-    },
-    {
-      "key": "web/src/components/CodeLayer.tsx -> vscode/native",
-      "reason": "CodeLayer bridges VS Code native views directly"
-    }
-  ]
+  "entries": []
 }

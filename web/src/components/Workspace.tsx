@@ -17,13 +17,13 @@ import { withView } from '../state/panes';
 import { TerminalView } from './TerminalView';
 import { TerminalTabAgentIcon } from './terminalPreview/TerminalTabAgentIcon';
 import { PaneHeader } from './PaneHeader';
-import { CodeSlot } from './CodeLayer';
 import { FileTitle, LeafIcon, PluginPane, TabIndicatorMark, ViewTitle } from './PluginPane';
 
 const PreviewPane = lazy(() => import('./PreviewPane').then((m) => ({ default: m.PreviewPane })));
 const SettingsPage = lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
 import {
   describeView,
+  leafView,
   newTabGroups,
   useActivePlugins,
   useViewsOf,
@@ -320,13 +320,16 @@ const TabItem = memo(function TabItem({
   useViewStatusOf(() => tabStatus(m, tb, wsMuted) ?? '');
   const name = useTerms((s) => tabName(m, tb, s.machines[m]?.terminals));
   const title = useTerms((s) => paneAbout(m, focusedLeaf, tb.focused, s.machines[m]?.terminals[tb.focused]));
-  // A plugin's pane's title follows its plugin's state too (a chat renamed).
-  useViewsOf(() => (focusedLeaf && L.isPluginLeaf(focusedLeaf) ? paneAbout(m, focusedLeaf, tb.focused, undefined) : ''));
+  // A plugin or adapted legacy pane's title follows its plugin's state too (a chat renamed).
+  const focusedAdapted = focusedLeaf ? leafView(focusedLeaf) : undefined;
+  useViewsOf(() => (focusedAdapted ? paneAbout(m, focusedLeaf, tb.focused, undefined) : ''));
   const id = `${wsId}:${index}`;
   const key = tabId(tb);
   const count = L.tabPanes(tb).length;
-  const leafView = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
-  const view = !tb.name ? leafView : undefined;
+  const nonTermLeaf = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
+  const nonTermView = nonTermLeaf ? leafView(nonTermLeaf) : undefined;
+  const view = !tb.name ? nonTermLeaf : undefined;
+  const viewAdapted = view ? leafView(view) : undefined;
   const tabTip = (label: string) => (viewOnly ? label : t('workspace.tabHint', { label }));
   const closeLabel = t('command.tab.close');
   const about = [tb.name && tb.name !== title ? `${tb.name} · ${title}` : title, count > 1 && t('workspace.paneCount', { n: count })]
@@ -379,7 +382,7 @@ const TabItem = memo(function TabItem({
       data-m={m}
     >
       {st && <StatusDot status={st} />}
-      {leafView && L.isPluginLeaf(leafView) && <TabIndicatorMark m={m} view={leafView.view} />}
+      {nonTermView && <TabIndicatorMark m={m} view={nonTermView} />}
       {editing ? (
         <InlineRename
           value={name}
@@ -391,9 +394,9 @@ const TabItem = memo(function TabItem({
         />
       ) : tb.name ? (
         <>
-          {leafView && L.isPluginLeaf(leafView) && viewShowsIconOnNamedTab(leafView.view) ? (
-            <LeafIcon m={m} leaf={leafView} className="tab-kind" />
-          ) : !leafView ? (
+          {nonTermView && viewShowsIconOnNamedTab(nonTermView) ? (
+            <LeafIcon m={m} leaf={nonTermLeaf!} className="tab-kind" />
+          ) : !nonTermLeaf ? (
             <TerminalTabAgentIcon m={m} tab={tb} />
           ) : null}
           <span className="tab-label ellipsis">{tb.name}</span>
@@ -401,10 +404,10 @@ const TabItem = memo(function TabItem({
       ) : view ? (
         <>
           <LeafIcon m={m} leaf={view} className="tab-kind" />
-          {L.isPluginLeaf(view) ? (
+          {viewAdapted ? (
             <ViewTitle
               m={m}
-              view={view.view}
+              view={viewAdapted}
               className="tab-label ellipsis"
               tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
             >
@@ -685,15 +688,16 @@ function splitBars(node: L.Node, area = { x: 0, y: 0, w: 1, h: 1 }, path: boolea
 
 const pct = (v: number) => `${v * 100}%`;
 
-/** What a pane is, for tooltips: a terminal's title, VS Code and its
- * folder, a preview and its file. */
+/** What a pane is, for tooltips: a terminal's title, a plugin/adapted view and
+ * its path, or a preview and its file. */
 function paneAbout(m: string, leaf: L.Leaf | null, key: string, record: Parameters<typeof terminalTitle>[0]): string {
   const home = useStore.getState().machines[m]?.info?.home;
-  if (leaf && L.isCodeLeaf(leaf)) return `${t('code.title')} · ${shortPath(leaf.code.folder, home) || '~'}`;
   if (leaf && L.isPreviewLeaf(leaf)) return `${t('preview.title')} · ${shortPath(leaf.preview.path, home)}`;
-  if (leaf && L.isPluginLeaf(leaf)) {
-    const d = describeView(m, leaf.view);
-    return d.path ? `${d.title} · ${shortPath(d.path, home)}` : d.title;
+  const view = leaf ? leafView(leaf) : undefined;
+  if (view) {
+    const d = describeView(m, view);
+    const head = d.aboutTitle ?? d.title;
+    return d.path ? `${head} · ${shortPath(d.path, home)}` : d.aboutTitle ? `${head} · ~` : head;
   }
   return terminalTitle(record, key);
 }
@@ -778,6 +782,7 @@ const PaneSlot = memo(function PaneSlot({
     if (kept) clearHiddenSubtreeState(slotRef.current);
   }, [kept]);
   const style = useMemo(() => ({ left, top, width, height }), [left, top, width, height]);
+  const adaptedView = leafView(leaf);
   return (
     <div
       ref={slotRef}
@@ -793,11 +798,9 @@ const PaneSlot = memo(function PaneSlot({
       {kept ? null : <PaneHeader m={m} pane={pane} leaf={leaf} ws={ws!} focused={focused} zoomed={zoomed} />}
       {L.isTerminalLeaf(leaf) ? (
         <TerminalView m={m} terminal={pane} focused={focused} shown={shown} onActivate={kept ? NOOP : onActivate} />
-      ) : L.isCodeLeaf(leaf) ? (
-        <CodeSlot m={m} pane={pane} view={leaf.code} />
-      ) : L.isPluginLeaf(leaf) ? (
-        <PluginPane m={m} pane={pane} view={leaf.view} focused={focused} shown={shown} onActivate={kept ? undefined : onActivate} />
-      ) : (
+      ) : adaptedView ? (
+        <PluginPane m={m} pane={pane} view={adaptedView} focused={focused} shown={shown} onActivate={kept ? undefined : onActivate} />
+      ) : L.isPreviewLeaf(leaf) ? (
         <Suspense fallback={null}>
           <PreviewPane
             m={m}
@@ -808,7 +811,7 @@ const PaneSlot = memo(function PaneSlot({
             onActivate={kept ? undefined : onActivate}
           />
         </Suspense>
-      )}
+      ) : null}
     </div>
   );
 });

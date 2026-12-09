@@ -21,6 +21,7 @@ import { create } from 'zustand';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true, retry: () => {} } }));
 
+import { actions } from '../actions';
 import { MediaView } from '../components/MediaView';
 import { PluginBoundary } from '../components/PluginBoundary';
 import { t } from '../i18n';
@@ -147,13 +148,6 @@ const ALL_TOKEN_SPECS: readonly TokenSpec[] = [
     pluginId: 'files',
     token: FileExplorerService,
     makeHealthy: (): FileExplorerApi => ({
-      openEditor: () => {},
-      openFiles: async () => {},
-      reveal: () => {},
-      revealInExplorer: () => {},
-      revealInSystem: async () => {},
-      loadRevealable: () => {},
-      useRevealable: emptyRevealable,
       fileMenuEntries: () => [],
       followedDir: () => '/home/u',
       recentDirectory: () => '/home/u',
@@ -163,25 +157,6 @@ const ALL_TOKEN_SPECS: readonly TokenSpec[] = [
     }),
     invokeService: (api) => (api as FileExplorerApi).followedDir(),
     makeThrowing: (err): FileExplorerApi => ({
-      openEditor: () => {
-        throw err;
-      },
-      openFiles: async () => {
-        throw err;
-      },
-      reveal: () => {
-        throw err;
-      },
-      revealInExplorer: () => {
-        throw err;
-      },
-      revealInSystem: async () => {
-        throw err;
-      },
-      loadRevealable: () => {
-        throw err;
-      },
-      useRevealable: emptyRevealable,
       fileMenuEntries: () => {
         throw err;
       },
@@ -779,5 +754,18 @@ describe('production consumer degradation: CollabLinkService & FileExplorerServi
     withoutService(FileExplorerService);
     const entries = pathMenu('m', '/home/u/a.ts', false);
     expect(entries.filter(isItem).map((e) => e.label)).toEqual([t('menu.copyPath')]);
+  });
+
+  it('actions.openPath falls back to openPreview when FileOpenerService and CodeEditorService are absent', async () => {
+    withoutService(FileOpenerService);
+    withoutService(CodeEditorService);
+    definePlugins([]);
+    const preview = vi.spyOn(actions, 'openPreview').mockResolvedValue(undefined);
+    try {
+      await actions.openPath('m', '/home/u/readme.md', { line: 4, from: 't1' });
+      expect(preview).toHaveBeenCalledWith('m', '/home/u/readme.md', 't1');
+    } finally {
+      preview.mockRestore();
+    }
   });
 });

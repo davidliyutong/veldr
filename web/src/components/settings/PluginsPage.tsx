@@ -13,29 +13,12 @@ import { useSettings } from '../../settings';
 import { enableSetting, openPanesForPlugin, pluginSwitch, setPluginSwitch, usePluginList } from '../../plugins/registry';
 import type { PluginDef } from '../../plugins/api';
 import { useStore } from '../../state/store';
-import { useTerms } from '../../state/terms';
-import * as L from '../../term/layout';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { EmptyState, Switch } from '../../ui';
 import { matchesText } from './helpers';
 import { anyString, useSettingsMemory } from './memory';
 import { DOMAIN_LABEL_KEYS, pluginSettingsPage, sectionDomain, SETTINGS_DOMAINS } from './pages';
-
-function countOpenPanes(p: PluginDef): number {
-  const base = openPanesForPlugin(p);
-  if (p.legacyLeafKind === 'code') return base;
-  const pluginId = p.id;
-  if (pluginId !== 'vscode') return base;
-  // Legacy fallback until vscodePlugin declares legacyLeafKind: 'code'.
-  const machines = useTerms.getState().machines;
-  let count = base;
-  for (const mt of Object.values(machines)) {
-    if (!mt.layout) continue;
-    for (const ws of mt.layout.workspaces) count += L.codeViews(ws).length;
-  }
-  return count;
-}
 
 /** A plugin's switch (its enable setting), or "Always on". */
 export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly: boolean; onError(e: string | undefined): void }) {
@@ -48,9 +31,9 @@ export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly:
       aria-label={t(p.title)}
       onChange={async (on) => {
         if (!on) {
-          const openCount = countOpenPanes(p);
+          const openCount = openPanesForPlugin(p);
           if (openCount > 0) {
-            const liveViews = p.liveViews ?? p.id === 'vscode';
+            const liveViews = !!p.liveViews;
             const ok = await confirmDialog({
               title: t('plugins.page.disableTitle', { plugin: t(p.title) }),
               message: t(liveViews ? 'plugins.page.disableLiveBody' : 'plugins.page.disableBody', {

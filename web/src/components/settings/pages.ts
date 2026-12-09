@@ -53,8 +53,6 @@ export function resolveSettingsPage(page: string | undefined): string | undefine
   switch (page) {
     case 'providers':
       return 'aiproviders';
-    case 'vscode':
-      return 'codeServer';
     default:
       return page;
   }

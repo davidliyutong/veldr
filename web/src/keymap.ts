@@ -9,16 +9,12 @@
 // only the keys the page leaves (desktop.ts). What a command does is not
 // here: plugins bring their commands' handlers, commands.ts the others'.
 
-import { actions } from './actions';
-import * as L from './term/layout';
 import { hasMessage, t } from './i18n';
 import { gestureOf, keyLabel, strokeOf } from './keys';
 import { useKeys, type Binding, type When } from './keybindings';
 import { fullDiskAccessAvailable } from './fullDiskAccess';
 import type { CommandDef } from './plugins/api';
 import { commandOfOffPlugin, isCommandCapturedInEditor, pluginCommand } from './plugins/registry';
-import { setNativeFocused, useFrames, windowFocused } from './codeFrames';
-import { terms } from './state/terms';
 import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
 
 /** Where a key is pressed: the main UI (terminal), a terminal of it
@@ -365,35 +361,6 @@ export function handleEditorKey(ev: KeyboardEvent, only: ReadonlySet<string> = E
   ev.stopPropagation();
   if (!ev.repeat || REPEATING_COMMANDS.has(match.command)) runCommand(match.command);
   return true;
-}
-
-/** VS Code's key for closing, pressed in a window without editors
- * (bridge.close; the extension binds it there, as VS Code closes such a
- * window): closes the VS Code pane showing that window, when this page has
- * the keyboard there, as pane.close would (not the last pane of a pinned
- * tab). Every other key in a VS Code pane is VS Code's first. */
-export function closeWindowPane(m: string, window: string, folders?: string[]) {
-  const k = windowFocused(m, window, folders);
-  const fr = k ? useFrames.getState().frames[k] : undefined;
-  if (!fr || keyContext() === 'dialog' || !commandEnabled('pane.close')) return;
-  const pane = L.codeKey(fr.id);
-  const layout = terms.layout(fr.m);
-  if (layout && L.onlyPaneOfPinnedTab(layout, pane)) return;
-  void actions.closePane(fr.m, pane);
-}
-
-/** The extension's key for leaving VS Code, pressed in a window
- * (bridge.leave): when this page has the keyboard in that window's pane,
- * it moves to the pane's header, where the page's keys work (code.open
- * then hides VS Code again). */
-export function leaveWindowPane(m: string, window: string, folders?: string[]) {
-  const k = windowFocused(m, window, folders);
-  const fr = k ? useFrames.getState().frames[k] : undefined;
-  if (!fr || keyContext() === 'dialog') return;
-  setNativeFocused(undefined);
-  const pane = L.codeKey(fr.id);
-  const header = document.querySelector<HTMLElement>(`.pane-header[data-m="${CSS.escape(fr.m)}"][data-pane="${CSS.escape(pane)}"]`);
-  header?.focus({ preventScroll: true });
 }
 
 /** The label of a command, e.g. "New Tab". */

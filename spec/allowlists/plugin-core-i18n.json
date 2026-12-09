@@ -189,14 +189,6 @@
       "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
     },
     {
-      "key": "web/src/conversation/transcriptMenu.tsx -> files.open",
-      "reason": "Core transcript/markdown link menu uses files.open label"
-    },
-    {
-      "key": "web/src/markdown/MarkdownBody.tsx -> files.open",
-      "reason": "Core transcript/markdown link menu uses files.open label"
-    },
-    {
       "key": "web/src/plugins/collab/CollabPanel.tsx -> files.revealInExplorer",
       "reason": "Legacy cross-plugin i18n reference to files plugin key"
     },
@@ -213,19 +205,11 @@
       "reason": "Legacy cross-plugin i18n reference to files plugin key"
     },
     {
-      "key": "web/src/plugins/databases/index.ts -> files.gone",
-      "reason": "Legacy cross-plugin i18n reference to files plugin key"
-    },
-    {
       "key": "web/src/plugins/git/DiffPane.tsx -> files.saveAgain",
       "reason": "Legacy cross-plugin i18n reference to files plugin key"
     },
     {
       "key": "web/src/plugins/git/Remotes.tsx -> files.copyFailed",
-      "reason": "Legacy cross-plugin i18n reference to files plugin key"
-    },
-    {
-      "key": "web/src/plugins/search/SearchPanel.tsx -> files.open",
       "reason": "Legacy cross-plugin i18n reference to files plugin key"
     },
     {

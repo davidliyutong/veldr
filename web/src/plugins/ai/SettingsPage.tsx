@@ -18,7 +18,7 @@ import { useProviders } from '../../ai/providers';
 import { nameOf } from '../../ai/labels';
 import { parsePurpose } from '../../ai/types';
 import type { PluginSettingsLayoutProps } from '../api';
-import { FileExplorerService, serviceRegistry } from '../platform';
+import { FileOpenerService, serviceRegistry } from '../platform';
 import { usePluginOn } from '../registry';
 import {
   aiApi,
@@ -594,18 +594,15 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
                   <div
                     className="ai-cache-row"
                     onContextMenu={(e) => {
-                      const explorer = serviceRegistry.peek(FileExplorerService);
+                      const opener = serviceRegistry.peek(FileOpenerService);
                       const entries: MenuEntry[] = [
                         { label: t('ai.cache.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(r.repo) },
-                        ...(explorer
+                        ...(opener
                           ? [
                               {
                                 label: t('ai.cache.reveal'),
                                 icon: <FolderOpen />,
-                                run: () =>
-                                  explorer.openFolderInExplorer
-                                    ? explorer.openFolderInExplorer(g.machine, r.repo)
-                                    : explorer.revealInExplorer(g.machine, r.repo),
+                                run: () => opener.openFolderInExplorer(g.machine, r.repo),
                               },
                             ]
                           : []),
@@ -651,15 +648,15 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
                         className="ai-cache-row ai-cache-file"
                         onContextMenu={(e) => {
                           const full = r.repo.endsWith('/') ? `${r.repo}${f.path}` : `${r.repo}/${f.path}`;
-                          const explorer = serviceRegistry.peek(FileExplorerService);
+                          const opener = serviceRegistry.peek(FileOpenerService);
                           const entries: MenuEntry[] = [
                             { label: t('ai.cache.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(full) },
-                            ...(explorer
+                            ...(opener
                               ? [
                                   {
                                     label: t('ai.cache.openFile'),
                                     icon: <FolderOpen />,
-                                    run: () => void explorer.openEditor(g.machine, full),
+                                    run: () => void opener.openEditor(g.machine, full),
                                   },
                                 ]
                               : []),

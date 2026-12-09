@@ -15,6 +15,7 @@ import { saveHandlers } from '../saveKey';
 import { keepScratch, saveScratch, scratchText } from './scratch';
 import { SCRATCH_KIND } from './view';
 import { CursorStatus } from './CursorStatus';
+import './files.css';
 
 /** How long typing pauses before the text is kept. */
 const KEEP_MS = 300;

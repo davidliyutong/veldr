@@ -11,8 +11,7 @@ import { useStore } from '../../state/store';
 import { actions } from '../../actions';
 import { t } from '../../i18n';
 import { openMenu, type MenuEntry } from '../../contextMenu';
-import { FileExplorerService, serviceRegistry } from '../platform';
-import { isPluginOn } from '../registry';
+import { FileOpenerService, serviceRegistry } from '../platform';
 import { copyWithFeedback } from '../../ui';
 import { CopyButton } from '../../ui/CopyButton';
 import { formatSize } from '../../lib/files';
@@ -58,7 +57,7 @@ export function detail(x: Transfer): string {
  * machine), its path, and the row's own actions. */
 export function uploadMenu(x: Transfer): MenuEntry[] {
   const known = !!useStore.getState().machines[x.m];
-  const explorer = isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
+  const opener = serviceRegistry.peek(FileOpenerService);
   const close = () => useTransfers.getState().setPanel(false);
   const path = x.status === 'done' ? x.path : undefined;
   return [
@@ -72,14 +71,14 @@ export function uploadMenu(x: Transfer): MenuEntry[] {
               void actions.openPreview(x.m, path);
             },
           },
-          ...(explorer
+          ...(opener
             ? [
                 {
                   label: t('transfers.openEditor'),
                   icon: <FilePen />,
                   run: () => {
                     close();
-                    void explorer.openEditor(x.m, path);
+                    void opener.openEditor(x.m, path);
                   },
                 },
                 {
@@ -87,7 +86,7 @@ export function uploadMenu(x: Transfer): MenuEntry[] {
                   icon: <FolderSearch />,
                   run: () => {
                     close();
-                    explorer.revealInExplorer(x.m, path);
+                    opener.revealInExplorer(x.m, path);
                   },
                 },
                 ...revealInSystemEntry(x.m, path),
@@ -108,14 +107,12 @@ export function uploadMenu(x: Transfer): MenuEntry[] {
 /** Reveal in Finder for a path of the hub's own machine, when the hub
  * offers it to this page (the file explorer's own entry). */
 function revealInSystemEntry(m: string, path: string): MenuEntry[] {
-  const explorer = serviceRegistry.peek(FileExplorerService);
-  if (!explorer) return [];
-  explorer.loadRevealable(m);
-  if (!explorer.useRevealable.getState()[m]) return [];
+  const opener = serviceRegistry.peek(FileOpenerService);
+  if (!opener) return [];
+  opener.loadRevealable(m);
+  if (!opener.useRevealable.getState()[m]) return [];
   const finder = useStore.getState().machines[m]?.info?.os === 'darwin';
-  return [
-    { label: t(finder ? 'transfers.revealFinder' : 'transfers.revealFileManager'), run: () => void explorer.revealInSystem(m, path) },
-  ];
+  return [{ label: t(finder ? 'transfers.revealFinder' : 'transfers.revealFileManager'), run: () => void opener.revealInSystem(m, path) }];
 }
 
 function Row({ x }: { x: Transfer }) {

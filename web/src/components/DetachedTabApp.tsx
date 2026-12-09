@@ -8,29 +8,26 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
 import { CircleAlert, TriangleAlert } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import { allUnsaved, onUnsavedChange, withPane } from '../state/panes';
+import { allUnsaved, onUnsavedChange } from '../state/panes';
 import { conn } from '../lib/conn';
 import { onUiEvent, startUiChannel } from '../lib/uiChannel';
 import { TabView } from './Workspace';
-import { CodeLayer } from './CodeLayer';
 import { ContextMenu } from './ContextMenu';
 import { choiceDialog, quitDialog, useDialog } from '../dialog';
 import { rememberClosed, undoMs } from '../closedPanes';
 import { setLeaving, warnOnUnload } from '../unsaved';
-import { closeWindowPane, installPageKeys, leaveWindowPane } from '../keymap';
+import { installPageKeys } from '../keymap';
 import { runMenuCommand } from '../desktop';
-import { host, hostCaps } from '../host';
-import { frameKey as codeFrameKey, windowFocused } from '../codeFrames';
+import { host } from '../host';
 import { applySettings, loadSettings, useSettings } from '../settings';
 import { canOperate, loadCapabilities, notifyAccessChanged } from '../access';
 import { applyKeybindings, loadKeybindings, useKeys, type Binding } from '../keybindings';
 import { t } from '../i18n';
 import * as L from '../term/layout';
-import { bridgeDownload, downloadEvent, resyncDownloads } from '../download';
-import { sendTarget } from '../lib/bridge';
+import { downloadEvent, resyncDownloads } from '../download';
 import { activateByEvent } from '../plugins/platform';
 import { isDetachedCommandAllowed, pluginHubEvent, pluginMessage, PluginOverlays, runBeforeDock, useViewsOf } from '../plugins/registry';
-import { actions, closeCount, lostText, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
+import { actions, closeCount, lostText, paneTitle, tabName, terminalPlace } from '../actions';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from '../bootstrap';
 import { initDetachedWindowSync, setDetachedCloseHandler, setDetachedCurrentGetter, setDockHandler } from '../detachedWindow';
 import { APP_NAME } from '../brand';
@@ -43,24 +40,6 @@ const Dialogs = lazy(() => import('./Dialogs').then((m) => ({ default: m.Dialogs
 
 /** Maximum time to wait for the terminals' closing to be arranged when closing a detached window. */
 const TERMINAL_CLOSE_WAIT_MS = 1500;
-
-function pasteToAgent(m: string, text: string, window?: string, folders?: string[], onDone?: () => void): (() => void) | undefined {
-  const s = useStore.getState();
-  const target = sendTarget(m, window, folders);
-  if (!target) return undefined;
-  const { terminal, workspace } = target;
-  if (!terminal) {
-    const ws = workspace ? terms.layout(m)?.workspaces.find((w) => w.id === workspace) : undefined;
-    s.toast(ws ? t('app.noAgentInWorkspace', { workspace: workspaceTitle(m, ws) }) : t('app.noAgentPane'));
-    return undefined;
-  }
-  actions.focusPane(m, terminal);
-  return withPane(m, terminal, (h) => {
-    h.paste(text);
-    h.focus();
-    onDone?.();
-  });
-}
 
 /** Finds the workspace and tab in `layout` that holds any pane of `panes`. */
 function locateTabByPanes(
@@ -148,24 +127,12 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       dockingRef.current = true;
       const live = locateTabByPanes(terms.layout(m), knownPanesRef.current);
       const targetPane = live?.tab.focused || knownPanesRef.current[0] || pane;
-      // Reparent live native plugin and VS Code views back to the main window
-      // BEFORE closing this detached window so main-process close teardown does
-      // not destroy them.
+      // Reparent live native plugin views back to the main window BEFORE
+      // closing this detached window so main-process close teardown does not
+      // destroy them.
       if (live) {
         const leaves = L.leavesOf(live.tab.root);
         await runBeforeDock(m, leaves);
-        const caps = hostCaps();
-        if (caps.isolatedVscode) {
-          const h = host();
-          const tasks: Promise<unknown>[] = [];
-          for (const leaf of leaves) {
-            if (L.isCodeLeaf(leaf)) {
-              const viewId = codeFrameKey(m, leaf.code.id);
-              tasks.push(h.vscode.reparent({ viewId, target: { window: 'main' } }));
-            }
-          }
-          if (tasks.length) await Promise.allSettled(tasks);
-        }
       }
       syncRef.current?.notifyDock(targetPane);
       host().window.focusMain();
@@ -245,7 +212,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     s.selectMachine(m);
     const boot = startBootstrap();
     let hadConnection = false;
-    const pendingPastes = new Set<() => void>();
     conn.start({
       onMachines: (list) => s.setMachines(list),
       onMachine: (st) => useStore.getState().upsertMachine(st),
@@ -271,18 +237,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           hadConnection = true;
         }
       },
-      onBridgeSend: (bm, text, win, folders) => {
-        let settled = false;
-        const cancel = pasteToAgent(bm, text, win, folders, () => {
-          settled = true;
-          if (cancel) pendingPastes.delete(cancel);
-        });
-        if (cancel && !settled) pendingPastes.add(cancel);
-      },
-      onBridgeDownload: (bm, paths, win) => bridgeDownload(bm, paths, win),
-      onBridgeFocus: (bm, win, folders) => void windowFocused(bm, win, folders),
-      onBridgeClose: (bm, win, folders) => closeWindowPane(bm, win, folders),
-      onBridgeLeave: (bm, win, folders) => leaveWindowPane(bm, win, folders),
       onDownload: (ev) => downloadEvent(ev),
       onSettings: (msg) => applySettings(msg, 'backend'),
       onAccess: (msg) => {
@@ -410,8 +364,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       offUiChannel();
       offUiSettings();
       offUiKeys();
-      for (const cancel of pendingPastes) cancel();
-      pendingPastes.clear();
       offKeys();
       if (savedEffective) useKeys.setState({ effective: savedEffective });
       setDetachedCurrentGetter(undefined);
@@ -474,7 +426,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           )}
         </div>
       </main>
-      <CodeLayer />
       <PluginOverlays />
       {paletteOpen && (
         <Suspense fallback={null}>

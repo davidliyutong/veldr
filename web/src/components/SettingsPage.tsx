@@ -24,8 +24,8 @@ import { confirmDialog } from '../dialog';
 import { SETTINGS_FIND_KEY, useFindTarget } from '../findTarget';
 import { t } from '../i18n';
 import { useKeys } from '../keybindings';
-import { FileExplorerService, serviceRegistry } from '../plugins/platform';
-import { enableSetting, ensurePluginLoaded, isPluginOn, PluginSettingsBoundary, usePluginList } from '../plugins/registry';
+import { FileOpenerService, serviceRegistry } from '../plugins/platform';
+import { enableSetting, ensurePluginLoaded, PluginSettingsBoundary, usePluginList } from '../plugins/registry';
 import { removeUnknownSettings, useSettings } from '../settings';
 import { canOpenSettingsFile, hubMachine, openSettingsFile } from '../settingsFile';
 import { useStore, type SettingsView } from '../state/store';
@@ -417,20 +417,20 @@ function OpenFileButton({
 export function settingsFileMenu(file: string, owner: 'ui' | 'backend' | 'all'): MenuEntry[] {
   const onHub = canOpenSettingsFile(owner);
   const m = onHub ? hubMachine() : undefined;
-  const explorer = m && isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
-  if (m) explorer?.loadRevealable(m);
+  const opener = m ? serviceRegistry.peek(FileOpenerService) : undefined;
+  if (m) opener?.loadRevealable(m);
   const finder = m ? useStore.getState().machines[m]?.info?.os === 'darwin' : false;
   return [
     ...(onHub ? [{ label: t('settings.fileMenu.open'), icon: <FileJson />, run: () => void openSettingsFile(file, owner) }] : []),
-    ...(m && explorer
+    ...(m && opener
       ? [
-          { label: t('settings.fileMenu.explorer'), icon: <FolderSearch />, run: () => explorer.revealInExplorer(m, file) },
-          ...(explorer.useRevealable.getState()[m]
+          { label: t('settings.fileMenu.explorer'), icon: <FolderSearch />, run: () => opener.revealInExplorer(m, file) },
+          ...(opener.useRevealable.getState()[m]
             ? [
                 {
                   label: t(finder ? 'settings.fileMenu.finder' : 'settings.fileMenu.fileManager'),
                   icon: <FolderOpen />,
-                  run: () => void explorer.revealInSystem(m, file),
+                  run: () => void opener.revealInSystem(m, file),
                 },
               ]
             : []),

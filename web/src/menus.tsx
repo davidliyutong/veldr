@@ -21,12 +21,10 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  FileDiff,
   FolderDown,
   FolderOpen,
   FolderPlus,
   FolderSearch,
-  GitGraph,
   KeyRound,
   Link,
   Maximize2,
@@ -57,21 +55,20 @@ import {
 } from 'lucide-react';
 import { actions, closeCount, current, holdFor, holdForAll, lostText, tabName, tabsAt, workspaceTitle } from './actions';
 import { dockCurrentTab, isDetachedWindow, openDetachedTab } from './detachedWindow';
-import { CodeIcon } from './components/icons';
-import { describeView, isPluginOn, newTabGroups, paneView } from './plugins/registry';
+import { describeView, leafView, newTabGroups, paneView, pluginMenuEntries } from './plugins/registry';
 import { openMenu, type MenuEntry, type MenuItem } from './contextMenu';
 import { selectionMenuItems, type SelectionAnchor } from './selectionActions';
 import { downloadDialog } from './dialog';
 import { canDownload, downloadPath } from './download';
 import { t, type MessageKey } from './i18n';
 import { keyHint } from './keymap';
-import { mediaExt, resolvePath, safeUrl, type LinkContext } from './terminal/links';
+import { resolvePath, safeUrl, type LinkContext } from './terminal/links';
 import { openLink } from './terminal/openLink';
 import { lastMachinePage, useStore } from './state/store';
 import { isMachineAttempting, isMachineStoppedOrFailed, terminalTitle } from './lib/machine';
 import { isLive } from './term/protocol';
 import { copyWithFeedback } from './ui/toast';
-import { FileExplorerService, resolveService, serviceRegistry } from './plugins/platform';
+import { FileOpenerService, serviceRegistry } from './plugins/platform';
 import { conn } from './lib/conn';
 import { terms, useTerms } from './state/terms';
 import * as L from './term/layout';
@@ -102,13 +99,14 @@ export function newTabMenu(m: string, ws: string): MenuEntry[] {
   return out;
 }
 
-/** The entries a plugin's pane adds to its header's and tab's menus
- * (PaneViewDef.menu), with a separator after them; none while its plugin
+/** The entries a plugin or legacy-adapted pane adds to its header's and tab's
+ * menus (PaneViewDef.menu), with a separator after them; none while its plugin
  * is off. */
 function viewEntries(m: string, leaf: L.Leaf | null | undefined): MenuEntry[] {
-  if (!leaf || !L.isPluginLeaf(leaf)) return [];
-  const { def, on } = paneView(leaf.view.plugin, leaf.view.kind);
-  const own = on ? (def?.menu?.(m, leaf.view) ?? []) : [];
+  const view = leaf ? leafView(leaf) : undefined;
+  if (!view) return [];
+  const { def, on } = paneView(view.plugin, view.kind);
+  const own = on ? (def?.menu?.(m, view) ?? []) : [];
   return own.length ? [...own, 'sep'] : [];
 }
 
@@ -116,11 +114,12 @@ function viewEntries(m: string, leaf: L.Leaf | null | undefined): MenuEntry[] {
  * terminal's directory. */
 function panePlace(m: string, leaf: L.Leaf | null | undefined, pane: string): { path?: string; directory?: string } {
   if (!leaf) return {};
-  if (L.isCodeLeaf(leaf)) return { directory: leaf.code.folder || undefined };
   if (L.isPreviewLeaf(leaf)) return { path: leaf.preview.path || undefined };
-  if (L.isPluginLeaf(leaf)) {
-    const about = describeView(m, leaf.view);
-    return { path: about.path || undefined, directory: about.directory || undefined };
+  const view = leafView(leaf);
+  if (view) {
+    const about = describeView(m, view);
+    const isDirView = !!about.directory && about.path === about.directory;
+    return { path: isDirView ? undefined : about.path || undefined, directory: about.directory || undefined };
   }
   return { directory: terms.directory(m, pane) };
 }
@@ -194,44 +193,29 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
     danger: true,
     run: () => void actions.closePane(m, pane),
   };
-  const code = isPluginOn('vscode');
-  if (leaf && L.isCodeLeaf(leaf)) {
-    const machine = s.machines[m]?.label ?? m;
-    const copyFolder: MenuEntry[] = leaf.code.folder
-      ? [{ label: t('menu.copyDirectory'), icon: <Copy />, run: () => copyPath(leaf.code.folder) }]
-      : [];
-    copyFolder.push(...revealItems(m, leaf.code.folder));
-    if (!code) return [...copyFolder, ...(copyFolder.length ? ['sep' as const] : []), ...arrange, 'sep', close];
-    return [
-      { label: t('code.reload'), icon: <RotateCw />, run: () => actions.reloadCode(m, leaf.code.id) },
-      ...copyFolder,
-      'sep',
-      ...arrange,
-      'sep',
-      { label: t('code.stopAsk', { machine }), icon: <Power />, run: () => void actions.stopCode(m) },
-      'sep',
-      close,
-    ];
-  }
-  if (leaf && L.isPluginLeaf(leaf)) {
-    const view = leaf.view;
+  const adapted = leaf ? leafView(leaf) : undefined;
+  if (adapted) {
     const own = viewEntries(m, leaf);
-    const toSidebar: MenuEntry[] = panelOfView(view)
-      ? [{ label: t('plugins.moveToSidebar'), icon: <PanelRight />, run: () => void moveToSidebar(m, pane, view) }, 'sep']
+    const toSidebar: MenuEntry[] = panelOfView(adapted)
+      ? [{ label: t('plugins.moveToSidebar'), icon: <PanelRight />, run: () => void moveToSidebar(m, pane, adapted) }, 'sep']
       : [];
-    const viewPath = describeView(m, view).path;
+    const about = describeView(m, adapted);
+    const isDirView = !!about.directory && about.path === about.directory;
+    const viewPath = isDirView ? undefined : about.path;
     const copyLabel = t('menu.copyPath');
     const hasCopy = own.some((entry) => entry !== 'sep' && entry.label === copyLabel);
-    // A view of a folder without a file of its own (a chat, a graph): its
-    // directory, and a terminal there.
-    const dir = viewPath ? undefined : describeView(m, view).directory;
+    // A view of a folder without a file of its own (a chat, a graph, VS Code):
+    // its directory, and for non-dir-path views a terminal there.
+    const dir = viewPath ? undefined : about.directory;
     const copyItem: MenuEntry[] =
       viewPath && !hasCopy
         ? [{ label: copyLabel, icon: <Copy />, run: () => copyPath(viewPath) }, 'sep']
         : dir
           ? [
               { label: t('menu.copyDirectory'), icon: <Copy />, run: () => copyPath(dir) },
-              { label: t('menu.terminalHere'), icon: <SquareTerminal />, run: () => void actions.split(m, pane, 'right') },
+              ...(!isDirView
+                ? [{ label: t('menu.terminalHere'), icon: <SquareTerminal />, run: () => void actions.split(m, pane, 'right') }]
+                : []),
               ...revealItems(m, dir),
               'sep',
             ]
@@ -241,9 +225,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
   if (leaf && L.isPreviewLeaf(leaf)) {
     const path = leaf.preview.path;
     return [
-      ...(code
-        ? [{ label: t('preview.openInCode'), icon: <CodeIcon />, run: () => void actions.openInCode(m, path, 1, undefined, pane) }]
-        : []),
+      ...pluginMenuEntries('filePath', { m, path, line: 1, from: pane, includeMedia: true }),
       ...(canDownload(m) ? [{ label: t('preview.download'), icon: <Download />, run: () => void downloadPath(m, path) }] : []),
       ...(path ? [{ label: t('menu.copyPath'), icon: <Copy />, run: () => copyPath(path) }] : []),
       ...revealItems(m, path),
@@ -254,6 +236,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
     ];
   }
   const cwd = terms.directory(m, pane);
+  const pluginEntries = pluginMenuEntries('terminalPane', { m, pane, cwd });
   return [
     renameItem(m, pane),
     ...(cwd ? [{ label: t('menu.copyDirectory'), icon: <Copy />, run: () => copyPath(cwd) }] : []),
@@ -263,19 +246,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
     'sep',
     ...programEntries(m, pane),
     'sep',
-    ...(code
-      ? ([
-          { label: t('command.code.open'), hint: hint('code.open'), icon: <CodeIcon />, run: () => void actions.openCode(m, cwd) },
-          { label: t('command.code.diff'), hint: hint('code.diff'), icon: <FileDiff />, run: () => void actions.openDiff(m, cwd, pane) },
-          {
-            label: t('command.code.gitGraph'),
-            hint: hint('code.gitGraph'),
-            icon: <GitGraph />,
-            run: () => void actions.openGitGraph(m, cwd, pane),
-          },
-          'sep',
-        ] satisfies MenuEntry[])
-      : []),
+    ...(pluginEntries.length ? [...pluginEntries, 'sep' as const] : []),
     close,
   ];
 }
@@ -354,23 +325,24 @@ const copyPath = (path: string) => void copyWithFeedback(path, { done: t('pane.p
  * tree (while the file explorer is on), and in the system's file manager
  * where the hub offers that (its own machine, asked from its screen). */
 function revealItems(m: string, path: string | undefined): MenuEntry[] {
-  if (!path || !isPluginOn('files')) return [];
-  const explorer = serviceRegistry.peek(FileExplorerService);
-  explorer?.loadRevealable(m);
-  const system = !useStore.getState().viewOnly && explorer?.useRevealable.getState()[m];
+  if (!path) return [];
+  const opener = serviceRegistry.peek(FileOpenerService);
+  if (!opener) return [];
+  opener.loadRevealable(m);
+  const system = !useStore.getState().viewOnly && opener.useRevealable.getState()[m];
   const finder = useStore.getState().machines[m]?.info?.os === 'darwin';
   return [
     {
       label: t('menu.revealInExplorer'),
       icon: <FolderSearch />,
-      run: () => void resolveService(FileExplorerService).then((x) => x?.revealInExplorer(m, path)),
+      run: () => opener.revealInExplorer(m, path),
     },
     ...(system
       ? [
           {
             label: t(finder ? 'menu.revealInFinder' : 'menu.revealInFileManager'),
             icon: <FolderOpen />,
-            run: () => void explorer.revealInSystem(m, path),
+            run: () => void opener.revealInSystem(m, path),
           },
         ]
       : []),
@@ -466,12 +438,13 @@ export function surfaceMenu(o: {
   } else if (l?.kind === 'path') {
     const r = resolvePath(l.text, o.ctx);
     const name = r.path.split('/').pop() || r.path;
+    const opener = serviceRegistry.peek(FileOpenerService);
     out.push('sep', {
       label: t('link.menuPreview', { name }),
       icon: <Eye />,
       run: () =>
-        void (isPluginOn('files')
-          ? actions.openEditor(o.ctx.m, r.path, {
+        void (opener
+          ? opener.openEditor(o.ctx.m, r.path, {
               preview: true,
               line: r.line,
               col: r.col,
@@ -481,12 +454,16 @@ export function surfaceMenu(o: {
             })
           : actions.openPreview(o.ctx.m, r.path, o.ctx.pane)),
     });
-    if (!mediaExt.test(r.path) && isPluginOn('vscode'))
-      out.push({
-        label: t('link.menuCode', { name }),
-        icon: <CodeIcon />,
-        run: () => void actions.openInCode(o.ctx.m, r.path, r.line, r.col, o.ctx.pane),
-      });
+    out.push(
+      ...pluginMenuEntries('filePath', {
+        m: o.ctx.m,
+        path: r.path,
+        line: r.line,
+        col: r.col,
+        from: o.ctx.pane,
+        labelStyle: 'named',
+      }),
+    );
     if (canDownload(o.ctx.m))
       out.push({ label: t('link.menuDownload', { name }), icon: <Download />, run: () => void downloadPath(o.ctx.m, r.path) });
     out.push({ label: t('link.menuCopyPath'), icon: <Copy />, run: () => copyText(r.path) });
@@ -600,9 +577,7 @@ export function machineMenu(m: string): MenuEntry[] {
       : []),
     'sep',
     ...otherTerminalsItem(m),
-    ...(ready && isPluginOn('vscode')
-      ? [{ label: t('code.stopAsk', { machine: st.label ?? m }), icon: <Power />, run: () => void actions.stopCode(m) }]
-      : []),
+    ...pluginMenuEntries('machine', { m, label: st.label ?? m, ready }),
     // A machine followed ("Show Terminals") and not the one shown can be
     // left again: its workspaces leave the sidebar, its terminals run on.
     ...(terms.isSubscribed(m) && s.machineId !== m
@@ -841,17 +816,13 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
 function tabPlaceEntries(m: string, leaf: L.Leaf | null, pane: string): MenuEntry[] {
   if (!leaf) return [];
   const { path, directory } = panePlace(m, leaf, pane);
-  if (L.isPluginLeaf(leaf) && (path || paneView(leaf.view.plugin, leaf.view.kind).def?.menu)) return [];
+  const adapted = leafView(leaf);
+  if (adapted && path) return [];
   const dir = path ?? directory;
   const out: MenuEntry[] = [
     ...(dir ? [{ label: t(path ? 'menu.copyPath' : 'menu.copyDirectory'), icon: <Copy />, run: () => copyPath(dir) }] : []),
     ...revealItems(m, dir),
-    ...(L.isCodeLeaf(leaf) && isPluginOn('vscode')
-      ? [{ label: t('code.reload'), icon: <RotateCw />, run: () => actions.reloadCode(m, leaf.code.id) }]
-      : []),
-    ...(L.isTerminalLeaf(leaf) && isPluginOn('vscode') && directory
-      ? [{ label: t('command.code.open'), icon: <CodeIcon />, run: () => void actions.openCode(m, directory) }]
-      : []),
+    ...(L.isTerminalLeaf(leaf) ? pluginMenuEntries('terminalTab', { m, directory }) : []),
   ];
   return out.length ? [...out, 'sep'] : [];
 }
@@ -919,7 +890,7 @@ function workspacePlaceEntries(m: string, w: L.Workspace | undefined): MenuEntry
     'sep',
     { label: t('menu.copyDirectory'), icon: <Copy />, run: () => copyPath(dir) },
     ...revealItems(m, dir),
-    ...(isPluginOn('vscode') ? [{ label: t('command.code.open'), icon: <CodeIcon />, run: () => void actions.openCode(m, dir) }] : []),
+    ...pluginMenuEntries('workspace', { m, dir }),
   ];
 }
 

@@ -30,7 +30,6 @@ export const en = {
   'files.openChanges': 'Open Changes ({n} changed places)',
   'files.open': 'Open',
   'files.quickLook': 'Open Preview',
-  'files.openInCode': 'Open in VS Code',
   'files.openInDatabaseViewer': 'Open in Database Viewer',
   'files.openInTerminal': 'Open in Terminal',
   'files.cut': 'Cut',

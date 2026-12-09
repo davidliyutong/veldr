@@ -10,8 +10,6 @@ import {
   BotMessageSquare,
   Database,
   FileDiff,
-  FilePen,
-  Files,
   FileText,
   Gauge,
   GitBranch,
@@ -24,12 +22,10 @@ import {
   Network,
   PenTool,
   Sparkles,
-  StickyNote,
   TextSearch,
 } from 'lucide-react';
 import { actions, current } from '../actions';
 import { hostCaps } from '../host';
-import { avExt } from '../terminal/links';
 import { t } from '../i18n';
 import { useStore } from '../state/store';
 import * as L from '../term/layout';
@@ -38,7 +34,7 @@ import { lazyPlugin } from './lazy';
 import { NewTabGroup, type PluginDef } from './api';
 import { togglePanel } from '../components/RightBar';
 import { transfersPlugin } from './transfers';
-import { vscodePlugin } from './vscode';
+import { CODE_VIEW, CodeIcon, codePaneFolder, codePaneTitle, VSCODE_PLUGIN } from './vscode/view';
 import { agentsPlugin } from './agents';
 import { dictationAvailable } from './ai/available';
 import { browserMessage, openBrowserWebLink } from './browser/api';
@@ -46,9 +42,7 @@ import { appIconComponent } from './browser/appIcons';
 import { onWebAppsChange, resolveApp, useBrowserTabIndicator } from './browser/webApps';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './browser/view';
 import { parseGuiPath } from './gui/route';
-import { COMPARE_VIEW, compareTitle, EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './files/view';
-// The explorer's switches this browser sets over the settings, which their rows say before the panel loads.
-import './files/overrides';
+import { filesPlugin } from './files';
 import { WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PANEL, WHITEBOARD_PANEL_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './whiteboard/view';
 import { vaultMessage } from './vault/api';
 import { collabMessage } from './collab/api';
@@ -136,6 +130,39 @@ const guiPlugin = lazyPlugin(
   () => import('./gui').then((m) => m.guiPlugin),
 );
 
+const vscodePlugin = lazyPlugin(
+  {
+    id: VSCODE_PLUGIN,
+    title: 'plugins.vscode.title',
+    description: 'plugins.vscode.description',
+    icon: CodeIcon,
+    activationEvents: ['onStartupFinished', 'onService:vscode.editor'],
+    legacyLeafKind: 'code',
+    liveViews: true,
+    overlays: [{ id: 'vscode.layer' }],
+    headerActions: [{ id: 'vscode.terminal' }],
+    hasMenus: ['terminalPane', 'machine', 'workspace', 'terminalTab', 'filePath'],
+    hubEventTypes: ['bridge.send', 'bridge.download', 'bridge.focus', 'bridge.close', 'bridge.leave'],
+    settings: { section: 'codeServer', aliases: ['vscode'], keywords: ['vscode'] },
+    paneViews: {
+      [CODE_VIEW]: {
+        icon: CodeIcon,
+        title: codePaneTitle,
+        aboutTitle: () => t('code.title'),
+        path: (_m, v) => codePaneFolder(v),
+        directory: (_m, v) => codePaneFolder(v),
+      },
+    },
+    commands: {
+      'code.open': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      'code.diff': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      'code.gitGraph': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+    },
+    newTabItems: [{ id: 'code', title: 'plugins.vscode.title', icon: CodeIcon }],
+  },
+  () => import('./vscode').then((m) => m.vscodePlugin),
+);
+
 const browserPlugin = lazyPlugin(
   {
     id: BROWSER_PLUGIN,
@@ -180,39 +207,6 @@ const browserPlugin = lazyPlugin(
     onMessage: browserMessage,
   },
   () => import('./browser').then((m) => m.browserPlugin),
-);
-
-const filesPlugin = lazyPlugin(
-  {
-    id: FILES_PLUGIN,
-    title: 'files.title',
-    description: 'files.description',
-    icon: Files,
-    activationEvents: ['onService:files.decorations', 'onService:files.quickDiff', 'onService:files.explorer'],
-    settings: { section: 'files' },
-    panels: [{ id: 'files', title: 'files.title', icon: Files, command: 'view.panel.files' }],
-    paneViews: {
-      [EDITOR_VIEW]: {
-        icon: FilePen,
-        title: (_m, v) => baseName(typeof v.path === 'string' ? v.path : '') || 'editor',
-        path: (_m, v) => (typeof v.path === 'string' && v.path ? v.path : undefined),
-        directory: (_m, v) => (typeof v.path === 'string' && v.path ? parentOf(v.path) : undefined),
-        preview: (_m, v) => v.preview === true,
-        keepMounted: (v) => (avExt.test(String(v.path ?? '')) ? undefined : 'document'),
-      },
-      // A scratchpad (files/scratch.ts).
-      [SCRATCH_KIND]: { icon: StickyNote, title: () => t('files.scratch.title') },
-      // Two files compared (files/compare.ts).
-      [COMPARE_VIEW]: {
-        icon: FileDiff,
-        title: (_m, v) => compareTitle(v),
-        path: (_m, v) => (typeof v.right === 'string' && v.right) || undefined,
-        directory: (_m, v) => (typeof v.right === 'string' && v.right ? parentOf(v.right) : undefined),
-      },
-    },
-    newTabItems: [{ id: SCRATCH_KIND, title: 'files.scratch.title', icon: StickyNote, group: NewTabGroup.Notes }],
-  },
-  () => import('./files').then((m) => m.filesPlugin),
 );
 
 const searchPlugin = lazyPlugin(

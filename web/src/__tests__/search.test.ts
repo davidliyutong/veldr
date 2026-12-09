@@ -20,6 +20,7 @@ import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
 import { withPlugins } from './fixtures';
+import { FileExplorerService, serviceRegistry } from '../plugins/platform';
 import { filesPlugin } from '../plugins/files';
 import { searchPlugin } from '../plugins/search';
 import { vscodePlugin } from '../plugins/vscode';
@@ -301,6 +302,9 @@ describe('the panel', () => {
       },
     });
     await act(async () => root.render(inPanel(SearchPanel)));
+    await act(async () => {
+      await vi.waitFor(() => expect(serviceRegistry.peek(FileExplorerService)).toBeDefined());
+    });
 
     // FindTarget focuses and selects query input when focus is inside the search panel.
     const resultsEl = host.querySelector<HTMLElement>('.search-results')!;

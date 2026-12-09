@@ -23,6 +23,7 @@ import { useDialog } from '../../../dialog';
 import { setLocale, t } from '../../../i18n';
 import { actions } from '../../../actions';
 import { definePlugins } from '../../registry';
+import { filesPlugin } from '../../files';
 import { stubPlugin, withPlugins } from '../../../__tests__/fixtures';
 import { inPanel } from '../../../__tests__/inPanel';
 import { collabMessage, useCollab, type CollabSession } from '../api';
@@ -32,9 +33,7 @@ import { CollabOverlays } from '../Approvals';
 
 const chatStub = stubPlugin('chat', { viewStatus: { openTarget } as never });
 const browserStub = stubPlugin('browser', { openPage } as never);
-const filesStub = stubPlugin('files');
-
-withPlugins([chatStub, browserStub, filesStub]);
+withPlugins([chatStub, browserStub, filesPlugin]);
 
 const flush = async () => {
   for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));

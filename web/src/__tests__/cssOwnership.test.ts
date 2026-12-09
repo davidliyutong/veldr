@@ -357,6 +357,7 @@ describe('stylesheets', () => {
       databases: ['db-'],
       files: ['qd-'],
       transfers: ['transfer-'],
+      vscode: ['code-'],
     };
 
     const coreClasses = new Set<string>();

@@ -10,7 +10,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { host } from '../../host';
 import { nativeViewsFor } from '../../lib/nativeViews';
-import { markNativeLoaded, slotElement, useFrames, type Frame } from '../../codeFrames';
+import { markNativeLoaded, slotElement, useFrames, type Frame } from './frames';
 
 /** Mounts and places a single isolated-origin VS Code `WebContentsView` for
  * `frame` without rendering any DOM element. */

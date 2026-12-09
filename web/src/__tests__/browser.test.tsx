@@ -23,9 +23,14 @@ import { besideFloat, flushNativeViews, resetNativeViews } from '../lib/nativeVi
 import { ToastList } from '../App';
 import { forwardGranted } from '../plugins/browser/api';
 import { useWebApps } from '../plugins/browser/webApps';
-import { CodeLayer, CodeSlot } from '../components/CodeLayer';
-import { focusedFrame as focusedCodeFrame, resetFrames as resetCodeFrames, useFrames as useCodeFrames, windowFocused } from '../codeFrames';
-import { sendingFrame } from '../lib/bridge';
+import { CodeLayer, CodeSlot } from '../plugins/vscode/CodeLayer';
+import {
+  focusedFrame as focusedCodeFrame,
+  resetFrames as resetCodeFrames,
+  useFrames as useCodeFrames,
+  windowFocused,
+} from '../plugins/vscode/frames';
+import { sendingFrame } from '../plugins/vscode/bridge';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
 import { FakeHub, settle } from './fakeTerms';

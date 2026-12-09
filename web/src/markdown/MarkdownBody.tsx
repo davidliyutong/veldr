@@ -361,8 +361,8 @@ function openPathContextMenu(
 function explorerEntries(base: MarkdownBase | undefined, path: string, have: readonly MenuEntry[]): MenuEntry[] {
   const explorer = base?.m ? serviceRegistry.peek(FileExplorerService) : undefined;
   if (!explorer || !base) return [];
-  const taken = new Set([t('files.open'), ...have.flatMap((e) => (e === 'sep' ? [] : [e.label]))]);
-  return explorer.fileMenuEntries(base.m, [path], { root: base.dir }).filter((e) => e === 'sep' || !taken.has(e.label));
+  const taken = new Set(have.flatMap((e) => (e === 'sep' ? [] : [e.label])));
+  return explorer.fileMenuEntries(base.m, [path], { root: base.dir, omitOpen: true }).filter((e) => e === 'sep' || !taken.has(e.label));
 }
 
 function linkifyProseString(

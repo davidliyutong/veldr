@@ -353,6 +353,12 @@ describe('6-domain settings IA helpers', () => {
         icon: () => null,
         settings: { section: 'browser', aliases: ['webapps', 'webApps'] },
       },
+      {
+        id: 'vscode',
+        title: 'plugins.vscode.title',
+        icon: () => null,
+        settings: { section: 'codeServer', aliases: ['vscode'] },
+      },
     ]);
     try {
       expect(resolveSettingsPage('webapps')).toBe('browser');

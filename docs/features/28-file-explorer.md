@@ -50,12 +50,23 @@ After a rename or a move (and their Undo), editors, previews, compare panes and 
 
 **Select for Compare** and **Compare with Selected** (or two files selected together) open a read-only diff of two files of one machine, shown as the Git plugin's diffs are by reading its `git.diff*` settings by name, since no plugin imports another. Rejected: editable sides, which would make a second editor of a file beside its own with its own save and conflicts; the file's editor is one click away.
 
+### Eager shell with three-tier lazy loading
+
+Clicking a file path in a terminal or chat must open its editor pane synchronously on frame 0 rather than stalling on a lazy plugin download, and clicking a folder path must check `stat` without loading the explorer panel. Rather than wrapping `files` in `lazyPlugin`, `web/src/plugins/files/index.ts` registers a lightweight eager shell and splits its runtime into three tiers:
+
+1. **Eager opener (`FileOpenerService`)**: synchronous layout mutation for editor panes and lightweight `stat`-only folder opening, with zero static imports of Monaco, explorer/editor UI, file watching, or stylesheets.
+2. **Lazy watch (`FileWatchService`)**: loaded on demand via `onServiceRequest` (only `gone.ts`) when a preview, editor, or collaborator follows a path or shows gone-file state.
+3. **Lazy explorer and decorations (`FileExplorerService`, `FileDecorationsService`, `QuickDiffService`)**: loaded via `onServiceRequest` or when the panel/editor mounts, firing `onView:files` only then so Git stays lazy until the explorer is actually opened.
+
+Rejected: wrapping `files` in `lazyPlugin`, which added async first-click latency to terminal and chat links; eagerly loading explorer services, which pulled tree operations and Git onto startup.
+
 ### Monaco, colored by Shiki
 
 Monaco loads on first use with the JSON, CSS and HTML services; TypeScript's is left out, being larger than the rest together. CodeMirror was rejected because the Git plugin's diffs want Monaco's diff editor. Code colors come from Shiki's TextMate grammars (`web/src/highlight`, shared with diffs, previews and Markdown) with the design tokens' syntax colors ([24](24-design-tokens.md)); Monaco's Monarch grammars cover too few languages (no Makefile, TOML, `.env`). Monaco normalizes mixed line endings, so `git.mixedLineEndings` chooses to keep each line's ending, unify them, or open such files read-only. Editors use the app's context menu instead of Monaco's (`web/src/plugins/monacoMenu.tsx`), which opened under an open sidebar and named its items in English.
 
 ## Invariants
 
+- `web/src/plugins/files/index.ts` and `opener.ts` must never statically import Monaco, `FilesPanel`, `EditorPane`, `ComparePane`, `ScratchPane`, `PropertiesDialog`, `ops`, `tree`, `upload`, `gone`, `files.css`, or Markdown rendering (`web/src/__tests__/plugins.test.ts` enforces the static import closure and synchronous frame-0 layout mutation).
 - Never `setValue` a Monaco model that shows text: it drops the undo history. A model's URI is the file's (`file://<path>?m=<machine>`), so undo history outlives the pane.
 - Panes (`.pane` in `web/src/styles/workspace.css`) have style containment only: layout or paint containment would make each pane the containing block of Monaco's fixed hover and suggestion widgets, misplacing them and cutting them at the pane's edges.
 - Every change is a mutating plugin route, refused below `operate` and audited as `files.<action>`.

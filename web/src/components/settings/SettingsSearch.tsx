@@ -92,10 +92,7 @@ export function searchPages(
     const label = resolveNavLabel(p.id, labelCtx);
     const domain = t(DOMAIN_LABEL_KEYS[p.domain]);
     const pluginKeywords = pluginSettingsKeywords(p.id, plugins);
-    const keywords = [
-      ...(p.id === KEYS_PAGE ? ['shortcuts', 'keybindings'] : p.id === 'codeServer' && !pluginKeywords.length ? ['vscode'] : []),
-      ...pluginKeywords,
-    ];
+    const keywords = [...(p.id === KEYS_PAGE ? ['shortcuts', 'keybindings'] : []), ...pluginKeywords];
     if (matchesText([label, p.id, domain, ...keywords], query))
       out.push({ key: p.id, page: p.id, label, crumb: domain, titled: matchesText([label], query), rank });
     for (const item of itemsOfPage(p, plugins)) {

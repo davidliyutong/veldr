@@ -608,12 +608,6 @@
   height: var(--ic-sm);
   margin-right: -2px;
 }
-.pane-header .code-icon {
-  color: var(--fg-dim);
-}
-.pane-header.focused .code-icon {
-  color: var(--fg);
-}
 .pane-title.editable {
   cursor: text;
   border-radius: var(--radius-sm);
@@ -762,7 +756,6 @@
 @container (max-width: 26rem) {
   .pane-header .pane-agent,
   .pane-header .chat-agent,
-  .pane-header .pane-actions .code,
   .pane-header .pane-plugin-actions:not(:has(.pane-plugin-pinned)),
   .pane-header .pane-plugin-actions > :not(.pane-plugin-pinned) {
     display: none;

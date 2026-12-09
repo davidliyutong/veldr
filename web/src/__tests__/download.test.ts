@@ -13,6 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { MenuEntry, MenuItem } from '../contextMenu';
 import { t } from '../i18n';
 import { vscodePlugin } from '../plugins/vscode';
+import { bridgeDownload } from '../plugins/vscode/bridgeHandlers';
 import { vscodeOn } from './fakeSettings';
 import { withPlugins } from './fixtures';
 
@@ -269,10 +270,10 @@ describe('download chooser', () => {
 describe('VS Code explorer', () => {
   it('downloads on the page with the focus only', () => {
     const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
-    download.bridgeDownload('gpu', ['/srv/a', '/srv/b']);
+    bridgeDownload('gpu', ['/srv/a', '/srv/b']);
     expect(clicked).toEqual([]);
     focus.mockReturnValue(true);
-    download.bridgeDownload('gpu', ['/srv/a', '/srv/b']);
+    bridgeDownload('gpu', ['/srv/a', '/srv/b']);
     expect(clicked.map(query)).toEqual([['/srv/a', '/srv/b']]);
     focus.mockRestore();
   });

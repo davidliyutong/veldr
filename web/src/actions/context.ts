@@ -1,7 +1,7 @@
 // Shared layout, focus, history, title, and undo helpers for user-level actions.
 
 import * as L from '../term/layout';
-import { describeView } from '../plugins/registry';
+import { describeView, leafView } from '../plugins/registry';
 import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../detachedWindow';
 import type { TerminalRecord } from '../term/protocol';
 import { terms, useTerms } from '../state/terms';
@@ -150,12 +150,13 @@ export function dirname(p: string) {
 }
 
 /** The directory a pane works in: a terminal's (its foreground program's),
- * a VS Code pane's folder, a preview's file's directory. */
+ * a plugin or legacy-adapted pane's directory, or a preview's file's directory. */
 export function paneDirectory(m: string, leaf: L.Leaf | null | undefined): string | undefined {
   if (!leaf) return undefined;
   if (L.isTerminalLeaf(leaf)) return terms.directory(m, leaf.terminal);
+  const view = leafView(leaf);
+  if (view) return describeView(m, view).directory;
   if (L.isCodeLeaf(leaf)) return leaf.code.folder || undefined;
-  if (L.isPluginLeaf(leaf)) return describeView(m, leaf.view).directory;
   return L.isPreviewLeaf(leaf) ? dirname(leaf.preview.path) : undefined;
 }
 
@@ -372,24 +373,26 @@ export function workspaceTitle(m: string, ws: L.Workspace): string {
   const home = useStore.getState().machines[m]?.info?.home;
   if (ws.cwd.trim()) return L.workspaceTitle(ws, home);
   const leaf = L.soleLeaf(ws) ?? L.focusedLeaf(ws);
+  const view = leaf ? leafView(leaf) : undefined;
   const dir = !leaf
     ? undefined
-    : L.isCodeLeaf(leaf)
-      ? leaf.code.folder
-      : L.isTerminalLeaf(leaf)
-        ? terms.directory(m, leaf.terminal)
-        : L.isPluginLeaf(leaf)
-          ? describeView(m, leaf.view).directory
+    : view
+      ? describeView(m, view).directory
+      : L.isCodeLeaf(leaf)
+        ? leaf.code.folder
+        : L.isTerminalLeaf(leaf)
+          ? terms.directory(m, leaf.terminal)
           : undefined;
   return L.workspaceTitle(ws, home, dir);
 }
 
-/** A pane's title: a terminal's (terminalTitle), a VS Code pane's folder
- * name, a preview's file name. */
+/** A pane's title: a terminal's (terminalTitle), a plugin or adapted pane's
+ * title, or a preview's file name. */
 export function paneTitle(m: string, leaf: L.Leaf | null, key: string, records?: Record<string, TerminalRecord>): string {
+  const view = leaf ? leafView(leaf) : undefined;
+  if (view) return describeView(m, view).title;
   if (leaf && L.isCodeLeaf(leaf)) return L.folderName(leaf.code.folder, useStore.getState().machines[m]?.info?.home);
   if (leaf && L.isPreviewLeaf(leaf)) return leaf.preview.path.split('/').pop() || leaf.preview.path;
-  if (leaf && L.isPluginLeaf(leaf)) return describeView(m, leaf.view).title;
   return terminalTitle(records ? records[key] : terms.terminal(m, key), key);
 }
 

@@ -1,15 +1,23 @@
 // VS Code panes: mounts isolated-origin native Electron `WebContentsView`
 // instances via `NativeCodeFrame` with rAF sync, `[data-float]` occlusion,
-// and `host().vscode.onFocus` focus reporting.
+// and `host().vscode.onFocus` focus reporting, plus its pane header and
+// terminal header actions.
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
-import { Power } from 'lucide-react';
-import { useStore } from '../state/store';
-import { useTerms } from '../state/terms';
-import { registerPane } from '../state/panes';
-import { host } from '../host';
-import { nudgeNativeViews } from '../lib/nativeViews';
-import * as L from '../term/layout';
+import { FileDiff, GitGraph, Power, RotateCw } from 'lucide-react';
+import { useStore } from '../../state/store';
+import { terms, useTerms } from '../../state/terms';
+import { registerPane } from '../../state/panes';
+import { host } from '../../host';
+import { nudgeNativeViews } from '../../lib/nativeViews';
+import * as L from '../../term/layout';
+import { t } from '../../i18n';
+import { withKey } from '../../keymap';
+import { PanePath } from '../../components/PaneHeader';
+import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../detachedWindow';
+import type { PaneHeaderViewProps, TerminalHeaderProps } from '../api';
+import { isPluginOn } from '../registry';
+import { openCode, openDiff, openGitGraph, reloadCode } from './actions';
 import {
   focusFrame,
   forgetNativeFrames,
@@ -21,11 +29,10 @@ import {
   showSlot,
   useFrames,
   type Frame,
-} from '../codeFrames';
-import { t } from '../i18n';
-import { setPluginSwitch, usePluginOn } from '../plugins/registry';
-import { NativeCodeFrame } from '../plugins/vscode/native';
-import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../detachedWindow';
+} from './frames';
+import { NativeCodeFrame } from './native';
+import { CodeIcon, codePaneFolder, codePaneTitle, VSCODE_PLUGIN } from './view';
+import './vscode.css';
 
 type Machines = ReturnType<typeof useStore.getState>['machines'];
 let usableOf: { machines?: Machines; list: string } = { list: '' };
@@ -68,17 +75,36 @@ function codeViewsOfLayouts(s: { machines: Layouts }): string {
   return viewsOf.list;
 }
 
-/** Why a machine's VS Code panes show no VS Code: the VS Code plugin off,
- * view only, the machine disabled, or code-server stopped from this
- * page. */
-export type CodeOff = 'plugin' | 'viewOnly' | 'disabled' | 'stopped';
+/** Destroys all live native VS Code views owned by this window (hiding frames
+ * detached into another window while the plugin remains enabled) and clears
+ * frame state. */
+export function destroyLiveFrames() {
+  const cur = useFrames.getState().frames;
+  const records = useDetachedTabs.getState().records;
+  const det = isDetachedWindow();
+  const keepDetached = !det && isPluginOn(VSCODE_PLUGIN);
+  const v = host().vscode;
+  for (const [k, fr] of Object.entries(cur)) {
+    if (keepDetached && detachedRecordForPane(fr.m, L.codeKey(fr.id), records)) {
+      v.place(k, null);
+    } else {
+      v.destroy(k);
+    }
+  }
+  forgetNativeFrames({});
+  useFrames.setState({ frames: {}, nativeFocused: undefined });
+}
+
+/** Why a machine's VS Code panes show no VS Code: view only, the machine
+ * disabled, or code-server stopped from this page (disabled-plugin panes are
+ * handled generically by PluginPane). */
+export type CodeOff = 'viewOnly' | 'disabled' | 'stopped';
 
 export function useCodeOff(m: string): CodeOff | undefined {
-  const on = usePluginOn('vscode');
   const viewOnly = useStore((s) => s.viewOnly);
   const disabled = useStore((s) => s.machines[m]?.status === 'disabled');
   const stopped = useFrames((s) => !!s.stopped[m]);
-  return !on ? 'plugin' : viewOnly ? 'viewOnly' : disabled ? 'disabled' : stopped ? 'stopped' : undefined;
+  return viewOnly ? 'viewOnly' : disabled ? 'disabled' : stopped ? 'stopped' : undefined;
 }
 
 /** The VS Code panes' layer: isolated native WebContentsView coordinator; once per page. */
@@ -87,7 +113,6 @@ export const CodeLayer = memo(function CodeLayer() {
   const shown = useFrames((s) => s.shown);
   const stopped = useFrames((s) => s.stopped);
   const viewOnly = useStore((s) => s.viewOnly);
-  const on = usePluginOn('vscode');
   const usableList = useStore(usableMachines);
   const viewsList = useTerms(codeViewsOfLayouts);
   const usable = useMemo(() => new Set(usableList ? usableList.split('\n') : []), [usableList]);
@@ -96,9 +121,8 @@ export const CodeLayer = memo(function CodeLayer() {
   const detachedWin = isDetachedWindow();
 
   useEffect(() => {
-    // Disabled and removed machines have no code-server, nor any with the
-    // plugin off.
-    const off = (m: string) => !on || viewOnly || !usable.has(m) || !!stopped[m];
+    // Disabled and removed machines have no code-server.
+    const off = (m: string) => viewOnly || !usable.has(m) || !!stopped[m];
     const isDetached = (fr: Frame) => !detachedWin && !!detachedRecordForPane(fr.m, L.codeKey(fr.id), detachedRecords);
     // A view is alive while its machine's layout holds it and it has not moved
     // to a detached window; unknown while that layout is not read (away).
@@ -123,7 +147,10 @@ export const CodeLayer = memo(function CodeLayer() {
       forgetNativeFrames(next);
       useFrames.setState({ frames: next });
     }
-  }, [shown, stopped, viewOnly, usable, views, on, detachedRecords, detachedWin]);
+  }, [shown, stopped, viewOnly, usable, views, detachedRecords, detachedWin]);
+
+  // With the plugin turned off or unmounted, destroy live native views and clear state.
+  useEffect(() => destroyLiveFrames, []);
 
   // Subscribe to main-process focus events so bridge window matching works
   // across isolated renderer processes.
@@ -149,18 +176,24 @@ export const CodeLayer = memo(function CodeLayer() {
 });
 
 /** The body of a VS Code pane on screen: the layer places the pane's
- * window over it, or it says why there is none. */
-export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; pane: string; view: L.CodeView }) {
+ * window over it, or it says why there is none. Accepts both adapted
+ * PluginView props (via PluginPane) and direct CodeView props (in tests). */
+export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; pane: string; view: L.PluginView | L.CodeView }) {
   const ref = useRef<HTMLDivElement>(null);
   const off = useCodeOff(m);
   const k = frameKey(m, view.id);
-  const folder = view.folder;
+  const folder = typeof view.folder === 'string' ? view.folder : '';
   useLayoutEffect(() => (off ? undefined : showSlot({ m, id: view.id, folder }, ref.current!)), [m, view.id, folder, off]);
   // The pane may have moved without changing its size.
   useLayoutEffect(() => {
     if (ref.current) nudgeNativeViews(ref.current.ownerDocument);
   });
-  useEffect(() => registerPane(m, pane, { focus: () => focusFrame(k) }), [m, pane, k]);
+  // Inside PluginPane, PaneViewDef.focus delegates focus to focusFrame(k);
+  // keep direct registerPane only when CodeSlot is mounted standalone.
+  useEffect(() => {
+    if (ref.current?.closest('.plugin-pane')) return;
+    return registerPane(m, pane, { focus: () => focusFrame(k) });
+  }, [m, pane, k]);
   return (
     <div className="code-slot" ref={ref} data-frame={k}>
       {off && <CodeOffNote m={m} off={off} />}
@@ -168,20 +201,67 @@ export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; p
   );
 });
 
+/** Custom header for VS Code panes (PaneViewDef.header): icon, folder name,
+ * clickable folder path, and reload button. */
+export function CodePaneHeader({ m, view, home }: PaneHeaderViewProps) {
+  const viewOnly = useStore((s) => s.viewOnly);
+  const machine = useStore((s) => s.machines[m]?.label ?? m);
+  const folder = codePaneFolder(view) ?? '';
+  return (
+    <>
+      <CodeIcon className="pane-kind" />
+      <span className="pane-title" title={t('code.paneTitle', { machine, folder: folder || '~' })}>
+        {codePaneTitle(m, view)}
+      </span>
+      <PanePath m={m} path={folder} isDir home={home} />
+      {!viewOnly && (
+        <span className="pane-plugin-actions" onMouseDown={(e) => (e.target as HTMLElement).closest('button') && e.preventDefault()}>
+          <button tabIndex={-1} title={t('code.reload')} aria-label={t('code.reload')} onClick={() => reloadCode(m, view.id)}>
+            <RotateCw />
+          </button>
+        </span>
+      )}
+    </>
+  );
+}
+
+/** Terminal header action buttons contributed by VS Code (open folder, diff, Git Graph). */
+export function VscodeHeaderActions({ m, terminal }: TerminalHeaderProps) {
+  const viewOnly = useStore((s) => s.viewOnly);
+  if (viewOnly) return null;
+  return (
+    <>
+      <button
+        tabIndex={-1}
+        title={withKey(t('command.code.open'), 'code.open')}
+        aria-label={t('command.code.open')}
+        onClick={() => void openCode(m, terms.directory(m, terminal))}
+      >
+        <CodeIcon />
+      </button>
+      <button
+        tabIndex={-1}
+        title={withKey(t('command.code.diff'), 'code.diff')}
+        aria-label={t('command.code.diff')}
+        onClick={() => void openDiff(m, terms.directory(m, terminal), terminal)}
+      >
+        <FileDiff />
+      </button>
+      <button
+        tabIndex={-1}
+        title={withKey(t('command.code.gitGraph'), 'code.gitGraph')}
+        aria-label={t('command.code.gitGraph')}
+        onClick={() => void openGitGraph(m, terms.directory(m, terminal), terminal)}
+      >
+        <GitGraph />
+      </button>
+      <span className="sep" />
+    </>
+  );
+}
+
 function CodeOffNote({ m, off }: { m: string; off: CodeOff }) {
   const label = useStore((s) => s.machines[m]?.label ?? m);
-  const viewOnly = useStore((s) => s.viewOnly);
-  if (off === 'plugin')
-    return (
-      <div className="code-off">
-        <span>{t('code.pluginOff')}</span>
-        {!viewOnly && (
-          <button onClick={() => void setPluginSwitch('vscode', true)}>
-            <Power /> {t('code.pluginTurnOn')}
-          </button>
-        )}
-      </div>
-    );
   if (off === 'stopped')
     return (
       <div className="code-off">

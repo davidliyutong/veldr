@@ -11,6 +11,7 @@ import {
   ensurePluginLoaded,
   findPanel,
   isPluginPending,
+  leafView,
   paneView,
   PANEL_VIEW,
   setPluginSwitch,
@@ -18,11 +19,10 @@ import {
   usePluginList,
   useViewsOf,
 } from '../plugins/registry';
-import type { PluginDef } from '../plugins/api';
+import { FileWatchService, useService, type FileWatchApi } from '../plugins/platform';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
 import { ErrorState, LoadingState } from '../ui/States';
-import { CodeIcon } from './icons';
 import { PluginBoundary } from './PluginBoundary';
 
 /** A plugin's name as the user reads it (its id when it has none). */
@@ -52,10 +52,18 @@ export const PluginPane = memo(function PluginPane({
   useActivePlugins();
   const viewOnly = useStore((s) => s.viewOnly);
   const { def, on } = paneView(view.plugin, view.kind);
+  const viewRef = useRef(view);
+  viewRef.current = view;
   useEffect(
     () =>
       registerPane(m, pane, {
         focus: () => {
+          const cur = viewRef.current;
+          const { def: curDef, on: curOn } = paneView(cur.plugin, cur.kind);
+          if (curOn && curDef?.focus) {
+            curDef.focus(m, pane, cur);
+            return;
+          }
           const el = ref.current;
           (el?.querySelector<HTMLElement>('[data-autofocus]') ?? el)?.focus();
         },
@@ -137,36 +145,18 @@ export function ViewTitle(p: TitleProps & { view: L.PluginView }) {
   );
 }
 
-/** The plugin that is on with what has looks for (PluginDef.useFileGone,
- * followFile), re-rendered when plugins are turned on or off. Triggers
- * loading the lazy files plugin when a preview pane mounts before the Files
- * panel or an editor has loaded it. */
-function useFileSource(has: (p: PluginDef) => boolean): PluginDef | undefined {
-  const active = useActivePlugins();
-  const source = active.find(has);
-  const pendingFiles = !source && active.some((x) => x.id === 'files' && isPluginPending('files'));
-  useEffect(() => {
-    if (pendingFiles) void ensurePluginLoaded('files').catch((err) => console.warn('plugin files: failed to load', err));
-  }, [pendingFiles]);
-  return source;
-}
-
-const useFileGoneSource = () => useFileSource((x) => !!x.useFileGone);
-
-/** How the app's panes follow a file they show: the followFile of the
- * plugin that is on with one (the file explorer's); undefined with none. */
-export function useFollowFile(): PluginDef['followFile'] {
-  return useFileSource((x) => !!x.followFile)?.followFile;
+/** How the app's panes follow a file they show (FileWatchService); undefined
+ * when the service is absent or still loading lazily. */
+export function useFollowFile(): FileWatchApi['followFile'] | undefined {
+  return useService(FileWatchService)?.followFile;
 }
 
 /** The title of an app's pane that shows a file of machine m (a preview)
- * in its header or tab: struck through while the file is gone, as the
- * plugin that knows says (PluginDef.useFileGone), its tooltip then saying
- * so; plain with no such plugin on. */
+ * in its header or tab: struck through while the file is gone (FileWatchService),
+ * its tooltip then saying so; plain while the service is absent. */
 export function FileTitle(p: TitleProps & { path: string }) {
-  const source = useFileGoneSource();
-  const use = source?.useFileGone;
-  if (use) return <GoneTitle key={source.id} {...p} useGone={() => use(p.m, p.path)} />;
+  const watch = useService(FileWatchService);
+  if (watch) return <GoneTitle {...p} useGone={() => watch.useFileGoneLabel(p.m, p.path)} />;
   return (
     <span className={p.className} title={p.tooltip()}>
       {p.children}
@@ -177,9 +167,8 @@ export function FileTitle(p: TitleProps & { path: string }) {
 /** Calls onBack when the file at path of machine m, gone (as FileTitle
  * marks it), is there again: a pane that shows it loads it again. */
 export function FileBack({ m, path, onBack }: { m: string; path: string; onBack(): void }) {
-  const source = useFileGoneSource();
-  const use = source?.useFileGone;
-  return use ? <GoneWatch key={source.id} useGone={() => use(m, path)} onBack={onBack} /> : null;
+  const watch = useService(FileWatchService);
+  return watch ? <GoneWatch useGone={() => watch.useFileGoneLabel(m, path)} onBack={onBack} /> : null;
 }
 
 function GoneWatch({ useGone, onBack }: { useGone(): string | undefined; onBack(): void }) {
@@ -211,9 +200,8 @@ export function LeafIcon({ m, leaf, className }: { m: string; leaf: L.Leaf; clas
 }
 
 function leafIcon(m: string, leaf: L.Leaf) {
-  if (L.isCodeLeaf(leaf)) return CodeIcon;
-  if (!L.isPluginLeaf(leaf)) return Eye;
-  const v = leaf.view;
+  const v = leafView(leaf);
+  if (!v) return Eye;
   const def = paneView(v.plugin, v.kind).def;
   return (v.kind === PANEL_VIEW ? findPanel(v.plugin, v.panel)?.icon : undefined) ?? def?.iconFor?.(m, v) ?? def?.icon ?? Puzzle;
 }

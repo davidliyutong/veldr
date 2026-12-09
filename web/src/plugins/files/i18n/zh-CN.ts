@@ -28,7 +28,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'files.openChanges': '打开更改（{n} 处修改）',
   'files.open': '打开',
   'files.quickLook': '预览',
-  'files.openInCode': '在 VS Code 中打开',
   'files.openInDatabaseViewer': '在数据库查看器中打开',
   'files.openInTerminal': '在终端中打开',
   'files.cut': '剪切',

@@ -370,6 +370,48 @@ describe('string-level plugin boundaries (P3 #9)', () => {
     ]);
   });
 
+  it('enforces PLUGIN_EXTRA_I18N_PREFIXES (vscode code.*) outside the owning plugin', () => {
+    const root = makeRepo({
+      'web/src/plugins/vscode/i18n/en.ts': "export const en = { 'code.title': 'VS Code', 'code.reload': 'Reload' } as const;\n",
+      'web/src/plugins/vscode/CodeLayer.tsx': "import { t } from '../../i18n';\nexport const ok = t('code.title');\n",
+      'web/src/components/Workspace.tsx': "import { t } from '../i18n';\nexport const leak = t('code.title');\n",
+    });
+
+    const report = checkPluginI18nBoundaries(root, new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.value}`)).toEqual(['web/src/components/Workspace.tsx:2 -> code.title']);
+  });
+
+  it('flags plugin-owned CSS selectors leaked into core styles/ while allowing THEME_OVERRIDE_SHEETS', () => {
+    const root = makeRepo({
+      'web/src/plugins/vscode/vscode.css': '.code-layer { display: block; }\n',
+      'web/src/styles/panes.css': '.preview { display: flex; }\n.code-slot { position: relative; }\n',
+      'web/src/styles/material.css': '.code-slot { background: red; }\n',
+    });
+
+    const report = checkPluginCssBoundaries(root, new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.value}`)).toEqual(['web/src/styles/panes.css:2 -> code-slot']);
+  });
+
+  it('flags .id === plugin and switch(page|plugin|id) cases without flagging target.kind switches', () => {
+    const root = makeRepo({
+      'web/src/plugins/vscode/index.ts': "export const id = 'vscode';\n",
+      'web/src/plugins/chat/index.ts': "export const id = 'chat';\n",
+      'web/src/components/Settings.tsx': [
+        "export const a = p.id === 'vscode';",
+        "export const b = 'vscode' !== p.id;",
+        "export function f(page: string) { switch (page) { case 'vscode': return 'codeServer'; default: return page; } }",
+        "export function g(target: { kind: string }) { switch (target.kind) { case 'chat': return 1; default: return 0; } }",
+      ].join('\n'),
+    });
+
+    const report = checkCorePluginIds(root, new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.plugin}`)).toEqual([
+      'web/src/components/Settings.tsx:1 -> vscode',
+      'web/src/components/Settings.tsx:2 -> vscode',
+      'web/src/components/Settings.tsx:3 -> vscode',
+    ]);
+  });
+
   it('passes all string-level plugin boundary checks on the live repository with zero leaks in Workspace/TerminalPreviewCurtain/selectionScope', () => {
     const i18n = checkPluginI18nBoundaries(REPO_ROOT);
     const css = checkPluginCssBoundaries(REPO_ROOT);

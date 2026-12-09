@@ -20,8 +20,7 @@ import { useStore } from '../state/store';
 import type { MachineState, MachineStatus } from '../lib/machine';
 import { t } from '../i18n';
 import { settle } from './fakeTerms';
-import { definePlugins } from '../plugins/registry';
-import type { PluginDef } from '../plugins/api';
+import { FileWatchService, serviceRegistry } from '../plugins/platform';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -100,17 +99,17 @@ describe('PreviewPane binary transition', () => {
 
   // A text file shown again is shown at once and only asked whether it
   // changed (If-None-Match: 304); a change the pane follows
-  // (PluginDef.followFile) loads it again.
+  // (FileWatchService.followFile) loads it again.
   it('asks whether a text shown again changed, and loads it again when it does', async () => {
     let listener: ((s: { exists: boolean; size: number; mtime: number }) => void) | undefined;
-    definePlugins([
-      {
-        id: 'watcher',
-        title: 'watcher',
-        enableSetting: null,
-        followFile: ((_m: string, _p: string, l: typeof listener) => ((listener = l), () => {})) as PluginDef['followFile'],
-      } as unknown as PluginDef,
-    ]);
+    const disposeWatch = serviceRegistry.provide(FileWatchService, {
+      followFile: (_m, _p, l) => {
+        listener = l;
+        return () => {};
+      },
+      useFileGone: () => false,
+      useFileGoneLabel: () => undefined,
+    });
     let file = { text: 'one', mtime: 1 };
     const asked: Array<string | undefined> = [];
     vi.stubGlobal(
@@ -142,7 +141,7 @@ describe('PreviewPane binary transition', () => {
       expect(host.textContent).toContain('two!');
       expect(asked).toHaveLength(3);
     } finally {
-      await act(async () => definePlugins([]));
+      await act(async () => disposeWatch.dispose());
     }
   });
 

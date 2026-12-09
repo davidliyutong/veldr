@@ -4,11 +4,11 @@
 // names the window when it knows it (codeFrames.ts), asks for a fresh one
 // for an iframe it has just made, and the hub goes by folder otherwise.
 
-import { useTerms, type MachineTerms } from '../state/terms';
-import * as L from '../term/layout';
-import { bindWindow, frameKey, frameOfWindow, framesShowing, hasWindowFocus, useFrames, windowFocused } from '../codeFrames';
-import { agentOf, agentStatus } from './machine';
-import { answer, jsonInit, request } from './api';
+import { useTerms, type MachineTerms } from '../../state/terms';
+import * as L from '../../term/layout';
+import { bindWindow, frameKey, frameOfWindow, framesShowing, hasWindowFocus, useFrames, windowFocused } from './frames';
+import { agentOf, agentStatus } from '../../lib/machine';
+import { answer, jsonInit, request } from '../../lib/api';
 
 export interface BridgeCommand {
   cmd: 'openFile' | 'openDiff' | 'gitGraph' | 'openMedia' | 'reveal';
@@ -76,6 +76,11 @@ export function noteFocusedTerminal(m: string, layout: L.Layout) {
   const ws = L.selectedWorkspace(layout);
   const terminal = L.focusedTerminal(layout);
   if (ws && terminal) lastTerminals.set(`${m}|${ws.id}`, terminal);
+}
+
+/** Clears remembered per-workspace terminals (called on plugin deactivation). */
+export function resetBridgeState(): void {
+  lastTerminals.clear();
 }
 
 /** The agent text goes to among some: one waiting for input (idle or done),

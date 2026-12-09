@@ -32,8 +32,7 @@ import {
   type Status,
 } from '../../ui';
 import type { PluginSettingsProps } from '../api';
-import { FileExplorerService, serviceRegistry } from '../platform';
-import { isPluginOn } from '../registry';
+import { FileOpenerService, serviceRegistry } from '../platform';
 import { ChatFailure, chatApi, reasonText } from './api';
 import { stateLabel } from './ChatHeader';
 import { agentName, kindIcon, openChat } from './ops';
@@ -46,14 +45,14 @@ const errorText = (e: unknown) => (e instanceof ChatFailure ? reasonText(e) : e 
  * while the File Explorer is on. */
 function folderEntries(m: string, cwd: string): MenuEntry[] {
   const out: MenuEntry[] = [{ label: t('chat.manage.copyFolder'), icon: <Copy />, run: () => void copyWithFeedback(cwd) }];
-  const explorer = isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
-  if (explorer)
+  const opener = serviceRegistry.peek(FileOpenerService);
+  if (opener)
     out.push({
       label: t('chat.manage.revealFolder'),
       icon: <FolderTree />,
       run: () => {
         useStore.getState().showSettingsTab(false);
-        explorer.revealInExplorer(m, cwd);
+        opener.revealInExplorer(m, cwd);
       },
     });
   return out;

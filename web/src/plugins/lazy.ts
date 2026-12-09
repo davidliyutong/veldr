@@ -64,6 +64,7 @@ export interface LazyPaneViewStub {
   icon: IconComponent;
   iconFor?(m: string, view: PluginView): IconComponent | undefined;
   title(m: string, view: PluginView): string;
+  aboutTitle?(m: string, view: PluginView): string;
   path?(m: string, view: PluginView): string | undefined;
   directory?(m: string, view: PluginView): string | undefined;
   preview?(m: string, view: PluginView): boolean;
@@ -287,6 +288,17 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
               : {}),
             title: (m, view) =>
               safeInvoke(stub.id, `paneViews.${kind}.title`, () => loaded?.paneViews?.[kind]?.title(m, view) ?? v.title(m, view), stub.id),
+            ...(v.aboutTitle
+              ? {
+                  aboutTitle: (m, view) =>
+                    safeInvoke(
+                      stub.id,
+                      `paneViews.${kind}.aboutTitle`,
+                      () => loaded?.paneViews?.[kind]?.aboutTitle?.(m, view) ?? v.aboutTitle!(m, view),
+                      v.aboutTitle!(m, view),
+                    ),
+                }
+              : {}),
             ...(v.path
               ? {
                   path: (m, view) =>
@@ -329,6 +341,8 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
                 },
                 [],
               ),
+            focus: (m, pane, view) =>
+              void safeInvoke(stub.id, `paneViews.${kind}.focus`, () => loaded?.paneViews?.[kind]?.focus?.(m, pane, view)),
             component: LazyPane,
           };
           return [kind, viewDef];

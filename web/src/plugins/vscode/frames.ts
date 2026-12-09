@@ -7,10 +7,10 @@
 // bridge window matching works across isolated renderer processes.
 
 import { create } from 'zustand';
-import * as L from './term/layout';
-import { terms } from './state/terms';
-import { withView } from './state/panes';
-import { host } from './host';
+import * as L from '../../term/layout';
+import { terms } from '../../state/terms';
+import { withView } from '../../state/panes';
+import { host } from '../../host';
 
 /** A VS Code view's window in the page. */
 export interface Frame {

@@ -187,7 +187,7 @@ describe('openLink default file routing (File Explorer preview vs VS Code)', () 
   it('shows a folder expanded in the explorer instead of an editor', async () => {
     folders = ['/home/u/proj/configs'];
     openLink({ kind: 'path', text: 'configs' }, { m: 'a', pane: 's1', cwd: '/home/u/proj', home: '/home/u' });
-    await settle();
+    await vi.waitFor(() => expect(useTree.getState().m).toBe('a'));
     const ws = hub.model.layout('a')!.workspaces[0];
     expect(L.pluginViews(ws, 'files', 'editor')).toHaveLength(0);
     expect(ws.tabs[0].root).toEqual({ terminal: 's1' });

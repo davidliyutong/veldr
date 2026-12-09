@@ -10,6 +10,7 @@ import { en as usageEn } from '../plugins/usage/i18n/en';
 import { en as vaultEn } from '../plugins/vault/i18n/en';
 import { en as browserEn } from '../plugins/browser/i18n/en';
 import { en as guiEn } from '../plugins/gui/i18n/en';
+import { en as vscodeEn } from '../plugins/vscode/i18n/en';
 import { en as agentsEn } from '../plugins/agents/i18n/en';
 import { en as chatEn } from '../plugins/chat/i18n/en';
 import { en as historyEn } from '../plugins/history/i18n/en';
@@ -35,8 +36,6 @@ export const en = {
   'app.withKey': '{label} ({key})',
   'app.swipeHint': 'Release {key} to show · Esc to cancel',
   'app.viewOnly': 'View only',
-  'app.noAgentPane': 'No pane to receive it: focus an agent pane first',
-  'app.noAgentInWorkspace': 'No agent pane in {workspace}, the workspace of this VS Code pane',
   'app.uploadFailed': 'Upload failed: {error}',
   'app.uploadDirFailed': 'Could not save into {dir}: {error} Uploading to the upload folder instead.',
   'transfers.title': 'Uploads',
@@ -171,8 +170,6 @@ export const en = {
   'command.tab.unmute': 'Unmute Tab',
   'command.pane.rename': 'Rename Pane',
   'command.pane.actions': 'Pane Actions…',
-  'command.code.diff': 'Show Changes in VS Code',
-  'command.code.gitGraph': 'Open Git Graph',
   'action.startAgent': 'New Agent: {kind} (Split Right)',
   'action.language': 'Display Language: {lang}',
   'action.theme': 'Theme: {theme}',
@@ -241,7 +238,6 @@ export const en = {
   'link.menuOpenUrl': 'Open {url}',
   'link.menuCopyUrl': 'Copy link',
   'link.menuPreview': 'Preview {name}',
-  'link.menuCode': 'Open {name} in VS Code',
   'link.menuCopyPath': 'Copy full path',
   'link.menuDownload': 'Download {name}',
   'download.menu': 'Download files…',
@@ -366,20 +362,12 @@ export const en = {
   'find.count': '{n} of {total}',
   'find.none': 'No matches',
 
-  'code.title': 'VS Code',
-  'code.paneTitle': 'VS Code on {machine}: {folder}',
-  'code.reload': 'Reload VS Code',
-  'code.stopped': 'VS Code on {machine} was stopped from this page.',
-  'code.start': 'Start VS Code',
-  'code.viewOnly': 'VS Code is not available to view-only users.',
-  'code.machineDisabled': '{machine} is disabled: VS Code there is not available. Enable it from the sidebar.',
   'preview.title': 'Preview',
   'preview.paneTitle': 'Preview on {machine}: {path}',
   'preview.binary': 'Binary file, no preview',
   'preview.download': 'Download',
   'preview.find': 'Find in Preview',
   'preview.copyPath': 'Copy Path',
-  'preview.openInCode': 'Open in VS Code',
   'preview.previous': 'Previous (←)',
   'preview.next': 'Next (→)',
   'preview.rendered': 'Show rendered',
@@ -477,15 +465,6 @@ export const en = {
   'menu.otherTerminals': 'Other Terminals ({n})',
   'menu.endOtherTerminals': 'End All {n}',
   'menu.hideTerminals': 'Hide Terminals',
-  'code.stopAsk': 'Stop VS Code on {machine}…',
-  'code.stopTitle': 'Stop VS Code on {machine}?',
-  'code.stopBody':
-    'This ends VS Code on the machine for every window and every device: {n} VS Code panes are open here. Unsaved changes in them are lost. A pane starts it again.',
-  'code.stopBodyOne':
-    'This ends VS Code on the machine for every window and every device: {n} VS Code pane is open here. Unsaved changes in it are lost. A pane starts it again.',
-  'code.stopConfirm': 'Stop VS Code',
-  'code.stopDone': 'VS Code on {machine} was stopped.',
-  'code.stopFailed': 'VS Code on {machine} could not be stopped: {error}',
   'ui.selection.count': '{n} selected',
   'ui.selection.clear': 'Clear selection',
   'ui.selection.all': 'Select all',
@@ -612,7 +591,6 @@ export const en = {
   'settings.section.layout': 'Panes and Tabs',
   'settings.section.terminal': 'Terminal',
   'settings.section.notifications': 'Notifications',
-  'settings.section.codeServer': 'VS Code',
   'settings.viewOnly': 'You can view these settings but not change them.',
   'settings.reset': 'Reset Setting',
   'settings.resetDone': '{setting} reset to its default',
@@ -851,16 +829,6 @@ export const en = {
   'settings.notifications.mutedAgents.desc':
     'Agents that never play a notification sound. Their system notifications and the badge count follow the settings above.',
   'settings.notifications.mutedAgents.placeholder': 'Another agent',
-  'settings.codeServer.install': 'How VS Code gets onto the machine',
-  'settings.codeServer.install.desc':
-    'How code-server gets onto a machine. Upload works without internet access there; the other two fall back to it. Applies the next time VS Code starts.',
-  'settings.codeServer.install.push': 'Upload from this computer',
-  'settings.codeServer.install.download': 'The machine downloads it',
-  'settings.codeServer.install.existing': 'Use the one installed there',
-  'settings.codeServer.path': 'Installed code-server',
-  'settings.codeServer.path.desc':
-    'For “Use the one installed there”: its path on the machine (absolute or ~/). Empty searches PATH, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin, /usr/bin and /snap/bin.',
-  'settings.codeServer.path.placeholder': 'Search automatically',
   'command.section.app': 'Application',
   'command.section.workspace': 'Workspaces',
   'command.section.tab': 'Tabs',
@@ -1182,13 +1150,9 @@ export const en = {
   'plugins.retry': 'Try Again',
   'plugins.suspended': 'The plugin “{plugin}” was suspended after repeated errors.',
   'plugins.resume': 'Resume',
-  'plugins.vscode.title': 'VS Code',
-  'plugins.vscode.description': 'VS Code (code-server) in panes, for a folder of any machine: its editor, its changes and Git Graph.',
   'settings.plugins.vscode.enabled': 'VS Code',
   'settings.plugins.vscode.enabled.desc':
     'VS Code windows in isolated-origin panes (code-server, fetched to a machine when first opened there).',
-  'code.pluginOff': 'The VS Code plugin is off.',
-  'code.pluginTurnOn': 'Turn It On',
   'plugins.transfers.title': 'Uploads and Downloads',
   'plugins.transfers.description': 'Files dropped onto panes and files downloaded from machines, with their progress in the status bar.',
   'settings.section.plugins': 'Plugins',
@@ -1812,6 +1776,7 @@ export const en = {
   ...vaultEn,
   ...browserEn,
   ...guiEn,
+  ...vscodeEn,
   ...agentsEn,
   ...chatEn,
   ...historyEn,

@@ -1,6 +1,6 @@
-// The hub's event channel (/ws): machines, program windows, agent states,
-// downloads, the VS Code bridge, settings and keybindings. Terminals use
-// their own protocol (term/connection.ts).
+// The hub's event channel (/ws): machines, agent states, downloads, settings,
+// keybindings and plugin events. Terminals use their own protocol
+// (term/connection.ts).
 
 import type { AgentStatusEvent, MachineState } from './machine';
 import type { DownloadEvent } from '../download';
@@ -16,16 +16,6 @@ type Listener = {
   /** sound: this page plays notification sounds (it was used most recently). */
   onAgent(machine: string, data: AgentStatusEvent, sound: boolean): void;
   onConnection(connected: boolean): void;
-  /** window and folders: the id and folders of the VS Code window that sent it. */
-  onBridgeSend(machine: string, text: string, window?: string, folders?: string[]): void;
-  /** Files chosen in VS Code's explorer to download. */
-  onBridgeDownload(machine: string, paths: string[], window?: string): void;
-  /** A VS Code window got the keyboard. */
-  onBridgeFocus(machine: string, window: string, folders?: string[]): void;
-  /** VS Code's key for closing was pressed in a window without editors. */
-  onBridgeClose?(machine: string, window: string, folders?: string[]): void;
-  /** The extension's key for giving the keyboard back to the page. */
-  onBridgeLeave?(machine: string, window: string, folders?: string[]): void;
   /** Progress or end of a download a page started (download.ts). */
   onDownload(ev: DownloadEvent): void;
   /** The settings or keybindings changed: their new state. */
@@ -40,7 +30,6 @@ type Listener = {
 };
 
 const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
-const strings = (v: unknown) => (Array.isArray(v) ? v.filter((f): f is string => typeof f === 'string') : undefined);
 const BACKOFF_MIN_MS = 300;
 const MAX_OFFLINE_MESSAGES = 256;
 const MAX_OFFLINE_LENGTH = 256 << 10;
@@ -168,21 +157,6 @@ class Conn {
         break;
       case 'agent':
         this.listener?.onAgent(m.m as string, m.data as AgentStatusEvent, m.sound === true);
-        break;
-      case 'bridge.send':
-        this.listener?.onBridgeSend(m.m as string, m.text as string, text(m.window), strings(m.folders));
-        break;
-      case 'bridge.download':
-        this.listener?.onBridgeDownload(m.m as string, m.paths as string[], text(m.window));
-        break;
-      case 'bridge.focus':
-        if (text(m.window)) this.listener?.onBridgeFocus(m.m as string, m.window as string, strings(m.folders));
-        break;
-      case 'bridge.close':
-        if (text(m.window)) this.listener?.onBridgeClose?.(m.m as string, m.window as string, strings(m.folders));
-        break;
-      case 'bridge.leave':
-        if (text(m.window)) this.listener?.onBridgeLeave?.(m.m as string, m.window as string, strings(m.folders));
         break;
       case 'download':
         this.listener?.onDownload(m as unknown as DownloadEvent);

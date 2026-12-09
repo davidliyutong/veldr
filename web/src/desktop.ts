@@ -7,18 +7,17 @@ import { applies, commandEnabled, keyContext, runCommand, type KeyContext } from
 import { useKeys } from './keybindings';
 import { host, type DesktopTitlebar, type HostPorts } from './host';
 import { useStore } from './state/store';
-import { terms, useTerms } from './state/terms';
-import { focusedFrame, useFrames } from './codeFrames';
-import * as L from './term/layout';
+import { useTerms } from './state/terms';
+import { activeNativeFocus } from './nativeFocus';
 import { useDialog } from './dialog';
 import { useSettings } from './settings';
 import { currentZoom } from './zoom';
 import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
 
-/** Where the keyboard is: a dialog, a VS Code pane or the main UI. */
+/** Where the keyboard is: a dialog, an embedded native view or the main UI. */
 function menuContext(): KeyContext {
   if (keyContext() === 'dialog') return 'dialog';
-  return focusedFrame() ? 'vscode' : 'terminal';
+  return activeNativeFocus()?.context ?? 'terminal';
 }
 
 /** Runs a command of the menu: while a dialog or the palette is open only
@@ -36,11 +35,9 @@ export function runMenuCommand(command: string) {
     return;
   }
   if (ctx !== 'terminal' && !applies(when, ctx)) return;
-  // The pane whose VS Code has the keyboard is the focused one, also when
-  // its focus event has not reached the layout yet.
-  const frame = focusedFrame();
-  const fr = frame ? useFrames.getState().frames[frame] : undefined;
-  if (fr) terms.mutate(fr.m, (l) => L.focusPane(l, L.codeKey(fr.id)));
+  // Synchronize layout focus with any native view that currently holds keyboard
+  // focus, even when its focus event has not reached the layout yet.
+  activeNativeFocus()?.syncFocusedPane?.();
   runCommand(command);
 }
 

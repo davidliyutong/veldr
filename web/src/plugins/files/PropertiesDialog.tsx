@@ -11,6 +11,7 @@ import { followFile } from './gone';
 import { revealInExplorer } from './ops';
 import { FileIcon } from '../../fileIcons';
 import { closeProperties, propertiesName, propertyNotes, propertyRows, refreshProperties, useProperties } from './properties';
+import './files.css';
 
 export function FileProperties() {
   const req = useProperties((s) => s.req);

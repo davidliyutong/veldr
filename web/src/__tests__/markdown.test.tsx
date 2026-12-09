@@ -869,7 +869,7 @@ describe('Markdown', () => {
         inlineLink.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 20 }));
       });
       const menuLabels = (useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label);
-      expect(menuLabels).toEqual([t('conversation.menu.openFile'), t('conversation.menu.openInCode'), t('conversation.menu.copyPath')]);
+      expect(menuLabels).toEqual([t('conversation.menu.openFile'), t('code.openInCode'), t('conversation.menu.copyPath')]);
       useMenu.getState().menu!.entries.filter(isItem)[2]!.run!();
       expect(writeText).toHaveBeenLastCalledWith('/home/u/proj/src/baz.ts');
       useMenu.setState({ menu: undefined });

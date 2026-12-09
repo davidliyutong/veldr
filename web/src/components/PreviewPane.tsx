@@ -12,7 +12,6 @@ import * as L from '../term/layout';
 import { errorText, plainFailure, request } from '../lib/api';
 import { FileCode, fileUrl, formatSize, listDir, type RemoteStat } from '../lib/files';
 import { mediaExt } from '../terminal/links';
-import { actions } from '../actions';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { canDownload, startDownload } from '../download';
 import { paneFindKey, useFindTarget } from '../findTarget';
@@ -20,7 +19,8 @@ import { t } from '../i18n';
 import { keyHint } from '../keymap';
 import { selectionWithin, singleLineSeedWithin } from '../selectionActions';
 import { selectScope } from '../selectionScope';
-import { usePluginOn } from '../plugins/registry';
+import { CodeEditorService, useService } from '../plugins/platform';
+import { pluginMenuEntries } from '../plugins/registry';
 import { Code } from '../highlight/Code';
 import { languageOf } from '../highlight/languages';
 import { isMarkdownPath } from '../markdown/links';
@@ -109,7 +109,7 @@ export function PreviewPane({
   onActivate?(): void;
 }) {
   const viewOnly = useStore((s) => s.viewOnly);
-  const code = usePluginOn('vscode');
+  const codeEditor = useService(CodeEditorService);
   const [siblings, setSiblings] = useState<RemoteStat[]>([]);
   const init = shownLast.get(`${m}\n${path}`);
   const [dirEntries, setDirEntries] = useState<RemoteStat[] | undefined>(() => init?.dirEntries);
@@ -430,12 +430,10 @@ export function PreviewPane({
     openMenu(e, entries);
   };
 
-  /** What the shown file offers in its menus: Open in VS Code, Copy Path,
-   * Download. */
+  /** What the shown file offers in its menus: plugin file actions (e.g. Open in
+   * VS Code), Copy Path, Download. */
   const fileItems = (): MenuEntry[] => [
-    ...(!viewOnly && code
-      ? [{ label: t('preview.openInCode'), icon: <CodeIcon />, run: () => void actions.openInCode(m, path, 1, undefined, pane) }]
-      : []),
+    ...(!viewOnly ? pluginMenuEntries('filePath', { m, path, line: 1, from: pane, includeMedia: true }) : []),
     { label: t('preview.copyPath'), icon: <Copy />, run: () => copyText(path) },
     ...(canDownload(m) ? [{ label: t('preview.download'), icon: <Download />, run: () => void startDownload(m, [path]) }] : []),
   ];
@@ -504,8 +502,8 @@ export function PreviewPane({
           </button>
         )}
         {canDownload(m) && <button onClick={() => startDownload(m, [path])}>{t('preview.download')}</button>}
-        {!viewOnly && code && (
-          <button onClick={() => void actions.openInCode(m, path, 1, undefined, pane)}>{t('preview.openInCode')}</button>
+        {!viewOnly && codeEditor && (
+          <button onClick={() => void codeEditor.openFile(m, path, { line: 1, from: pane })}>{codeEditor.openLabel}</button>
         )}
       </div>
       {finding && canFindText && (

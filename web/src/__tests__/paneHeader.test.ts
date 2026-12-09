@@ -9,7 +9,13 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 const command = vi.fn((..._args: unknown[]) => Promise.resolve());
-vi.mock('../lib/bridge', () => ({ bridge: { command: (...a: unknown[]) => command(...a) }, hasFrame: () => false }));
+vi.mock('../plugins/vscode/bridge', () => ({
+  bridge: { command: (...a: unknown[]) => command(...a) },
+  hasFrame: () => false,
+  noteFocusedTerminal: () => {},
+  resetBridgeState: () => {},
+  sendTarget: () => undefined,
+}));
 
 import { useStore } from '../state/store';
 import { terminalTitle, type MachineState } from '../lib/machine';

@@ -18,8 +18,9 @@ vi.mock('../plugins/monaco', () => ({ createEditor: vi.fn(), createDiffEditor: v
 
 import { useSettings } from '../settings';
 import { emitAgentActivity } from '../lib/machine';
-import { withPlugins } from './fixtures';
-import { useShownDirs } from '../plugins/files/decorations';
+import { withPlugins, withService } from './fixtures';
+import { fileDecorationsApi, useShownDirs } from '../plugins/files/decorations';
+import { FileDecorationsService } from '../plugins/platform';
 import { notifyFileActivity } from '../plugins/files/gone';
 import { gitPlugin } from '../plugins/git';
 import { limitGitRead, MAX_CONCURRENT_GIT_READS } from '../plugins/git/api';
@@ -52,6 +53,7 @@ import { useTerms } from '../state/terms';
 import type { Status, StatusFile } from '../plugins/git/api';
 
 withPlugins([gitPlugin]);
+withService(FileDecorationsService, fileDecorationsApi);
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 

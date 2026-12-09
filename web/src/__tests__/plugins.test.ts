@@ -40,7 +40,9 @@ import {
   useWorkspaceDialogSections,
   useWorkspaceIndicators,
 } from '../plugins/registry';
-import { activateByEvent, pluginHost, resetPluginHost } from '../plugins/platform';
+import { activateByEvent, FileExplorerService, FileOpenerService, pluginHost, resetPluginHost, serviceRegistry } from '../plugins/platform';
+import { filesPlugin } from '../plugins/files';
+import { FakeHub, settle } from './fakeTerms';
 import { lazyPlugin } from '../plugins/lazy';
 import { RightBar } from '../components/RightBar';
 import { PluginPane } from '../components/PluginPane';
@@ -1079,9 +1081,6 @@ describe('plugins', () => {
         onMachine: () => {},
         onAgent: () => {},
         onConnection: () => {},
-        onBridgeSend: () => {},
-        onBridgeDownload: () => {},
-        onBridgeFocus: () => {},
         onDownload: () => {},
         onUnhandledEvent: (type, msg) => unhandled.push({ type, msg }),
       });
@@ -1093,6 +1092,108 @@ describe('plugins', () => {
       offConnEv();
     } finally {
       openSpy.mockRestore();
+    }
+  });
+});
+
+describe('files eager shell latency-safety and static import closure', () => {
+  it('keeps heavy editor/explorer/watch modules and CSS out of the static import closure of plugins/files/index.ts', async () => {
+    const fsModule = 'node:fs';
+    const fs = (await import(/* @vite-ignore */ fsModule)) as {
+      readFileSync(p: string, enc: 'utf8'): string;
+      realpathSync(p: string): string;
+    };
+    const graph = (await import(/* @vite-ignore */ fs.realpathSync('scripts/imports.mjs'))) as {
+      imports(text: string): Array<{ spec: string; dynamic: boolean }>;
+      resolveModule(file: string, spec: string): string | null;
+      resolveStylesheet(file: string, spec: string): string | null;
+    };
+
+    const srcRoot = fs.realpathSync('src');
+    const entry = fs.realpathSync('src/plugins/files/index.ts');
+    const visited = new Set<string>();
+    const stylesheets = new Set<string>();
+    const externalSpecs = new Set<string>();
+    const queue = [entry];
+
+    while (queue.length > 0) {
+      const file = queue.pop()!;
+      if (visited.has(file)) continue;
+      visited.add(file);
+      const text = fs.readFileSync(file, 'utf8');
+      for (const imp of graph.imports(text)) {
+        if (imp.dynamic) continue;
+        if (!imp.spec.startsWith('.')) {
+          externalSpecs.add(imp.spec);
+          continue;
+        }
+        const css = graph.resolveStylesheet(file, imp.spec);
+        if (css) {
+          stylesheets.add(css.slice(srcRoot.length + 1).replace(/\\/g, '/'));
+          continue;
+        }
+        const mod = graph.resolveModule(file, imp.spec);
+        if (mod && !visited.has(mod)) queue.push(mod);
+      }
+    }
+
+    const closure = [...visited].map((p) => p.slice(srcRoot.length + 1).replace(/\\/g, '/'));
+    const allStatic = [...closure, ...stylesheets, ...externalSpecs];
+    const forbidden = [
+      /monaco/i,
+      /FilesPanel/,
+      /EditorPane/,
+      /ComparePane/,
+      /ScratchPane/,
+      /PropertiesDialog/,
+      /^plugins\/files\/ops\.ts$/,
+      /^plugins\/files\/tree\.ts$/,
+      /^plugins\/files\/upload\.ts$/,
+      /^plugins\/files\/gone\.ts$/,
+      /^plugins\/files\/files\.css$/,
+      /MarkdownBody/,
+    ];
+    for (const pattern of forbidden) {
+      expect(
+        allStatic.filter((p) => pattern.test(p)),
+        `static closure of plugins/files/index.ts must not match ${pattern}`,
+      ).toEqual([]);
+    }
+  });
+
+  it('mutates layout synchronously on first FileOpenerService.openEditor call without loading FileExplorerService', async () => {
+    const hub = new FakeHub();
+    hub.machine('a', [FakeHub.term('t1', { cwd: '/work' })], {
+      version: 2,
+      workspaces: [{ id: 'w1', name: '', cwd: '/work', tabs: [{ root: { terminal: 't1' }, focused: 't1' }], selected: 0 }],
+      selected: 0,
+    });
+    hub.install();
+    useStore.setState({
+      machines: { a: { id: 'a', label: 'a', kind: 'local', status: 'ready', enabled: true, info: { home: '/home/u' } } as never },
+      order: ['a'],
+      viewOnly: false,
+    });
+    useStore.getState().selectMachine('a');
+    hub.model.subscribe('a');
+    await settle();
+
+    definePlugins([filesPlugin]);
+    try {
+      const opener = serviceRegistry.peek(FileOpenerService);
+      expect(opener).toBeDefined();
+      expect(serviceRegistry.peek(FileExplorerService)).toBeUndefined();
+
+      const opening = opener!.openEditor('a', '/work/foo.ts', { preview: true });
+      // Frame 0: layout must already contain the editor pane synchronously before any microtask/await.
+      const views = L.pluginViews(hub.model.layout('a')!.workspaces[0], 'files', 'editor');
+      expect(views.map((v) => v.view.path)).toEqual(['/work/foo.ts']);
+      // Explorer chunk must still be unloaded: opening a file never blocks on or triggers loadExplorer().
+      expect(serviceRegistry.peek(FileExplorerService)).toBeUndefined();
+      await opening;
+      expect(serviceRegistry.peek(FileExplorerService)).toBeUndefined();
+    } finally {
+      definePlugins([]);
     }
   });
 });

@@ -3,28 +3,16 @@ import { Check, CircleAlert, TriangleAlert, X } from 'lucide-react';
 import { pauseToasts, resumeToasts, useStore, type Toast } from './state/store';
 import { terms, useTerms } from './state/terms';
 import { rememberFollowed } from './state/followed';
-import { withPane } from './state/panes';
 import { conn } from './lib/conn';
-import { storage } from './brand';
 import { Sidebar } from './components/Sidebar';
 import { Workspace } from './components/Workspace';
-import { CodeLayer } from './components/CodeLayer';
 import { ContextMenu } from './components/ContextMenu';
 import { useDialog } from './dialog';
 import { initDesktop } from './desktop';
 import { warnOnUnload } from './unsaved';
 import { followDesktopClose } from './quitGuard';
 import { takeOpenedFolders } from './drop';
-import {
-  closeWindowPane,
-  leaveWindowPane,
-  commandLabel,
-  installPageKeys,
-  keyHint,
-  onChordChange,
-  pendingChord,
-  runCommand,
-} from './keymap';
+import { commandLabel, installPageKeys, keyHint, onChordChange, pendingChord, runCommand } from './keymap';
 import { applySettings, loadSettings, useSettings } from './settings';
 import { canOperate, loadCapabilities, notifyAccessChanged } from './access';
 import './components/remote/remoteRegister';
@@ -38,14 +26,13 @@ import './plugins';
 import { initNotifications, notifyAgent } from './notify';
 import { shortPath, terminalTitle } from './lib/machine';
 import * as L from './term/layout';
-import { bridgeDownload, downloadEvent, resyncDownloads } from './download';
-import { noteFocusedTerminal, sendTarget } from './lib/bridge';
-import { windowFocused } from './codeFrames';
+import { downloadEvent, resyncDownloads } from './download';
 import { isStatusWidget, type StatusWidgetDef } from './plugins/api';
 import { activateByEvent } from './plugins/platform';
 import {
   describedView,
   describeView,
+  leafView,
   pluginHubEvent,
   pluginMessage,
   PluginOverlays,
@@ -58,10 +45,9 @@ import { PanelSwitcher } from './components/PanelSwitcher';
 import { PluginBoundary } from './components/PluginBoundary';
 import { openMenu, type MenuEntry } from './contextMenu';
 import './commands';
-import { actions, followShown, workspaceTitle } from './actions';
+import { actions, followShown } from './actions';
 import { initMainWindowSync } from './detachedWindow';
 import { copyWithFeedback } from './ui/toast';
-import { SCRATCH_STORAGE } from './plugins/files/view';
 import { followSwipe } from './swipe';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from './bootstrap';
 
@@ -72,32 +58,8 @@ const AuthDialog = lazy(() => import('./components/AuthDialog').then((m) => ({ d
 const AddMachineDialog = lazy(() => import('./components/AddMachineDialog').then((m) => ({ default: m.AddMachineDialog })));
 const Dialogs = lazy(() => import('./components/Dialogs').then((m) => ({ default: m.Dialogs })));
 
-/** Text sent from VS Code ("Send to agent") is pasted, not submitted, into
- * the terminal sendTarget picks: an agent of the sending VS Code pane's tab
- * or workspace. The page whose pane that is takes it. */
-function pasteToAgent(m: string, text: string, window?: string, folders?: string[], onDone?: () => void): (() => void) | undefined {
-  const s = useStore.getState();
-  const target = sendTarget(m, window, folders);
-  if (!target) return undefined;
-  const { terminal, workspace } = target;
-  if (!terminal) {
-    const ws = workspace ? terms.layout(m)?.workspaces.find((w) => w.id === workspace) : undefined;
-    s.toast(ws ? t('app.noAgentInWorkspace', { workspace: workspaceTitle(m, ws) }) : t('app.noAgentPane'));
-    return undefined;
-  }
-  // Shown first, so the terminal is attached and takes the paste once mounted.
-  actions.focusPane(m, terminal);
-  return withPane(m, terminal, (h) => {
-    h.paste(text);
-    h.focus();
-    onDone?.();
-  });
-}
-
 /** Follows the shown machine's terminals (and those followed before,
- * state/followed.ts) and keeps the store's view of its
- * layout current: the selected workspace, and the terminal focused last in
- * it (Send to Agent's choice when the workspace has no agent). */
+ * state/followed.ts) and keeps the store's view of its layout current. */
 function followTerms() {
   terms.start();
   // `<slug> open` in a terminal this window typed into last shows here.
@@ -119,7 +81,6 @@ function followTerms() {
     const layout = m ? st.machines[m]?.layout : undefined;
     if (layout && layout !== (m ? prev.machines[m]?.layout : undefined)) {
       s.setWorkspace(L.selectedWorkspace(layout)?.id);
-      noteFocusedTerminal(m!, layout);
     }
   });
   return () => {
@@ -152,7 +113,6 @@ export function App() {
     // (no-op when main.tsx already kicked them off in parallel).
     const boot = startBootstrap();
     let hadConnection = false;
-    const pendingPastes = new Set<() => void>();
     conn.start({
       onMachines: (list) => s.setMachines(list),
       onMachine: (st) => {
@@ -182,18 +142,6 @@ export function App() {
           hadConnection = true;
         }
       },
-      onBridgeSend: (m, text, win, folders) => {
-        let settled = false;
-        const cancel = pasteToAgent(m, text, win, folders, () => {
-          settled = true;
-          if (cancel) pendingPastes.delete(cancel);
-        });
-        if (cancel && !settled) pendingPastes.add(cancel);
-      },
-      onBridgeDownload: (m, paths, window) => bridgeDownload(m, paths, window),
-      onBridgeFocus: (m, window, folders) => void windowFocused(m, window, folders),
-      onBridgeClose: (m, window, folders) => closeWindowPane(m, window, folders),
-      onBridgeLeave: (m, window, folders) => leaveWindowPane(m, window, folders),
       onDownload: (ev) => downloadEvent(ev),
       onSettings: (m) => applySettings(m, 'backend'),
       onAccess: (m) => {
@@ -228,15 +176,6 @@ export function App() {
     });
     const offSwipe = followSwipe();
     void activateByEvent('onStartupFinished');
-    // Scratchpads' texts kept by an earlier page are asked about when their
-    // panes close and go with them, before the file explorer's plugin loads
-    // (plugins/files/scratch.ts).
-    let offScratch: (() => void) | undefined;
-    let gone = false;
-    if (storage.get(SCRATCH_STORAGE))
-      void import('./plugins/files/scratch').then((sc) => {
-        if (!gone) offScratch = sc.followScratches();
-      });
     const off = onChordChange(setChord);
     // The page's keys (keymap.ts installPageKeys): outside terminals, which
     // route their own through TermPane -> appKey -> handleKey, and from
@@ -253,13 +192,9 @@ export function App() {
       offFolders();
       offWindows();
       offSwipe();
-      gone = true;
       offUiChannel();
       offUiSettings();
       offUiKeys();
-      for (const cancel of pendingPastes) cancel();
-      pendingPastes.clear();
-      offScratch?.();
       offKeys();
     };
   }, []);
@@ -280,7 +215,6 @@ export function App() {
       {/* On a narrow screen the sidebar lies over the panes: a press beside it closes it. */}
       {sidebarOpen && <div className="sidebar-backdrop" data-float="" onClick={() => actions.toggleSidebar()} />}
       <Workspace />
-      <CodeLayer />
       <RightBar />
       <PanelSwitcher />
       <RemoteDisconnectBanner />
@@ -398,17 +332,16 @@ export const StatusBar = memo(function StatusBar({ connected, chord }: { connect
   const terminal = leaf && L.isTerminalLeaf(leaf) ? leaf.terminal : undefined;
   const cwd = useTerms(() => (m && terminal ? terms.directory(m, terminal) : undefined));
   const title = useTerms((s) => (m && terminal ? terminalTitle(s.machines[m]?.terminals[terminal], terminal) : undefined));
-  // A plugin's pane's title and path follow its plugin's state too.
-  useViewsOf(() => (m && leaf && L.isPluginLeaf(leaf) ? describedView(m, leaf.view) : ''));
+  // A plugin or adapted legacy pane's title and path follow its plugin's state too.
+  const adapted = leaf ? leafView(leaf) : undefined;
+  useViewsOf(() => (m && adapted ? describedView(m, adapted) : ''));
   const about = !leaf
     ? undefined
-    : L.isCodeLeaf(leaf)
-      ? { title: t('code.title'), path: leaf.code.folder }
-      : L.isPreviewLeaf(leaf)
-        ? { title: t('preview.title'), path: leaf.preview.path }
-        : L.isPluginLeaf(leaf)
-          ? (({ title, path }) => ({ title, path }))(describeView(m!, leaf.view))
-          : { title, path: cwd };
+    : L.isPreviewLeaf(leaf)
+      ? { title: t('preview.title'), path: leaf.preview.path }
+      : adapted
+        ? (({ title, aboutTitle, path }) => ({ title: aboutTitle ?? title, path }))(describeView(m!, adapted))
+        : { title, path: cwd };
   const counts = useStore((s) => {
     let ready = 0;
     for (const id of s.order) if (s.machines[id]?.status === 'ready') ready++;

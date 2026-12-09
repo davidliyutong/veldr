@@ -5,14 +5,6 @@
   "owner": "backend/scripts/plugin-boundaries.ts",
   "entries": [
     {
-      "key": "web/src/actions/views.ts -> files",
-      "reason": "Core UI checks/loads files plugin for editor/file-opener flows"
-    },
-    {
-      "key": "web/src/actions/views.ts -> vscode",
-      "reason": "Core UI checks vscode plugin availability for Open in VS Code affordances"
-    },
-    {
       "key": "web/src/ai/AiPage.tsx -> chat",
       "reason": "Core AI settings/model picker checks chat plugin availability"
     },
@@ -21,48 +13,8 @@
       "reason": "Core AI settings/model picker checks chat plugin availability"
     },
     {
-      "key": "web/src/components/CodeLayer.tsx -> vscode",
-      "reason": "Core UI checks vscode plugin availability for Open in VS Code affordances"
-    },
-    {
-      "key": "web/src/components/PaneActions.tsx -> vscode",
-      "reason": "Core UI checks vscode plugin availability for Open in VS Code affordances"
-    },
-    {
-      "key": "web/src/components/PluginPane.tsx -> files",
-      "reason": "Core UI checks/loads files plugin for editor/file-opener flows"
-    },
-    {
-      "key": "web/src/components/PreviewPane.tsx -> vscode",
-      "reason": "Core UI checks vscode plugin availability for Open in VS Code affordances"
-    },
-    {
-      "key": "web/src/components/SettingsPage.tsx -> files",
-      "reason": "Core UI checks/loads files plugin for editor/file-opener flows"
-    },
-    {
-      "key": "web/src/components/settings/PluginsPage.tsx -> vscode",
-      "reason": "Core UI checks vscode plugin availability for Open in VS Code affordances"
-    },
-    {
-      "key": "web/src/conversation/transcriptMenu.tsx -> vscode",
-      "reason": "Core UI checks vscode plugin availability for Open in VS Code affordances"
-    },
-    {
       "key": "web/src/desktopHosts.ts -> agents",
       "reason": "Desktop host bootstrap bridges agents plugin state"
-    },
-    {
-      "key": "web/src/desktopHosts.ts -> vscode",
-      "reason": "Desktop host bootstrap bridges vscode plugin state"
-    },
-    {
-      "key": "web/src/menus.tsx -> files",
-      "reason": "Core UI checks/loads files plugin for editor/file-opener flows"
-    },
-    {
-      "key": "web/src/menus.tsx -> vscode",
-      "reason": "Core UI checks vscode plugin availability for Open in VS Code affordances"
     }
   ]
 }

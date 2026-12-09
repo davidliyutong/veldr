@@ -400,6 +400,9 @@ function wrapPaneView(plugin: string, kind: string, raw: PaneViewDef): PaneViewD
       icon: raw.icon,
       ...(raw.iconFor ? { iconFor: (m, view) => safeInvoke(plugin, `paneViews.${kind}.iconFor`, () => raw.iconFor!(m, view)) } : {}),
       title: (m, view) => safeInvoke(plugin, `paneViews.${kind}.title`, () => raw.title(m, view), plugin),
+      ...(raw.aboutTitle
+        ? { aboutTitle: (m, view) => safeInvoke(plugin, `paneViews.${kind}.aboutTitle`, () => raw.aboutTitle!(m, view), plugin) }
+        : {}),
       ...(raw.path ? { path: (m, view) => safeInvoke(plugin, `paneViews.${kind}.path`, () => raw.path!(m, view)) } : {}),
       ...(raw.directory
         ? { directory: (m, view) => safeInvoke(plugin, `paneViews.${kind}.directory`, () => raw.directory!(m, view)) }
@@ -426,6 +429,9 @@ function wrapPaneView(plugin: string, kind: string, raw: PaneViewDef): PaneViewD
       ...(raw.showIconOnNamedTab ? { showIconOnNamedTab: true } : {}),
       ...(raw.keepMounted
         ? { keepMounted: (view) => safeInvoke(plugin, `paneViews.${kind}.keepMounted`, () => raw.keepMounted!(view), undefined) }
+        : {}),
+      ...(raw.focus
+        ? { focus: (m, pane, view) => void safeInvoke(plugin, `paneViews.${kind}.focus`, () => raw.focus!(m, pane, view)) }
         : {}),
       component: raw.component,
     };
@@ -491,6 +497,11 @@ export function adaptLegacyLeaf(leaf: L.Leaf): L.PluginView | undefined {
     return { id: leaf.code.id, plugin: owner.id, kind: 'code', folder: leaf.code.folder };
   }
   return undefined;
+}
+
+/** Returns the PluginView for either a PluginLeaf or an adapted legacy leaf. */
+export function leafView(leaf: L.Leaf): L.PluginView | undefined {
+  return L.isPluginLeaf(leaf) ? leaf.view : adaptLegacyLeaf(leaf);
 }
 
 /** Counts open panes across machines owned by a plugin (including any legacy
@@ -827,6 +838,7 @@ export function describeView(m: string, view: import('../term/layout').PluginVie
   return {
     def,
     title: def?.title(m, view) ?? view.plugin,
+    aboutTitle: def?.aboutTitle?.(m, view),
     path: def?.path?.(m, view),
     directory: def?.directory?.(m, view),
     preview: def?.preview?.(m, view) ?? false,
@@ -893,7 +905,7 @@ export function useViewsOf<T>(f: () => T): T {
  * does: what a component that shows it follows (useViewsOf). */
 export function describedView(m: string, view: PluginView): string {
   const d = describeView(m, view);
-  return `${d.title}\n${d.path ?? ''}\n${d.directory ?? ''}\n${d.preview}`;
+  return `${d.title}\n${d.aboutTitle ?? ''}\n${d.path ?? ''}\n${d.directory ?? ''}\n${d.preview}`;
 }
 
 /** A React hook: describeView of a plugin's pane, kept current (useViewsOf). */

@@ -32,10 +32,14 @@ describe('i18n', () => {
   it('keeps a plugin\u2019s messages under its own keys', () => {
     const files = Object.entries(pluginMessages);
     expect(files.length).toBeGreaterThan(0);
+    const extraPrefixes: Record<string, readonly string[]> = {
+      vscode: ['code', 'codeServer'],
+    };
     for (const [file, mod] of files) {
       const id = /plugins\/([^/]+)\/i18n/.exec(file)![1];
+      const prefixes = [id, ...(extraPrefixes[id] ?? [])].join('|');
       const own = new RegExp(
-        `^(${id}\\.|settings\\.${id}\\.|settings\\.purpose\\.${id}\\.|settings\\.section\\.${id}$|settings\\.group\\.${id}[A-Z]|command\\.${id}\\.|plugins\\.${id}\\.)`,
+        `^((?:${prefixes})\\.|settings\\.(?:${prefixes})\\.|settings\\.purpose\\.(?:${prefixes})\\.|settings\\.section\\.(?:${prefixes})$|settings\\.group\\.(?:${prefixes})[A-Z]|command\\.(?:${prefixes})\\.|plugins\\.${id}\\.)`,
       );
       for (const k of Object.keys(mod.en)) {
         expect(k, file).toMatch(own);

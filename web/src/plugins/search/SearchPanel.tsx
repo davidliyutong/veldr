@@ -37,7 +37,7 @@ import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
 import { TreeRow } from '../../components/tree/TreeRow';
 import { FileIcon } from '../../fileIcons';
 import { PathInput } from '../../components/PathInput';
-import { FileExplorerService, serviceRegistry } from '../platform';
+import { FileExplorerService, resolveService, serviceRegistry } from '../platform';
 import { copyWithFeedback, EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
 import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
 import { cancelSearch, dismissResult, openMatch, pushHistory, runSearch, setSearch, useSearch } from './state';
@@ -104,6 +104,11 @@ function useFollowed(home: string | undefined): string | undefined {
 }
 
 export function SearchPanel() {
+  // Warm lazy explorer/decorations services when Search mounts so file context
+  // menus and file-activity staleness tracking work before FilesPanel opens.
+  useEffect(() => {
+    if (!serviceRegistry.peek(FileExplorerService)) void resolveService(FileExplorerService);
+  }, []);
   const m = useStore((s) => s.machineId) ?? undefined;
   const home = useStore((s) => (s.machineId ? s.machines[s.machineId]?.info?.home : undefined));
   const followed = useFollowed(home);
@@ -236,9 +241,7 @@ export function SearchPanel() {
     // Code, Copy Relative Path, Download, Reveal…), its Open aside: this
     // one opens at the line.
     const explorer = serviceRegistry.peek(FileExplorerService);
-    const fileItems = (explorer?.fileMenuEntries(m, [fullPath], { root: result.dir }) ?? []).filter(
-      (e) => e === 'sep' || e.label !== t('files.open'),
-    );
+    const fileItems = explorer?.fileMenuEntries(m, [fullPath], { root: result.dir, omitOpen: true }) ?? [];
     const entries: MenuEntry[] = [
       { label: t('search.menu.open'), icon: <ExternalLink />, run: () => open(row) },
       ...(row.kind === 'match' ? [{ label: t('search.menu.copyLine'), icon: <Copy />, run: () => copy(row.match.preview) }] : []),

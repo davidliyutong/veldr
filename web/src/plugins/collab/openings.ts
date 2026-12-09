@@ -17,7 +17,8 @@ import { whenLoaded } from '../../actions/context';
 import { terms, useTerms } from '../../state/terms';
 import { useStore } from '../../state/store';
 import * as L from '../../term/layout';
-import { ensurePluginLoaded, isPluginOn } from '../registry';
+import { FileOpenerService, serviceRegistry } from '../platform';
+import { ensurePluginLoaded } from '../registry';
 import { onOpening, openingDone, useCollab, type CollabOpening } from './api';
 
 /** Tries of a placement whose write another page's write overtook. */
@@ -90,7 +91,8 @@ async function put(o: CollabOpening): Promise<string | undefined> {
   }
   if (o.action === 'open_file' || o.action === 'open_preview') {
     if (!o.path) return undefined;
-    if (o.action === 'open_file' && isPluginOn('files')) return actions.openEditor(m, o.path, { line: o.line, workspace, select: o.focus });
+    const opener = o.action === 'open_file' ? serviceRegistry.peek(FileOpenerService) : undefined;
+    if (opener) return opener.openEditor(m, o.path, { line: o.line, workspace, select: o.focus });
     return openPreview(m, o.path, workspace, o.focus);
   }
   if (o.action === 'open_browser') {

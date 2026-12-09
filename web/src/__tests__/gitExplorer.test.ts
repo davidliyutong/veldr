@@ -15,8 +15,9 @@ import { act } from 'react';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 vi.mock('../plugins/monaco', () => ({ createEditor: vi.fn(), createDiffEditor: vi.fn(), loadMonaco: vi.fn() }));
 
-import { withPlugins } from './fixtures';
-import { explorerRefreshed, useShownDirs, useTreeNotes } from '../plugins/files/decorations';
+import { withPlugins, withService } from './fixtures';
+import { explorerRefreshed, fileDecorationsApi, useShownDirs, useTreeNotes } from '../plugins/files/decorations';
+import { FileDecorationsService } from '../plugins/platform';
 import { useTree } from '../plugins/files/tree';
 import { gitPlugin } from '../plugins/git';
 import { gitDecorations, MARK_COLOR } from '../plugins/git/decorations';
@@ -25,6 +26,7 @@ import { followedSummaries, MAX_SUMMARY_BATCH, SUMMARY_MS } from '../plugins/git
 import type { Summary } from '../plugins/git/api';
 
 withPlugins([gitPlugin]);
+withService(FileDecorationsService, fileDecorationsApi);
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
 const advance = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));

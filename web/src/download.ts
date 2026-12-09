@@ -18,7 +18,6 @@
 import { create } from 'zustand';
 import { host, hostCaps, hostMode, type DownloadSaved } from './host';
 import { downloadUrl } from './lib/files';
-import { frameOfWindow } from './codeFrames';
 import { useStore } from './state/store';
 import { conn } from './lib/conn';
 import { t } from './i18n';
@@ -277,18 +276,6 @@ export async function downloadPath(m: string, path: string) {
     return;
   }
   startDownload(m, [path]);
-}
-
-/** VS Code's explorer asked for a download (bridge.download). Every page
- * hears it; the page whose VS Code pane shows that window downloads, else
- * the page with the focus (which has the VS Code that asked). */
-export function bridgeDownload(m: string, paths: string[], window?: string) {
-  if (!Array.isArray(paths)) return;
-  if (!(window && frameOfWindow(m, window)) && !document.hasFocus()) return;
-  startDownload(
-    m,
-    paths.filter((p) => typeof p === 'string'),
-  );
 }
 
 // ---- where downloads were saved on this computer (desktop app) ----

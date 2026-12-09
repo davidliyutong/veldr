@@ -15,7 +15,7 @@ import type { ActivationEvent, OverlayDef, PluginCapability, PluginContext, Plug
 
 export type { ActivationEvent, OverlayDef, PluginCapability, PluginContext, PluginTrustTier };
 
-/** An icon: lucide's, or one drawn the same way (components/icons.tsx). */
+/** An icon: lucide's, or one drawn the same way. */
 export type IconComponent = ComponentType<{ className?: string }>;
 
 /** A collapsible section a plugin adds at the bottom of the left sidebar. */
@@ -82,6 +82,10 @@ export interface PaneViewDef {
   iconFor?(m: string, view: PluginView): IconComponent | undefined;
   /** The pane's title, for its header and tab. */
   title(m: string, view: PluginView): string;
+  /** Optional long title for tooltips and the status bar when different from
+   * `title` (e.g. VS Code shows folder name in the tab and "VS Code · ~/dir"
+   * in the tooltip and status bar). */
+  aboutTitle?(m: string, view: PluginView): string;
   /** A path the pane is about (header, status bar), if any. */
   path?(m: string, view: PluginView): string | undefined;
   /** The directory new terminals beside it start in. */
@@ -119,6 +123,9 @@ export interface PaneViewDef {
    * when shown again, and with which (KeepMounted); absent or undefined, it
    * is drawn afresh. Never one that plays audio or video. */
   keepMounted?(view: PluginView): KeepMounted | undefined;
+  /** Optional focus handler invoked by PluginPane when focusing this pane
+   * (e.g. forwarding keyboard focus to a native WebContentsView or iframe). */
+  focus?(m: string, pane: string, view: PluginView): void;
   component: ComponentType<PaneViewProps>;
 }
 
@@ -446,16 +453,6 @@ export interface ViewStatusDef {
   renameTarget?(target: Extract<NotificationTarget, { kind: 'chat' }>, title: string): void | Promise<void>;
 }
 
-/** A followed file's state (PluginDef.followFile): there or not, its size
- * and modification time (Unix ms), and for a directory the hub watches the
- * changes it saw inside it. */
-export interface FollowedState {
-  exists: boolean;
-  size: number;
-  mtime: number;
-  rev?: number;
-}
-
 export interface PluginDef {
   /** As the hub's plugin (backend/kernel/feature.ts): lower-case letters and digits. */
   id: string;
@@ -534,23 +531,6 @@ export interface PluginDef {
   /** The agent status of its panes, which the app shows and counts as it
    * does terminals' agents' (ViewStatusDef). */
   viewStatus?: ViewStatusDef;
-  /** A React hook, as PaneViewDef.useGone, for a file of machine m: the
-   * app's own panes that show a file (previews) mark their titles with
-   * what the first plugin that is on with one says (the file explorer's);
-   * with none on, nothing is marked. */
-  useFileGone?(m: string, path: string): string | undefined;
-  /** Follows a file of machine m for a pane that shows it (a preview of an
-   * image, a PDF, a video): listener hears its state (there or not, size
-   * and modification time) once known and each time it changed and
-   * settled, until the returned function is called. The app's panes use
-   * the first plugin that is on with one (the file explorer's); with none
-   * on, they follow nothing. */
-  followFile?(m: string, path: string, listener: (s: FollowedState) => void): () => void;
-  /** A path of machine m that a text named (a link in a pane): when it is
-   * a folder, the plugin shows it (the file explorer expands it in its
-   * tree) and resolves true; false when it is no folder or its state is
-   * not known, for the app to open it as a file. */
-  openFolder?(m: string, path: string): Promise<boolean>;
   /** The browser plugin: opens url (machine m's loopback address through a
    * forward the pane asks the user for) in a browser pane of id o.id, in a
    * tab of workspace o.workspace, behind the tab shown unless o.select (an

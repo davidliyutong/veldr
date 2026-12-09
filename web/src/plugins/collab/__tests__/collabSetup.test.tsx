@@ -21,8 +21,14 @@ import { useAccess } from '../../../access';
 import { isItem, useMenu } from '../../../contextMenu';
 import { useDialog, type DialogRequest } from '../../../dialog';
 import { t } from '../../../i18n';
-import type { PluginDef } from '../../api';
-import { FileExplorerService, serviceRegistry, type FileExplorerApi } from '../../platform';
+import {
+  FileExplorerService,
+  FileOpenerService,
+  FileWatchService,
+  serviceRegistry,
+  type FileExplorerApi,
+  type FileOpenerApi,
+} from '../../platform';
 import { definePlugins } from '../../registry';
 import { useStore } from '../../../state/store';
 import { useTerms } from '../../../state/terms';
@@ -48,16 +54,7 @@ const filesStub = stubPlugin('files', { title: 'files.title' });
 const chatStub = stubPlugin('chat', { viewStatus: { openTarget, renameTarget } as never });
 
 function createFakeExplorer(): FileExplorerApi {
-  const useRevealable = create<Record<string, boolean>>(() => ({}));
   return {
-    openEditor: vi.fn(),
-    openFiles: vi.fn(async () => {}),
-    reveal: vi.fn(),
-    revealInExplorer: vi.fn(),
-    openFolderInExplorer: vi.fn(),
-    revealInSystem: vi.fn(async () => {}),
-    loadRevealable: vi.fn(),
-    useRevealable,
     fileMenuEntries: () => [],
     followedDir: () => undefined,
     recentDirectory: () => undefined,
@@ -67,8 +64,23 @@ function createFakeExplorer(): FileExplorerApi {
   };
 }
 
+function createFakeOpener(): FileOpenerApi {
+  const useRevealable = create<Record<string, boolean>>(() => ({}));
+  return {
+    openEditor: vi.fn(async () => 'view:e1'),
+    openFiles: vi.fn(async () => {}),
+    openFolder: vi.fn(async () => false),
+    revealInExplorer: vi.fn(),
+    openFolderInExplorer: vi.fn(),
+    revealInSystem: vi.fn(async () => {}),
+    loadRevealable: vi.fn(),
+    useRevealable,
+  };
+}
+
 withPlugins([collabStub, filesStub, chatStub]);
 withService(FileExplorerService, createFakeExplorer);
+withService(FileOpenerService, createFakeOpener);
 
 const jsonResponse = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -948,7 +960,7 @@ describe('the managed config as files', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="config"]')!.click());
     await act(flush);
   };
-  const explorer = () => serviceRegistry.peek(FileExplorerService)!;
+  const opener = () => serviceRegistry.peek(FileOpenerService)!;
   const saves = () => calls.filter((c) => c.url === '/api/p/collab/config/save').length;
 
   beforeEach(() => {
@@ -1003,29 +1015,30 @@ describe('the managed config as files', () => {
 
   it('with a hub that makes versions itself, follows no file; a version that waits for a confirmation is asked for', async () => {
     const followers: string[] = [];
-    definePlugins([
-      collabStub,
-      chatStub,
-      stubPlugin('files', {
-        title: 'files.title',
-        followFile: (_m: string, path: string) => (followers.push(path), () => {}),
-      } as Partial<PluginDef>),
-    ]);
+    const disposeWatch = serviceRegistry.provide(FileWatchService, {
+      followFile: (_m: string, path: string) => (followers.push(path), () => {}),
+      useFileGone: () => false,
+      useFileGoneLabel: () => undefined,
+    });
     autoVersion = true;
     working = { files: [{ path: 'rules/safety.md', state: 'same' }], removed: [], problems: [], dirty: false };
     stub();
-    await openTab();
-    // Once as the tab opens (what an earlier hub could not version).
-    expect(saves()).toBe(1);
-    expect(followers).toEqual([]);
-    // The hub's version of a save waits for an executable MCP server's
-    // confirmation: this page's save asks.
-    act(() => collabMessage('', { kind: 'config_working', working: { ...working, dirty: true }, confirm: true }));
-    await act(flush);
-    expect(saves()).toBe(2);
-    // A version the hub made is said as it arrives.
-    act(() => collabMessage('', { kind: 'config_published', release: RELEASE }));
-    expect(useStore.getState().toasts.map((x) => x.msg)).toContain(t('collab.config.saved', { version: 'v3-feedface' }));
+    try {
+      await openTab();
+      // Once as the tab opens (what an earlier hub could not version).
+      expect(saves()).toBe(1);
+      expect(followers).toEqual([]);
+      // The hub's version of a save waits for an executable MCP server's
+      // confirmation: this page's save asks.
+      act(() => collabMessage('', { kind: 'config_working', working: { ...working, dirty: true }, confirm: true }));
+      await act(flush);
+      expect(saves()).toBe(2);
+      // A version the hub made is said as it arrives.
+      act(() => collabMessage('', { kind: 'config_published', release: RELEASE }));
+      expect(useStore.getState().toasts.map((x) => x.msg)).toContain(t('collab.config.saved', { version: 'v3-feedface' }));
+    } finally {
+      await act(async () => disposeWatch.dispose());
+    }
   });
 
   it('takes a version off the list after a question, never the newest nor one a machine runs or keeps', async () => {
@@ -1108,9 +1121,9 @@ describe('the managed config as files', () => {
   });
 
   it('lists the files with what is wrong beside them, and opens them in the editor', async () => {
-    const openEditor = vi.spyOn(explorer(), 'openEditor').mockImplementation(() => {});
-    const openFolder = vi.spyOn(explorer(), 'openFolderInExplorer').mockImplementation(() => {});
-    const reveal = vi.spyOn(explorer(), 'revealInExplorer').mockImplementation(() => {});
+    const openEditor = vi.spyOn(opener(), 'openEditor').mockResolvedValue('view:e1');
+    const openFolder = vi.spyOn(opener(), 'openFolderInExplorer').mockImplementation(() => {});
+    const reveal = vi.spyOn(opener(), 'revealInExplorer').mockImplementation(() => {});
     stub();
     await openTab();
     // No form to submit a version with.
@@ -1148,7 +1161,7 @@ describe('the managed config as files', () => {
   });
 
   it('makes a new file where the list is and opens it; a failure is said', async () => {
-    const openEditor = vi.spyOn(explorer(), 'openEditor').mockImplementation(() => {});
+    const openEditor = vi.spyOn(opener(), 'openEditor').mockResolvedValue('view:e1');
     stub();
     await openTab();
     const add = async (path: string) => {
@@ -1171,18 +1184,15 @@ describe('the managed config as files', () => {
 
   it('makes a version of what was saved when it opens, and when a followed file is saved', async () => {
     const followers: Array<{ path: string; fn: (s: unknown) => void; off: boolean }> = [];
-    definePlugins([
-      collabStub,
-      chatStub,
-      stubPlugin('files', {
-        title: 'files.title',
-        followFile: (_m: string, path: string, fn: (s: unknown) => void) => {
-          const f = { path, fn, off: false };
-          followers.push(f);
-          return () => (f.off = true);
-        },
-      } as Partial<PluginDef>),
-    ]);
+    const disposeWatch = serviceRegistry.provide(FileWatchService, {
+      followFile: (_m: string, path: string, fn: (s: unknown) => void) => {
+        const f = { path, fn, off: false };
+        followers.push(f);
+        return () => (f.off = true);
+      },
+      useFileGone: () => false,
+      useFileGoneLabel: () => undefined,
+    });
     working = { files: [{ path: 'rules/safety.md', state: 'modified' }], removed: [], problems: [], dirty: true };
     const release = {
       version: 'v2-abcdef12',
@@ -1227,6 +1237,7 @@ describe('the managed config as files', () => {
       await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="workspaces"]')!.click());
       expect(followers.every((f) => f.off)).toBe(true);
     } finally {
+      await act(async () => disposeWatch.dispose());
       vi.useRealTimers();
     }
   });

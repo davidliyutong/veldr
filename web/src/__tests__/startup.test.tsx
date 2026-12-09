@@ -17,6 +17,8 @@ import {
 } from '../bootstrap';
 import { initUpdateCheck } from '../update';
 import { FileTitle } from '../components/PluginPane';
+import { FileExplorerService, FileOpenerService, FileWatchService, resolveService, serviceRegistry } from '../plugins/platform';
+import { withoutService } from './fixtures';
 import { lazyPlugin } from '../plugins/lazy';
 import { allPlugins, definePlugins, ensurePluginLoaded, isPluginPending, pluginMessage } from '../plugins/registry';
 import { quickDiff } from '../plugins/files/quickDiff';
@@ -282,57 +284,60 @@ describe('lazyPlugin', () => {
     expect(realCalls).toEqual([]);
   });
 
-  it('triggers loading the lazy files plugin when FileTitle mounts for a PreviewPane', async () => {
+  it('triggers loading lazy FileWatchService when FileTitle mounts for a PreviewPane', async () => {
+    withoutService(FileWatchService);
     let loads = 0;
-    let release!: (p: PluginDef) => void;
-    const realLoaded = new Promise<PluginDef>((r) => (release = r));
-    const filesStub = lazyPlugin(
-      {
-        id: 'files',
-        title: 'files.title',
-        icon: Puzzle,
-      },
-      () => {
-        loads++;
-        return realLoaded;
-      },
-    );
-    definePlugins([filesStub]);
+    let release!: () => void;
+    const ready = new Promise<void>((r) => (release = r));
+    let disposeWatch: { dispose(): void } | undefined;
+    const offReq = serviceRegistry.onServiceRequest(FileWatchService, async () => {
+      loads++;
+      await ready;
+      disposeWatch = serviceRegistry.provide(FileWatchService, {
+        followFile: () => () => {},
+        useFileGone: () => true,
+        useFileGoneLabel: () => 'deleted',
+        getFileGoneLabel: () => 'deleted',
+        subscribeFileGone: () => () => {},
+      });
+    });
 
-    await act(async () => {
-      root.render(
-        <FileTitle m="m1" path="/tmp/a.txt" className="tab-label" tooltip={(gone) => (gone ? `a.txt · ${gone}` : 'a.txt')}>
-          a.txt
-        </FileTitle>,
-      );
-    });
-    expect(loads).toBe(1);
-    expect(host.querySelector('.is-gone')).toBeNull();
+    try {
+      await act(async () => {
+        root.render(
+          <FileTitle m="m1" path="/tmp/a.txt" className="tab-label" tooltip={(gone) => (gone ? `a.txt · ${gone}` : 'a.txt')}>
+            a.txt
+          </FileTitle>,
+        );
+      });
+      expect(loads).toBe(1);
+      expect(host.querySelector('.is-gone')).toBeNull();
 
-    release({
-      id: 'files',
-      title: 'files.title',
-      icon: Puzzle,
-      useFileGone: () => 'deleted',
-    });
-    await act(async () => {
-      await ensurePluginLoaded('files');
-    });
-    const el = host.querySelector<HTMLElement>('.tab-label');
-    expect(el?.classList.contains('is-gone')).toBe(true);
-    expect(el?.title).toBe('a.txt · deleted');
+      await act(async () => {
+        release();
+        await Promise.resolve();
+      });
+      const el = host.querySelector<HTMLElement>('.tab-label');
+      expect(el?.classList.contains('is-gone')).toBe(true);
+      expect(el?.title).toBe('a.txt · deleted');
+    } finally {
+      offReq.dispose();
+      await act(async () => disposeWatch?.dispose());
+    }
   });
 
-  it('activates git declaratively via onView:files when files loads so decorations and quickDiff register without hardcoding git in files', async () => {
+  it('registers files eagerly with FileOpenerService while keeping explorer and git lazy until explorer loads', async () => {
     await import('../plugins');
-    expect(isPluginPending('files')).toBe(true);
+    expect(isPluginPending('files')).toBe(false);
+    expect(serviceRegistry.peek(FileOpenerService)).toBeDefined();
+    expect(serviceRegistry.peek(FileExplorerService)).toBeUndefined();
     expect(isPluginPending('git')).toBe(true);
     expect(isPluginPending('usage')).toBe(true);
     expect(isPluginPending('chat')).toBe(true);
 
-    await ensurePluginLoaded('files');
-
-    expect(isPluginPending('files')).toBe(false);
+    const explorer = await resolveService(FileExplorerService);
+    expect(explorer).toBeDefined();
+    expect(serviceRegistry.peek(FileExplorerService)).toBeDefined();
     await vi.waitFor(() => expect(isPluginPending('git')).toBe(false));
     expect(quickDiff()).toBeDefined();
     expect(allPlugins().find((p) => p.id === 'git')?.overlays?.length).toBeGreaterThan(0);

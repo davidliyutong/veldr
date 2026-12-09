@@ -15,6 +15,8 @@ vi.mock('../components/PaneHeader', () => ({ PaneHeader: () => null }));
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
+import { vscodePlugin } from '../plugins/vscode';
 import { Workspace } from '../components/Workspace';
 import { Palette } from '../components/Palette';
 import { Sidebar } from '../components/Sidebar';
@@ -22,6 +24,8 @@ import { tabLabel, terminalPlace } from '../actions';
 import * as L from '../term/layout';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+withPlugins([vscodePlugin]);
 
 describe('tab labels', () => {
   let host: HTMLDivElement;

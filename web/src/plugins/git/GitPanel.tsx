@@ -67,7 +67,7 @@ import { confirmForcePush, confirmSync, fetchFrom, pickBranch, pickBranchToDelet
 import { actions, current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
 import * as L from '../../term/layout';
-import { FileExplorerService, serviceRegistry } from '../platform';
+import { FileExplorerService, FileOpenerService, resolveService, serviceRegistry } from '../platform';
 import { gitApi, type StatusFile, type WorktreeInfo } from './api';
 import { folderOf, leafName, letterColor, letterMark } from './shared';
 import { baseName, createBranch, discard, join, openGraph, openStatusDiff, renameBranch, short, stashPush } from './ops';
@@ -288,6 +288,11 @@ export function gitRecentDir(): string | undefined {
 export function GitPanel() {
   const m = useStore((s) => s.machineId);
   const home = useStore((s) => (s.machineId ? s.machines[s.machineId]?.info?.home : undefined));
+  // Warm lazy FileExplorerService when GitPanel mounts so file menus and
+  // followedDir work even when the user opens Git before Files.
+  useEffect(() => {
+    if (!serviceRegistry.peek(FileExplorerService)) void resolveService(FileExplorerService);
+  }, []);
   const paneDir = useTerms(gitFollowedDir);
   const paneDir2 = useStore(gitFollowedDir);
   const dir = paneDir ?? paneDir2;
@@ -786,12 +791,12 @@ function RepoView({
   /** Opens files in the explorer's editors (deleted ones have none). */
   const openFiles = (files: GroupedFile[]) => {
     const paths = files.filter((g) => g.letter !== 'D').map((g) => join(root, g.file.path));
-    const explorer = serviceRegistry.get(FileExplorerService);
-    if (explorer) {
-      void explorer.openFiles(m, paths);
+    const opener = serviceRegistry.peek(FileOpenerService);
+    if (opener) {
+      void opener.openFiles(m, paths);
       return;
     }
-    void paths.reduce((p, path) => p.then(() => actions.openEditor(m, path)), Promise.resolve<unknown>(undefined));
+    void paths.reduce((p, path) => p.then(() => actions.openPreview(m, path)), Promise.resolve<unknown>(undefined));
   };
 
   const toggleDir = (id: string, expand?: boolean) =>

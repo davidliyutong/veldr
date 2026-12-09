@@ -72,11 +72,38 @@ export const PLUGIN_EXTRA_CSS_PREFIXES: Readonly<Record<string, readonly string[
   databases: ['db-'],
   files: ['qd-'],
   transfers: ['transfer-'],
+  vscode: ['code-'],
+};
+
+/** Extra plugin-owned i18n key prefixes beyond `<pluginId>.`. */
+export const PLUGIN_EXTRA_I18N_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+  vscode: ['code.'],
 };
 
 /** Global theme-override stylesheets that style plugin surfaces without owning
  * their class prefixes. */
 const THEME_OVERRIDE_SHEETS = new Set(['web/src/styles/material.css', 'web/src/styles/narrow.css']);
+
+/** Shared core shell/slot classes in `web/src/styles/*.css` whose names begin
+ * with a plugin prefix (toolbar slots, tray anchors, shared agent badges). */
+const SHARED_CORE_CSS_CLASSES = new Set([
+  'ai-logo',
+  'chat-agent',
+  'chat-side-pill',
+  'chat-state',
+  'gui-count',
+  'gui-menu',
+  'gui-menu-anchor',
+  'gui-tray',
+  'transfer-bar',
+]);
+
+/** Switch discriminants that name a plugin ID or settings page ID in core code. */
+function isPluginSwitchTarget(expr: string | undefined): boolean {
+  if (!expr) return false;
+  if (expr === 'plugin' || expr === 'pluginId' || expr === 'page' || expr === 'section' || expr === 'id') return true;
+  return expr.endsWith('.plugin') || expr.endsWith('.pluginId') || expr.endsWith('.section') || expr.endsWith('.id');
+}
 
 /** Plugin-host API functions whose string literal argument names a plugin ID. */
 const PLUGIN_API_FNS = new Set([
@@ -405,18 +432,20 @@ export function checkSharedChatPurity(root: string): SharedChatPurityReport {
   return { files, violations };
 }
 
-/** Extracts `<pluginId>.*` message keys defined in `web/src/plugins/<pluginId>/i18n/en.ts`. */
+/** Extracts `<pluginId>.*` (and `PLUGIN_EXTRA_I18N_PREFIXES[pluginId]`) message
+ * keys defined in `web/src/plugins/<pluginId>/i18n/en.ts`. */
 function collectPluginOwnedI18nKeys(root: string, pluginIds: readonly string[]): Map<string, string> {
   const owned = new Map<string, string>();
   const pluginsRoot = resolve(root, PLUGINS_REL_ROOT);
   for (const id of pluginIds) {
     const enPath = join(pluginsRoot, id, 'i18n', 'en.ts');
     if (!existsSync(enPath)) continue;
+    const prefixes = [`${id}.`, ...(PLUGIN_EXTRA_I18N_PREFIXES[id] ?? [])];
     const toks = tokenize(readFileSync(enPath, 'utf8'));
     for (let i = 0; i < toks.length - 1; i++) {
       const tok = toks[i]!;
       const next = toks[i + 1]!;
-      if (tok.kind === 'string' && next.kind === 'punct' && next.value === ':' && tok.value.startsWith(`${id}.`)) {
+      if (tok.kind === 'string' && next.kind === 'punct' && next.value === ':' && prefixes.some((p) => tok.value.startsWith(p))) {
         owned.set(tok.value, id);
       }
     }
@@ -491,15 +520,35 @@ export function checkPluginI18nBoundaries(root: string, known?: ReadonlySet<stri
   };
 }
 
-/** Extracts all class names appearing in CSS selectors of `cssText`. */
-export function extractCssSelectorClasses(cssText: string): string[] {
-  const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(['"])(?:\\.|(?!\1).)*\1/g, '""');
-  const out: string[] = [];
+/** Strips CSS comments and string contents while preserving newline counts so
+ * selector matches report exact 1-based line numbers. */
+function stripCssPreservingLines(cssText: string): string {
+  return cssText
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/(['"])(?:\\.|(?!\1).)*\1/g, (m) => `"${m.slice(1, -1).replace(/[^\n]/g, ' ')}"`);
+}
+
+/** Extracts all class names appearing in CSS selectors of `cssText` with 1-based lines. */
+function extractCssSelectorClassesWithLines(cssText: string): Array<{ cls: string; line: number }> {
+  const clean = stripCssPreservingLines(cssText);
+  const out: Array<{ cls: string; line: number }> = [];
   for (const m of clean.matchAll(/([^{};]*)\{/g)) {
-    if (m[1]!.trim().startsWith('@')) continue;
-    for (const k of m[1]!.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)) out.push(k[1]!);
+    const raw = m[1]!;
+    if (raw.trim().startsWith('@')) continue;
+    const blockStart = m.index!;
+    for (const k of raw.matchAll(/\.(-?[_a-zA-Z][\w-]*)/g)) {
+      const offset = blockStart + k.index!;
+      let line = 1;
+      for (let i = 0; i < offset; i++) if (clean.charCodeAt(i) === 10) line++;
+      out.push({ cls: k[1]!, line });
+    }
   }
   return out;
+}
+
+/** Extracts all class names appearing in CSS selectors of `cssText`. */
+export function extractCssSelectorClasses(cssText: string): string[] {
+  return extractCssSelectorClassesWithLines(cssText).map((x) => x.cls);
 }
 
 /** Computes plugin CSS prefix ownership from `web/src/**\/*.css` and `mobile/src/**\/*.css`:
@@ -531,6 +580,13 @@ export function collectPluginCssOwnership(
         for (const c of classes) {
           if (!pluginCss.has(c)) pluginCss.set(c, new Set());
           pluginCss.get(c)!.add(pm[1]!);
+        }
+      } else if (rel.startsWith('web/src/styles/')) {
+        // Core theme/layout sheets in web/src/styles/ only exempt explicit
+        // shared shell classes so plugin CSS leaked into core stylesheets is
+        // still flagged.
+        for (const c of classes) {
+          if (SHARED_CORE_CSS_CLASSES.has(c)) coreCssClasses.add(c);
         }
       } else {
         for (const c of classes) coreCssClasses.add(c);
@@ -690,6 +746,32 @@ export function checkPluginCssBoundaries(root: string, known?: ReadonlySet<strin
     }
   }
 
+  // Also scan core stylesheets under `web/src/styles/` (outside THEME_OVERRIDE_SHEETS)
+  // so plugin-owned CSS selectors cannot leak back into core CSS files.
+  const stylesDir = resolve(root, 'web/src/styles');
+  for (const absCss of collectSourceFiles(stylesDir, /\.css$/)) {
+    const relCss = relative(root, absCss).replaceAll('\\', '/');
+    if (THEME_OVERRIDE_SHEETS.has(relCss)) continue;
+    files++;
+    const seenInFile = new Set<string>();
+    for (const { cls, line } of extractCssSelectorClassesWithLines(readFileSync(absCss, 'utf8'))) {
+      const owner = ownerOfCssClass(cls, prefixOwners, coreCssClasses, multiPluginClasses);
+      if (!owner) continue;
+      const dedup = `${line}:${cls}`;
+      if (seenInFile.has(dedup)) continue;
+      seenInFile.add(dedup);
+      const key = `${relCss} -> ${cls}`;
+      findings.push({
+        file: relCss,
+        line,
+        plugin: owner,
+        value: cls,
+        key,
+        reason: `core stylesheet defines plugin '${owner}' CSS selector '.${cls}' outside web/src/plugins/${owner}/`,
+      });
+    }
+  }
+
   const allowed = known ?? loadAllowlist(root, CORE_CSS_ALLOWLIST).keys;
   const reconciled = reconcileAllowlist(
     allowed,
@@ -707,6 +789,40 @@ export function checkPluginCssBoundaries(root: string, known?: ReadonlySet<strin
 
 const isTok = (t: Token | undefined, kind: Token['kind'], value?: string): boolean =>
   t !== undefined && t.kind === kind && (value === undefined || t.value === value);
+
+/** Finds the simple identifier or dotted member expression (e.g. `page`,
+ * `p.id`, `a.page`) of the `switch (...) {` block immediately enclosing `caseIdx`. */
+function enclosingSwitchTarget(toks: Token[], caseIdx: number): string | undefined {
+  let depth = 0;
+  for (let k = caseIdx - 1; k >= 0; k--) {
+    const t = toks[k]!;
+    if (t.kind === 'punct' && t.value === '}') {
+      depth++;
+    } else if (t.kind === 'punct' && t.value === '{') {
+      if (depth > 0) {
+        depth--;
+        continue;
+      }
+      if (!isTok(toks[k - 1], 'punct', ')')) return undefined;
+      let pDepth = 1;
+      const parts: string[] = [];
+      for (let j = k - 2; j >= 0; j--) {
+        const pt = toks[j]!;
+        if (pt.kind === 'punct' && pt.value === ')') pDepth++;
+        else if (pt.kind === 'punct' && pt.value === '(') {
+          pDepth--;
+          if (pDepth === 0) {
+            return isTok(toks[j - 1], 'ident', 'switch') && parts.length ? parts.reverse().join('') : undefined;
+          }
+        } else if (pDepth === 1 && (pt.kind === 'ident' || (pt.kind === 'punct' && pt.value === '.'))) {
+          parts.push(pt.value);
+        }
+      }
+      return undefined;
+    }
+  }
+  return undefined;
+}
 
 /** Checks Rule 3c: core code (`web/src` outside `plugins/`, `mobile/src`) must
  * not hardcode plugin IDs in plugin-host calls, `plugin === '<id>'` checks,
@@ -752,29 +868,35 @@ export function checkCorePluginIds(root: string, known?: ReadonlySet<string>): S
             matchedPlugin = val;
             context = `canUsePlugin(..., '${val}')`;
           } else {
-            // 3. `plugin === '<id>'` / `plugin !== '<id>'` / `pluginId === '<id>'` / `'<id>' === x.plugin`
+            // 3. `plugin === '<id>'` / `plugin !== '<id>'` / `pluginId === '<id>'` /
+            //    `x.id === '<id>'` / `'<id>' === x.plugin` / `'<id>' === x.id`
             const isPluginIdent = (t: Token | undefined) => isTok(t, 'ident', 'plugin') || isTok(t, 'ident', 'pluginId');
+            const isPluginOrDotIdLeft = (idx: number) =>
+              isPluginIdent(toks[idx]) || (isTok(toks[idx], 'ident', 'id') && isTok(toks[idx - 1], 'punct', '.'));
+            const isRightTarget = (base: number) =>
+              isPluginIdent(toks[base]) ||
+              (isTok(toks[base + 1], 'punct', '.') && (isPluginIdent(toks[base + 2]) || isTok(toks[base + 2], 'ident', 'id')));
             const eqLeft =
               (isTok(toks[i - 1], 'punct', '=') &&
                 isTok(toks[i - 2], 'punct', '=') &&
                 isTok(toks[i - 3], 'punct', '=') &&
-                isPluginIdent(toks[i - 4])) ||
+                isPluginOrDotIdLeft(i - 4)) ||
               (isTok(toks[i - 1], 'punct', '=') &&
                 isTok(toks[i - 2], 'punct', '=') &&
                 isTok(toks[i - 3], 'punct', '!') &&
-                isPluginIdent(toks[i - 4])) ||
-              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '=') && isPluginIdent(toks[i - 3])) ||
-              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '!') && isPluginIdent(toks[i - 3]));
+                isPluginOrDotIdLeft(i - 4)) ||
+              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '=') && isPluginOrDotIdLeft(i - 3)) ||
+              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '!') && isPluginOrDotIdLeft(i - 3));
 
             const eqRight =
               (isTok(toks[i + 1], 'punct', '=') &&
                 isTok(toks[i + 2], 'punct', '=') &&
                 isTok(toks[i + 3], 'punct', '=') &&
-                (isPluginIdent(toks[i + 4]) || (isTok(toks[i + 5], 'punct', '.') && isPluginIdent(toks[i + 6])))) ||
+                isRightTarget(i + 4)) ||
               (isTok(toks[i + 1], 'punct', '!') &&
                 isTok(toks[i + 2], 'punct', '=') &&
                 isTok(toks[i + 3], 'punct', '=') &&
-                (isPluginIdent(toks[i + 4]) || (isTok(toks[i + 5], 'punct', '.') && isPluginIdent(toks[i + 6]))));
+                isRightTarget(i + 4));
 
             if (eqLeft || eqRight) {
               matchedPlugin = val;
@@ -783,6 +905,13 @@ export function checkCorePluginIds(root: string, known?: ReadonlySet<string>): S
               // 4. `{ plugin: '<id>' }` / `{ pluginId: '<id>' }`
               matchedPlugin = val;
               context = `${toks[i - 2]!.value}: '${val}'`;
+            } else if (isTok(toks[i - 1], 'ident', 'case') && isTok(toks[i + 1], 'punct', ':')) {
+              // 5. `switch (plugin | pluginId | page | section | x.id) { case '<id>': ... }`
+              const sw = enclosingSwitchTarget(toks, i - 1);
+              if (isPluginSwitchTarget(sw)) {
+                matchedPlugin = val;
+                context = `switch (${sw}) case '${val}'`;
+              }
             }
           }
         }

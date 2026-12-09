@@ -76,7 +76,7 @@ import { isItem } from '../contextMenu';
 import { Workspace } from '../components/Workspace';
 import { DetachedTabApp } from '../components/DetachedTabApp';
 import { Palette } from '../components/Palette';
-import { CodeLayer } from '../components/CodeLayer';
+import { CodeLayer } from '../plugins/vscode/CodeLayer';
 import { BrowserLayer } from '../plugins/browser/BrowserLayer';
 import { Dialogs } from '../components/Dialogs';
 import { actions, current, focusPaneInLayout } from '../actions';
@@ -88,7 +88,7 @@ import { terms, useTerms } from '../state/terms';
 import { registerPane, setUnsaved, withPane } from '../state/panes';
 import { keepEdit, keptEdit } from '../unsaved';
 import { resetKeptPanes } from '../keptPanes';
-import { useFrames as useCodeFrames } from '../codeFrames';
+import { useFrames as useCodeFrames } from '../plugins/vscode/frames';
 import { useFrames as useBrowserFrames } from '../plugins/browser/frames';
 import { editWorkspaceDialog, useDialog } from '../dialog';
 import { vaultPlugin } from '../plugins/vault';
@@ -97,6 +97,7 @@ import { updateBadge } from '../notify';
 import { noteViewSeen } from '../seen';
 import { t } from '../i18n';
 import { definePlugins, isDetachedCommandAllowed } from '../plugins/registry';
+import { vscodePlugin } from '../plugins/vscode';
 import { parseGuiPath } from '../plugins/gui/route';
 import { registerStandaloneRoute } from '../windowMode';
 import { flushMicrotasks, stubPlugin } from './fixtures';
@@ -576,10 +577,11 @@ describe('detached tab windows', () => {
     expect(focused.workspaces[0].selected).toBe(1);
     expect(focused.workspaces[0].tabs[0].focused).toBe('t3');
 
-    // 4. Bridge callbacks onBridgeClose / onBridgeLeave are wired (not empty no-ops).
-    expect(typeof connHandlers.current?.onBridgeClose).toBe('function');
-    expect(connHandlers.current?.onBridgeClose?.toString()).toContain('closeWindowPane');
-    expect(connHandlers.current?.onBridgeLeave?.toString()).toContain('leaveWindowPane');
+    // 4. Unhandled hub events route to plugin hubEvents (VS Code wires bridge.close / bridge.leave).
+    expect(typeof connHandlers.current?.onUnhandledEvent).toBe('function');
+    expect(connHandlers.current?.onUnhandledEvent?.toString()).toContain('pluginHubEvent');
+    expect(vscodePlugin.hubEvents?.['bridge.close']?.toString()).toContain('closeWindowPane');
+    expect(vscodePlugin.hubEvents?.['bridge.leave']?.toString()).toContain('leaveWindowPane');
 
     // 5. Palette in detached mode shows Return to Main + detached-safe commands only (no workspaces/settings/tab.new).
     await act(async () => {

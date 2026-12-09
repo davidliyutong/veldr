@@ -18,7 +18,11 @@ import { t } from '../i18n';
 import { GitPanel, groupFiles, groupRows, rowId } from '../plugins/git/GitPanel';
 import { HISTORY_REMOTES_KEY, HISTORY_SCOPE_KEY } from '../plugins/git/History';
 import { useMenu, isItem, type MenuEntry, type MenuItem } from '../contextMenu';
-import { fileMenuEntries } from '../plugins/files/ops';
+import { fileDecorationsApi } from '../plugins/files/decorations';
+import { fileOpenerApi } from '../plugins/files/opener';
+import { fileExplorerApi, fileMenuEntries } from '../plugins/files/ops';
+import { FileDecorationsService, FileExplorerService, FileOpenerService } from '../plugins/platform';
+import { withService } from './fixtures';
 import { useSettings } from '../settings';
 import { isMac } from '../keys';
 import { decorate, gitDecorations, IGNORED_COLOR, markOf } from '../plugins/git/decorations';
@@ -32,6 +36,10 @@ import { pickerRows } from '../components/Picker';
 import type { StatusFile } from '../plugins/git/api';
 import { settle } from './fakeTerms';
 import { inPanel } from './inPanel';
+
+withService(FileDecorationsService, fileDecorationsApi);
+withService(FileExplorerService, fileExplorerApi);
+withService(FileOpenerService, fileOpenerApi);
 
 /** The repository the panel shows (its name, which the picker shows when
  * there are several). */

@@ -8,7 +8,6 @@ import { actions, dirname, paneTitle } from '../actions';
 import { StatusDot } from './StatusDot';
 import { AgentIcon } from './AgentIcon';
 import { InlineRename } from '../ui/InlineRename';
-import { CodeIcon } from './icons';
 import { startPaneDrag } from '../paneDrag';
 import { openMenu } from '../contextMenu';
 import { openPaneMenu, paneMenu } from '../menus';
@@ -18,7 +17,15 @@ import { PaneActions } from './PaneActions';
 import { PluginBoundary } from './PluginBoundary';
 import { t } from '../i18n';
 import { FileTitle, LeafIcon, pluginName, ViewTitle } from './PluginPane';
-import { paneView, TerminalHeaderActions, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugins/registry';
+import {
+  leafView,
+  paneView,
+  TerminalHeaderActions,
+  useActivePlugins,
+  useDescribeView,
+  useViewsOf,
+  useViewStatus,
+} from '../plugins/registry';
 
 interface Props {
   m: string;
@@ -91,18 +98,19 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
   // The terminal's record, for its title, agent and folder.
   const record = useTerms((s) => (L.isTerminalLeaf(leaf) ? s.machines[m]?.terminals[pane] : undefined));
   useActivePlugins();
+  const adapted = leafView(leaf);
   // A plugin's pane's title follows its plugin's state too (a chat renamed).
-  useViewsOf(() => (L.isPluginLeaf(leaf) ? paneTitle(m, leaf, pane) : ''));
+  useViewsOf(() => (adapted ? paneTitle(m, leaf, pane) : ''));
   const title = L.isTerminalLeaf(leaf) ? terminalTitle(record, pane) : paneTitle(m, leaf, pane);
   const ref = useRef<HTMLDivElement>(null);
   const onRename = viewOnly
     ? undefined
     : L.isTerminalLeaf(leaf)
       ? () => actions.startRename('pane', m, pane)
-      : L.isPluginLeaf(leaf)
+      : adapted
         ? (() => {
-            const { def, on } = paneView(leaf.view.plugin, leaf.view.kind);
-            return on && def?.startRename ? () => def.startRename!(m, leaf.view) : undefined;
+            const { def, on } = paneView(adapted.plugin, adapted.kind);
+            return on && def?.startRename ? () => def.startRename!(m, adapted) : undefined;
           })()
         : undefined;
   // One stop of the Tab key: the header; its buttons are reached with the arrows.
@@ -135,17 +143,9 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
           <TerminalHeading m={m} terminal={pane} home={home} />
           <TerminalHeaderActions m={m} terminal={pane} leaf={leaf} />
         </>
-      ) : L.isCodeLeaf(leaf) ? (
-        <>
-          <CodeIcon className="pane-kind" />
-          <span className="pane-title" title={t('code.paneTitle', { machine, folder: leaf.code.folder || '~' })}>
-            {title}
-          </span>
-          <PanePath m={m} path={leaf.code.folder} isDir home={home} />
-        </>
-      ) : L.isPluginLeaf(leaf) ? (
-        <PluginHeading m={m} pane={pane} view={leaf.view} home={home} />
-      ) : (
+      ) : adapted ? (
+        <PluginHeading m={m} pane={pane} view={adapted} home={home} />
+      ) : L.isPreviewLeaf(leaf) ? (
         <>
           <Eye className="pane-kind" />
           <FileTitle
@@ -158,7 +158,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
           </FileTitle>
           <PanePath m={m} path={leaf.preview.path} displayPath={dirname(leaf.preview.path)} home={home} />
         </>
-      )}
+      ) : null}
       <PaneActions m={m} pane={pane} leaf={leaf} zoomed={zoomed} />
     </div>
   );
@@ -168,7 +168,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
  * clipboard with a confirmation toast while still allowing header drags;
  * its menu is the path's own (pathMenu: Reveal in Explorer and in the
  * system's file manager, a terminal there), not the pane's. */
-function PanePath({
+export function PanePath({
   m,
   path,
   displayPath,

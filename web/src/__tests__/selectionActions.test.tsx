@@ -269,7 +269,7 @@ describe('a chat transcript’s menu', () => {
       const fileItems = useMenu.getState().menu!.entries;
       expect(labels(fileItems)).toEqual([
         t('conversation.menu.openFile'),
-        t('conversation.menu.openInCode'),
+        t('code.openInCode'),
         t('conversation.menu.copyPath'),
         t('conversation.menu.copyRelativePath'),
         t('conversation.menu.quote'),

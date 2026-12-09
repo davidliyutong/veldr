@@ -78,7 +78,7 @@ import { AgentIcon } from '../../components/AgentIcon';
 import { useFollowFile } from '../../components/PluginPane';
 import { Picker, type PickerItem } from '../../components/Picker';
 import { selectScope } from '../../selectionScope';
-import { FileExplorerService, serviceRegistry, useService } from '../platform';
+import { FileOpenerService, serviceRegistry, useService } from '../platform';
 import { ensurePluginLoaded, usePluginOn } from '../registry';
 import {
   Badge,
@@ -465,7 +465,7 @@ function workspaceItems(
 const copyText = (text: string) => void copyWithFeedback(text);
 
 /** Shows a folder of machine node in the File Explorer (while it is on). */
-const revealFolder = (node: string, path: string) => serviceRegistry.peek(FileExplorerService)?.revealInExplorer(node, path);
+const revealFolder = (node: string, path: string) => serviceRegistry.peek(FileOpenerService)?.revealInExplorer(node, path);
 
 /** A row's menu at the pointer, or under the button that opens it. */
 function menuAt(e: MouseEvent, entries: MenuEntry[]) {
@@ -1851,44 +1851,42 @@ function MessagesTab({ viewOnly }: { viewOnly: boolean }) {
  * and data directories) are its administrators'. */
 function FolderActions({ node, path, viewOnly }: { node: string; path: string; viewOnly: boolean }) {
   const machine = useStore((s) => s.machines[node]);
-  const explorerSvc = useService(FileExplorerService);
+  const openerSvc = useService(FileOpenerService);
   const revealable = useSyncExternalStore(
-    useCallback((onChange) => explorerSvc?.useRevealable.subscribe(onChange) ?? (() => {}), [explorerSvc]),
-    () => explorerSvc?.useRevealable.getState()[node] === true,
+    useCallback((onChange) => openerSvc?.useRevealable.subscribe(onChange) ?? (() => {}), [openerSvc]),
+    () => openerSvc?.useRevealable.getState()[node] === true,
     () => false,
   );
   const explorer = usePluginOn('files');
   const admin = useCanAdmin();
   useEffect(() => {
-    explorerSvc?.loadRevealable(node);
-  }, [explorerSvc, node]);
+    openerSvc?.loadRevealable(node);
+  }, [openerSvc, node]);
   const reachable = machine?.kind !== 'local' || admin;
   const system = t(machine?.info?.os === 'darwin' ? 'files.revealInFinder' : 'files.revealInFileManager');
   const inApp = t('files.revealInExplorer');
   return (
     <span className="collab-folder-actions">
-      {revealable && reachable && !viewOnly && explorerSvc && (
+      {revealable && reachable && !viewOnly && openerSvc && (
         <button
           type="button"
           className="icon sm"
           data-reveal="system"
           title={system}
           aria-label={system}
-          onClick={() => void explorerSvc.revealInSystem(node, path)}
+          onClick={() => void openerSvc.revealInSystem(node, path)}
         >
           <FolderOpen />
         </button>
       )}
-      {explorer && reachable && machine?.status === 'ready' && explorerSvc && (
+      {explorer && reachable && machine?.status === 'ready' && openerSvc && (
         <button
           type="button"
           className="icon sm"
           data-reveal="explorer"
           title={inApp}
           aria-label={inApp}
-          onClick={() =>
-            explorerSvc.openFolderInExplorer ? explorerSvc.openFolderInExplorer(node, path) : explorerSvc.revealInExplorer(node, path)
-          }
+          onClick={() => openerSvc.openFolderInExplorer(node, path)}
         >
           <FolderTree />
         </button>
@@ -1942,18 +1940,18 @@ function ConfigFiles({
   const autoVersion = useCollab((s) => s.configAutoVersion);
   const confirmAsked = useCollab((s) => s.configConfirmAsked);
   const admin = useCanAdmin();
-  const explorerSvc = useService(FileExplorerService);
+  const openerSvc = useService(FileOpenerService);
   const filesOn = usePluginOn('files');
   const follow = useFollowFile();
   const node = repository?.node ?? null;
   const ready = useStore((s) => (node ? s.machines[node]?.status === 'ready' : false));
   const [adding, setAdding] = useState(false);
-  const canEdit = !viewOnly && admin && working !== null && !!repository && !!node && ready && filesOn && !!explorerSvc;
+  const canEdit = !viewOnly && admin && working !== null && !!repository && !!node && ready && filesOn && !!openerSvc;
   // A hub of an earlier release tells no folders' state and makes no version
   // of them: nothing is asked of it.
   const canSave = !viewOnly && admin && working !== null;
   const abs = (path: string) => `${repository!.path}/${path}`;
-  const open = (path: string) => void explorerSvc?.openEditor(node!, abs(path));
+  const open = (path: string) => void openerSvc?.openEditor(node!, abs(path));
 
   const files = working?.files ?? [];
   const problems = working?.problems ?? [];
@@ -2008,8 +2006,7 @@ function ConfigFiles({
     run(async () => {
       if (!canEdit) return;
       await ensureConfigFolders();
-      if (explorerSvc!.openFolderInExplorer) explorerSvc!.openFolderInExplorer(node!, repository!.path);
-      else explorerSvc!.revealInExplorer(node!, repository!.path);
+      openerSvc!.openFolderInExplorer(node!, repository!.path);
       const first = files.find((f) => problemsOf(f.path).length > 0) ?? files[0];
       if (first) open(first.path);
       else setAdding(true);
@@ -2017,7 +2014,7 @@ function ConfigFiles({
   const create = (path: string) =>
     run(async () => {
       const file = await createConfigFile(path);
-      await explorerSvc?.openEditor(node!, file);
+      await openerSvc?.openEditor(node!, file);
     });
 
   const whyNot = viewOnly
@@ -2026,7 +2023,7 @@ function ConfigFiles({
       ? t('collab.config.editAdmin')
       : !node || !ready
         ? t('collab.config.editOffline')
-        : !filesOn || !explorerSvc
+        : !filesOn || !openerSvc
           ? t('collab.config.editNoExplorer')
           : '';
 

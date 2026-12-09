@@ -15,8 +15,7 @@ import { openMenu, type MenuEntry } from '../../contextMenu';
 import { formatSize } from '../../lib/files';
 import { shortPath } from '../../lib/machine';
 import { isMac } from '../../keys';
-import { FileExplorerService, serviceRegistry } from '../platform';
-import { isPluginOn } from '../registry';
+import { FileOpenerService, serviceRegistry } from '../platform';
 import { copyWithFeedback } from '../../ui';
 import {
   cancelAllDownloads,
@@ -69,7 +68,7 @@ export function downloadDetail(x: Download): string {
  * its source on the machine, and the row's own actions. */
 export function downloadMenu(x: Download, saved: { path: string; open: boolean } | undefined): MenuEntry[] {
   const running = x.status === 'starting' || x.status === 'downloading';
-  const explorer = isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
+  const opener = serviceRegistry.peek(FileOpenerService);
   const one = x.paths.length === 1 ? x.paths[0] : undefined;
   const known = !!useStore.getState().machines[x.m];
   return [
@@ -81,14 +80,14 @@ export function downloadMenu(x: Download, saved: { path: string; open: boolean }
           'sep' as const,
         ]
       : []),
-    ...(one && explorer && known
+    ...(one && opener && known
       ? [
           {
             label: t('downloads.showSource'),
             icon: <FolderSearch />,
             run: () => {
               useDownloads.getState().setPanel(false);
-              explorer.revealInExplorer(x.m, one);
+              opener.revealInExplorer(x.m, one);
             },
           },
         ]

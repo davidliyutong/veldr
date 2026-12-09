@@ -128,14 +128,6 @@ export interface FileWriteResult {
 export type FileWriteExpect = { mtime: number; size: number } | 'new' | 'force';
 
 export interface FileExplorerApi {
-  openEditor(m: string, path: string, opts?: OpenEditorOptions): void | Promise<unknown>;
-  openFiles(m: string, paths: readonly string[]): Promise<void>;
-  reveal(m: string, path: string): void;
-  revealInExplorer(m: string, path: string): void;
-  openFolderInExplorer?(m: string, dir: string): void;
-  revealInSystem(m: string, path: string): Promise<void>;
-  loadRevealable(m: string | undefined): void;
-  useRevealable: ReadonlyServiceStore<Record<string, boolean>>;
   fileMenuEntries(m: string, paths: readonly string[], opts?: FileMenuOptions): MenuEntry[];
   followedDir(): string | undefined;
   recentDirectory(): string | undefined;
@@ -146,14 +138,6 @@ export interface FileExplorerApi {
   errorText?(err: unknown): string;
   isConflictError?(err: unknown): err is Error & { current: FileStatEntry };
   isPartialWriteError?(err: unknown): boolean;
-  /** Follows external changes of a path on machine m (watches + fallback stat). */
-  followFile?(
-    m: string,
-    path: string,
-    listener?: (s: { exists: boolean; size: number; mtime: number; rev?: number }) => void,
-    opts?: { notifyGone?: boolean; dir?: boolean; immediateOnPoll?: boolean },
-  ): () => void;
-  useFileGone?(m: string, path: string): boolean;
 }
 
 export const FileExplorerService = createServiceToken<FileExplorerApi>('files.explorer');
@@ -465,6 +449,10 @@ export interface FileWatchApi {
   useFileGone(m: string, path: string): boolean;
   /** Localized gone annotation (e.g. "deleted") when gone, else undefined. */
   useFileGoneLabel(m: string, path: string): string | undefined;
+  /** Non-hook reactive accessors so consumers can subscribe safely via
+   * useSyncExternalStore while FileWatchService loads lazily or is disabled. */
+  getFileGoneLabel?(m: string, path: string): string | undefined;
+  subscribeFileGone?(m: string, path: string, onChange: () => void): () => void;
 }
 
 export const FileWatchService = createServiceToken<FileWatchApi>('files.watch');

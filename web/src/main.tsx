@@ -20,7 +20,6 @@ import { conn } from './lib/conn';
 import { unlockAudio } from './sound';
 import { getPrefs } from './prefs';
 import { refuseStrayFileDrops } from './drop';
-import { useFrames } from './codeFrames';
 import { actions } from './actions';
 import { guardImeKeys } from './ime';
 import { containSelections } from './selectionScope';
@@ -35,7 +34,6 @@ initDebugHandle({
   terms: () => terms,
   vt: loadedVt,
   store: useStore,
-  frames: useFrames,
   actions,
   perf: {
     snapshot: renderMetrics,

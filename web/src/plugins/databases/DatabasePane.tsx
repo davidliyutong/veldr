@@ -18,7 +18,7 @@ import { readPersistent, writePersistent } from '../../lib/persistentState';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import type { PaneViewProps } from '../api';
-import { FileExplorerService, useService } from '../platform';
+import { FileWatchService, useService } from '../platform';
 import {
   CONFLICT,
   DatabaseError,
@@ -110,7 +110,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
   const connections = useDatabases((s) => s.connections);
   const connectionsError = useDatabases((s) => s.connectionsError);
   const lastDbEvent = useDatabases((s) => s.lastEvent);
-  const explorer = useService(FileExplorerService);
+  const watch = useService(FileWatchService);
   const machineStatus = useStore((s) => s.machines[m]?.status);
   const [selectedConnId, setSelectedConnId] = useState<string>(initialConnId);
   const [sqliteAllowWrite, setSqliteAllowWrite] = useState(false);
@@ -214,7 +214,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
 
   // React to external SQLite file or WAL directory writes while open.
   useEffect(() => {
-    if (!isSqlite || !sqlitePath || !explorer?.followFile) return;
+    if (!isSqlite || !sqlitePath || !watch) return;
     let firstFile = true;
     let firstDir = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -225,7 +225,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
         setReloadTick((n) => n + 1);
       }, 300);
     };
-    const offFile = explorer.followFile(m, sqlitePath, () => {
+    const offFile = watch.followFile(m, sqlitePath, () => {
       if (firstFile) {
         firstFile = false;
         return;
@@ -233,7 +233,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
       schedule();
     });
     const dir = parentOf(sqlitePath);
-    const offDir = explorer.followFile(
+    const offDir = watch.followFile(
       m,
       dir,
       () => {
@@ -250,7 +250,7 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
       offFile();
       offDir();
     };
-  }, [isSqlite, m, sqlitePath, explorer]);
+  }, [isSqlite, m, sqlitePath, watch]);
 
   // Refresh SQLite schema/rows when machine transitions back to ready.
   const prevMachineStatusRef = useRef(machineStatus);
