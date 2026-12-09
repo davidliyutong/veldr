@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { connect } from 'node:net';
 import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Level } from '#kernel/access/index.ts';
-import { checkGuarded, localSpec, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { checkGuarded, localSpec, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { auditTargets, conflictOf, fileTransfersFeature, filesFeature, uploadParams, writeParams } from './hub.ts';
 import { MAX_STAT, MAX_UPLOAD, MAX_USAGE_PATHS, MAX_WRITE } from './protocol.ts';
 import type { PluginHandler } from './testdata/agent.ts';
@@ -224,17 +224,9 @@ describe('through the machine', () => {
     if (path === '/missing') return reply({ ok: false, code: 'not_found', error: 'not_found: /missing' });
     return reply({ ok: true, plugin: { paths: [path || String(params.dir)] } });
   };
-  // Avoid /home/... in TEST_INFO: on macOS /home is autofs, so local hub-state
-  // path checks would stall ~35 ms per path probing nonexistent /home/u.
-  const localInfo = {
-    ...TEST_INFO,
-    home: '/tmp/files-explorer-home',
-    data_dir: '/tmp/files-explorer-data',
-    upload_dir: '/tmp/files-explorer-up',
-  };
   let fc: FilesHub;
   beforeAll(async () => {
-    fc = await filesHub({ plugin, info: localInfo });
+    fc = await filesHub({ plugin });
   }, 15_000);
   afterAll(() => fc.stop());
   const post = (action: string, body: RequestInit['body'], query = '') =>
@@ -338,7 +330,7 @@ describe('through the machine', () => {
     expect(res.status).toBe(400);
 
     // Streaming chunked write exceeding maxWrite aborts the stream (never finishes truncated) and returns 413 too_large.
-    const capped = await filesHub({ plugin, info: localInfo, maxWrite: 64 });
+    const capped = await filesHub({ plugin, maxWrite: 64 });
     try {
       const exact = await fetch(`${capped.url}/api/m/local/p/files/write?path=/exact&new=1`, {
         method: 'POST',
@@ -404,7 +396,7 @@ describe('through the machine', () => {
     await waitFor('the machine saw it cut', () => calls.find((c) => c.params.path === '/in/cut')!.cut === true);
 
     // Chunked streaming upload exceeding maxUpload aborts the stream (never finishes truncated) and returns 413 too_large.
-    const capped = await filesHub({ plugin, info: localInfo, maxUpload: 64 });
+    const capped = await filesHub({ plugin, maxUpload: 64 });
     try {
       const okRes = await fetch(`${capped.url}/api/m/local/p/files/upload?path=/in/exact`, {
         method: 'POST',
@@ -434,7 +426,7 @@ describe('through the machine', () => {
   // Files are no operation of a viewer: its changes and its reads (the
   // polls) alike are refused, and the machine is not asked.
   test('a viewer gets changes and polls refused', async () => {
-    const ro = await filesHub({ plugin, info: localInfo, level: 'view' });
+    const ro = await filesHub({ plugin, level: 'view' });
     const before = calls.length;
     try {
       for (const [method, path, body] of [

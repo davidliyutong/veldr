@@ -24,7 +24,7 @@ const GOAWAY_NORMAL = 0;
 const GOAWAY_PROTO = 1;
 
 export interface Config {
-  /** Window a stream grows to (hashicorp MaxStreamWindowSize). */
+  /** Default receive window (hashicorp MaxStreamWindowSize) and maximum data frame size. */
   maxStreamWindow: number;
   /** Streams waiting to be accepted, and SYNs in flight. */
   acceptBacklog: number;
@@ -190,7 +190,8 @@ export class Stream extends Duplex {
         await new Promise<void>((r) => this.sendWaiters.push(r));
         continue;
       }
-      const n = Math.min(this.sendWindow, b.length - off);
+      // A larger receive window grants more credit while the frame limit stays fixed.
+      const n = Math.min(this.sendWindow, this.session.config.maxStreamWindow, b.length - off);
       const flags = this.sendFlags();
       this.sendWindow -= n;
       await this.session.sendData(header(T_DATA, flags, this.id, n), b.subarray(off, off + n));

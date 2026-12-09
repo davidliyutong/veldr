@@ -69,6 +69,8 @@ A session carries the hub's HTTP routes and WebSockets through the same router a
 
 Each machine connection is one multiplexed session (yamux over the ssh session's stdio, or over the local node's unix socket), on which the hub and the node open `agentproto` streams: a JSON header line, a JSON reply line, then the op's bytes. The hub's ops reach the node's machinery (files, the terminal core, code-server, program windows) and each feature's machine side (the `plugin` op); the node opens streams towards its hubs for what programs on the machine ask (the vault, `veldr open`, the VS Code bridge, agent collaboration). yamux streams cannot be half-closed, so uploads that expect a reply use `ChunkWriter` framing.
 
+Growing a yamux stream's window gives its peer more credit. Writes are split at the frame limit shared by both peers so earlier releases can read them.
+
 An SSH machine's session may move to QUIC over UDP once the machine is ready (`machines.transport`), for streams that do not block each other: the node opens a one-time listener that only the hub's pinned key and token can use, and the session moves without dropping a stream. Any failure leaves the machine on yamux, silently ([02](features/02-multi-machine-transport.md)).
 
 ## Event channels

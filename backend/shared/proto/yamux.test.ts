@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Duplex } from 'node:stream';
 import { INITIAL_WINDOW, Session, Stream, closeStream } from './yamux.ts';
-import { Reader } from '#shared/lib/streamio.ts';
+import { end, Reader } from '#shared/lib/streamio.ts';
 import { extended } from '#shared/testdata/extended.ts';
 
 // xorshift32: a pattern both ends compute.
@@ -210,25 +210,25 @@ describe('TypeScript to TypeScript', () => {
 
   // A stream of bulk data (program windows' frames) lets its peer send
   // more than the session's window before it reads.
-  test('a stream grows its window for its peer', async () => {
+  test('a grown window allows a single large write before the peer reads', async () => {
     const [client, server] = await pair();
-    const s = await client.open();
-    s.write(Buffer.from('hi'));
-    const accepted = await server.accept();
-    (accepted as Stream).growWindow(8 << 20);
-    // Write 3 MiB (> default 1 MiB maxStreamWindow) in 64 KiB frames while the receiver has not read.
-    const chunk = Buffer.alloc(64 << 10, 1);
-    for (let i = 0; i < 48; i++) {
-      await new Promise<void>((resolve, reject) => {
-        s.write(chunk, (err) => (err ? reject(err) : resolve()));
-      });
+    try {
+      const s = await client.open();
+      const accepted = await server.accept();
+      accepted.growWindow(8 << 20);
+      await client.ping(); // The window update reaches the client before the write.
+
+      const sent = Buffer.concat([...pattern(3 << 20, 1)]);
+      s.write(sent);
+      await end(s);
+
+      expect((await readAll(accepted)).equals(sent)).toBe(true);
+      expect(client.closed).toBe(false);
+      expect(server.closed).toBe(false);
+    } finally {
+      client.close();
+      server.close();
     }
-    s.end();
-    expect(client.closed).toBe(false);
-    expect(server.closed).toBe(false);
-    const got = await readAll(accepted);
-    expect(got.length).toBe(2 + (3 << 20));
-    client.close();
   }, 10_000);
 
   // Some 150 MiB of patterns made and digested byte by byte.

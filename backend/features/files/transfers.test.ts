@@ -19,10 +19,6 @@ const REMOTE = '/test-files';
 let dir: string;
 let fc: FilesHub;
 
-// Avoid /home/... in TEST_INFO: on macOS /home is autofs, so local hub-state
-// path checks stall ~35 ms per path probing nonexistent /home/u.
-const LOCAL_INFO = { ...TEST_INFO, home: REMOTE, data_dir: `${REMOTE}/.data`, upload_dir: `${REMOTE}/uploads` };
-
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), 'files-transfers-'));
   mkdirSync(join(dir, 'proj', 'sub'), { recursive: true });
@@ -36,7 +32,7 @@ beforeAll(async () => {
   writeFileSync(join(dir, 'bigdir', 'big.bin'), '');
   truncateSync(join(dir, 'bigdir', 'big.bin'), 64 << 20);
   mkdirSync(join(dir, 'uploads'));
-  fc = await filesHub({ root: { posix: REMOTE, local: dir }, info: LOCAL_INFO });
+  fc = await filesHub({ root: { posix: REMOTE, local: dir }, info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` } });
 });
 
 afterAll(async () => {
@@ -127,8 +123,8 @@ describe('download', () => {
   // A download is a read of files, as showing them is: one who operates
   // downloads; a viewer, who is shown no files, is refused it.
   test('one who operates downloads, as it is shown files; a viewer does not', async () => {
-    const op = await filesHub({ root: { posix: REMOTE, local: dir }, info: LOCAL_INFO, level: 'operate' });
-    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, info: LOCAL_INFO, level: 'view' });
+    const op = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'operate' });
+    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'view' });
     try {
       let res = await fetch(`${op.url}/api/m/local/download?${query({ path: at('proj/a.txt') })}`);
       expect([res.status, await res.text()]).toEqual([200, 'alpha']);
@@ -306,7 +302,7 @@ describe('upload', () => {
   });
 
   test('refused to a viewer', async () => {
-    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, info: LOCAL_INFO, level: 'view' });
+    const ro = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'view' });
     try {
       const res = await fetch(`${ro.url}/api/m/local/upload?${query({ name: 'x', dir: at('up') })}`, { method: 'POST', body: 'x' });
       expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
@@ -322,7 +318,6 @@ describe('upload', () => {
     mkdirSync(diskInto);
     const capped = await filesHub({
       root: { posix: REMOTE, local: dir },
-      info: LOCAL_INFO,
       maxUpload: 64,
     });
     try {
