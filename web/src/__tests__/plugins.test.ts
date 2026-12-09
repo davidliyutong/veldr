@@ -17,17 +17,37 @@ import { resetAccessForTests, useAccess, type CallerCapabilities } from '../acce
 import {
   activePanels,
   activePlugins,
+  adaptLegacyLeaf,
   definePlugins,
   describeView,
+  isCommandCapturedInEditor,
+  isDetachedCommandAllowed,
+  isSettingHiddenByPlugin,
   newTabGroups,
+  openPanesForPlugin,
   pluginCommand,
+  pluginHasSettingsPage,
+  pluginHubEvent,
+  pluginMenuEntries,
   pluginMessage,
   pluginOn,
+  pluginSettingsKeywords,
   pluginSwitch,
+  resolvePluginSettingsAlias,
+  runBeforeDock,
+  TerminalHeaderActions,
+  tryOpenWebLink,
+  useWorkspaceDialogSections,
+  useWorkspaceIndicators,
 } from '../plugins/registry';
+import { activateByEvent, pluginHost, resetPluginHost } from '../plugins/platform';
 import { lazyPlugin } from '../plugins/lazy';
 import { RightBar } from '../components/RightBar';
 import { PluginPane } from '../components/PluginPane';
+import { SettingsPage } from '../components/SettingsPage';
+import { pluginSettingsPage, resolveSettingsPage, settingsPages } from '../components/settings/pages';
+import { shownInRows } from '../components/settings/helpers';
+import { searchPages } from '../components/settings/SettingsSearch';
 import { commandEnabled, runCommand } from '../keymap';
 import '../commands';
 import { newTabMenu } from '../menus';
@@ -36,7 +56,14 @@ import { NewTabGroup, type NewTabItem, type PluginDef } from '../plugins/api';
 import { FILES_PLUGIN, SCRATCH_KIND } from '../plugins/files/view';
 import { WHITEBOARD_PLUGIN } from '../plugins/whiteboard/view';
 import { appPlugins } from '../plugins';
-import { withPlugins } from './fixtures';
+import { isStandalonePage, matchStandaloneRoute, registerStandaloneRoute } from '../windowMode';
+import { activeNativeFocus, registerNativeFocusProvider } from '../nativeFocus';
+import { dispatchUiEvent, onUiEvent, startUiChannel } from '../lib/uiChannel';
+import * as transport from '../lib/transport';
+import { initDebugHandle, registerDebugHandle } from '../debugHandle';
+import { APP_SLUG } from '../brand';
+import * as L from '../term/layout';
+import { flushMicrotasks, withPlugins } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -429,5 +456,644 @@ describe('plugins', () => {
     const [{ filesPlugin }, { whiteboardPlugin }] = await Promise.all([import('../plugins/files'), import('../plugins/whiteboard')]);
     definePlugins(appPlugins.map((p) => (p.id === FILES_PLUGIN ? filesPlugin : p.id === WHITEBOARD_PLUGIN ? whiteboardPlugin : p)));
     expect(group()).toEqual([SCRATCH_KIND, WHITEBOARD_PLUGIN]);
+  });
+
+  it('followSwitches activates eager and onStartupFinished lazy plugins toggled on from registered state', async () => {
+    resetPluginHost();
+    setValue('plugins.eager.enabled', false);
+    setValue('plugins.lazyboot.enabled', false);
+    const eagerActivate = vi.fn();
+    const eagerDeactivate = vi.fn();
+    const lazyActivate = vi.fn();
+    const eager: PluginDef = {
+      id: 'eager',
+      title: 'plugins.gui.title',
+      icon: Files,
+      activate(ctx) {
+        eagerActivate();
+        ctx.onDeactivate(eagerDeactivate);
+      },
+    };
+    let lazyLoads = 0;
+    const lazyBoot = lazyPlugin(
+      {
+        id: 'lazyboot',
+        title: 'plugins.gui.title',
+        icon: Files,
+        activationEvents: ['onStartupFinished'],
+      },
+      async () => {
+        lazyLoads++;
+        return {
+          id: 'lazyboot',
+          title: 'plugins.gui.title',
+          icon: Files,
+          activationEvents: ['onStartupFinished'],
+          activate() {
+            lazyActivate();
+          },
+        };
+      },
+    );
+    definePlugins([eager, lazyBoot]);
+
+    // Both start disabled -> state is 'registered', neither activated.
+    expect(pluginHost.getState('eager')).toBe('registered');
+    expect(pluginHost.getState('lazyboot')).toBe('registered');
+    await activateByEvent('onStartupFinished');
+    expect(eagerActivate).not.toHaveBeenCalled();
+    expect(lazyActivate).not.toHaveBeenCalled();
+    expect(lazyLoads).toBe(0);
+
+    // Toggling both ON from 'registered' activates eager immediately and loads+activates lazyBoot.
+    setValue('plugins.eager.enabled', true);
+    setValue('plugins.lazyboot.enabled', true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(eagerActivate).toHaveBeenCalledTimes(1);
+    expect(lazyLoads).toBe(1);
+    expect(lazyActivate).toHaveBeenCalledTimes(1);
+
+    // Toggling off deactivates; toggling back on re-activates.
+    setValue('plugins.eager.enabled', false);
+    expect(eagerDeactivate).toHaveBeenCalledTimes(1);
+    setValue('plugins.eager.enabled', true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(eagerActivate).toHaveBeenCalledTimes(2);
+  });
+
+  it('buffers and replays hubEventTypes on lazy plugins, coalescing gui state per machine', async () => {
+    let release!: (p: PluginDef) => void;
+    const receivedGui: Array<{ m: string; seq: number }> = [];
+    const receivedOther: number[] = [];
+    const stub = lazyPlugin(
+      {
+        id: 'guistub',
+        title: 'plugins.gui.title',
+        icon: Files,
+        hubEventTypes: ['gui', 'bridge.send'],
+      },
+      () =>
+        new Promise<PluginDef>((r) => {
+          release = r;
+        }),
+    );
+    definePlugins([stub]);
+
+    // Dispatch multiple gui events for machine 'a' and one for 'b', plus bridge.send before load resolves.
+    pluginHubEvent('gui', { t: 'gui', state: { m: 'a', seq: 1 } });
+    pluginHubEvent('gui', { t: 'gui', state: { m: 'b', seq: 10 } });
+    pluginHubEvent('gui', { t: 'gui', state: { m: 'a', seq: 2 } });
+    pluginHubEvent('bridge.send', { t: 'bridge.send', n: 42 });
+
+    release({
+      id: 'guistub',
+      title: 'plugins.gui.title',
+      icon: Files,
+      hubEvents: {
+        gui(msg) {
+          const st = msg.state as { m: string; seq: number };
+          receivedGui.push(st);
+        },
+        'bridge.send'(msg) {
+          receivedOther.push(msg.n as number);
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Coalesced latest-per-machine for 'a' (seq 2 replaced seq 1 in place), preserved 'b', replayed bridge.send.
+    expect(receivedGui).toEqual([
+      { m: 'a', seq: 2 },
+      { m: 'b', seq: 10 },
+    ]);
+    expect(receivedOther).toEqual([42]);
+
+    // Subsequent events dispatch directly; turning plugin off suppresses dispatch.
+    pluginHubEvent('bridge.send', { t: 'bridge.send', n: 99 });
+    expect(receivedOther).toEqual([42, 99]);
+    setValue('plugins.guistub.enabled', false);
+    pluginHubEvent('bridge.send', { t: 'bridge.send', n: 100 });
+    expect(receivedOther).toEqual([42, 99]);
+  });
+
+  it('tracks CommandDef detached and captureInEditor flags on eager and lazy plugins', () => {
+    const stub = lazyPlugin(
+      {
+        id: 'cmdplug',
+        title: 'plugins.gui.title',
+        icon: Files,
+        commands: {
+          'cmdplug.reload': { detached: true },
+          'cmdplug.focus': { detached: true, captureInEditor: true },
+          'cmdplug.plain': {},
+        },
+      },
+      () => new Promise<PluginDef>(() => {}),
+    );
+    definePlugins([stub]);
+    expect(isDetachedCommandAllowed('cmdplug.reload')).toBe(true);
+    expect(isDetachedCommandAllowed('cmdplug.focus')).toBe(true);
+    expect(isDetachedCommandAllowed('cmdplug.plain')).toBe(false);
+    expect(isCommandCapturedInEditor('cmdplug.focus')).toBe(true);
+    expect(isCommandCapturedInEditor('cmdplug.reload')).toBe(false);
+
+    // Disabling plugin stops editor key capture immediately.
+    setValue('plugins.cmdplug.enabled', false);
+    expect(isCommandCapturedInEditor('cmdplug.focus')).toBe(false);
+  });
+
+  it('runs beforeDock across active plugins with error isolation and without loading dormant lazy plugins', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const calls: string[] = [];
+    let lazyLoads = 0;
+    const p1: PluginDef = {
+      id: 'dockok',
+      title: 'plugins.gui.title',
+      icon: Files,
+      async beforeDock(m, leaves) {
+        await Promise.resolve();
+        calls.push(`${m}:${leaves.length}`);
+      },
+    };
+    const p2: PluginDef = {
+      id: 'dockerr',
+      title: 'plugins.gui.title',
+      icon: Files,
+      async beforeDock() {
+        throw new Error('reparent failed');
+      },
+    };
+    const dormant = lazyPlugin({ id: 'dormant', title: 'plugins.gui.title', icon: Files }, async () => {
+      lazyLoads++;
+      return { id: 'dormant', title: 'plugins.gui.title', icon: Files };
+    });
+    definePlugins([p1, p2, dormant]);
+    await runBeforeDock('m1', [{ terminal: 't1' }]);
+    expect(calls).toEqual(['m1:1']);
+    expect(lazyLoads).toBe(0);
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it('adapts legacy CodeLeaf views and counts open panes generically via legacyLeafKind', () => {
+    const codeOwner: PluginDef = {
+      id: 'extcode',
+      title: 'plugins.gui.title',
+      icon: Files,
+      legacyLeafKind: 'code',
+      paneViews: {
+        code: {
+          icon: Files,
+          title: (_m, v) => `code:${String(v.folder ?? '')}`,
+          component: () => createElement('div'),
+        },
+      },
+    };
+    definePlugins([codeOwner]);
+    const leaf: L.Leaf = { code: { id: 'c1', folder: '/repo' } };
+    expect(adaptLegacyLeaf(leaf)).toEqual({ id: 'c1', plugin: 'extcode', kind: 'code', folder: '/repo' });
+    expect(adaptLegacyLeaf({ terminal: 't1' })).toBeUndefined();
+
+    // Still adapts when plugin is disabled so PluginPane can render the disabled-plugin card.
+    setValue('plugins.extcode.enabled', false);
+    expect(adaptLegacyLeaf(leaf)).toEqual({ id: 'c1', plugin: 'extcode', kind: 'code', folder: '/repo' });
+
+    const ws: L.Workspace = {
+      id: 'w1',
+      name: 'ws',
+      cwd: '/repo',
+      selected: 0,
+      tabs: [
+        {
+          focused: 'code:c1',
+          root: {
+            split: 'horizontal',
+            ratio: 0.5,
+            children: [leaf, { view: { id: 'v1', plugin: 'extcode', kind: 'code', folder: '/other' } }],
+          },
+        },
+      ],
+    };
+    const machines = { m1: { layout: { version: 2 as const, workspaces: [ws], selected: 0 } } };
+    expect(openPanesForPlugin(codeOwner, machines)).toBe(2);
+    expect(openPanesForPlugin('extcode', machines)).toBe(2);
+  });
+
+  it('collects pluginMenuEntries and routes tryOpenWebLink with error isolation', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const p1: PluginDef = {
+      id: 'menuone',
+      title: 'plugins.gui.title',
+      icon: Files,
+      menus: {
+        filePath: (ctx) => [{ label: `open:${ctx.path}`, run: () => {} }],
+        machine: (ctx) => (ctx.ready ? [{ label: `stop:${ctx.label}`, run: () => {} }] : []),
+      },
+      openWebLink: (url) => url.startsWith('http://localhost'),
+    };
+    const p2: PluginDef = {
+      id: 'menubad',
+      title: 'plugins.gui.title',
+      icon: Files,
+      menus: {
+        filePath: () => {
+          throw new Error('menu boom');
+        },
+      },
+      openWebLink: () => {
+        throw new Error('link boom');
+      },
+    };
+    definePlugins([p2, p1]);
+
+    const fileItems = pluginMenuEntries('filePath', { m: 'm1', path: '/a.ts' });
+    expect(fileItems).toHaveLength(1);
+    expect(fileItems[0]).toMatchObject({ label: 'open:/a.ts' });
+    expect(pluginMenuEntries('machine', { m: 'm1', label: 'box', ready: true })).toHaveLength(1);
+    expect(pluginMenuEntries('machine', { m: 'm1', label: 'box', ready: false })).toEqual([]);
+
+    expect(tryOpenWebLink('http://localhost:3000', 'm1')).toBe(true);
+    expect(tryOpenWebLink('https://example.com', 'm1')).toBe(false);
+    expect(warn).toHaveBeenCalled();
+
+    setValue('plugins.menuone.enabled', false);
+    expect(tryOpenWebLink('http://localhost:3000', 'm1')).toBe(false);
+    expect(pluginMenuEntries('filePath', { m: 'm1', path: '/a.ts' })).toEqual([]);
+  });
+
+  it('wraps keepInNarrow TerminalHeaderActions in .pane-plugin-pinned', async () => {
+    const NormalBtn = () => createElement('button', { className: 'normal-btn' }, 'n');
+    const PinnedBtn = () => createElement('button', { className: 'pinned-btn' }, 'p');
+    const hdrPlugin: PluginDef = {
+      id: 'hdrplug',
+      title: 'plugins.gui.title',
+      icon: Files,
+      headerActions: [NormalBtn, { id: 'pin', component: PinnedBtn, keepInNarrow: true }],
+    };
+    definePlugins([hdrPlugin]);
+
+    await act(async () => root.render(createElement(TerminalHeaderActions, { m: 'm1', terminal: 't1', leaf: { terminal: 't1' } })));
+    expect(host.querySelector('.pane-plugin-actions > .normal-btn')).not.toBeNull();
+    expect(host.querySelector('.pane-plugin-actions > .pane-plugin-pinned .pinned-btn')).not.toBeNull();
+  });
+
+  it('exposes useWorkspaceDialogSections and reactive useWorkspaceIndicators that clear on disable', async () => {
+    const listeners = new Set<() => void>();
+    let label: string | undefined = '2 presets';
+    const emit = () => listeners.forEach((fn) => fn());
+
+    const wsPlugin: PluginDef = {
+      id: 'wsplug',
+      title: 'plugins.gui.title',
+      icon: Files,
+      workspaceDialogSections: [
+        {
+          id: 'wsplug.sec',
+          component: () => createElement('div', { className: 'ws-sec' }, 'section'),
+        },
+      ],
+      workspaceIndicator: {
+        get: (m, ws) => (m === 'm1' && ws === 'w1' && label ? { label, icon: Files, tone: 'accent' } : undefined),
+        subscribe: (fn) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+      },
+    };
+    definePlugins([wsPlugin]);
+
+    function Probe() {
+      const sections = useWorkspaceDialogSections();
+      const indicators = useWorkspaceIndicators('m1', 'w1');
+      return createElement(
+        'div',
+        null,
+        createElement('span', { className: 'sec-count' }, String(sections.length)),
+        createElement('span', { className: 'ind-labels' }, indicators.map((i) => `${i.label}:${i.tone ?? ''}`).join(',')),
+      );
+    }
+
+    await act(async () => root.render(createElement(Probe)));
+    expect(host.querySelector('.sec-count')?.textContent).toBe('1');
+    expect(host.querySelector('.ind-labels')?.textContent).toBe('2 presets:accent');
+
+    await act(async () => {
+      label = '3 presets';
+      emit();
+    });
+    expect(host.querySelector('.ind-labels')?.textContent).toBe('3 presets:accent');
+
+    // Disabling the plugin removes both dialog sections and workspace indicators immediately.
+    await act(async () => setValue('plugins.wsplug.enabled', false));
+    expect(host.querySelector('.sec-count')?.textContent).toBe('0');
+    expect(host.querySelector('.ind-labels')?.textContent).toBe('');
+  });
+
+  it('applies declarative plugin settings metadata (aliases, hasPage, extraScope, hiddenKeys, keywords)', () => {
+    let available = false;
+    const dynPlugin: PluginDef = {
+      id: 'dynset',
+      title: 'plugins.gui.title',
+      icon: Files,
+      settings: {
+        section: 'dynSection',
+        aliases: ['dynLegacy'],
+        keywords: ['magicword'],
+        hiddenKeys: ['dynSection.secret'],
+        hasPage: () => available,
+      },
+    };
+    const machineOnlyExtra: PluginDef = {
+      id: 'mextra',
+      title: 'plugins.gui.title',
+      icon: Files,
+      settings: {
+        section: 'mSection',
+        extra: () => createElement('div'),
+        extraScope: 'machine',
+      },
+    };
+    definePlugins([dynPlugin, machineOnlyExtra]);
+
+    expect(resolvePluginSettingsAlias('dynLegacy')).toBe('dynSection');
+    expect(resolveSettingsPage('dynLegacy')).toBe('dynSection');
+    expect(isSettingHiddenByPlugin('dynSection.secret')).toBe(true);
+    expect(shownInRows({ key: 'dynSection.secret', section: 'dynSection', type: 'string', default: '', scope: 'app', order: 0 })).toBe(
+      false,
+    );
+    expect(pluginSettingsKeywords('dynSection')).toEqual(['magicword']);
+
+    expect(pluginHasSettingsPage(dynPlugin)).toBe(false);
+    expect(pluginSettingsPage(dynPlugin, [], [])).toBeUndefined();
+    // extraScope: 'machine' does NOT create an empty user-scope page when no user defs exist.
+    expect(pluginSettingsPage(machineOnlyExtra, [], [])).toBeUndefined();
+
+    available = true;
+    expect(pluginHasSettingsPage(dynPlugin)).toBe(true);
+    expect(pluginSettingsPage(dynPlugin, [], [])).toBe('dynSection');
+
+    const pages = settingsPages({ shown: [], all: [], plugins: [dynPlugin, machineOnlyExtra], core: [], machine: false });
+    expect(pages.some((p) => p.id === 'dynSection')).toBe(true);
+    expect(pages.some((p) => p.id === 'mSection')).toBe(false);
+
+    const found = searchPages(pages, [dynPlugin], { core: [], plugins: [dynPlugin], allSections: [] }, 'magicword');
+    expect(found.map((r) => r.page)).toContain('dynSection');
+  });
+
+  it('passes effectiveViewOnly and honors extraScope on SettingsPage machine-scope CurrentExtra', async () => {
+    const seen: Array<{ viewOnly: boolean; machine?: string }> = [];
+    const extraPlugin: PluginDef = {
+      id: 'mscope',
+      title: 'plugins.gui.title',
+      icon: Files,
+      settings: {
+        section: 'mscope',
+        extraScope: 'machine',
+        extra: (p) => {
+          seen.push({ viewOnly: p.viewOnly, machine: p.machine });
+          return createElement('div', { 'data-mscope-extra': String(p.viewOnly) }, 'extra');
+        },
+      },
+    };
+    definePlugins([extraPlugin]);
+    useStore.setState({
+      viewOnly: false,
+      order: ['box'],
+      machines: { box: { id: 'box', label: 'Box', kind: 'ssh', status: 'ready' } as never },
+      settingsTab: { active: true, view: { page: 'mscope', machine: 'box' } },
+    });
+    useSettings.setState({
+      viewOnly: false,
+      sections: [{ id: 'mscope', domain: 'plugins', order: 1, plugin: 'mscope' }],
+      defs: [{ key: 'mscope.opt', section: 'mscope', type: 'bool', default: true, scope: 'machine', order: 0 }],
+      values: {},
+      problems: [],
+    });
+    useAccess.setState({
+      loaded: true,
+      rev: 1,
+      capabilities: {
+        rev: 1,
+        user: 'u',
+        client: 'remote',
+        deviceClass: 'desktop',
+        level: 'operate',
+        canAdmin: false,
+        operations: {},
+        viewOperations: [],
+        machines: { box: { level: 'view', tags: [], canView: true, canOperate: false, canAdmin: false } },
+        workspaces: {},
+        plugins: {},
+      },
+    });
+    try {
+      await act(async () => root.render(createElement(SettingsPage)));
+      expect(seen.at(-1)).toEqual({ viewOnly: true, machine: 'box' });
+      expect(host.querySelector('[data-mscope-extra="true"]')).not.toBeNull();
+
+      // In user scope, extraScope: 'machine' does NOT render CurrentExtra.
+      seen.length = 0;
+      await act(async () => useStore.setState({ settingsTab: { active: true, view: { page: 'mscope' } } }));
+      expect(seen).toHaveLength(0);
+      expect(host.querySelector('[data-mscope-extra]')).toBeNull();
+    } finally {
+      await act(async () => {
+        root.render(null);
+        resetAccessForTests();
+        useStore.setState({ settingsTab: undefined, order: [], machines: {} });
+      });
+    }
+  });
+
+  it('forwards lazyPlugin stubs for headerActions, workspaceDialogSections, openWebLink, and liveViews', async () => {
+    const Pinned = () => createElement('button', { className: 'lazy-pinned' }, 'p');
+    const Sec = () => createElement('div', { className: 'lazy-ws-sec' }, 's');
+    const stub = lazyPlugin(
+      {
+        id: 'lazymeta',
+        title: 'plugins.gui.title',
+        icon: Files,
+        liveViews: true,
+        headerActions: [{ id: 'lazymeta.pin', keepInNarrow: true }],
+        workspaceDialogSections: [{ id: 'lazymeta.sec' }],
+        openWebLink: (url) => url.startsWith('http://127.0.0.1'),
+      },
+      async () => ({
+        id: 'lazymeta',
+        title: 'plugins.gui.title',
+        icon: Files,
+        liveViews: true,
+        headerActions: [{ id: 'lazymeta.pin', component: Pinned, keepInNarrow: true }],
+        workspaceDialogSections: [{ id: 'lazymeta.sec', component: Sec }],
+        openWebLink: (url) => url.startsWith('http://127.0.0.1'),
+      }),
+    );
+    definePlugins([stub]);
+    expect(stub.liveViews).toBe(true);
+    expect(tryOpenWebLink('http://127.0.0.1:8080', 'm1')).toBe(true);
+    expect(tryOpenWebLink('https://example.org', 'm1')).toBe(false);
+
+    function LazyProbe() {
+      const sections = useWorkspaceDialogSections();
+      return createElement(
+        'div',
+        null,
+        createElement(TerminalHeaderActions, { m: 'm1', terminal: 't1', leaf: { terminal: 't1' } }),
+        sections.map(({ section }) =>
+          createElement(section.component, {
+            key: section.id,
+            m: 'm1',
+            viewOnly: false,
+            onStateChange: () => {},
+            onSubmit: () => {},
+            onCancel: () => {},
+          }),
+        ),
+      );
+    }
+
+    await act(async () => {
+      root.render(createElement(LazyProbe));
+      await flushMicrotasks();
+    });
+    expect(host.querySelector('.pane-plugin-pinned .lazy-pinned')).not.toBeNull();
+    expect(host.querySelector('.lazy-ws-sec')).not.toBeNull();
+  });
+
+  it('supports windowMode standalone routes, nativeFocus, uiChannel, debugHandle, and conn.onEvent/onUnhandledEvent', async () => {
+    // 1. windowMode standalone routes (direct + via PluginDef.standaloneRoutes).
+    const offRoute = registerStandaloneRoute({
+      id: 'direct',
+      match: (path) => {
+        const m = path.match(/^\/standalone\/([^/]+)$/);
+        return m ? { id: m[1]! } : undefined;
+      },
+      load: async () => () => createElement('div'),
+    });
+    expect(matchStandaloneRoute('/standalone/abc', '')?.params).toEqual({ id: 'abc' });
+    expect(isStandalonePage('/standalone/abc', '')).toBe(true);
+    expect(isStandalonePage('/other', '')).toBe(false);
+    offRoute();
+    expect(isStandalonePage('/standalone/abc', '')).toBe(false);
+
+    const routePlugin: PluginDef = {
+      id: 'rtplug',
+      title: 'plugins.gui.title',
+      icon: Files,
+      standaloneRoutes: [
+        {
+          id: 'rtplug.win',
+          match: (p) => (p === '/rt/1' ? { id: '1' } : undefined),
+          load: async () => () => createElement('div'),
+        },
+      ],
+    };
+    definePlugins([routePlugin]);
+    expect(isStandalonePage('/rt/1', '')).toBe(true);
+    definePlugins([files, git]);
+    expect(isStandalonePage('/rt/1', '')).toBe(false);
+
+    // 2. nativeFocus provider lifecycle.
+    let focused = false;
+    const synced = vi.fn();
+    const offFocus = registerNativeFocusProvider({
+      keyContext: () => (focused ? 'vscode' : undefined),
+      syncFocusedPane: synced,
+    });
+    expect(activeNativeFocus()).toBeUndefined();
+    focused = true;
+    const active = activeNativeFocus();
+    expect(active?.context).toBe('vscode');
+    active?.syncFocusedPane?.();
+    expect(synced).toHaveBeenCalledTimes(1);
+    offFocus();
+    expect(activeNativeFocus()).toBeUndefined();
+
+    // 3. debugHandle preserves pre-registered plugin handles across initDebugHandle.
+    const handleKey = `__${APP_SLUG}`;
+    delete (window as unknown as Record<string, unknown>)[handleKey];
+    const offDbg = registerDebugHandle('pluginVal', 123);
+    initDebugHandle({ coreVal: 456 });
+    const dbg = (window as unknown as Record<string, Record<string, unknown>>)[handleKey];
+    expect(dbg.pluginVal).toBe(123);
+    expect(dbg.coreVal).toBe(456);
+    offDbg();
+    expect('pluginVal' in dbg).toBe(false);
+    expect(dbg.coreVal).toBe(456);
+
+    // 4. uiChannel dispatch + startUiChannel WebSocket lifecycle.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const uiMsgs: Record<string, unknown>[] = [];
+    const offUi1 = onUiEvent('webApps', (m) => uiMsgs.push(m));
+    const offUi2 = onUiEvent('webApps', () => {
+      throw new Error('ui boom');
+    });
+    dispatchUiEvent({ t: 'webApps', rev: 1 });
+    expect(uiMsgs).toEqual([{ t: 'webApps', rev: 1 }]);
+    expect(warn).toHaveBeenCalled();
+    offUi2();
+
+    const sockets: Array<{
+      url: string;
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((e: MessageEvent) => void) | null;
+      onclose: (() => void) | null;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+    }> = [];
+    const openSpy = vi.spyOn(transport, 'openChannel').mockImplementation((path: string) => {
+      const sock = {
+        url: path,
+        readyState: 1,
+        onopen: null as (() => void) | null,
+        onmessage: null as ((e: MessageEvent) => void) | null,
+        onclose: null as (() => void) | null,
+        send: vi.fn(),
+        close: vi.fn(),
+      };
+      sockets.push(sock);
+      return sock as unknown as WebSocket;
+    });
+    try {
+      const stopUi = startUiChannel({ reconnectMs: 10 });
+      expect(sockets).toHaveLength(1);
+      expect(sockets[0]!.url).toBe('/api/ui/ws');
+      sockets[0]!.onmessage?.({ data: JSON.stringify({ t: 'webApps', rev: 2 }) } as MessageEvent);
+      sockets[0]!.onmessage?.({ data: 'not-json' } as MessageEvent);
+      expect(uiMsgs).toEqual([
+        { t: 'webApps', rev: 1 },
+        { t: 'webApps', rev: 2 },
+      ]);
+      stopUi();
+      expect(sockets[0]!.close).toHaveBeenCalledTimes(1);
+      offUi1();
+
+      // 5. Real conn.onEvent and Listener.onUnhandledEvent dispatch.
+      const { conn: realConn } = await vi.importActual<typeof import('../lib/conn')>('../lib/conn');
+      const unhandled: Array<{ type: string; msg: Record<string, unknown> }> = [];
+      const subscribed: Record<string, unknown>[] = [];
+      const offConnEv = realConn.onEvent('custom.ev', (m) => subscribed.push(m));
+      const beforeCount = sockets.length;
+      realConn.start({
+        onMachines: () => {},
+        onMachine: () => {},
+        onAgent: () => {},
+        onConnection: () => {},
+        onBridgeSend: () => {},
+        onBridgeDownload: () => {},
+        onBridgeFocus: () => {},
+        onDownload: () => {},
+        onGui: () => {},
+        onUnhandledEvent: (type, msg) => unhandled.push({ type, msg }),
+      });
+      expect(sockets.length).toBeGreaterThan(beforeCount);
+      sockets[beforeCount]!.onmessage?.({ data: JSON.stringify({ t: 'custom.ev', x: 7 }) } as MessageEvent);
+      realConn.flushIncoming();
+      expect(unhandled).toEqual([{ type: 'custom.ev', msg: { t: 'custom.ev', x: 7 } }]);
+      expect(subscribed).toEqual([{ t: 'custom.ev', x: 7 }]);
+      offConnEv();
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 });

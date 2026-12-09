@@ -12,6 +12,7 @@ import { keysOf, useKeys } from '../../keybindings';
 import { commandLabel, commandShown } from '../../keymap';
 import type { MachineState } from '../../lib/machine';
 import type { PluginDef } from '../../plugins/api';
+import { pluginSettingsKeywords } from '../../plugins/registry';
 import type { Section, SettingDef } from '../../settings';
 import { commandMatches, KeyboardShortcuts } from '../KeyboardShortcuts';
 import { fullDiskAccessMatches } from './FullDiskAccess';
@@ -90,7 +91,11 @@ export function searchPages(
   pages.forEach((p, rank) => {
     const label = resolveNavLabel(p.id, labelCtx);
     const domain = t(DOMAIN_LABEL_KEYS[p.domain]);
-    const keywords = p.id === KEYS_PAGE ? ['shortcuts', 'keybindings'] : p.id === 'codeServer' ? ['vscode'] : [];
+    const pluginKeywords = pluginSettingsKeywords(p.id, plugins);
+    const keywords = [
+      ...(p.id === KEYS_PAGE ? ['shortcuts', 'keybindings'] : p.id === 'codeServer' && !pluginKeywords.length ? ['vscode'] : []),
+      ...pluginKeywords,
+    ];
     if (matchesText([label, p.id, domain, ...keywords], query))
       out.push({ key: p.id, page: p.id, label, crumb: domain, titled: matchesText([label], query), rank });
     for (const item of itemsOfPage(p, plugins)) {

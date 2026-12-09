@@ -9,7 +9,8 @@ import type { MessageKey } from '../i18n';
 import type { AgentStatus } from '../lib/machine';
 import type { SettingDef, SettingsDomainId, SettingValue } from '../settings';
 import type { NotificationTarget } from '../host';
-import type { PluginView, TerminalLeaf } from '../term/layout';
+import type { Leaf, PluginView, TerminalLeaf } from '../term/layout';
+import type { StandaloneRoute } from '../windowMode';
 import type { ActivationEvent, OverlayDef, PluginCapability, PluginContext, PluginTrustTier } from './platform';
 
 export type { ActivationEvent, OverlayDef, PluginCapability, PluginContext, PluginTrustTier };
@@ -125,6 +126,11 @@ export interface PaneViewDef {
 export interface CommandDef {
   enabled?(): boolean;
   run(): void;
+  /** Permitted inside a detached standalone tab window (shortcuts, menu, palette). */
+  detached?: boolean;
+  /** Intercepted in capture phase inside Monaco editors and pane inputs (when enabled()).
+   * Excluded from Settings tab inputs. */
+  captureInEditor?: boolean;
 }
 
 export interface PaletteItem {
@@ -202,6 +208,20 @@ export interface PluginSettingsDef {
   /** The extra is also drawn in a machine's scope, about that machine
    * (what lives on each machine: its processes, its folders). */
   extraInMachineScope?: boolean;
+  /** Controls which scope(s) render `extra`: 'user' (default), 'both' (same as
+   * extraInMachineScope: true), or 'machine' (machine scope only; does not force
+   * an empty user-scope page when the hub exposes no user-scoped settings). */
+  extraScope?: 'user' | 'both' | 'machine';
+  /** Dynamic predicate for keeping a user-scope settings page even when the hub
+   * has no settings defs for `section` (e.g. desktop Web Apps). */
+  hasPage?(): boolean;
+  /** Legacy or shorthand page IDs resolving to `section` (e.g. ['webapps', 'webApps']). */
+  aliases?: readonly string[];
+  /** Extra untranslated search keywords matching this settings page (e.g. ['vscode']). */
+  keywords?: readonly string[];
+  /** Setting keys owned by this section omitted from generic SettingRow lists
+   * because the plugin renders a custom UI for them (e.g. ['gui.gpuChoice']). */
+  hiddenKeys?: readonly string[];
   /** Controls of its own for some of its settings, by key, in place of
    * the dialog's control of their type (in the user's scope). */
   controls?: Record<string, ComponentType<SettingControlProps>>;
@@ -271,6 +291,106 @@ export interface TerminalHeaderProps {
  * one stop of the Tab key, its buttons reached with the arrows: they take
  * tabIndex -1. A press leaves the keyboard where it is. */
 export type HeaderActionsComponent = ComponentType<TerminalHeaderProps>;
+
+/** Descriptor form of a terminal header action allowing opt-in narrow-pane pinning
+ * and stable ID matching for lazy plugins. */
+export interface HeaderActionEntry {
+  /** Optional unique id matched by lazyPlugin stubs. */
+  id?: string;
+  component: HeaderActionsComponent;
+  /** Keep visible even in narrow terminal headers (<26rem) instead of hiding into the menu. */
+  keepInNarrow?: boolean;
+}
+
+export type HeaderActionDef = HeaderActionsComponent | HeaderActionEntry;
+
+export function isHeaderActionEntry(item: HeaderActionDef): item is HeaderActionEntry {
+  return typeof item === 'object' && item !== null && 'component' in item;
+}
+
+/** Typed context payloads for core context-menu contribution slots. */
+export interface PluginMenuContexts {
+  /** Context menu of a terminal pane. */
+  terminalPane: { m: string; pane: string; cwd?: string };
+  /** Context menu of a machine in the sidebar. */
+  machine: { m: string; label: string; ready: boolean };
+  /** Context menu / place entries of a workspace. */
+  workspace: { m: string; dir?: string };
+  /** Context menu / place entries of a terminal tab. */
+  terminalTab: { m: string; directory?: string };
+  /** Context menu of a file or directory path (previews, links, transcripts, explorer). */
+  filePath: {
+    m: string;
+    path: string;
+    line?: number;
+    col?: number;
+    from?: string;
+    isDir?: boolean;
+    includeMedia?: boolean;
+    labelStyle?: 'short' | 'named';
+  };
+}
+
+export type PluginMenuSlot = keyof PluginMenuContexts;
+
+/** Context-menu entries contributed by a plugin into core UI menus. */
+export type PluginMenusDef = {
+  [K in PluginMenuSlot]?: (ctx: PluginMenuContexts[K]) => MenuEntry[];
+};
+
+/** Persisted non-PluginLeaf layout kinds adapted into synthetic plugin views. */
+export type LegacyLeafKind = 'code';
+
+/** Submission readiness and post-save hook reported by a WorkspaceDialog extension. */
+export interface WorkspaceDialogExtensionHandle {
+  /** Whether the section's current inputs allow submitting the dialog (default true). */
+  valid: boolean;
+  /** Optional async commit invoked AFTER the workspace layout mutation succeeds,
+   * receiving the final (machine, workspaceId). The section owns its own error
+   * handling/toasts and captures immutable snapshot values so it remains safe
+   * after WorkspaceDialog unmounts. */
+  commit?(m: string, workspaceId: string): Promise<void>;
+}
+
+/** Props passed to each plugin section rendered inside WorkspaceDialog. */
+export interface WorkspaceDialogSectionProps {
+  /** Currently selected machine in the dialog (updates when pickMachine changes). */
+  m: string;
+  /** Existing workspace ID when editing; undefined when creating a new workspace. */
+  workspaceId?: string;
+  /** Whether the page is view-only. */
+  viewOnly: boolean;
+  /** Updates this section's validity and post-save commit hook. */
+  onStateChange(handle: WorkspaceDialogExtensionHandle): void;
+  /** Submits the enclosing WorkspaceDialog (e.g. Enter key in a section input). */
+  onSubmit(): void;
+  /** Dismisses the enclosing WorkspaceDialog (e.g. "Open Vault" button clicked). */
+  onCancel(): void;
+}
+
+/** A form section a plugin contributes inside WorkspaceDialog. */
+export interface WorkspaceDialogSectionDef {
+  /** Unique section ID: <plugin> or <plugin>.<name>. */
+  id: string;
+  component: ComponentType<WorkspaceDialogSectionProps>;
+}
+
+/** A compact status/metadata icon + tooltip contributed to a workspace row in Sidebar. */
+export interface WorkspaceIndicator {
+  /** Localized tooltip and aria-label text. */
+  label: string;
+  icon: IconComponent;
+  /** Semantic color tone styled by core `.ws-indicator` (default 'accent'). */
+  tone?: 'accent' | 'muted';
+}
+
+/** Reactive workspace indicator provider contributed by a plugin. */
+export interface WorkspaceIndicatorDef {
+  /** Pure read of the indicator for workspace `ws` on machine `m`, or undefined. */
+  get(m: string, ws: string): WorkspaceIndicator | undefined;
+  /** Calls `fn` when any workspace indicator may have changed; returns unsubscribe. */
+  subscribe(fn: () => void): () => void;
+}
 
 /** An active or attention-needing conversation/agent without an open pane. */
 export interface UnopenedAgent {
@@ -383,12 +503,34 @@ export interface PluginDef {
   newTabItems?(m: string): NewTabItem[];
   /** A message of its hub side for machine m ("" for the hub's). */
   onMessage?(m: string, data: unknown): void;
+  /** Legacy top-level /ws event types owned by this plugin (e.g. 'gui', 'bridge.*'). */
+  hubEvents?: Readonly<Record<string, (msg: Record<string, unknown>) => void>>;
+  /** Runs before a detached tab window closes to dock back into the main window
+   * (e.g. reparenting live native WebContentsViews back to 'main'). */
+  beforeDock?(m: string, leaves: readonly Leaf[]): void | Promise<void>;
+  /** Claims a persisted legacy leaf kind (e.g. 'code') so core adapts it through
+   * this plugin's paneViews without hardcoding the plugin ID. */
+  legacyLeafKind?: LegacyLeafKind;
+  /** When true, disabling this plugin with open panes shows the stronger
+   * "live views will close" danger confirmation dialog (Browser, VS Code). */
+  liveViews?: boolean;
+  /** Context-menu entries contributed to core menus (PluginMenusDef). */
+  menus?: PluginMenusDef;
+  /** Synchronous web-link opener hook; returns true when the plugin handles the URL
+   * (or starts an async in-app flow) and false to fall back to window.open synchronously. */
+  openWebLink?(url: string, m: string, opts?: { ask?: boolean }): boolean;
+  /** Standalone secondary window routes served outside <App /> (windowMode.ts). */
+  standaloneRoutes?: readonly StandaloneRoute[];
+  /** Form sections contributed inside WorkspaceDialog. */
+  workspaceDialogSections?: WorkspaceDialogSectionDef[];
+  /** Compact status/metadata indicator contributed to workspace rows in Sidebar. */
+  workspaceIndicator?: WorkspaceIndicatorDef;
   /** The user made workspace ws on machine m (a new workspace, or one
    * panes or tabs moved into): what the plugin needs to know before its
    * use there (the chat plugin asks which agents m can start). */
   workspaceCreated?(m: string, ws: string): void;
-  /** Buttons in terminals' panes' headers (HeaderActionsComponent). */
-  headerActions?: HeaderActionsComponent[];
+  /** Buttons in terminals' panes' headers (HeaderActionDef). */
+  headerActions?: HeaderActionDef[];
   /** The agent status of its panes, which the app shows and counts as it
    * does terminals' agents' (ViewStatusDef). */
   viewStatus?: ViewStatusDef;

@@ -121,6 +121,13 @@ function SettingsBody({ view }: { view: SettingsView }) {
       void ensurePluginLoaded(currentPluginId).catch((err) => console.warn(`plugin ${currentPluginId}: failed to load`, err));
   }, [currentPluginId]);
   const CurrentExtra = currentPlugin?.settings?.section === current ? currentPlugin.settings.extra : undefined;
+  const currentExtraScope = currentPlugin?.settings?.extraScope ?? (currentPlugin?.settings?.extraInMachineScope ? 'both' : 'user');
+  const showCurrentExtra =
+    !!CurrentExtra &&
+    !!currentPlugin &&
+    (machine
+      ? currentExtraScope === 'both' || currentExtraScope === 'machine'
+      : currentExtraScope === 'user' || currentExtraScope === 'both');
   const currentLayout = currentPlugin?.settings?.section === current ? currentPlugin.settings.layout : undefined;
   const labelCtx = useMemo(() => ({ core, plugins, allSections: st.sections }), [core, plugins, st.sections]);
   const searching = query.trim() !== '';
@@ -310,13 +317,13 @@ function SettingsBody({ view }: { view: SettingsView }) {
                   (current === MACHINES_PAGE && !machine && <MachinesLinks here="all" />)
                 }
                 footer={
-                  (CurrentExtra && currentPlugin && (!machine || currentPlugin.settings?.extraInMachineScope) && (
+                  (showCurrentExtra && CurrentExtra && currentPlugin && (
                     <PluginSettingsBoundary
                       plugin={t(currentPlugin.title)}
                       pluginId={currentPlugin.id}
                       resetKey={`extra:${current}:${machine?.id ?? ''}:${visit}`}
                     >
-                      <CurrentExtra viewOnly={viewOnly} machine={machine?.id} />
+                      <CurrentExtra viewOnly={effectiveViewOnly} machine={machine?.id} />
                     </PluginSettingsBoundary>
                   )) ||
                   (current === 'performance' && !machine && <Performance />) ||

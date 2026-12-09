@@ -8,6 +8,7 @@ import { isMac } from '../../keybindings';
 import type { MachineState } from '../../lib/machine';
 import { materialsAvailable } from '../../materials';
 import type { PluginDef } from '../../plugins/api';
+import { isSettingHiddenByPlugin } from '../../plugins/registry';
 import { agentKind } from '../../conversation/kinds';
 import {
   builtinDefaults,
@@ -166,6 +167,7 @@ export function problemText(p: SettingProblem): string {
  * legacy `chat.lastModel.*` MRU keys kept hidden from user-editable settings. */
 export function shownInRows(d: SettingDef): boolean {
   if (d.key.startsWith('terminal.colors.')) return false;
+  if (isSettingHiddenByPlugin(d.key)) return false;
   // A machine's GPU: chosen among its own GPUs on its page (GuiGpuChoice).
   if (d.key === 'gui.gpuChoice') return false;
   if (d.key.startsWith('chat.lastModel.')) return false;

@@ -32,24 +32,31 @@ import { useChats } from '../plugins/chat/state';
 import * as contracts from '../plugins/platform/contracts';
 import {
   ChatImportService,
+  CodeEditorService,
   CollabLinkService,
   DatabasesService,
   FAULT_THRESHOLD,
   FileDecorationsService,
   FileExplorerService,
+  FileOpenerService,
+  FileWatchService,
   GitAiHooksService,
   GitRepoService,
   PdfViewerService,
   QuickDiffService,
   SearchService,
+  WorkspaceEnvService,
   isPluginSuspended,
   serviceRegistry,
   useService,
   type ChatImportApi,
+  type CodeEditorApi,
   type CollabLinkApi,
   type DatabasesApi,
   type FileDecorationsApi,
   type FileExplorerApi,
+  type FileOpenerApi,
+  type FileWatchApi,
   type GitAiHooksApi,
   type GitRepoApi,
   type PdfViewerApi,
@@ -57,6 +64,7 @@ import {
   type SearchApi,
   type ServiceRegistry,
   type ServiceToken,
+  type WorkspaceEnvApi,
 } from '../plugins/platform';
 import { definePlugins } from '../plugins/registry';
 import { useStore } from '../state/store';
@@ -334,6 +342,126 @@ const ALL_TOKEN_SPECS: readonly TokenSpec[] = [
     invokeService: (api) => (api as PdfViewerApi).PdfView,
     makeThrowing: (err): PdfViewerApi => ({
       PdfView: () => {
+        throw err;
+      },
+    }),
+  },
+  {
+    name: 'CodeEditorService',
+    pluginId: 'vscode',
+    token: CodeEditorService,
+    makeHealthy: (): CodeEditorApi => ({
+      icon: () => createElement('span', null, 'code'),
+      openLabel: 'Open in VS Code',
+      openFolder: async () => {},
+      openFile: async () => {},
+      openDiff: async () => {},
+      openGitGraph: async () => {},
+      reloadPane: () => {},
+      stopServer: async () => {},
+    }),
+    invokeService: (api) => (api as CodeEditorApi).reloadPane('m', 'c1'),
+    makeThrowing: (err): CodeEditorApi => ({
+      icon: () => {
+        throw err;
+      },
+      openLabel: 'Open in VS Code',
+      openFolder: async () => {
+        throw err;
+      },
+      openFile: async () => {
+        throw err;
+      },
+      openDiff: async () => {
+        throw err;
+      },
+      openGitGraph: async () => {
+        throw err;
+      },
+      reloadPane: () => {
+        throw err;
+      },
+      stopServer: async () => {
+        throw err;
+      },
+    }),
+  },
+  {
+    name: 'WorkspaceEnvService',
+    pluginId: 'vault',
+    token: WorkspaceEnvService,
+    makeHealthy: (): WorkspaceEnvApi => ({
+      warnBeforeLaunch: () => {},
+      reportInjectionResult: () => {},
+    }),
+    invokeService: (api) => (api as WorkspaceEnvApi).warnBeforeLaunch('m', 'ws1'),
+    makeThrowing: (err): WorkspaceEnvApi => ({
+      warnBeforeLaunch: () => {
+        throw err;
+      },
+      reportInjectionResult: () => {
+        throw err;
+      },
+    }),
+  },
+  {
+    name: 'FileOpenerService',
+    pluginId: 'files',
+    token: FileOpenerService,
+    makeHealthy: (): FileOpenerApi => ({
+      openEditor: async () => 'view:e1',
+      openFiles: async () => {},
+      openFolder: async () => false,
+      revealInExplorer: () => {},
+      openFolderInExplorer: () => {},
+      loadRevealable: () => {},
+      useRevealable: emptyRevealable,
+      revealInSystem: async () => {},
+    }),
+    invokeService: (api) => (api as FileOpenerApi).loadRevealable('m'),
+    makeThrowing: (err): FileOpenerApi => ({
+      openEditor: async () => {
+        throw err;
+      },
+      openFiles: async () => {
+        throw err;
+      },
+      openFolder: async () => {
+        throw err;
+      },
+      revealInExplorer: () => {
+        throw err;
+      },
+      openFolderInExplorer: () => {
+        throw err;
+      },
+      loadRevealable: () => {
+        throw err;
+      },
+      useRevealable: emptyRevealable,
+      revealInSystem: async () => {
+        throw err;
+      },
+    }),
+  },
+  {
+    name: 'FileWatchService',
+    pluginId: 'files',
+    token: FileWatchService,
+    makeHealthy: (): FileWatchApi => ({
+      followFile: () => () => {},
+      useFileGone: () => false,
+      useFileGoneLabel: () => undefined,
+    }),
+    invokeService: (api) => (api as FileWatchApi).followFile('m', '/a.ts'),
+    makeThrowing: (err): FileWatchApi => ({
+      followFile: () => {
+        throw err;
+      },
+      useFileGone: () => {
+        throw err;
+      },
+      useFileGoneLabel: () => {
         throw err;
       },
     }),

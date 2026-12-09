@@ -95,6 +95,10 @@ export interface OpenEditorOptions {
   endCol?: number;
   from?: string;
   focus?: boolean;
+  /** Target workspace id (overrides originOf(from)); mirrors openView. */
+  workspace?: string;
+  /** Whether to select/focus the target tab (false opens behind). */
+  select?: boolean;
 }
 
 export interface FileMenuOptions {
@@ -102,6 +106,8 @@ export interface FileMenuOptions {
   root?: string;
   el?: HTMLElement | null;
   reveal?: boolean;
+  /** When true, omits the top-level "Open" item (for menus that supply their own open action). */
+  omitOpen?: boolean;
 }
 
 export interface FileStatEntry {
@@ -377,3 +383,88 @@ export interface PdfViewerApi {
 }
 
 export const PdfViewerService = createServiceToken<PdfViewerApi>('pdf.viewer');
+
+// ---- CodeEditorService ----
+
+export interface CodeEditorApi {
+  readonly icon: ComponentType<{ className?: string }>;
+  /** Localized "Open in VS Code" label for toolbar buttons (e.g. PreviewPane). */
+  readonly openLabel: string;
+  openFolder(m: string, folder?: string): Promise<void>;
+  openFile(m: string, path: string, opts?: { line?: number; col?: number; from?: string }): Promise<void>;
+  openDiff(m: string, folder?: string, from?: string): Promise<void>;
+  openGitGraph(m: string, folder?: string, from?: string): Promise<void>;
+  reloadPane(m: string, id: string): void;
+  stopServer(m: string): Promise<void>;
+}
+
+export const CodeEditorService = createServiceToken<CodeEditorApi>('vscode.editor');
+
+// ---- WorkspaceEnvService ----
+
+export interface EnvInjectionNotice {
+  locked?: boolean;
+  corrupt?: boolean;
+  logFailed?: boolean;
+  missing?: readonly string[];
+}
+
+export interface WorkspaceEnvApi {
+  /** Warns the user if starting a pane in `(m, workspace)` will skip linked
+   * environment variables (e.g. vault locked). Purely local and non-blocking. */
+  warnBeforeLaunch(m: string, workspace: string): void;
+  /** Surfaces a backend-reported env injection notice using the owning plugin's
+   * localized copy and panel action. */
+  reportInjectionResult(result: EnvInjectionNotice): void;
+}
+
+export const WorkspaceEnvService = createServiceToken<WorkspaceEnvApi>('vault.workspaceEnv');
+
+// ---- FileOpenerService ----
+
+export interface FileOpenerApi {
+  /** Opens a file in the editor pane immediately (synchronous layout mutation;
+   * EditorPane chunk loads lazily inside the opened pane). */
+  openEditor(m: string, path: string, opts?: OpenEditorOptions): Promise<string>;
+  /** Opens multiple files as kept editor tabs. */
+  openFiles(m: string, paths: readonly string[]): Promise<void>;
+  /** Checks via lightweight stat whether path is a directory; if so, opens the
+   * Files panel and lazily reveals+expands it, returning true. Returns false
+   * immediately for files or errors without loading the explorer UI. */
+  openFolder(m: string, path: string): Promise<boolean>;
+  /** Shows the Files panel immediately and lazily expands/selects path. */
+  revealInExplorer(m: string, path: string): void;
+  /** Shows the Files panel immediately and lazily roots it at dir. */
+  openFolderInExplorer(m: string, dir: string): void;
+  /** Checks once per machine whether system file manager reveal is available. */
+  loadRevealable(m: string | undefined): void;
+  useRevealable: ReadonlyServiceStore<Record<string, boolean>>;
+  /** Opens path in Finder / system file manager on the hub host. */
+  revealInSystem(m: string, path: string): Promise<void>;
+}
+
+export const FileOpenerService = createServiceToken<FileOpenerApi>('files.opener');
+
+// ---- FileWatchService ----
+
+export interface FollowedFileState {
+  exists: boolean;
+  size: number;
+  mtime: number;
+  rev?: number;
+}
+
+export interface FileWatchOptions {
+  notifyGone?: boolean;
+  dir?: boolean;
+  immediateOnPoll?: boolean;
+}
+
+export interface FileWatchApi {
+  followFile(m: string, path: string, listener?: (s: FollowedFileState) => void, opts?: FileWatchOptions): () => void;
+  useFileGone(m: string, path: string): boolean;
+  /** Localized gone annotation (e.g. "deleted") when gone, else undefined. */
+  useFileGoneLabel(m: string, path: string): string | undefined;
+}
+
+export const FileWatchService = createServiceToken<FileWatchApi>('files.watch');

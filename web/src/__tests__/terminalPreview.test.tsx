@@ -1318,7 +1318,8 @@ describe('TerminalPreviewCurtain component behavior', () => {
       const header = document.createElement('div');
       document.body.append(header);
       const headerRoot = createRoot(header);
-      const PreviewToggle = agentsPlugin.headerActions![0];
+      const headerAction = agentsPlugin.headerActions![0];
+      const PreviewToggle = typeof headerAction === 'function' ? headerAction : headerAction.component;
       await act(async () => headerRoot.render(createElement(PreviewToggle, { m: 'm', terminal: 't1' } as never)));
       const btn = header.querySelector<HTMLButtonElement>('.agents-preview-toggle')!;
       expect(btn.dataset.needsChoice).toBe('true');

@@ -239,6 +239,19 @@
   color: var(--accent);
   flex: none;
 }
+/* Generic workspace indicators contributed by plugins (WorkspaceIndicatorDef). */
+.ws-indicator.lucide {
+  width: 0.85rem;
+  height: 0.85rem;
+  color: var(--accent);
+  flex: none;
+}
+.ws-indicator.lucide.accent {
+  color: var(--accent);
+}
+.ws-indicator.lucide.muted {
+  color: var(--fg-mute);
+}
 .workspace-presets-field {
   display: flex;
   flex-direction: column;
@@ -711,6 +724,11 @@
   gap: 1px;
   flex: none;
 }
+.pane-plugin-pinned {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
 /* Icon buttons, as large as every toolbar's; the plugins' too. */
 :is(.pane-actions, .pane-plugin-actions) button {
   display: inline-flex;
@@ -766,10 +784,11 @@
   .pane-header .pane-agent,
   .pane-header .chat-agent,
   .pane-header .pane-actions .code,
-  .pane-header .pane-plugin-actions {
+  .pane-header .pane-plugin-actions:not(:has(.pane-plugin-pinned)),
+  .pane-header .pane-plugin-actions > :not(.pane-plugin-pinned) {
     display: none;
   }
-  .pane-header .pane-plugin-actions + .pane-actions {
+  .pane-header .pane-plugin-actions:not(:has(.pane-plugin-pinned)) + .pane-actions {
     margin-left: auto;
   }
   .pane-header .chat-state ~ .pane-actions {

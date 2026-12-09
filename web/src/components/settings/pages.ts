@@ -15,7 +15,7 @@ import { create } from 'zustand';
 import { builtinSectionPlacement, SETTINGS_DOMAINS, type Section, type SettingDef, type SettingsDomainId } from '../../settings';
 import type { SettingsView } from '../../state/store';
 import type { PluginDef, SettingControlProps, SettingsItem } from '../../plugins/api';
-import { pluginSection, sectionPlugin } from '../../plugins/registry';
+import { pluginHasSettingsPage, pluginSection, resolvePluginSettingsAlias, sectionPlugin } from '../../plugins/registry';
 
 export { SETTINGS_DOMAINS, type SettingsDomainId, type SettingsItem };
 
@@ -48,6 +48,8 @@ export interface DomainGroup {
 /** Canonicalizes legacy or shorthand page IDs so deep links never break. */
 export function resolveSettingsPage(page: string | undefined): string | undefined {
   if (!page) return page;
+  const pluginAlias = resolvePluginSettingsAlias(page);
+  if (pluginAlias) return pluginAlias;
   switch (page) {
     case 'webapps':
     case 'webApps':
@@ -216,6 +218,14 @@ export function pluginSettingsSection(
   return undefined;
 }
 
+/** Whether a plugin's settings extra renders in user scope (and therefore warrants
+ * a user-scope settings page even when the hub exposes no settings defs for it). */
+function hasUserScopeExtra(p: Pick<PluginDef, 'settings'>): boolean {
+  if (!p.settings?.extra) return false;
+  const scope = p.settings.extraScope ?? (p.settings.extraInMachineScope ? 'both' : 'user');
+  return scope !== 'machine';
+}
+
 /** Returns the settings page ID a plugin opens from PluginsPage, or undefined
  * when the plugin has neither settings definitions nor an extra settings UI. */
 export function pluginSettingsPage(
@@ -226,14 +236,20 @@ export function pluginSettingsPage(
 ): string | undefined {
   const section = pluginSettingsSection(p, sections, defs);
   if (!section) return undefined;
-  if (defs.some((d) => d.section === section) || p.settings?.extra || (p.id === 'browser' && webAppsAvailable)) {
+  if (
+    defs.some((d) => d.section === section) ||
+    hasUserScopeExtra(p) ||
+    pluginHasSettingsPage(p) ||
+    (p.id === 'browser' && webAppsAvailable)
+  ) {
     return section;
   }
   return undefined;
 }
 
 /** The pages of plugins' settings: their sections with settings shown, and
- * (with extra, in the user's scope) the pages a plugin names for its extra alone. */
+ * (with user-scope extra or hasPage, in the user's scope) the pages a plugin
+ * names for its extra/layout alone. */
 function pluginPages(
   shown: readonly Section[],
   all: readonly Section[],
@@ -249,7 +265,7 @@ function pluginPages(
   if (user) {
     for (const p of plugins) {
       const id = p.settings?.section;
-      const keep = !!id && (!!p.settings?.extra || (p.id === 'browser' && webApps));
+      const keep = !!id && (hasUserScopeExtra(p) || pluginHasSettingsPage(p) || (p.id === 'browser' && webApps));
       if (keep && !out.some((x) => x.id === id)) out.push(sectionPage(id, all, p.id));
     }
   }

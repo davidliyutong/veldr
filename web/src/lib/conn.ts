@@ -39,6 +39,8 @@ type Listener = {
   onWebApps?(rev: number): void;
   /** A message of a plugin's hub side, for machine m ("" for the hub's). */
   onPlugin?(plugin: string, m: string, data: unknown): void;
+  /** Any top-level /ws message type not handled by core cases (routed to pluginHubEvent). */
+  onUnhandledEvent?(type: string, msg: Record<string, unknown>): void;
 };
 
 const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
@@ -50,6 +52,7 @@ const MAX_OFFLINE_LENGTH = 256 << 10;
 class Conn {
   private ws?: WebSocket;
   private listener?: Listener;
+  private eventListeners = new Map<string, Set<(msg: Record<string, unknown>) => void>>();
   private backoff = BACKOFF_MIN_MS;
   private retryTimer?: ReturnType<typeof setTimeout>;
   // Messages sent while disconnected, sent once connected.
@@ -71,6 +74,21 @@ class Conn {
   start(listener: Listener) {
     this.listener = listener;
     if (!this.ws && this.retryTimer === undefined) this.connect();
+  }
+
+  /** Subscribes directly to incoming /ws messages whose `t` field equals `type`;
+   * returns an unsubscribe function. */
+  onEvent(type: string, fn: (msg: Record<string, unknown>) => void): () => void {
+    let set = this.eventListeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.eventListeners.set(type, set);
+    }
+    set.add(fn);
+    return () => {
+      set.delete(fn);
+      if (set.size === 0) this.eventListeners.delete(type);
+    };
   }
 
   private connect() {
@@ -191,6 +209,21 @@ class Conn {
       case 'plugin':
         if (text(m.plugin)) this.listener?.onPlugin?.(m.plugin as string, typeof m.m === 'string' ? m.m : '', m.data);
         break;
+      default:
+        if (typeof m.t === 'string' && m.t) this.listener?.onUnhandledEvent?.(m.t, m);
+        break;
+    }
+    if (typeof m.t === 'string' && m.t) {
+      const subs = this.eventListeners.get(m.t);
+      if (subs && subs.size > 0) {
+        for (const fn of [...subs]) {
+          try {
+            fn(m);
+          } catch (err) {
+            console.warn(`conn: onEvent('${m.t}') threw`, err);
+          }
+        }
+      }
     }
   }
 
