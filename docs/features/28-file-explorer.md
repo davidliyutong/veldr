@@ -32,6 +32,8 @@ Renames and moves use `renameNoReplace` (`backend/machine/sys/fs.ts`): on the no
 
 The node refuses the root, every directory holding the home directory, the home directory itself and its own data directory, compared by device and inode after following links, so a link or another letter case does not reach them (`backend/machine/guard.ts`). Only a save may write the files of the data directory people edit by hand (`HAND_EDITED`), which the hub reads again and validates. On the hub's own machine, `backend/kernel/access/hubstate.ts` keeps the hub's secret files (`HUB_SECRET_FILES`) out of every file route at every level and the rest of the hub's state directory out of reach below `admin`.
 
+Saves and replacing uploads keep the final filename when resolving the path for the guard. On macOS, canonicalizing a regular file can substitute the name of another hard link to it.
+
 ### Bounded walks on the machine
 
 The filter and Properties walk folders on the machine, never following links, bounded by entries, time and the number of walks per machine; a mount that stops answering holds a thread, not the walk, which answers in time with what it found. The filter's regular expressions run as RE2 (re2js, linear time), so no pattern can stall the node. Properties counts only on request, staying on each path's file system as `du -x` does; folder sizes in the tree's rows were rejected as a walk for every listing and poll, and running `du` on the machine because it differs between systems, is a process to own, and its output is not bounded by entries.
