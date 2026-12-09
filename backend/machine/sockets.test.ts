@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
-import { activeDirWatcherCount, serveSocket, socketWatchHooks } from './sockets.ts';
+import { Reader, writeLine } from '#shared/lib/streamio.ts';
+import { activeDirWatcherCount, dialUnix, servePeerSocket, serveSocket, socketWatchHooks } from './sockets.ts';
 import { until } from './testing.ts';
 
 describe('serveSocket', () => {
@@ -42,6 +43,107 @@ describe('serveSocket', () => {
         socketWatchHooks.watch = origWatch;
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('dialUnix and servePeerSocket', () => {
+  test('dialUnix connects to a listening socket, rejects on missing path, and respects AbortSignal', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sock-dial-'));
+    const sock = join(dir, 'echo.sock');
+    const ac = new AbortController();
+    const server = servePeerSocket(
+      'echo',
+      sock,
+      (c, cred) => {
+        void writeLine(c, { pid: cred.pid, uid: cred.uid }).finally(() => c.end());
+      },
+      { signal: ac.signal, logger: discard, everyMs: 50 },
+    );
+    try {
+      await until(() => existsSync(sock), 'echo socket listening');
+
+      // Pre-aborted signal fails immediately before connecting.
+      const aborted = new AbortController();
+      aborted.abort(new Error('nope'));
+      await expect(dialUnix(sock, aborted.signal)).rejects.toThrow('nope');
+
+      // Missing socket rejects with error.
+      await expect(dialUnix(join(dir, 'missing.sock'))).rejects.toThrow();
+
+      // Successful dial receives peer credentials from same-UID server.
+      const c = await dialUnix(sock);
+      try {
+        const line = await new Reader(c).line(4096);
+        const got = JSON.parse(line) as { pid: number; uid: number };
+        expect(got.pid).toBe(process.pid);
+        expect(got.uid).toBe(process.getuid!());
+      } finally {
+        c.destroy();
+      }
+    } finally {
+      ac.abort();
+      await server;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('servePeerSocket refuses foreign UIDs and unreadable peer credentials with exact log prefixes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sock-peer-'));
+    const sock = join(dir, 'guard.sock');
+    const logs: string[] = [];
+    const accepted: number[] = [];
+    let mode: 'foreign' | 'error' | 'own' = 'foreign';
+    const ac = new AbortController();
+    const server = servePeerSocket(
+      'guard',
+      sock,
+      (c, cred) => {
+        accepted.push(cred.pid);
+        void writeLine(c, { ok: true }).finally(() => c.end());
+      },
+      {
+        signal: ac.signal,
+        logger: (line) => logs.push(line),
+        everyMs: 50,
+        peerCred: () => {
+          if (mode === 'foreign') return { pid: 999, uid: process.getuid!() + 1 };
+          if (mode === 'error') throw new Error('getsockopt failed');
+          return { pid: process.pid, uid: process.getuid!() };
+        },
+      },
+    );
+    try {
+      await until(() => existsSync(sock), 'guard socket listening');
+
+      // Foreign UID is refused and logged.
+      const c1 = await dialUnix(sock);
+      await expect(new Reader(c1).line(4096)).rejects.toThrow();
+      c1.destroy();
+      expect(accepted).toEqual([]);
+      expect(logs).toContain(`guard: refused a connection from uid ${process.getuid!() + 1}`);
+
+      // Peer credential lookup failure is refused and logged.
+      mode = 'error';
+      const c2 = await dialUnix(sock);
+      await expect(new Reader(c2).line(4096)).rejects.toThrow();
+      c2.destroy();
+      expect(accepted).toEqual([]);
+      expect(logs).toContain('guard: refused a connection (getsockopt failed)');
+
+      // Same UID succeeds.
+      mode = 'own';
+      const c3 = await dialUnix(sock);
+      try {
+        expect(JSON.parse(await new Reader(c3).line(4096))).toEqual({ ok: true });
+        expect(accepted).toEqual([process.pid]);
+      } finally {
+        c3.destroy();
+      }
+    } finally {
+      ac.abort();
+      await server;
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -23,6 +23,7 @@ import { connect, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
 import { Reader, write } from '#shared/lib/streamio.ts';
+import { sleep } from '#shared/lib/wait.ts';
 import { CHAT_HOST_NAME, VERSION, olderVersion } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
@@ -114,18 +115,6 @@ interface HostConn {
   hello: Buffer;
   info: chat.HostInfo;
 }
-
-const sleep = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((r) => {
-    if (signal.aborted) return r();
-    const t = setTimeout(done, ms);
-    function done() {
-      clearTimeout(t);
-      signal.removeEventListener('abort', done);
-      r();
-    }
-    signal.addEventListener('abort', done, { once: true });
-  });
 
 /** Connects to the chat host on sock and reads its first line. */
 function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {

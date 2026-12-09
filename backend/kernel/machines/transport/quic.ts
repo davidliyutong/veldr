@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
+import { isLoopbackIP } from '#shared/host/loopback.ts';
 import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { nativeDevDir } from '#shared/lib/nativedev.ts';
@@ -113,7 +114,7 @@ function isLinkLocalIpv6(ip: string): boolean {
 function isLoopbackHost(host: string | null): boolean {
   if (!host) return false;
   const h = stripZone(host).toLowerCase();
-  return h === 'localhost' || h === '::1' || h === '0:0:0:0:0:0:0:1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+  return h === 'localhost' || isLoopbackIP(h);
 }
 
 interface ParsedTarget {

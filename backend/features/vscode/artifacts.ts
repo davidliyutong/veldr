@@ -22,10 +22,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { ReadStream } from 'node:fs';
 import { copyFile, mkdir, open, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sha256File } from '#shared/host/checksum.ts';
+import { userCacheDir } from '#shared/host/hostdirs.ts';
 import { NotRegular, openRegular as openRegularStat, readRegularStream } from '#shared/host/regular.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -82,16 +82,6 @@ export function platformAsset(os: string, arch: string): string {
 export class MissingArtifact extends Error {}
 
 class RetryDownload extends Error {}
-
-/** The user's cache directory: %LOCALAPPDATA% on Windows, ~/Library/Caches
- * on macOS, else $XDG_CACHE_HOME when absolute or ~/.cache. */
-function userCacheDir(): string {
-  const home = homedir();
-  if (process.platform === 'win32') return process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
-  if (process.platform === 'darwin') return join(home, 'Library', 'Caches');
-  const xdg = process.env.XDG_CACHE_HOME;
-  return xdg && xdg.startsWith('/') ? xdg : join(home, '.cache');
-}
 
 /** Where downloads are kept: <cache>/<slug>/code-server, shared by
  * instances. */

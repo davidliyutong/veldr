@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { AddressInfo, Server } from 'node:net';
-import { inUse, listenTCP, loopbackFamily, noAddress, other, type Listen } from './loopback.ts';
+import { inUse, isLoopbackIP, listenTCP, loopbackFamily, noAddress, other, type Listen } from './loopback.ts';
 
 const close = (s: Server | null) => new Promise<void>((r) => (s ? s.close(() => r()) : r()));
 const addr = (s: Server) => s.address() as AddressInfo;
@@ -109,12 +109,44 @@ test('loopback addresses', () => {
     ['::1', 6],
     ['0:0:0:0:0:0:0:1', 6],
     ['::ffff:127.0.0.1', 4],
+    ['::ffff:7f00:1', 4],
+    ['::FFFF:7F00:0001', 4],
     ['::ffff:10.0.0.1', null],
+    ['::ffff:0a00:1', null],
     ['0.0.0.0', null],
     ['::', null],
     ['10.0.0.1', null],
+    ['127.999.999.999', null],
+    ['127.0.0.1%lo0', null],
     ['fe80::1%lo0', null],
     ['localhost', null],
   ];
   for (const [a, want] of cases) expect([a, loopbackFamily(a)]).toEqual([a, want]);
+});
+
+test('isLoopbackIP handles bare and bracketed loopback IPs', () => {
+  const cases: Array<[string, boolean]> = [
+    ['127.0.0.1', true],
+    ['127.255.255.254', true],
+    ['::1', true],
+    ['[::1]', true],
+    ['0:0:0:0:0:0:0:1', true],
+    ['[0:0:0:0:0:0:0:1]', true],
+    ['::ffff:127.0.0.1', true],
+    ['[::ffff:127.0.0.1]', true],
+    ['::ffff:7f00:1', true],
+    ['[::ffff:7f00:1]', true],
+    ['::1%lo0', true],
+    ['[::1%lo0]', true],
+    ['[::1', false],
+    ['::1]', false],
+    ['127.999.999.999', false],
+    ['127.0.0.1%lo0', false],
+    ['::ffff:10.0.0.1', false],
+    ['10.0.0.1', false],
+    ['localhost', false],
+    ['foo.localhost', false],
+    ['', false],
+  ];
+  for (const [h, want] of cases) expect([h, isLoopbackIP(h)]).toEqual([h, want]);
 });

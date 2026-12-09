@@ -11,6 +11,7 @@ import { gunzipSync } from 'node:zlib';
 import { Fail } from '#kernel/fail.ts';
 import { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, isValidSemver, type ManifestChannel } from '#shared/artifacts/manifest.ts';
 import { sha256Hex, sha512Sri } from '#shared/artifacts/store.ts';
+import { isLoopbackIP } from '#shared/host/loopback.ts';
 import { downloadURLRefusal, shownURL } from '#shared/lib/urls.ts';
 import { CLAUDE_SDK, MAX_SDK_TARBALL, MAX_SDK_UNPACKED, NPM_REGISTRY, tarballURL } from '#features/chat/claudesdk.ts';
 
@@ -43,14 +44,7 @@ function stripBrackets(host: string): string {
 /** Whether host is an explicit loopback address or localhost name. */
 export function isLoopbackHost(host: string): boolean {
   const h = stripBrackets(host);
-  if (h === 'localhost' || h === '::1') return true;
-  if (isIP(h) === 4) {
-    const first = Number(h.split('.')[0]);
-    return first === 127;
-  }
-  const mapped = parseMappedIpv4(h);
-  if (mapped) return mapped[0] === 127;
-  return false;
+  return h === 'localhost' || isLoopbackIP(h);
 }
 
 function isPrivateOrReservedIpv4(octets: readonly [number, number, number, number]): boolean {

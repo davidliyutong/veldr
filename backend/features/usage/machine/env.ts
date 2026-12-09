@@ -6,6 +6,7 @@
 // may be RFC 3339 or Unix seconds or milliseconds).
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { sleep as waitSleep } from '#shared/lib/wait.ts';
 import { PROVIDERS } from '../providers.ts';
 import type { run } from './run.ts';
 
@@ -422,14 +423,6 @@ export function jwtClaims(tok: string): JSONObject | null {
 export const firstNonEmpty = (...s: string[]): string => s.find((x) => x !== '') ?? '';
 
 /** Waits ms, or until signal ends. */
-export const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
-  new Promise((resolve) => {
-    if (signal?.aborted) return resolve();
-    const t = setTimeout(done, ms);
-    function done() {
-      clearTimeout(t);
-      signal?.removeEventListener('abort', done);
-      resolve();
-    }
-    signal?.addEventListener('abort', done, { once: true });
-  });
+export const sleep = async (ms: number, signal?: AbortSignal): Promise<void> => {
+  await waitSleep(ms, signal);
+};

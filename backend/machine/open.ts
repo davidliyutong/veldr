@@ -34,8 +34,7 @@ import {
 import { closeStream } from '#shared/proto/yamux.ts';
 import type { Agent, AgentSession } from './agent.ts';
 import { linkCommand } from './links.ts';
-import { serveSocket } from './sockets.ts';
-import { peerCred, socketFd } from './sys/proc.ts';
+import { servePeerSocket } from './sockets.ts';
 
 /** The command's name in <data dir>/bin. */
 export const CLI_NAME = SLUG;
@@ -74,25 +73,11 @@ export function serveOpen(
 ): Promise<void> {
   const rate = o.rate ?? new Bucket(RATE_BURST, RATE_MS);
   let active = 0;
-  return serveSocket(
+  return servePeerSocket(
     'open',
     posix.join(agent.dirs.run, OPEN_SOCK),
-    (c: Socket) => {
-      c.on('error', () => {});
+    (c) => {
       if (active >= MAX_CONNS) {
-        c.destroy();
-        return;
-      }
-      let cred: { pid: number; uid: number };
-      try {
-        cred = (o.peerCred ?? ((s: Socket) => peerCred(socketFd(s))))(c);
-      } catch (e) {
-        agent.logger(`open: refused a connection (${(e as Error).message})`);
-        c.destroy();
-        return;
-      }
-      if (cred.uid !== process.getuid!()) {
-        agent.logger(`open: refused a connection from uid ${cred.uid}`);
         c.destroy();
         return;
       }
@@ -124,7 +109,7 @@ export function serveOpen(
         }
       })();
     },
-    { signal: o.signal, logger: agent.logger, everyMs: o.everyMs },
+    { signal: o.signal, logger: agent.logger, everyMs: o.everyMs, peerCred: o.peerCred },
   );
 }
 

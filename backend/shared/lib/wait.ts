@@ -60,3 +60,44 @@ export class Pending {
 
 /** Spreads retries from different connections over a window around ms. */
 export const retryDelay = (ms: number): number => Math.round(ms * (0.8 + Math.random() * 0.4));
+
+export interface SleepOptions {
+  /** Do not keep the event loop alive while waiting. */
+  unref?: boolean;
+}
+
+/** Waits ms milliseconds, or until signal aborts.
+ * Resolves true if ms elapsed, false if signal aborted; always clears its timer on abort. */
+export function sleep(ms: number, signal?: AbortSignal, opts?: SleepOptions): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    if (opts?.unref) timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Waits ms milliseconds, rejecting with signal.reason if signal aborts.
+ * Always clears its timer on abort. */
+export function waitMs(ms: number, signal?: AbortSignal, opts?: SleepOptions): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (opts?.unref) timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}

@@ -10,15 +10,14 @@ import {
   createWriteStream,
   existsSync,
   lstatSync,
-  mkdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
   type WriteStream,
 } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { ensurePrivateDirSync, userCacheDir } from '#shared/host/hostdirs.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -104,17 +103,7 @@ export interface ModelManagerOptions {
 }
 
 export function defaultModelsDir(): string {
-  const home = homedir();
-  let cacheBase: string;
-  if (process.platform === 'darwin') {
-    cacheBase = join(home, 'Library', 'Caches');
-  } else if (process.platform === 'win32') {
-    cacheBase = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
-  } else {
-    const xdg = process.env.XDG_CACHE_HOME;
-    cacheBase = xdg && xdg.startsWith('/') ? xdg : join(home, '.cache');
-  }
-  return join(cacheBase, SLUG, 'models');
+  return join(userCacheDir(), SLUG, 'models');
 }
 
 function isSafeSegment(s: string): boolean {
@@ -122,14 +111,7 @@ function isSafeSegment(s: string): boolean {
 }
 
 function ensurePrivateDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Fail('io', 500, 'model directory is unsafe');
-  }
-  if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o700) {
-    chmodSync(dir, 0o700);
-  }
+  ensurePrivateDirSync(dir, 'model directory');
 }
 
 function isRegularNonSymlink(path: string): boolean {

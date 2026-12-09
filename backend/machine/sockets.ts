@@ -5,10 +5,13 @@
 import { chmodSync, lstatSync, renameSync, rmSync, watch, type FSWatcher } from 'node:fs';
 import { lstat, readdir, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import type { Logger } from '#shared/lib/log.ts';
+import { sleep } from '#shared/lib/wait.ts';
 import { UNIX_PATH_BYTES } from '#shared/host/hostdirs.ts';
+import { peerCred, socketFd } from './sys/proc.ts';
 
 /** Fallback watch interval (ms) when fs.watch is unavailable, or stale-socket
  * re-probe interval while taken over by another agent. */
@@ -180,17 +183,20 @@ export function answers(path: string, timeoutMs = 1000): Promise<boolean> {
   });
 }
 
-const sleep = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((r) => {
-    if (signal.aborted) return r();
-    const t = setTimeout(done, ms);
-    function done() {
-      clearTimeout(t);
-      signal.removeEventListener('abort', done);
-      r();
-    }
-    signal.addEventListener('abort', done, { once: true });
-  });
+/** Opens a connection to the unix socket at path, aborting if signal fires. */
+export async function dialUnix(path: string, signal?: AbortSignal): Promise<Socket> {
+  signal?.throwIfAborted();
+  const c = connect(path);
+  c.on('error', () => {});
+  try {
+    await once(c, 'connect', signal ? { signal } : undefined);
+    signal?.throwIfAborted();
+    return c;
+  } catch (e) {
+    c.destroy();
+    throw e;
+  }
+}
 
 /** Waits until path's inode differs from expectedIno (returns true) or signal
  * aborts (returns false). Uses the shared directory fs.watch watcher so steady
@@ -345,4 +351,52 @@ export async function serveSocket(
       await next.promise;
     }
   }
+}
+
+export interface PeerCred {
+  pid: number;
+  uid: number;
+}
+
+export interface ServePeerSocketOptions {
+  signal: AbortSignal;
+  logger: Logger;
+  everyMs?: number;
+  listening?: () => void;
+  /** Reads a connection's peer credentials (defaults to peerCred(socketFd(c)); override in tests). */
+  peerCred?: (c: Socket) => PeerCred;
+}
+
+/** Serves the unix socket at path (serveSocket), verifying each connection's
+ * peer credentials belong to this user's UID before passing (c, cred) to
+ * onConn. Concurrency policy (queue vs drop) stays in onConn. */
+export function servePeerSocket(
+  name: string,
+  path: string,
+  onConn: (c: Socket, cred: PeerCred) => void,
+  o: ServePeerSocketOptions,
+): Promise<void> {
+  const readCred = o.peerCred ?? ((s: Socket) => peerCred(socketFd(s)));
+  return serveSocket(
+    name,
+    path,
+    (c: Socket) => {
+      c.on('error', () => {});
+      let cred: PeerCred;
+      try {
+        cred = readCred(c);
+      } catch (e) {
+        o.logger(`${name}: refused a connection (${(e as Error).message})`);
+        c.destroy();
+        return;
+      }
+      if (cred.uid !== process.getuid!()) {
+        o.logger(`${name}: refused a connection from uid ${cred.uid}`);
+        c.destroy();
+        return;
+      }
+      onConn(c, cred);
+    },
+    { signal: o.signal, logger: o.logger, everyMs: o.everyMs, listening: o.listening },
+  );
 }

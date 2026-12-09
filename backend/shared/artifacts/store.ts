@@ -7,8 +7,9 @@
 //     monotonic anti-downgrade `lastSeq` and the latest verified manifest.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, rename, rm, utimes, type FileHandle } from 'node:fs/promises';
+import { chmod, lstat, open, readdir, rename, rm, utimes, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+import { ensurePrivateDir } from '#shared/host/hostdirs.ts';
 import { readRegular } from '#shared/host/regular.ts';
 import { read as readUserFile, write as writeUserFile } from '#shared/host/userfile.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -104,19 +105,6 @@ export function verifyArtifactDigest(bytes: Uint8Array, expected: ExpectedDigest
     return { ok: false, message: `sha512 integrity mismatch: got ${gotIntegrity}, expected ${expected.integrity}` };
   }
   return { ok: true, sha256: gotSha256, integrity: gotIntegrity };
-}
-
-async function ensurePrivateDir(dir: string): Promise<void> {
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  if (process.platform === 'win32') return;
-  try {
-    const st = await lstat(dir);
-    if (st.isDirectory() && st.uid === process.getuid!() && (st.mode & 0o077) !== 0) {
-      await chmod(dir, st.mode & 0o700);
-    }
-  } catch {
-    // Non-fatal on filesystems without POSIX perms.
-  }
 }
 
 function emptyManifestCache(): ManifestCacheState {

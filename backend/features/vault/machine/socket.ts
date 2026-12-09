@@ -21,8 +21,8 @@ import {
 } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import type { MachineSession } from '#machine/feature.ts';
-import { serveSocket } from '#machine/sockets.ts';
-import { parentOf, peerCred, socketFd } from '#machine/sys/proc.ts';
+import { servePeerSocket } from '#machine/sockets.ts';
+import { parentOf } from '#machine/sys/proc.ts';
 import { VAULT_SOCKET } from '../protocol.ts';
 
 /** Bounds the MCP server connections relayed at once; more wait. */
@@ -72,24 +72,10 @@ export function serveVault(o: VaultSocketOptions): Promise<void> {
     if (next) next();
     else active--;
   };
-  return serveSocket(
+  return servePeerSocket(
     'vault',
     posix.join(o.run, VAULT_SOCKET),
-    (c: Socket) => {
-      c.on('error', () => {});
-      let cred: { pid: number; uid: number };
-      try {
-        cred = (o.peerCred ?? ((s: Socket) => peerCred(socketFd(s))))(c);
-      } catch (e) {
-        o.logger(`vault: refused a connection (${(e as Error).message})`);
-        c.destroy();
-        return;
-      }
-      if (cred.uid !== process.getuid!()) {
-        o.logger(`vault: refused a connection from uid ${cred.uid}`);
-        c.destroy();
-        return;
-      }
+    (c, cred) => {
       void (async () => {
         await slot();
         try {
@@ -99,7 +85,7 @@ export function serveVault(o: VaultSocketOptions): Promise<void> {
         }
       })();
     },
-    { signal: o.signal, logger: o.logger, everyMs: o.everyMs },
+    { signal: o.signal, logger: o.logger, everyMs: o.everyMs, peerCred: o.peerCred },
   );
 }
 

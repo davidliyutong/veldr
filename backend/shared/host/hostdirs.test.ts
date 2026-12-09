@@ -3,7 +3,19 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import * as brand from '#shared/lib/brand.ts';
-import { HOSTS_DIR, UNIX_PATH_BYTES, dirsFor, dirsOf, makeDirs, makeRun, runDir, setUserRuntimeRoot } from './hostdirs.ts';
+import {
+  HOSTS_DIR,
+  UNIX_PATH_BYTES,
+  dirsFor,
+  dirsOf,
+  ensurePrivateDir,
+  ensurePrivateDirSync,
+  makeDirs,
+  makeRun,
+  runDir,
+  setUserRuntimeRoot,
+  userCacheDir,
+} from './hostdirs.ts';
 import * as hostid from './hostid.ts';
 
 const dirs: string[] = [];
@@ -85,6 +97,65 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     dirs.push(dir);
     expect(statSync(dir).mode & 0o777).toBe(0o700);
   });
+
+  test('ensurePrivateDir and ensurePrivateDirSync tighten modes and refuse symlinks', async () => {
+    const root = temp();
+    const a = join(root, 'async-priv');
+    mkdirSync(a, { mode: 0o755 });
+    chmodSync(a, 0o755);
+    await ensurePrivateDir(a, 'async dir');
+    expect(statSync(a).mode & 0o777).toBe(0o700);
+
+    const s = join(root, 'sync-priv');
+    mkdirSync(s, { mode: 0o755 });
+    chmodSync(s, 0o755);
+    ensurePrivateDirSync(s, 'sync dir');
+    expect(statSync(s).mode & 0o777).toBe(0o700);
+
+    const target = temp();
+    const link = join(root, 'link-dir');
+    symlinkSync(target, link);
+    await expect(ensurePrivateDir(link, 'artifact directory')).rejects.toMatchObject({
+      code: 'io',
+      status: 500,
+      message: 'artifact directory is unsafe',
+    });
+    expect(() => ensurePrivateDirSync(link, 'model directory')).toThrow('model directory is unsafe');
+  });
+});
+
+test('userCacheDir follows platform convention', () => {
+  const home = temp();
+  const wasHome = process.env.HOME;
+  const wasProfile = process.env.USERPROFILE;
+  const wasXdg = process.env.XDG_CACHE_HOME;
+  const wasLocalAppData = process.env.LOCALAPPDATA;
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  try {
+    if (process.platform === 'darwin') {
+      expect(userCacheDir()).toBe(join(home, 'Library', 'Caches'));
+    } else if (process.platform === 'win32') {
+      const local = join(home, 'LocalAppData');
+      process.env.LOCALAPPDATA = local;
+      expect(userCacheDir()).toBe(local);
+      delete process.env.LOCALAPPDATA;
+      expect(userCacheDir()).toBe(join(home, 'AppData', 'Local'));
+    } else {
+      delete process.env.XDG_CACHE_HOME;
+      expect(userCacheDir()).toBe(join(home, '.cache'));
+      const custom = join(home, 'xdg-cache');
+      process.env.XDG_CACHE_HOME = custom;
+      expect(userCacheDir()).toBe(custom);
+      process.env.XDG_CACHE_HOME = 'relative/cache';
+      expect(userCacheDir()).toBe(join(home, '.cache'));
+    }
+  } finally {
+    setEnv('HOME', wasHome);
+    setEnv('USERPROFILE', wasProfile);
+    setEnv('XDG_CACHE_HOME', wasXdg);
+    setEnv('LOCALAPPDATA', wasLocalAppData);
+  }
 });
 
 // The directories of an instance are in the home of $HOME.

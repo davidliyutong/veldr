@@ -84,14 +84,20 @@ export async function other<T = Server>(addr: AddressInfo | string | null, liste
 /** 4 or 6 for a loopback address of that family (an IPv4-mapped one is of
  * IPv4), null for any other address. */
 export function loopbackFamily(address: string): 4 | 6 | null {
-  const a = address.replace(/%.*$/, ''); // a zone
-  if (isIPv4(a)) return a.startsWith('127.') ? 4 : null;
+  if (isIPv4(address)) return address.startsWith('127.') ? 4 : null;
+  const a = address.replace(/%.*$/, ''); // a zone (IPv6 only)
   if (!isIPv6(a)) return null;
   const groups = expandIPv6(a);
   if (groups === null) return null;
   // ::ffff:a.b.c.d
   if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) return groups[6] >> 8 === 127 ? 4 : null;
   return groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1 ? 6 : null;
+}
+
+/** Whether host is a loopback IPv4 or IPv6 address (with optional `[brackets]`). */
+export function isLoopbackIP(host: string): boolean {
+  const h = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  return loopbackFamily(h) !== null;
 }
 
 /** The eight 16-bit groups of IPv6 address a (which isIPv6 accepted). */

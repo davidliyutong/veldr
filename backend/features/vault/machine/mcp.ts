@@ -15,14 +15,14 @@
 // Server's handlers, so that their definitions and refusals are exactly
 // TOOLS and the server's own: a call with arguments a tool does not take is
 // refused with "invalid params" (-32602), never run.
-import { connect, type Socket } from 'node:net';
-import { once } from 'node:events';
+import type { Socket } from 'node:net';
 import type { Readable, Writable } from 'node:stream';
 import { ProtocolError, ProtocolErrorCode, Server, type CallToolResult, type Tool } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import { Reader, writeLine } from '#shared/lib/streamio.ts';
 import { VERSION, VaultTool, type VaultRequest, type VaultResponse } from '#shared/proto/agentproto/index.ts';
+import { dialUnix } from '#machine/sockets.ts';
 import { runWithEnv, withHub, type RunLimits } from './run.ts';
 
 /** The server's name in MCP (serverInfo) and the name the setup guide gives
@@ -92,19 +92,7 @@ export interface McpOptions {
 
 /** A connection to the socket at path. */
 export function dialSocket(path: string): (signal: AbortSignal) => Promise<Socket> {
-  return async (signal) => {
-    signal.throwIfAborted();
-    const c = connect(path);
-    c.on('error', () => {});
-    try {
-      await once(c, 'connect', { signal });
-      signal.throwIfAborted();
-      return c;
-    } catch (e) {
-      c.destroy();
-      throw e;
-    }
-  };
+  return (signal) => dialUnix(path, signal);
 }
 
 class Refused extends Error {}
