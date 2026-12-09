@@ -5,19 +5,16 @@ import { workspaceCreated } from '../plugins/registry';
 import { confirmDetachedTabs, isDetachedWindow } from '../detachedWindow';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
-import { saveWorkspacePresets } from '../state/workspacePresets';
 import { lastWorkspaceMachine } from '../state/recentDirs';
 import { closingGroup, rememberWorkspace } from '../closedPanes';
 import { confirmUnsaved } from '../unsaved';
 import { t } from '../i18n';
-import { errorText } from '../lib/api';
-import { editWorkspaceDialog, newWorkspaceDialog } from '../dialog';
+import { editWorkspaceDialog, newWorkspaceDialog, type NewWorkspace } from '../dialog';
 import { wsByMachine } from '../state/multiSelect';
 import {
   confirmBulkClose,
   confirmBulkCloseAll,
   current,
-  ensureVaultReady,
   quotedNames,
   slotIndex,
   undoable,
@@ -49,17 +46,14 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
         const c = current();
         return (c?.m === id && terms.directory(id, c.focused)) || useStore.getState().machines[id]?.info?.home || '~';
       };
-      let presets: string[] | undefined;
-      let passphrase: string | undefined;
+      let commitExtensions: NewWorkspace['commitExtensions'];
       if (cwd === undefined) {
-        void ensureVaultReady();
         const input = await newWorkspaceDialog(m, startDir(m), pick ? startDir : undefined);
         if (!input) return;
         if (input.m) m = input.m;
         cwd = input.cwd;
         name = input.label;
-        presets = input.presets;
-        passphrase = input.passphrase;
+        commitExtensions = input.commitExtensions;
       }
       useStore.getState().selectMachine(m);
       terms.subscribe(m);
@@ -69,12 +63,7 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
       await whenLoaded(m);
       terms.mutate(m, (l) => L.createWorkspace(l, id, own, dir));
       workspaceCreated(m, id);
-      if (presets?.length) {
-        await ensureVaultReady();
-        await saveWorkspacePresets(m, id, presets, passphrase).catch((e) =>
-          useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
-        );
-      }
+      await commitExtensions?.(m, id);
       await self.newTab(m, id);
     },
 
@@ -193,16 +182,10 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
     async editWorkspace(m: string, ws: string) {
       const w = terms.layout(m)?.workspaces.find((x) => x.id === ws);
       if (!w) return;
-      void ensureVaultReady();
       const input = await editWorkspaceDialog(m, w.cwd, w.name, w.id);
       if (!input) return;
       terms.mutate(m, (l) => L.editWorkspace(l, ws, input.label, input.cwd));
-      if (input.presets !== undefined) {
-        await ensureVaultReady();
-        await saveWorkspacePresets(m, ws, input.presets, input.passphrase).catch((e) =>
-          useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
-        );
-      }
+      await input.commitExtensions?.(m, ws);
     },
   };
 }

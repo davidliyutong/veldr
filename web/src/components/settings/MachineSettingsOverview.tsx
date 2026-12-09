@@ -397,7 +397,7 @@ function SecretRow({ m }: { m: MachineState }) {
 /** Which terminal service the machine runs, its version and state, and
  * whether its setting asks for another (applied once it is stopped and
  * started again). */
-/** The machines feature's setting of the core to start (machines/settings.ts). */
+/** The machines feature's setting of the core to start (terminals/settings.ts). */
 const TERMINAL_CORE = 'machines.terminalCore';
 
 function CoreRow({ m }: { m: MachineState }) {

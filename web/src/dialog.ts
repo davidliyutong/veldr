@@ -10,10 +10,8 @@ export interface NewWorkspace {
   m?: string;
   cwd: string;
   label: string;
-  /** Vault preset ids to link to this workspace (omitted when unset/unchanged). */
-  presets?: string[];
-  /** Vault passphrase when verifyEachAllow requires confirmation to link presets. */
-  passphrase?: string;
+  /** Runs post-save commits registered by active workspace dialog sections. */
+  commitExtensions?(m: string, workspaceId: string): Promise<void>;
 }
 
 export type DialogRequest =
@@ -42,8 +40,8 @@ export type DialogRequest =
        * ones (m first); the folder then starts as this gives it for the
        * machine chosen. */
       pickMachine?: (m: string) => string;
-      /** Set when an existing workspace is edited: its name (and id, to load
-       * linked vault presets). Its directory may then be left empty. */
+      /** Set when an existing workspace is edited: its name (and id, for
+       * plugin workspace dialog sections). Its directory may then be left empty. */
       edit?: { name: string; id?: string };
       resolve(v: NewWorkspace | undefined): void;
     }
@@ -158,7 +156,7 @@ export function newWorkspaceDialog(m: string, cwd: string, pickMachine?: (m: str
 }
 
 /** Asks for a workspace's new name, directory (empty: its new terminals
- * start in the focused one's) and optional linked vault presets. */
+ * start in the focused one's) and optional plugin workspace settings. */
 export function editWorkspaceDialog(m: string, cwd: string, name: string, id?: string): Promise<NewWorkspace | undefined> {
   return new Promise((resolve) => show({ kind: 'workspace', m, cwd, edit: id ? { name, id } : { name }, resolve }));
 }

@@ -92,7 +92,8 @@ import { resetKeptPanes } from '../keptPanes';
 import { useFrames as useCodeFrames } from '../codeFrames';
 import { useFrames as useBrowserFrames } from '../plugins/browser/frames';
 import { editWorkspaceDialog, useDialog } from '../dialog';
-import { resetWorkspacePresets, syncVaultWorkspacePresets } from '../state/workspacePresets';
+import { vaultPlugin } from '../plugins/vault';
+import { resetVaultState, useVault } from '../plugins/vault/api';
 import { updateBadge } from '../notify';
 import { noteViewSeen } from '../seen';
 import { t } from '../i18n';
@@ -231,7 +232,7 @@ describe('detached tab windows', () => {
     FakeBroadcastChannel.channels.clear();
     setLiveLayout(twoTabLayout());
     resetKeptPanes();
-    resetWorkspacePresets();
+    resetVaultState();
     useSettings.setState({
       client: 'desktop',
       values: { 'plugins.vscode.enabled': { value: true, source: 'global' } },
@@ -932,8 +933,8 @@ describe('detached tab windows', () => {
 
   it('preserves late-loading vault preset links on Edit Workspace Save and submits passphrase on Enter (P1-19 + Nit #1)', async () => {
     // Vault presets not yet loaded when Edit Workspace opens.
-    definePlugins([stubPlugin('vault')]);
-    resetWorkspacePresets();
+    definePlugins([vaultPlugin]);
+    resetVaultState();
     act(() => root.render(createElement(Dialogs)));
 
     let resultPromise!: ReturnType<typeof editWorkspaceDialog>;
@@ -944,26 +945,27 @@ describe('detached tab windows', () => {
 
     // Vault finishes lazy-loading asynchronously with an existing linked preset 'p1'.
     act(() => {
-      syncVaultWorkspacePresets({
-        variables: [{ name: 'API_KEY' }],
+      useVault.setState({
+        status: { mode: 'passphrase', locked: false },
+        variables: [{ name: 'API_KEY', description: '', machines: [], injectOnly: false, created: '1', updated: '1' }],
         presets: [
-          { id: 'p1', name: 'Prod', variables: ['API_KEY'], groups: [] },
-          { id: 'p2', name: 'Staging', variables: ['API_KEY'], groups: [] },
+          { id: 'p1', name: 'Prod', variables: ['API_KEY'], groups: [], created: '1', updated: '1' },
+          { id: 'p2', name: 'Staging', variables: ['API_KEY'], groups: [], created: '1', updated: '1' },
         ],
-        workspaceLinks: [{ machine: 'local', workspace: 'ws1', presets: ['p1'] }],
-        locked: false,
+        workspaceLinks: [{ machine: 'local', workspace: 'ws1', presets: ['p1'], updated: '1' }],
         session: true,
-        verifyEachAllow: true,
+        guard: { desktop: false, webauthn: false, authenticators: [], full: true, verifyEachAllow: true, exempt: [] },
+        loaded: true,
       });
     });
     await flush();
 
-    // Clicking Save without editing presets does NOT emit presets: [] (existing links preserved).
+    // Clicking Save without editing presets does NOT emit commitExtensions (existing links preserved).
     const saveBtn = document.body.querySelector<HTMLButtonElement>('.dialog-actions button.primary')!;
     await act(async () => saveBtn.click());
     const saved = await resultPromise;
     expect(saved).toEqual({ cwd: '/tmp', label: 'demo' });
-    expect(saved?.presets).toBeUndefined();
+    expect(saved?.commitExtensions).toBeUndefined();
 
     // Opening again and explicitly adding preset 'p2' requires passphrase; pressing Enter submits it.
     let resultPromise2!: ReturnType<typeof editWorkspaceDialog>;
@@ -971,7 +973,7 @@ describe('detached tab windows', () => {
       resultPromise2 = editWorkspaceDialog('local', '/tmp', 'demo', 'ws1');
     });
     await flush();
-    const pickerBtn = document.body.querySelector<HTMLButtonElement>('.workspace-presets-field .picker-button')!;
+    const pickerBtn = document.body.querySelector<HTMLButtonElement>('.vault-workspace-presets .picker-button')!;
     await act(async () => pickerBtn.click());
     const rows = document.body.querySelectorAll<HTMLElement>('.picker .picker-row');
     // Second row is 'Staging' (p2).
@@ -986,7 +988,31 @@ describe('detached tab windows', () => {
       passInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
     const saved2 = await resultPromise2;
-    expect(saved2).toEqual({ cwd: '/tmp', label: 'demo', presets: ['p1', 'p2'], passphrase: 'secret-pass' });
+    expect(saved2).toMatchObject({ cwd: '/tmp', label: 'demo' });
+    expect(typeof saved2?.commitExtensions).toBe('function');
+
+    const putBodies: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/p/vault/workspaces/local/ws1' && init?.method === 'PUT') {
+        putBodies.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ link: { machine: 'local', workspace: 'ws1', presets: ['p1', 'p2'], updated: '2' } }), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          status: { mode: 'passphrase', locked: false },
+          session: true,
+          variables: [],
+          groups: [],
+          presets: [],
+          workspaceLinks: [{ machine: 'local', workspace: 'ws1', presets: ['p1', 'p2'], updated: '2' }],
+        }),
+        { status: 200 },
+      );
+    });
+    await act(async () => saved2!.commitExtensions!('local', 'ws1'));
+    expect(putBodies).toEqual([{ presets: ['p1', 'p2'], passphrase: 'secret-pass' }]);
   });
 
   it('shows Return-to-main drag ghost in desktop detached windows only when cursor is over main window (P2-3)', async () => {

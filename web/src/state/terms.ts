@@ -17,7 +17,7 @@ import { currentDisplay } from '../appearance';
 import { t } from '../i18n';
 import { showToast } from '../ui/toast';
 import { useStore } from './store';
-import { useWorkspacePresets, workspacePresetIds } from './workspacePresets';
+import { serviceRegistry, WorkspaceEnvService } from '../plugins/platform';
 import {
   AGENT_FORGET_MS,
   confirmSession,
@@ -888,16 +888,7 @@ export class TermModel {
     }
     if (ws) {
       params.workspace = ws.id;
-      if (workspacePresetIds(m, ws.id).length > 0 && useWorkspacePresets.getState().locked) {
-        useStore
-          .getState()
-          .toast(
-            t('vault.inject.locked'),
-            { label: t('vault.workspace.presetsOpen'), run: () => useStore.getState().setPanel('vault') },
-            undefined,
-            'warning',
-          );
-      }
+      serviceRegistry.peek(WorkspaceEnvService)?.warnBeforeLaunch(m, ws.id);
     }
     return this.call(m, 'terminal.run', params).then((rec) => {
       const address = typeof rec.address === 'string' ? rec.address : undefined;

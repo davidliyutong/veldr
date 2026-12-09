@@ -54,6 +54,8 @@ The machine is the ssh session's and the process chain is the node's reading of 
 
 New terminals and chats of a workspace linked to presets start with their variables while the vault is unlocked, resolved through the verified `#policy` and recorded before values leave. A terminal's values are staged in memory on the node, single-use and short-lived, and the terminal's program is the `term-env` trampoline, which takes them over `<run>/env.sock` and execs the shell (`backend/machine/termenv.ts`): the values never enter `terminal.run`'s environment, the terminal core's records or a kept terminal's restart. A chat's go in the chat request and stay in the chat host's memory, never in `chat.db` or logs.
 
+In the web UI, the vault plugin owns its workspace preset picker, sidebar indicator, and launch/injection warnings through the plugin host's workspace contribution points (`workspaceDialogSections`, `workspaceIndicator`) and `WorkspaceEnvService` rather than core dialogs or stores, so disabling or suspending the plugin tears down its workspace UI and indicators cleanly while `terminal.run` and chat creation still pass the workspace id for hub-authoritative resolution.
+
 ### The file changed on disk
 
 The hub watches `vault.json`. While locked it takes a changed file at once. While unlocked it never loads one under the active key: a write over a file that changed since the store read it is refused (`409 vault_changed`) and nothing is written over it. A hub without the desktop shell cannot use the desktop app's unlock entries in the shared file and never removes them.

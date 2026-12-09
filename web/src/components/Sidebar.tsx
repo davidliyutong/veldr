@@ -1,21 +1,8 @@
 import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  BellOff,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Ellipsis,
-  ExternalLink,
-  FolderPlus,
-  KeyRound,
-  ServerPlus,
-  Settings,
-  X,
-} from 'lucide-react';
+import { BellOff, Check, ChevronDown, ChevronRight, Ellipsis, ExternalLink, FolderPlus, ServerPlus, Settings, X } from 'lucide-react';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
-import { useWorkspacePresets, workspacePresetNames } from '../state/workspacePresets';
 import { conn } from '../lib/conn';
 import { copyWithFeedback } from '../ui/toast';
 import {
@@ -44,7 +31,7 @@ import {
   shortPath,
   type MachineState,
 } from '../lib/machine';
-import { useSidebarSections, useViewsOf, useViewStatusOf } from '../plugins/registry';
+import { useSidebarSections, useViewsOf, useViewStatusOf, useWorkspaceIndicators } from '../plugins/registry';
 import { PluginBoundary } from './PluginBoundary';
 import { StatusDot, statusLabel } from './StatusDot';
 import { t } from '../i18n';
@@ -679,13 +666,13 @@ const WorkspaceItem = memo(function WorkspaceItem({
   const name = useTerms(() => workspaceTitle(m.id, w));
   // Named after a plugin's pane's directory, which follows its plugin's state.
   useViewsOf(() => workspaceTitle(m.id, w));
-  const linkedPresetsLabel = useWorkspacePresets((s) => workspacePresetNames(m.id, w.id, s).join(', '));
-  // The row stays quiet: the tab count and linked presets are in the tooltip.
+  const indicators = useWorkspaceIndicators(m.id, w.id);
+  // The row stays quiet: the tab count and plugin indicators are in the tooltip.
   const about = [
     name,
     w.cwd && shortPath(w.cwd, m.info?.home),
     w.tabs.length === 1 ? t('sidebar.oneTab') : t('sidebar.tabs', { n: w.tabs.length }),
-    linkedPresetsLabel && t('vault.workspace.presetsIndicator', { names: linkedPresetsLabel }),
+    ...indicators.map((ind) => ind.label),
   ]
     .filter(Boolean)
     .join(' · ');
@@ -742,9 +729,10 @@ const WorkspaceItem = memo(function WorkspaceItem({
       ) : (
         <span className="ellipsis ws-name">{name}</span>
       )}
-      {linkedPresetsLabel && (
-        <KeyRound className="ws-presets" aria-label={t('vault.workspace.presetsIndicator', { names: linkedPresetsLabel })} />
-      )}
+      {indicators.map((ind, i) => {
+        const Icon = ind.icon;
+        return <Icon key={i} className={`ws-indicator ${ind.tone ?? 'accent'}`} aria-label={ind.label} />;
+      })}
       {w.muted && <BellOff className="ws-muted" aria-label={t('workspace.muted')} />}
       {agg && (
         <span className="ws-meta">

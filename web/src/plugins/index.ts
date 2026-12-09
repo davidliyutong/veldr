@@ -256,7 +256,7 @@ const vaultPlugin = lazyPlugin(
     title: 'plugins.vault.title',
     description: 'plugins.vault.description',
     icon: KeyRound,
-    activationEvents: ['onStartupFinished'],
+    activationEvents: ['onStartupFinished', 'onService:vault.workspaceEnv'],
     settings: {
       section: 'vault',
       hasExtra: true,
@@ -268,6 +268,7 @@ const vaultPlugin = lazyPlugin(
     },
     panels: [{ id: 'vault', title: 'plugins.vault.title', icon: KeyRound, command: 'view.panel.vault' }],
     overlays: [{ id: 'vault.approvals' }, { id: 'vault.dialogs' }],
+    workspaceDialogSections: [{ id: 'vault.presets' }],
     onMessage: vaultMessage,
   },
   () => import('./vault').then((m) => m.vaultPlugin),

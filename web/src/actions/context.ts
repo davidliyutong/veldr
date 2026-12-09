@@ -1,7 +1,7 @@
 // Shared layout, focus, history, title, and undo helpers for user-level actions.
 
 import * as L from '../term/layout';
-import { describeView, ensurePluginLoaded, isPluginOn } from '../plugins/registry';
+import { describeView } from '../plugins/registry';
 import { getDetachedCurrent, isDetachedWindow, shownTabs } from '../detachedWindow';
 import type { TerminalRecord } from '../term/protocol';
 import { terms, useTerms } from '../state/terms';
@@ -106,13 +106,6 @@ export function focusPaneInLayout(layout: L.Layout, key: string): L.Layout {
   const tabs = ws.tabs.map((t, i) => (i === at.tab ? { ...t, focused: key } : t));
   const workspaces = layout.workspaces.map((w, i) => (i === at.workspace ? { ...w, tabs } : w));
   return { ...layout, workspaces };
-}
-
-/** Triggers lazy loading of the vault plugin before workspace dialogs so
- * workspace preset links and their saver are registered (including inside
- * detached windows where the right rail never mounted). */
-export async function ensureVaultReady() {
-  if (isPluginOn('vault')) await ensurePluginLoaded('vault').catch(() => {});
 }
 
 /** The shown machine's selected workspace and tab, and the focused pane. */

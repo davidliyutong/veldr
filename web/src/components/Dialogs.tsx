@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { File, Folder } from 'lucide-react';
 import { closeDialog, useDialog, type DialogRequest, type FolderProblem, type NewWorkspace, type UnsavedAnswer } from '../dialog';
@@ -7,14 +7,15 @@ import { FileIcon } from '../fileIcons';
 import { formatSize } from '../lib/files';
 import { join, parentOf, tildePath } from '../lib/paths';
 import { useStore } from '../state/store';
-import { useWorkspacePresets, workspacePresetIds } from '../state/workspacePresets';
 import { forgetDir, recentDirs, rememberDir, rememberWorkspaceMachine } from '../state/recentDirs';
-import { ensurePluginLoaded, usePluginOn } from '../plugins/registry';
+import type { PluginDef, WorkspaceDialogExtensionHandle, WorkspaceDialogSectionDef } from '../plugins/api';
+import { recordPluginError } from '../plugins/platform';
+import { useWorkspaceDialogSections } from '../plugins/registry';
 import { t } from '../i18n';
 import { match } from '../lib/match';
 import { rangeOf } from '../ui/selection';
 import { Highlight } from './Highlight';
-import { Picker, type PickerItem } from './Picker';
+import { PluginBoundary } from './PluginBoundary';
 import { Dialog as Frame } from '../ui/Dialog';
 import { Select } from '../ui/Select';
 import { PathBar, folderKey, useFolder } from './PathBar';
@@ -123,8 +124,94 @@ function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' 
   );
 }
 
-/** A new workspace's directory, name and optional linked vault presets, or an
- * existing one's (req.edit), whose directory may be left empty. */
+let nextWorkspaceReqId = 0;
+
+interface RegisteredWorkspaceExtension {
+  pluginId: string;
+  handle: WorkspaceDialogExtensionHandle;
+}
+
+function WorkspaceDialogSectionInner({
+  sectionKey,
+  pluginId,
+  component: Section,
+  m,
+  workspaceId,
+  viewOnly,
+  onHandle,
+  onRelease,
+  onSubmit,
+  onCancel,
+}: {
+  sectionKey: string;
+  pluginId: string;
+  component: WorkspaceDialogSectionDef['component'];
+  m: string;
+  workspaceId?: string;
+  viewOnly: boolean;
+  onHandle(key: string, pluginId: string, handle: WorkspaceDialogExtensionHandle): void;
+  onRelease(key: string): void;
+  onSubmit(): void;
+  onCancel(): void;
+}) {
+  const onStateChange = useCallback(
+    (handle: WorkspaceDialogExtensionHandle) => onHandle(sectionKey, pluginId, handle),
+    [onHandle, sectionKey, pluginId],
+  );
+  // Release validity and commit hooks if this section unmounts (including when
+  // PluginBoundary catches a render crash and unmounts the faulting section).
+  useLayoutEffect(() => () => onRelease(sectionKey), [onRelease, sectionKey]);
+  return (
+    <Section m={m} workspaceId={workspaceId} viewOnly={viewOnly} onStateChange={onStateChange} onSubmit={onSubmit} onCancel={onCancel} />
+  );
+}
+
+function WorkspaceDialogSectionSlot({
+  sectionKey,
+  plugin,
+  section,
+  m,
+  workspaceId,
+  viewOnly,
+  onHandle,
+  onRelease,
+  onSubmit,
+  onCancel,
+}: {
+  sectionKey: string;
+  plugin: PluginDef;
+  section: WorkspaceDialogSectionDef;
+  m: string;
+  workspaceId?: string;
+  viewOnly: boolean;
+  onHandle(key: string, pluginId: string, handle: WorkspaceDialogExtensionHandle): void;
+  onRelease(key: string): void;
+  onSubmit(): void;
+  onCancel(): void;
+}) {
+  useLayoutEffect(() => () => onRelease(sectionKey), [onRelease, sectionKey]);
+  return (
+    <PluginBoundary plugin={t(plugin.title)} pluginId={plugin.id} compact>
+      <Suspense fallback={null}>
+        <WorkspaceDialogSectionInner
+          sectionKey={sectionKey}
+          pluginId={plugin.id}
+          component={section.component}
+          m={m}
+          workspaceId={workspaceId}
+          viewOnly={viewOnly}
+          onHandle={onHandle}
+          onRelease={onRelease}
+          onSubmit={onSubmit}
+          onCancel={onCancel}
+        />
+      </Suspense>
+    </PluginBoundary>
+  );
+}
+
+/** A new workspace's directory, name and plugin sections, or an existing
+ * one's (req.edit), whose directory may be left empty. */
 function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspace' }> }) {
   // The machine: req.m, or one the user chooses among the connected ones
   // when the request offers that (a new workspace from no machine's menu).
@@ -135,16 +222,7 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   );
   const machineLabels = useStore(useShallow((s) => Object.fromEntries(choices.map((id) => [id, s.machines[id]?.label ?? id]))));
   const viewOnly = useStore((s) => s.viewOnly);
-  const vaultOn = usePluginOn('vault');
-  const presets = useWorkspacePresets((s) => s.presets);
-  const presetOrder = useWorkspacePresets((s) => s.order);
-  const presetLinks = useWorkspacePresets((s) => s.links);
-  const presetsLoaded = useWorkspacePresets((s) => s.loaded);
-  const vaultSession = useWorkspacePresets((s) => s.session);
-  const verifyEachAllow = useWorkspacePresets((s) => s.verifyEachAllow);
   const edit = !!req.edit;
-  const initialPresets = req.edit?.id ? workspacePresetIds(req.m, req.edit.id, presetLinks) : [];
-  const initialPresetsKey = initialPresets.join('\n');
   const [cwd, setCwd] = useState(req.cwd);
   // The folder typed or chosen by the user, which another machine keeps.
   const [cwdTouched, setCwdTouched] = useState(false);
@@ -152,53 +230,55 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   const [recentTick, setRecentTick] = useState(0);
   const recent = useMemo(() => recentDirs(m), [m, recentTick]);
   const [label, setLabel] = useState(req.edit?.name ?? '');
-  const [pickedPresets, setPickedPresets] = useState<string[]>(initialPresets);
-  const [presetsTouched, setPresetsTouched] = useState(false);
-  const [passphrase, setPassphrase] = useState('');
-  // Ensure lazy vault plugin loads so presets and their saver are populated
-  // even when opening the dialog from a detached window or fresh startup.
-  useEffect(() => {
-    if (vaultOn && !presetsLoaded) void ensurePluginLoaded('vault').catch(() => {});
-  }, [vaultOn, presetsLoaded]);
+  const reqId = useMemo(() => ++nextWorkspaceReqId, [req]);
+  const reqIdRef = useRef(reqId);
+  reqIdRef.current = reqId;
+  const sections = useWorkspaceDialogSections();
+  const handlesRef = useRef(new Map<string, RegisteredWorkspaceExtension>());
+  const [extensionsValid, setExtensionsValid] = useState(true);
+
+  const syncExtensionsValid = useCallback(() => {
+    const prefix = `${reqIdRef.current}:`;
+    let ok = true;
+    for (const [k, entry] of handlesRef.current) {
+      if (!k.startsWith(prefix)) continue;
+      if (entry.handle.valid === false) {
+        ok = false;
+        break;
+      }
+    }
+    setExtensionsValid(ok);
+  }, []);
+
+  const handleExtensionState = useCallback(
+    (key: string, pluginId: string, handle: WorkspaceDialogExtensionHandle) => {
+      handlesRef.current.set(key, { pluginId, handle });
+      syncExtensionsValid();
+    },
+    [syncExtensionsValid],
+  );
+
+  const releaseExtensionState = useCallback(
+    (key: string) => {
+      if (!handlesRef.current.delete(key)) return;
+      syncExtensionsValid();
+    },
+    [syncExtensionsValid],
+  );
+
   // A request that replaces another one shown starts from its own state.
   useEffect(() => {
     setM(req.m);
     setCwd(req.cwd);
     setCwdTouched(false);
     setLabel(req.edit?.name ?? '');
-    setPickedPresets(req.edit?.id ? workspacePresetIds(req.m, req.edit.id) : []);
-    setPresetsTouched(false);
-    setPassphrase('');
-  }, [req]);
-  // Sync linked presets when vault finishes lazy-loading after the dialog
-  // opened, so saving an edited workspace before touching presets never wipes
-  // existing workspace links.
-  useEffect(() => {
-    if (!presetsTouched) setPickedPresets(initialPresets);
-  }, [presetsLoaded, initialPresetsKey, presetsTouched]);
+    syncExtensionsValid();
+  }, [req, syncExtensionsValid]);
   // What the machine says of the typed folder: the absolute path it
   // resolves to, or why it cannot be used; undefined while unknown.
   const checked = useFolderCheck(m, cwd);
   const [failed, setFailed] = useState<{ path: string; problem: FolderProblem }>();
   const typed = typedFolder(cwd);
-
-  const showPresets = vaultOn && (presetOrder.length > 0 || initialPresets.length > 0);
-  const canEditPresets = vaultSession && !viewOnly;
-  const presetsChanged = pickedPresets.length !== initialPresets.length || pickedPresets.some((id, i) => id !== initialPresets[i]);
-  const wideningPresets = pickedPresets.some((id) => !initialPresets.includes(id));
-  const needPassphrase = showPresets && canEditPresets && verifyEachAllow && wideningPresets;
-  const presetItems: PickerItem[] = presetOrder.map((id) => {
-    const p = presets[id];
-    return {
-      value: id,
-      label: p?.name ?? id,
-      description: p ? t('vault.preset.varCount', { n: p.resolved.length }) : undefined,
-      detail: p?.description,
-    };
-  });
-  for (const id of pickedPresets) {
-    if (!presetOrder.includes(id)) presetItems.push({ value: id, label: id });
-  }
 
   // A submit's failure stands until the folder is typed again.
   const check = failed?.path === typed ? { path: typed, problem: failed.problem } : checked;
@@ -213,14 +293,32 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
     // Offered first next time, on this machine (and the machine first, for a new one).
     if (resolvedCwd) rememberDir(m, resolvedCwd);
     if (!edit) rememberWorkspaceMachine(m);
-    if (showPresets && canEditPresets && (edit ? presetsTouched && presetsChanged : pickedPresets.length > 0)) {
-      out.presets = pickedPresets;
-      if (needPassphrase && passphrase) out.passphrase = passphrase;
+    const prefix = `${reqIdRef.current}:`;
+    const commits: Array<{ pluginId: string; commit: NonNullable<WorkspaceDialogExtensionHandle['commit']> }> = [];
+    for (const [k, entry] of handlesRef.current) {
+      if (k.startsWith(prefix) && typeof entry.handle.commit === 'function') {
+        commits.push({ pluginId: entry.pluginId, commit: entry.handle.commit });
+      }
+    }
+    if (commits.length) {
+      out.commitExtensions = async (targetM: string, workspaceId: string) => {
+        for (const { pluginId, commit } of commits) {
+          try {
+            await commit(targetM, workspaceId);
+          } catch (err) {
+            console.warn(`plugin ${pluginId}: workspaceDialogSections.commit`, err);
+            recordPluginError(pluginId, err, 'workspaceDialogSections.commit');
+          }
+        }
+      };
     }
     return out;
   };
   const submit = async () => {
-    if (needPassphrase && !passphrase) return;
+    const prefix = `${reqIdRef.current}:`;
+    for (const [k, entry] of handlesRef.current) {
+      if (k.startsWith(prefix) && entry.handle.valid === false) return;
+    }
     const path = typed;
     // A workspace without a directory follows its focused pane.
     if (!path) return done(buildResult(''));
@@ -230,6 +328,13 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
       setFailed({ path, problem: problemOf(err) });
     }
   };
+
+  const submitRef = useRef(submit);
+  submitRef.current = submit;
+  const doneRef = useRef(done);
+  doneRef.current = done;
+  const onExtensionSubmit = useCallback(() => void submitRef.current(), []);
+  const onExtensionCancel = useCallback(() => doneRef.current(undefined), []);
 
   return (
     <Frame title={t(edit ? 'editWorkspace.title' : 'newWorkspace.title', { machine })} onCancel={() => done(undefined)}>
@@ -282,63 +387,31 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
             onKeyDown={(e) => e.key === 'Enter' && submit()}
           />
         </label>
-        {showPresets && (
-          <div className="workspace-presets-field">
-            <span>{t('vault.workspace.presets')}</span>
-            <Picker
-              multiple
-              disabled={!canEditPresets}
-              aria-label={t('vault.workspace.presets')}
-              label={t('vault.workspace.presets')}
-              noneLabel={t('vault.workspace.presetsPick')}
-              items={presetItems}
-              value={pickedPresets}
-              onChange={(next) => {
-                setPresetsTouched(true);
-                setPickedPresets(next);
-              }}
+        {sections.map(({ plugin, section }) => {
+          const sectionKey = `${reqId}:${plugin.id}:${section.id}`;
+          return (
+            <WorkspaceDialogSectionSlot
+              key={sectionKey}
+              sectionKey={sectionKey}
+              plugin={plugin}
+              section={section}
+              m={m}
+              workspaceId={req.edit?.id}
+              viewOnly={viewOnly}
+              onHandle={handleExtensionState}
+              onRelease={releaseExtensionState}
+              onSubmit={onExtensionSubmit}
+              onCancel={onExtensionCancel}
             />
-            {canEditPresets ? (
-              <div className="muted small">{t('vault.workspace.presetsHint')}</div>
-            ) : (
-              <div className="muted small">
-                {t('vault.workspace.presetsLocked')}{' '}
-                {!viewOnly && (
-                  <button
-                    type="button"
-                    className="link"
-                    onClick={() => {
-                      useStore.getState().setPanel('vault');
-                      done(undefined);
-                    }}
-                  >
-                    {t('vault.workspace.presetsOpen')}
-                  </button>
-                )}
-              </div>
-            )}
-            {needPassphrase && (
-              <input
-                className="input"
-                type="password"
-                autoComplete="off"
-                data-field="workspace-preset-passphrase"
-                placeholder={t('vault.fresh.passphrase')}
-                aria-label={t('vault.fresh.passphrase')}
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void submit()}
-              />
-            )}
-          </div>
-        )}
+          );
+        })}
         <div className="muted small">
           {t(edit ? 'editWorkspace.hint' : recent.length ? 'newWorkspace.hintRecent' : 'newWorkspace.hint')}
         </div>
       </div>
       <div className="dialog-actions">
         <button onClick={() => done(undefined)}>{t('dialog.cancel')}</button>
-        <button className="primary" disabled={!!problem || (needPassphrase && !passphrase)} onClick={submit}>
+        <button className="primary" disabled={!!problem || !extensionsValid} onClick={submit}>
           {t(edit ? 'editWorkspace.save' : 'newWorkspace.create')}
         </button>
       </div>

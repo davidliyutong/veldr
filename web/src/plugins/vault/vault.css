@@ -860,3 +860,14 @@
   gap: 2px;
   font-size: var(--fs-md);
 }
+
+/* ---- workspace dialog presets section ---- */
+.vault-workspace-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.vault-workspace-presets > span:first-child {
+  font-size: var(--fs-md);
+  font-weight: 500;
+}

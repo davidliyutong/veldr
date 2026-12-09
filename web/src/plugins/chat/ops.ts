@@ -34,6 +34,7 @@ import * as L from '../../term/layout';
 import { runBatch } from '../../ui/runBatch';
 import { zip } from '../../lib/zip';
 import { copyWithFeedback } from '../../ui/toast';
+import { resolveService, serviceRegistry, WorkspaceEnvService } from '../platform';
 import {
   ChatFailure,
   DEFAULT_HANDOFF_MAX_KB,
@@ -157,24 +158,12 @@ export async function openChat(
   return actions.openView(m, view, { from, tab: true, reuse: (v) => chatRef(v).chat === chat, workspace: o.workspace, select });
 }
 
-/** Warns the user when vault preset injection for a new chat was skipped or partial. */
+/** Warns the user when workspace env injection for a new chat was skipped or partial. */
 export function reportChatVault(vault?: NewChatVault) {
-  if (!vault) return;
-  const s = useStore.getState();
-  if (vault.locked) {
-    s.toast(
-      t('vault.inject.locked'),
-      { label: t('vault.workspace.presetsOpen'), run: () => useStore.getState().setPanel('vault') },
-      undefined,
-      'warning',
-    );
-  } else if (vault.corrupt) {
-    s.toast(t('vault.inject.corrupt'), undefined, undefined, 'warning');
-  } else if (vault.logFailed) {
-    s.toast(t('vault.inject.logFailed'), undefined, undefined, 'warning');
-  } else if (vault.missing?.length) {
-    s.toast(t('vault.inject.missing', { names: vault.missing.join(', ') }), undefined, undefined, 'warning');
-  }
+  if (!vault || (!vault.locked && !vault.corrupt && !vault.logFailed && !vault.missing?.length)) return;
+  const env = serviceRegistry.peek(WorkspaceEnvService);
+  if (env) env.reportInjectionResult(vault);
+  else void resolveService(WorkspaceEnvService).then((s) => s?.reportInjectionResult(vault));
 }
 
 /** Workspace id to pass on POST /new whenever a workspace is known, so the hub

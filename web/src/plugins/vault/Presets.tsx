@@ -8,7 +8,7 @@ import { actions } from '../../actions';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { resolvePresetSummary, workspaceKey } from '../../state/workspacePresets';
+import { resolvePresetSummary, workspaceKey } from './presetsModel';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { Picker, type PickerItem } from '../../components/Picker';

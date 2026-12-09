@@ -4,20 +4,15 @@
 // terminal/chat env injection wiring on the web side.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act, createElement, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { useStore } from '../state/store';
 import { setTermModel, TermModel, terms, useTerms } from '../state/terms';
-import {
-  resetWorkspacePresets,
-  saveWorkspacePresets,
-  syncVaultWorkspacePresets,
-  useWorkspacePresets,
-  workspacePresetIds,
-} from '../state/workspacePresets';
+import { useSettings } from '../settings';
 import { editWorkspaceDialog, newWorkspaceDialog, useDialog } from '../dialog';
 import { Dialogs } from '../components/Dialogs';
+import { Sidebar } from '../components/Sidebar';
 import { t } from '../i18n';
 import * as L from '../term/layout';
 import { TermConnection } from '../term/connection';
@@ -25,12 +20,16 @@ import { inPanel } from './inPanel';
 import { withPlugins } from './fixtures';
 import { actions } from '../actions';
 import { isItem, useMenu } from '../contextMenu';
+import type { PluginDef, WorkspaceDialogSectionProps } from '../plugins/api';
+import { definePlugins } from '../plugins/registry';
 import { vaultPlugin } from '../plugins/vault';
 import { VaultPanel } from '../plugins/vault/VaultPanel';
 import {
   endSession,
   loadVault,
   openSession,
+  resetVaultState,
+  saveWorkspacePresets,
   useVault,
   VaultError,
   type VaultGroup,
@@ -38,9 +37,39 @@ import {
   type VaultVariable,
   type VaultWorkspaceLink,
 } from '../plugins/vault/api';
+import { workspacePresetIds } from '../plugins/vault/presetsModel';
 import { en as vaultEn } from '../plugins/vault/i18n/en';
 import { zhCN as vaultZh } from '../plugins/vault/i18n/zh-CN';
 import { newChat } from '../plugins/chat/ops';
+
+function seedVault(opts: {
+  variables?: Array<{ name: string; group?: string }>;
+  presets?: Array<{ id: string; name: string; description?: string; variables: string[]; groups: string[] }>;
+  workspaceLinks?: Array<{ machine: string; workspace: string; presets: string[] }>;
+  locked: boolean;
+  session: boolean;
+  verifyEachAllow: boolean;
+}) {
+  useVault.setState({
+    status: { mode: 'passphrase', locked: opts.locked },
+    variables: (opts.variables ?? []).map((v) => ({
+      name: v.name,
+      description: '',
+      machines: [],
+      injectOnly: false,
+      ...(v.group ? { group: v.group } : {}),
+      created: '1',
+      updated: '1',
+    })),
+    presets: (opts.presets ?? []).map((p) => ({ ...p, created: '1', updated: '1' })),
+    workspaceLinks: (opts.workspaceLinks ?? []).map((l) => ({ ...l, updated: '1' })),
+    session: opts.session,
+    guard: opts.session
+      ? { desktop: false, webauthn: false, authenticators: [], full: true, verifyEachAllow: opts.verifyEachAllow, exempt: [] }
+      : { desktop: false, webauthn: false, authenticators: [] },
+    loaded: true,
+  });
+}
 
 const PASS = 'right passphrase';
 const TOKEN = 'tok-presets';
@@ -99,18 +128,8 @@ describe('vault groups, presets and workspace linking UI', () => {
     presets = [];
     workspaceLinks = [];
     await endSession().catch(() => undefined);
-    resetWorkspacePresets();
-    useVault.setState({
-      status: undefined,
-      variables: [],
-      groups: [],
-      presets: [],
-      workspaceLinks: [],
-      log: [],
-      requests: {},
-      error: undefined,
-      session: false,
-    });
+    resetVaultState();
+    useSettings.setState({ values: {} });
     useStore.setState({
       viewOnly: false,
       connected: true,
@@ -284,7 +303,8 @@ describe('vault groups, presets and workspace linking UI', () => {
     act(() => root.unmount());
     host.remove();
     useDialog.setState({ current: undefined });
-    resetWorkspacePresets();
+    useSettings.setState({ values: {} });
+    resetVaultState();
     vi.unstubAllGlobals();
   });
 
@@ -428,7 +448,7 @@ describe('vault groups, presets and workspace linking UI', () => {
   });
 
   it('offers preset selection in workspace dialogs (respecting unlock and verifyEachAllow)', async () => {
-    syncVaultWorkspacePresets({
+    seedVault({
       variables: [{ name: 'API_KEY' }],
       presets: [{ id: 'p1', name: 'Prod API', variables: ['API_KEY'], groups: [] }],
       workspaceLinks: [],
@@ -456,11 +476,33 @@ describe('vault groups, presets and workspace linking UI', () => {
     act(() => setInput(passInput, PASS));
     expect(submitBtn.disabled).toBe(false);
     await act(async () => submitBtn.click());
-    expect(await pending).toEqual({ cwd: '/srv/app', label: '', presets: ['p1'], passphrase: PASS });
+    const created = await pending;
+    expect(created).toMatchObject({ cwd: '/srv/app', label: '' });
+    expect(typeof created?.commitExtensions).toBe('function');
 
-    // When session is closed, picker is disabled in edit dialog.
+    // commitExtensions persists preset links + passphrase via PUT /api/p/vault/workspaces/...
+    calls.length = 0;
+    await act(async () => created!.commitExtensions!('m1', 'ws-1'));
+    expect(calls.find((c) => c.method === 'PUT' && c.url === '/api/p/vault/workspaces/m1/ws-1')?.body).toEqual({
+      presets: ['p1'],
+      passphrase: PASS,
+    });
+
+    // If commitExtensions fails, Vault reports a localized vault.workspace.presetsSaveFailed warning toast.
+    const prevFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'vault_session' }), { status: 401 }));
+    useStore.setState({ toasts: [] });
+    await act(async () => created!.commitExtensions!('m1', 'ws-1'));
+    expect(
+      useStore
+        .getState()
+        .toasts.some((toast) => toast.msg === t('vault.workspace.presetsSaveFailed', { error: t('vault.error.vault_session') })),
+    ).toBe(true);
+    vi.stubGlobal('fetch', prevFetch);
+
+    // When session is closed, picker is disabled in edit dialog and commitExtensions is omitted.
     act(() => {
-      syncVaultWorkspacePresets({
+      seedVault({
         variables: [{ name: 'API_KEY' }],
         presets: [{ id: 'p1', name: 'Prod API', variables: ['API_KEY'], groups: [] }],
         workspaceLinks: [{ machine: 'm1', workspace: 'ws-1', presets: ['p1'] }],
@@ -477,7 +519,100 @@ describe('vault groups, presets and workspace linking UI', () => {
     const lockedBtn = document.querySelector<HTMLButtonElement>(`.picker-button[aria-label="${t('vault.workspace.presets')}"]`)!;
     expect(lockedBtn.disabled).toBe(true);
     await act(async () => document.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
-    expect(await edit).toEqual({ cwd: '/srv/app', label: 'Backend' });
+    const edited = await edit;
+    expect(edited).toEqual({ cwd: '/srv/app', label: 'Backend' });
+    expect(edited?.commitExtensions).toBeUndefined();
+  });
+
+  it('hides WorkspaceDialog preset section and clears Sidebar .ws-indicator when plugins.vault.enabled is disabled', async () => {
+    seedVault({
+      variables: [{ name: 'API_KEY' }],
+      presets: [{ id: 'p1', name: 'Prod API', variables: ['API_KEY'], groups: [] }],
+      workspaceLinks: [{ machine: 'm1', workspace: 'ws-1', presets: ['p1'] }],
+      locked: false,
+      session: true,
+      verifyEachAllow: false,
+    });
+    await act(async () => root.render(createElement('div', null, createElement(Sidebar), createElement(Dialogs))));
+    await flush();
+
+    // Sidebar renders the generic .ws-indicator contributed by vaultPlugin.
+    const expectedLabel = t('vault.workspace.presetsIndicator', { names: 'Prod API' });
+    const indBefore = host.querySelector<SVGElement>('.ws-item[data-ws-id="ws-1"] .ws-indicator');
+    expect(indBefore).not.toBeNull();
+    expect(indBefore?.getAttribute('aria-label')).toBe(expectedLabel);
+    expect(host.querySelector<HTMLElement>('.ws-item[data-ws-id="ws-1"]')?.getAttribute('title')).toContain(expectedLabel);
+
+    // Open Edit Workspace dialog -> Vault section is mounted.
+    let edit!: ReturnType<typeof editWorkspaceDialog>;
+    act(() => {
+      edit = editWorkspaceDialog('m1', '/srv/app', 'Backend', 'ws-1');
+    });
+    await flush();
+    expect(document.querySelector('.vault-workspace-presets')).not.toBeNull();
+
+    // Disable plugins.vault.enabled -> both dialog section and sidebar indicator disappear immediately.
+    act(() => {
+      useSettings.setState({ values: { 'plugins.vault.enabled': { value: false, source: 'global' } } });
+    });
+    await flush();
+    expect(document.querySelector('.vault-workspace-presets')).toBeNull();
+    expect(host.querySelector('.ws-item[data-ws-id="ws-1"] .ws-indicator')).toBeNull();
+    expect(host.querySelector<HTMLElement>('.ws-item[data-ws-id="ws-1"]')?.getAttribute('title')).not.toContain(expectedLabel);
+
+    // Dialog still submits cleanly without extension commits.
+    await act(async () => document.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
+    const res = await edit;
+    expect(res).toEqual({ cwd: '/srv/app', label: 'Backend' });
+    expect(res?.commitExtensions).toBeUndefined();
+  });
+
+  it('isolates a crashing WorkspaceDialogSection in PluginBoundary and releases its valid: false submit lock', async () => {
+    let triggerCrash!: () => void;
+    function CrashingSection({ onStateChange }: WorkspaceDialogSectionProps) {
+      const [crashed, setCrashed] = useState(false);
+      triggerCrash = () => setCrashed(true);
+      useEffect(() => {
+        onStateChange({ valid: false, commit: async () => {} });
+      }, [onStateChange]);
+      if (crashed) throw new Error('section boom');
+      return createElement('div', { 'data-test-section': 'ok' }, 'Extension');
+    }
+    const flakyPlugin: PluginDef = {
+      id: 'flaky',
+      title: 'plugins.vault.title',
+      icon: vaultPlugin.icon,
+      workspaceDialogSections: [{ id: 'flaky.sec', component: CrashingSection }],
+    };
+    definePlugins([flakyPlugin]);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await act(async () => root.render(createElement(Dialogs)));
+      let pending!: ReturnType<typeof newWorkspaceDialog>;
+      act(() => {
+        pending = newWorkspaceDialog('m1', '/srv/app');
+      });
+      await flush();
+
+      const submitBtn = document.querySelector<HTMLButtonElement>('.dialog-actions .primary')!;
+      expect(document.querySelector('[data-test-section="ok"]')).not.toBeNull();
+      expect(submitBtn.disabled).toBe(true);
+
+      // Crash the section: PluginBoundary catches it and unmount cleanup releases valid: false.
+      act(() => triggerCrash());
+      await flush();
+      expect(document.querySelector('[data-test-section="ok"]')).toBeNull();
+      expect(document.querySelector('.plugin-error-item')).not.toBeNull();
+      expect(submitBtn.disabled).toBe(false);
+
+      await act(async () => submitBtn.click());
+      const res = await pending;
+      expect(res).toEqual({ cwd: '/srv/app', label: '' });
+      expect(res?.commitExtensions).toBeUndefined();
+    } finally {
+      errSpy.mockRestore();
+      definePlugins([vaultPlugin]);
+    }
   });
 
   it('prompts for passphrase directly (never POST /proof) when creating a new variable into a linked group or linked preset name under verifyEachAllow', async () => {
@@ -697,9 +832,8 @@ describe('vault groups, presets and workspace linking UI', () => {
     await act(async () => loadVault());
     expect(useVault.getState().status?.locked).toBe(true);
     expect(useVault.getState().session).toBe(false);
+    expect(useVault.getState().loaded).toBe(true);
     expect(useVault.getState().variables.map((v) => v.name)).toEqual(['FRESH_VAR']);
-    expect(useWorkspacePresets.getState().locked).toBe(true);
-    expect(useWorkspacePresets.getState().session).toBe(false);
   });
 
   it('normalizes externally deleted group IDs in variable, bulk-group, and preset editors', async () => {
@@ -960,10 +1094,11 @@ describe('vault groups, presets and workspace linking UI', () => {
 });
 
 describe('panel env injection wiring (terminals and chat)', () => {
+  withPlugins([vaultPlugin]);
   const prevTerms = terms;
   afterEach(() => {
     setTermModel(prevTerms);
-    resetWorkspacePresets();
+    resetVaultState();
     vi.unstubAllGlobals();
   });
 
@@ -1001,7 +1136,7 @@ describe('panel env injection wiring (terminals and chat)', () => {
     };
     // Startup before GET /api/p/vault has populated workspace preset cache:
     // auto-restore and manual run still send workspace so the hub resolves links authoritatively.
-    resetWorkspacePresets();
+    resetVaultState();
     useStore.setState({ viewOnly: false, toasts: [] });
     const model = new TermModel(fakeConn as unknown as TermConnection);
     setTermModel(model);
@@ -1023,7 +1158,7 @@ describe('panel env injection wiring (terminals and chat)', () => {
     // Linked + locked: params.workspace is sent and a warning toast is shown.
     runCalls.length = 0;
     useStore.setState({ toasts: [] });
-    syncVaultWorkspacePresets({
+    seedVault({
       variables: [{ name: 'API_KEY' }],
       presets: [{ id: 'p1', name: 'AI', variables: ['API_KEY'], groups: [] }],
       workspaceLinks: [{ machine: 'm1', workspace: 'ws-linked', presets: ['p1'] }],
@@ -1083,7 +1218,7 @@ describe('panel env injection wiring (terminals and chat)', () => {
     await new Promise((r) => setTimeout(r, 0));
 
     // Even before vault workspace preset snapshot loads, workspace is sent so the hub resolves links.
-    resetWorkspacePresets();
+    resetVaultState();
     useStore.setState({ viewOnly: false, toasts: [], machines: { m1: { id: 'm1', label: 'gpu', info: { home: '/home/u' } } as never } });
     await newChat('m1', 'claude', { cwd: '/a', workspace: 'ws-chat' });
     expect(posted[0]).toMatchObject({ kind: 'claude', cwd: '/a', workspace: 'ws-chat' });

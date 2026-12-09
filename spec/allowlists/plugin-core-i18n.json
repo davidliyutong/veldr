@@ -5,46 +5,6 @@
   "owner": "backend/scripts/plugin-boundaries.ts",
   "entries": [
     {
-      "key": "web/src/actions/panes.ts -> vault.workspace.presetsSaveFailed",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/actions/workspaces.ts -> vault.workspace.presetsSaveFailed",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/components/Dialogs.tsx -> vault.fresh.passphrase",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/components/Dialogs.tsx -> vault.preset.varCount",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/components/Dialogs.tsx -> vault.workspace.presets",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/components/Dialogs.tsx -> vault.workspace.presetsHint",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/components/Dialogs.tsx -> vault.workspace.presetsLocked",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/components/Dialogs.tsx -> vault.workspace.presetsOpen",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/components/Dialogs.tsx -> vault.workspace.presetsPick",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/components/Sidebar.tsx -> vault.workspace.presetsIndicator",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
       "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.cancel",
       "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
     },
@@ -237,26 +197,6 @@
       "reason": "Core transcript/markdown link menu uses files.open label"
     },
     {
-      "key": "web/src/plugins/chat/ops.ts -> vault.inject.corrupt",
-      "reason": "Legacy cross-plugin i18n reference to vault plugin key"
-    },
-    {
-      "key": "web/src/plugins/chat/ops.ts -> vault.inject.locked",
-      "reason": "Legacy cross-plugin i18n reference to vault plugin key"
-    },
-    {
-      "key": "web/src/plugins/chat/ops.ts -> vault.inject.logFailed",
-      "reason": "Legacy cross-plugin i18n reference to vault plugin key"
-    },
-    {
-      "key": "web/src/plugins/chat/ops.ts -> vault.inject.missing",
-      "reason": "Legacy cross-plugin i18n reference to vault plugin key"
-    },
-    {
-      "key": "web/src/plugins/chat/ops.ts -> vault.workspace.presetsOpen",
-      "reason": "Legacy cross-plugin i18n reference to vault plugin key"
-    },
-    {
       "key": "web/src/plugins/collab/CollabPanel.tsx -> files.revealInExplorer",
       "reason": "Legacy cross-plugin i18n reference to files plugin key"
     },
@@ -307,14 +247,6 @@
     {
       "key": "web/src/plugins/usage/views/OverviewView.tsx -> ai.usage.tokens",
       "reason": "Legacy cross-plugin i18n reference to ai plugin key"
-    },
-    {
-      "key": "web/src/state/terms.ts -> vault.inject.locked",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
-    },
-    {
-      "key": "web/src/state/terms.ts -> vault.workspace.presetsOpen",
-      "reason": "Core workspace/dialog UI displays vault preset messages"
     }
   ]
 }

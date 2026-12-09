@@ -6,12 +6,10 @@ import { confirmDetachedTabs, detachedRecordForTab, isDetachedWindow, useDetache
 import { isLive } from '../term/protocol';
 import { GPU_LABEL, terms } from '../state/terms';
 import { useStore } from '../state/store';
-import { saveWorkspacePresets } from '../state/workspacePresets';
 import { adoptClosed, takeClosed, type ClosedRecord } from '../closedPanes';
 import { clearMulti } from '../state/multiSelect';
 import { confirmUnsaved } from '../unsaved';
 import { t } from '../i18n';
-import { errorText } from '../lib/api';
 import { paneName } from '../lib/machine';
 import { restartArgv } from '../agentTerminal';
 import { confirmDialog, newWorkspaceDialog } from '../dialog';
@@ -21,7 +19,6 @@ import {
   closeWithUndo,
   confirmBulkClose,
   current,
-  ensureVaultReady,
   focusDom,
   focusPaneInLayout,
   lostText,
@@ -85,18 +82,12 @@ export function createPaneActions(self: PaneActionDeps) {
       const layout = terms.layout(m);
       const leaf = layout && L.findLeaf(layout, pane);
       if (!leaf) return;
-      void ensureVaultReady();
       const def = paneDirectory(m, leaf) || useStore.getState().machines[m]?.info?.home || '~';
       const input = await newWorkspaceDialog(m, def);
       if (!input) return;
       const id = L.newId();
       self.movePaneToWorkspace(m, pane, id, { name: input.label, cwd: input.cwd });
-      if (input.presets?.length) {
-        await ensureVaultReady();
-        await saveWorkspacePresets(m, id, input.presets, input.passphrase).catch((e) =>
-          useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
-        );
-      }
+      await input.commitExtensions?.(m, id);
     },
 
     /** Shows a pane alone in its tab, or all of the tab again. */
@@ -345,19 +336,13 @@ export function createPaneActions(self: PaneActionDeps) {
       const layout = terms.layout(m);
       const at = layout && tabsAt(layout, keys);
       if (!at) return;
-      void ensureVaultReady();
       const first = at.ws.tabs[at.indexes[0]];
       const def = paneDirectory(m, L.leafOf(first.root, first.focused)) || useStore.getState().machines[m]?.info?.home || '~';
       const input = await newWorkspaceDialog(m, def);
       if (!input) return;
       const id = L.newId();
       self.moveTabsToWorkspace(m, keys, id, { name: input.label, cwd: input.cwd });
-      if (input.presets?.length) {
-        await ensureVaultReady();
-        await saveWorkspacePresets(m, id, input.presets, input.passphrase).catch((e) =>
-          useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
-        );
-      }
+      await input.commitExtensions?.(m, id);
     },
 
     /** Starts renaming in place; the tab, workspace or pane header shows an editor. */
