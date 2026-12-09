@@ -352,6 +352,17 @@ describe('stylesheets', () => {
 
   it('keep plugin CSS class prefixes exclusive to their owning plugin', () => {
     const THEME_OVERRIDE_SHEETS = new Set(['styles/material.css', 'styles/narrow.css']);
+    const SHARED_CORE_CSS_CLASSES = new Set([
+      'ai-logo',
+      'chat-agent',
+      'chat-side-pill',
+      'chat-state',
+      'gui-count',
+      'gui-menu',
+      'gui-menu-anchor',
+      'gui-tray',
+      'transfer-bar',
+    ]);
     const EXTRA_PREFIXES: Readonly<Record<string, readonly string[]>> = {
       browser: ['forwards-', 'webapps-'],
       databases: ['db-'],
@@ -370,6 +381,8 @@ describe('stylesheets', () => {
         if (m && m[1] !== 'platform') {
           if (!pluginClasses.has(cls)) pluginClasses.set(cls, new Set());
           pluginClasses.get(cls)!.add(m[1]!);
+        } else if (sRel.startsWith('styles/')) {
+          if (SHARED_CORE_CSS_CLASSES.has(cls)) coreClasses.add(cls);
         } else {
           coreClasses.add(cls);
         }

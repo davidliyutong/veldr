@@ -17,6 +17,7 @@ import { SettingsPage } from '../components/SettingsPage';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { allPlugins, definePlugins, pluginSection, sectionPlugin } from '../plugins/registry';
+import { lazyPlugin } from '../plugins/lazy';
 import { FAULT_THRESHOLD, isPluginSuspended, resetPluginHost } from '../plugins/platform';
 import type { PluginDef } from '../plugins/api';
 import type { MachineState } from '../lib/machine';
@@ -295,5 +296,40 @@ describe("plugins' settings pages", () => {
     await act(async () => useStore.getState().openSettings({ page: 'badctrl' }));
     expect(host.querySelector('[data-key="badctrl.custom"] .plugin-error')?.textContent).toContain('control boom');
     expect(host.querySelector('[data-key="badctrl.normal"] [role=switch]')).not.toBeNull();
+  });
+
+  it('does not load disabled or plain-settings lazy plugins when browsing their Settings section', async () => {
+    const plainLoad = vi.fn(async () => ({
+      id: 'plainlazy',
+      title: 'plugins.gui.title' as const,
+      icon: Box,
+      settings: { section: 'plainlazy' },
+    }));
+    const plainStub = lazyPlugin({ id: 'plainlazy', title: 'plugins.gui.title', icon: Box, settings: { section: 'plainlazy' } }, plainLoad);
+    const disLoad = vi.fn(async () => ({
+      id: 'dislazy',
+      title: 'plugins.gui.title' as const,
+      icon: Box,
+      settings: { section: 'dislazy' },
+    }));
+    const disStub = lazyPlugin({ id: 'dislazy', title: 'plugins.gui.title', icon: Box, settings: { section: 'dislazy' } }, disLoad);
+    await act(async () => {
+      definePlugins([...saved, plainStub, disStub]);
+      useSettings.setState((s) => ({
+        defs: [
+          ...s.defs,
+          { key: 'plugins.dislazy.enabled', type: 'bool', default: false, scope: 'app', section: 'plugins', order: 41 },
+          { key: 'plainlazy.opt', type: 'bool', default: true, scope: 'app', section: 'plainlazy', order: 10 },
+          { key: 'dislazy.opt', type: 'bool', default: true, scope: 'app', section: 'dislazy', order: 10 },
+        ],
+        sections: [...s.sections, { id: 'plainlazy', order: 83, plugin: 'plainlazy' }, { id: 'dislazy', order: 84, plugin: 'dislazy' }],
+        values: { ...s.values, 'plugins.dislazy.enabled': { value: false, source: 'default' } },
+      }));
+    });
+
+    await act(async () => useStore.getState().openSettings({ page: 'plainlazy' }));
+    await act(async () => useStore.getState().openSettings({ page: 'dislazy' }));
+    expect(plainLoad).not.toHaveBeenCalled();
+    expect(disLoad).not.toHaveBeenCalled();
   });
 });

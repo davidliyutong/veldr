@@ -2,12 +2,13 @@
 // shell providing frame-0 FileOpenerService while keeping heavy UI (Monaco,
 // FilesPanel, EditorPane, ComparePane, ScratchPane, PropertiesDialog), file
 // watching (gone.ts), and explorer/decorations/quickDiff services strictly lazy.
-import { createElement, lazy, Suspense, useCallback, useSyncExternalStore } from 'react';
+import { createElement, lazy, Suspense, useCallback, useEffect, useSyncExternalStore } from 'react';
 import { FileDiff, FilePen, Files, StickyNote } from 'lucide-react';
 import { storage } from '../../brand';
 import { t } from '../../i18n';
 import type { PluginView } from '../../term/layout';
 import { avExt } from '../../terminal/links';
+import { isStandalonePage } from '../../windowMode';
 import { NewTabGroup, type PaneViewProps, type PluginDef } from '../api';
 import {
   activateByEvent,
@@ -20,7 +21,8 @@ import {
   useService,
   type PluginContext,
 } from '../platform';
-import { fallbackOpenFileMenu, fileOpenerApi, getExplorerOps, setExplorerLoader } from './opener';
+import { onStartupFinished } from '../registry';
+import { attachExplorerOps, fallbackOpenFileMenu, fileOpenerApi, getExplorerOps, setExplorerLoader, setExplorerReady } from './opener';
 // Register local browser overrides for files.followFocus / files.showHidden before FilesPanel loads.
 import './overrides';
 import { COMPARE_VIEW, compareTitle, EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND, SCRATCH_STORAGE } from './view';
@@ -68,6 +70,7 @@ function ensureScratchFollow(sc: { followScratches(): () => void }) {
 }
 
 function loadWatch(ctx: PluginContext): Promise<void> {
+  if (activeCtx !== ctx) return Promise.resolve();
   if (activeWatchMessage) return Promise.resolve();
   watchLoading ??= import('./gone')
     .then((gone) => {
@@ -79,20 +82,23 @@ function loadWatch(ctx: PluginContext): Promise<void> {
       for (const msg of queued) gone.watchMessage(msg.m, msg.data);
     })
     .catch((err) => {
-      watchLoading = undefined;
+      if (activeCtx === ctx) watchLoading = undefined;
       console.warn('plugin files: failed to load watch service', err);
     });
   return watchLoading;
 }
 
 function loadExplorer(ctx: PluginContext): Promise<void> {
+  if (activeCtx !== ctx) return Promise.resolve();
   if (explorerLoaded) return Promise.resolve();
   explorerLoading ??= Promise.all([import('./ops'), import('./decorations'), import('./quickDiff'), loadWatch(ctx)])
     .then(([ops, dec, qd]) => {
       if (activeCtx !== ctx) return;
+      attachExplorerOps(ops.explorerOpHooks);
       ctx.services.provide(FileExplorerService, ops.fileExplorerApi);
       ctx.services.provide(FileDecorationsService, dec.fileDecorationsApi);
       ctx.services.provide(QuickDiffService, qd.quickDiffApi);
+      setExplorerReady(true);
       setExplorerLoaded(true);
       // Wake plugins contributing explorer decorations or editor quick-diff
       // (e.g. Git declaring activationEvents: ['onView:files']) only once the
@@ -100,10 +106,28 @@ function loadExplorer(ctx: PluginContext): Promise<void> {
       void activateByEvent('onView:files');
     })
     .catch((err) => {
-      explorerLoading = undefined;
+      if (activeCtx === ctx) explorerLoading = undefined;
       console.warn('plugin files: failed to load explorer services', err);
     });
   return explorerLoading;
+}
+
+function ensureWatch(): void {
+  if (activeCtx) void loadWatch(activeCtx);
+}
+
+function ensureExplorer(): void {
+  if (activeCtx) void loadExplorer(activeCtx);
+}
+
+function ensureScratch(): void {
+  const ctx = activeCtx;
+  if (!ctx || scratchFollower) return;
+  void import('./scratch')
+    .then((sc) => {
+      if (activeCtx === ctx) ensureScratchFollow(sc);
+    })
+    .catch((err) => console.warn('plugin files: failed to load scratch module', err));
 }
 
 const LazyFilesPanel = lazy(async () => {
@@ -126,18 +150,27 @@ const LazyEditorPane = lazy(async () => {
 const LazyComparePane = lazy(() => import('./ComparePane').then((m) => ({ default: m.ComparePane })));
 
 const LazyScratchPane = lazy(async () => {
+  const ctx = activeCtx;
   const [mod, sc] = await Promise.all([import('./ScratchPane'), import('./scratch')]);
-  ensureScratchFollow(sc);
+  if (ctx && activeCtx === ctx) ensureScratchFollow(sc);
   return { default: mod.ScratchPane };
 });
 
 const LazyFileProperties = lazy(() => import('./PropertiesDialog').then((m) => ({ default: m.FileProperties })));
 
 function FilesPanelShell() {
+  useEffect(() => {
+    ensureExplorer();
+  }, []);
   return createElement(Suspense, { fallback: null }, createElement(LazyFilesPanel));
 }
 
 function EditorPaneShell(props: PaneViewProps) {
+  useEffect(() => {
+    ensureWatch();
+    ensureExplorer();
+    void activateByEvent('onPane:files.editor');
+  }, []);
   return createElement(Suspense, { fallback: null }, createElement(LazyEditorPane, props));
 }
 
@@ -146,6 +179,9 @@ function ComparePaneShell(props: PaneViewProps) {
 }
 
 function ScratchPaneShell(props: PaneViewProps) {
+  useEffect(() => {
+    ensureScratch();
+  }, []);
   return createElement(Suspense, { fallback: null }, createElement(LazyScratchPane, props));
 }
 
@@ -187,6 +223,7 @@ export const filesPlugin: PluginDef = {
     'onService:files.quickDiff',
   ],
   activate(ctx) {
+    if (isStandalonePage()) return;
     activeCtx = ctx;
     // Tier 1: synchronous frame-0 file opening & reveal service.
     ctx.services.provide(FileOpenerService, fileOpenerApi);
@@ -201,18 +238,13 @@ export const filesPlugin: PluginDef = {
     ctx.services.onServiceRequest(FileDecorationsService, () => loadExplorer(ctx));
     ctx.services.onServiceRequest(QuickDiffService, () => loadExplorer(ctx));
 
-    // Follow persisted scratchpads from startup only when storage holds some.
-    if (storage.get(SCRATCH_STORAGE)) {
-      let cancelled = false;
-      ctx.disposables.add(
-        toDisposable(() => {
-          cancelled = true;
-        }),
-      );
-      void import('./scratch').then((sc) => {
-        if (!cancelled && activeCtx === ctx) ensureScratchFollow(sc);
-      });
-    }
+    // Follow persisted scratchpads only after startup finishes (once /api/settings
+    // confirms files is enabled), never at module import time or in standalone windows.
+    ctx.onDeactivate(
+      onStartupFinished(() => {
+        if (activeCtx === ctx && storage.get(SCRATCH_STORAGE)) ensureScratch();
+      }),
+    );
 
     ctx.onDeactivate(() => {
       if (activeCtx !== ctx) return;
@@ -221,6 +253,7 @@ export const filesPlugin: PluginDef = {
       explorerLoading = undefined;
       activeWatchMessage = undefined;
       bufferedWatch = [];
+      setExplorerReady(false);
       scratchFollower?.();
       scratchFollower = undefined;
       setExplorerLoaded(false);
@@ -242,8 +275,9 @@ export const filesPlugin: PluginDef = {
       icon: StickyNote,
       group: NewTabGroup.Notes,
       run: async (m) => {
+        const ctx = activeCtx;
         const sc = await import('./scratch');
-        ensureScratchFollow(sc);
+        if (ctx && activeCtx === ctx) ensureScratchFollow(sc);
         await sc.openScratchpad(m);
       },
     },
@@ -260,8 +294,8 @@ export const filesPlugin: PluginDef = {
       menu: (m, v) => {
         const path = pathOf(v);
         const ops = getExplorerOps();
+        if (!explorerLoaded && activeCtx) void loadExplorer(activeCtx);
         if (ops) return ops.openFileMenu(m, path);
-        if (activeCtx) void loadExplorer(activeCtx);
         return path ? fallbackOpenFileMenu(m, path) : [];
       },
       keepMounted: (v) => (avExt.test(String(v.path ?? '')) ? undefined : 'document'),

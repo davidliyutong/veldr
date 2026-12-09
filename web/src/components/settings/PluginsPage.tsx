@@ -13,6 +13,7 @@ import { useSettings } from '../../settings';
 import { enableSetting, openPanesForPlugin, pluginSwitch, setPluginSwitch, usePluginList } from '../../plugins/registry';
 import type { PluginDef } from '../../plugins/api';
 import { useStore } from '../../state/store';
+import { useTerms } from '../../state/terms';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { EmptyState, Switch } from '../../ui';
@@ -31,7 +32,7 @@ export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly:
       aria-label={t(p.title)}
       onChange={async (on) => {
         if (!on) {
-          const openCount = openPanesForPlugin(p);
+          const openCount = openPanesForPlugin(p, useTerms.getState().machines);
           if (openCount > 0) {
             const liveViews = !!p.liveViews;
             const ok = await confirmDialog({

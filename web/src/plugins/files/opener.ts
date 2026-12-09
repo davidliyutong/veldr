@@ -1,18 +1,32 @@
 // Lightweight eager FileOpenerService implementation: mutates layout
 // synchronously on frame 0 without pulling Monaco, FilesPanel, EditorPane,
 // tree, ops, upload, gone, or CSS into the startup entry chunk.
+import { createElement } from 'react';
+import { Download, FolderOpen } from 'lucide-react';
 import { create as createStore } from 'zustand';
-import { actions } from '../../actions';
+import { actions, current } from '../../actions';
 import { originOf, whenLoaded } from '../../actions/context';
 import type { MenuEntry } from '../../contextMenu';
+import { canDownload, startDownload } from '../../download';
 import { t } from '../../i18n';
+import { isMac, keyLabel } from '../../keys';
+import { parentOf, relativePath } from '../../lib/paths';
+import { hasSqliteExtension } from '../../lib/sqliteSniff';
 import { showPanel } from '../../panelPanes';
-import { unsavedPanes } from '../../state/panes';
+import { unsavedPanes, withView } from '../../state/panes';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
-import type { FileOpenerApi, OpenEditorOptions } from '../platform';
-import { isPluginOn } from '../registry';
+import { copyWithFeedback } from '../../ui/toast';
+import {
+  DatabasesService,
+  resolveService,
+  serviceRegistry,
+  type FileMenuOptions,
+  type FileOpenerApi,
+  type OpenEditorOptions,
+} from '../platform';
+import { isPluginOn, pluginMenuEntries } from '../registry';
 import { errorText, filesApi } from './api';
 import { EDITOR_VIEW, FILES_PLUGIN } from './view';
 
@@ -24,11 +38,17 @@ export interface ExplorerOpHooks {
 }
 
 let explorerOps: ExplorerOpHooks | undefined;
+let explorerReady = false;
 let explorerLoader: (() => Promise<void>) | undefined;
 
 /** Wires heavy tree-reveal and menu operations from ops.ts once the explorer chunk loads. */
 export function attachExplorerOps(hooks: ExplorerOpHooks): void {
   explorerOps = hooks;
+}
+
+/** Tracks whether explorer services are currently active for this activation cycle. */
+export function setExplorerReady(ready: boolean): void {
+  explorerReady = ready;
 }
 
 /** Returns the wired explorer hooks if ops.ts has loaded, else undefined. */
@@ -62,12 +82,16 @@ export function setExplorerLoader(loader: (() => Promise<void>) | undefined): vo
 }
 
 function runWithExplorer(fn: (ops: ExplorerOpHooks) => void): void {
-  if (explorerOps) {
+  if (explorerReady && explorerOps) {
     fn(explorerOps);
     return;
   }
-  void explorerLoader?.().then(() => {
+  if (!explorerLoader) {
     if (explorerOps) fn(explorerOps);
+    return;
+  }
+  void explorerLoader().then(() => {
+    if (explorerReady && explorerOps) fn(explorerOps);
   });
 }
 
@@ -140,7 +164,7 @@ export async function openFolder(m: string, path: string): Promise<boolean> {
   }
   if (!entry?.exists || !entry.is_dir || entry.error) return false;
   showPanel('files');
-  if (!explorerOps) await explorerLoader?.();
+  if ((!explorerReady || !explorerOps) && explorerLoader) await explorerLoader();
   (explorerOps as ExplorerOpHooks | undefined)?.revealAndExpand(m, entry.path);
   return true;
 }
@@ -174,6 +198,101 @@ export async function revealInSystem(m: string, path: string): Promise<void> {
   }
 }
 
+/** Open to the Side: the file in an editor to keep, split beside the focused pane. */
+export function openToSide(m: string, path: string): Promise<string> {
+  return openEditor(m, path, { side: true });
+}
+
+/** Shows a file in the preview editor and gives the keyboard back to el. */
+export async function quickLook(m: string, path: string, el?: HTMLElement | null): Promise<void> {
+  await openEditor(m, path, { preview: true, focus: false });
+  el?.focus();
+}
+
+/** A new terminal in dir, beside the focused pane (else in a new tab). */
+export async function openTerminal(m: string, dir: string): Promise<void> {
+  const layout = terms.layout(m);
+  const from = layout && current()?.m === m ? L.focusedPane(layout) : undefined;
+  try {
+    const address = await terms.run(m, { split: true, cwd: dir }, (l, a) => {
+      const next = from ? L.splitPane(l, from, 'horizontal', { terminal: a }) : l;
+      return next === l ? L.openTerminal(l, a) : next;
+    });
+    if (address) {
+      terms.mutate(m, (l) => L.focusPane(l, address));
+      withView(m, address, (h) => h.focus());
+    }
+  } catch (e) {
+    useStore.getState().toast(errorText(e), undefined, undefined, 'error');
+  }
+}
+
+/** Reveal in Finder (Reveal in File Manager elsewhere) for path, when the
+ * hub offers it for m. */
+export function revealEntries(m: string, path: string): MenuEntry[] {
+  loadRevealable(m);
+  if (useStore.getState().viewOnly || !useRevealable.getState()[m]) return [];
+  const finder = useStore.getState().machines[m]?.info?.os === 'darwin';
+  return [
+    {
+      label: t(finder ? 'files.revealInFinder' : 'files.revealInFileManager'),
+      icon: createElement(FolderOpen),
+      run: () => void revealInSystem(m, path),
+    },
+  ];
+}
+
+const openKeyHint = () => (isMac ? keyLabel('cmd+o') : '↵');
+const dirOfPath = (path: string, dir: boolean) => (dir ? path : parentOf(path));
+
+/** Lightweight eager file context-menu entries (matching ops.ts's
+ * fileMenuEntries) so cold right-clicks in Chat transcripts, Markdown previews,
+ * and pane headers offer Reveal, Open to the Side, Quick Look, Open in Terminal,
+ * Open in VS Code, Copy Path, and Download before FileExplorerService loads. */
+export function openerFileMenuEntries(m: string, paths: readonly string[], o: FileMenuOptions = {}): MenuEntry[] {
+  if (!paths.length) return [];
+  const isDir = o.isDir ?? (() => false);
+  const files = paths.filter((p) => !isDir(p));
+  const one = paths.length === 1 ? paths[0] : undefined;
+  const openItems: MenuEntry[] = [];
+  if (files.length) {
+    if (!o.omitOpen) openItems.push({ label: t('files.open'), hint: openKeyHint(), run: () => void openFiles(m, files) });
+    openItems.push({
+      label: t('files.openToSide'),
+      run: () => void files.reduce((p, f) => p.then(() => openToSide(m, f)), Promise.resolve<unknown>(undefined)),
+    });
+  }
+  if (one && files.length)
+    openItems.push({ label: t('files.quickLook'), hint: keyLabel('space'), run: () => void quickLook(m, one, o.el) });
+  if (one && !isDir(one) && isPluginOn(DatabasesService.id) && hasSqliteExtension(one)) {
+    openItems.push({
+      label: t('files.openInDatabaseViewer'),
+      run: () => {
+        const db = serviceRegistry.get(DatabasesService);
+        if (db) void db.openDatabaseTab(m, { path: one });
+        else void resolveService(DatabasesService).then((loaded) => loaded?.openDatabaseTab(m, { path: one }));
+      },
+    });
+  }
+  if (one) openItems.push(...pluginMenuEntries('filePath', { m, path: one, isDir: isDir(one), includeMedia: true }));
+  if (one) openItems.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, dirOfPath(one, isDir(one))) });
+
+  const pathItems: MenuEntry[] = [
+    { label: t('files.copyPath'), run: () => void copyWithFeedback(paths.join('\n')) },
+    { label: t('files.copyRelativePath'), run: () => void copyWithFeedback(paths.map((p) => relativePath(o.root, p)).join('\n')) },
+  ];
+  if (canDownload(m)) {
+    pathItems.push('sep', { label: t('files.download'), icon: createElement(Download), run: () => void startDownload(m, [...paths]) });
+  }
+
+  const out: MenuEntry[] = [...openItems, 'sep', ...pathItems];
+  if (o.reveal !== false && paths.length === 1 && isPluginOn(FILES_PLUGIN)) {
+    out.push('sep', { label: t('files.revealInExplorer'), run: () => revealInExplorer(m, paths[0]) });
+  }
+  if (paths.length === 1) out.push(...revealEntries(m, paths[0]));
+  return out;
+}
+
 export const fileOpenerApi: FileOpenerApi = {
   openEditor,
   openFiles,
@@ -183,4 +302,5 @@ export const fileOpenerApi: FileOpenerApi = {
   loadRevealable,
   useRevealable,
   revealInSystem,
+  fileMenuEntries: openerFileMenuEntries,
 };

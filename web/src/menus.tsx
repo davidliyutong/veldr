@@ -810,9 +810,10 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
   ];
 }
 
-/** What a tab's menu says about where its shown pane is, for the kinds
- * whose own menu (PaneViewDef.menu) does not: copy the directory, show it
- * in the explorer, and for a terminal its program (Interrupt). */
+/** What a tab's menu says about where its shown pane is, when the pane has no
+ * file path of its own (adapted plugin views with a path supply their own
+ * path actions): copy the directory, show it in the explorer, and for a
+ * terminal its program (Interrupt). */
 function tabPlaceEntries(m: string, leaf: L.Leaf | null, pane: string): MenuEntry[] {
   if (!leaf) return [];
   const { path, directory } = panePlace(m, leaf, pane);

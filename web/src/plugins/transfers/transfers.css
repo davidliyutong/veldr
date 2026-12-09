@@ -1,5 +1,5 @@
 /* The uploads and downloads panels (Transfers.tsx, Downloads.tsx), above
-   the status bar; their progress bars are styles/gui.css's .transfer-bar. */
+   the status bar; their progress bars are styles/controls.css's .transfer-bar. */
 .transfers-panel {
   width: min(420px, calc(100vw - 32px));
   max-width: none;

@@ -16,7 +16,7 @@ import { t, type MessageKey } from '../i18n';
 import { listDir } from '../lib/files';
 import { completionParts, expandPath, folderProblem, parentOf, tildePath, type FolderProblem } from '../lib/paths';
 import { useStore } from '../state/store';
-import { useFollowFile } from './PluginPane';
+import { FileWatchService, useService } from '../plugins/platform';
 
 /** How long typing pauses before the machine is asked. */
 const COMPLETE_MS = 120;
@@ -49,7 +49,7 @@ export function useFolderCheck(m: string, value: string): FolderCheck | undefine
   const typed = typedFolder(value);
   const [check, setCheck] = useState<FolderCheck>();
   const [recheckTick, setRecheckTick] = useState(0);
-  const follow = useFollowFile();
+  const follow = useService(FileWatchService)?.followFile;
   useEffect(() => {
     setCheck(undefined);
     if (!typed) return;

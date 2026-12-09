@@ -168,6 +168,12 @@ export function openerOfFrame(k: string): string | undefined {
   return popupOpeners.get(k);
 }
 
+/** Snapshot of all currently bound popup `[frameKey, viewId]` pairs (including
+ * pre-bound popups whose BrowserPane has not yet called showPage). */
+export function boundPopupViews(): Array<[string, string]> {
+  return [...popupViewIds.entries()];
+}
+
 /** Updates which native browser frame currently holds keyboard focus. */
 export function setNativeFocused(k: string | undefined) {
   if (useFrames.getState().nativeFocused === k) return;

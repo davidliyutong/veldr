@@ -756,11 +756,11 @@
 @container (max-width: 26rem) {
   .pane-header .pane-agent,
   .pane-header .chat-agent,
-  .pane-header .pane-plugin-actions:not(:has(.pane-plugin-pinned)),
+  .pane-header .pane-plugin-actions:where(:not(:has(.pane-plugin-pinned:not(:empty)))),
   .pane-header .pane-plugin-actions > :not(.pane-plugin-pinned) {
     display: none;
   }
-  .pane-header .pane-plugin-actions:not(:has(.pane-plugin-pinned)) + .pane-actions {
+  .pane-header .pane-plugin-actions:where(:not(:has(.pane-plugin-pinned:not(:empty)))) + .pane-actions {
     margin-left: auto;
   }
   .pane-header .chat-state ~ .pane-actions {

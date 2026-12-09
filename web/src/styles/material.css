@@ -70,6 +70,7 @@
 :root[data-material]
   :is(
     [data-float],
+    [data-plugin-overlays] > .plugin-error-item,
     .ai-hunk-chip,
     .ai-overlay-backdrop,
     .ai-viewzone-card,

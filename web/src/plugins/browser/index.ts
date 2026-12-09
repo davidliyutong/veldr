@@ -10,7 +10,7 @@ import { useStore } from '../../state/store';
 import * as L from '../../term/layout';
 import type { PluginDef } from '../api';
 import { browserMessage, openBrowserTab, openBrowserWebLink } from './api';
-import { BrowserLayer } from './BrowserLayer';
+import { BrowserLayer, destroyLiveFrames } from './BrowserLayer';
 import { BrowserPane, pageTitle } from './BrowserPane';
 import { ForwardsPanel } from './ForwardsPanel';
 import { focusBrowserAddress, frameKey, nativeViewId, reloadPage } from './frames';
@@ -42,6 +42,7 @@ export const browserPlugin: PluginDef = {
       ctx.onDeactivate(onReconnect(() => void loadWebApps({ fresh: true })));
       ctx.onDeactivate(onUiEvent('webApps', () => void loadWebApps({ fresh: true })));
     }
+    ctx.onDeactivate(destroyLiveFrames);
   },
   async beforeDock(m, leaves) {
     if (!hostCaps().nativeBrowser) return;

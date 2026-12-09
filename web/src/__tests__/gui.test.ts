@@ -21,6 +21,13 @@ describe('parseGuiPath', () => {
     expect(parseGuiPath('/m/abc/gui/x')).toBeUndefined();
     expect(parseGuiPath('/m/abc/code/')).toBeUndefined();
   });
+
+  it('returns undefined without throwing on malformed percent-encoding or non-positive/overflow window ids', () => {
+    expect(parseGuiPath('/m/%ZZ/gui/1')).toBeUndefined();
+    expect(parseGuiPath('/m/%E0%A4%A/gui/7')).toBeUndefined();
+    expect(parseGuiPath('/m/abc/gui/0')).toBeUndefined();
+    expect(parseGuiPath('/m/abc/gui/99999999999999999999')).toBeUndefined();
+  });
 });
 
 const state = (m: string, ...windows: [number, string?][]): GuiState => ({

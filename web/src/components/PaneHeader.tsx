@@ -271,7 +271,7 @@ function PluginHeading({ m, pane, view, home }: { m: string; pane: string; view:
   if (on && def?.header) {
     const Header = def.header;
     return (
-      <PluginBoundary plugin={pluginName(view.plugin)} compact resetKey={JSON.stringify(view)}>
+      <PluginBoundary plugin={pluginName(view.plugin)} pluginId={view.plugin} compact resetKey={JSON.stringify(view)}>
         <Header m={m} pane={pane} view={view} home={home} />
       </PluginBoundary>
     );

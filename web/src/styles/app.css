@@ -28,6 +28,22 @@
 .detached-app .toasts {
   bottom: 12px;
 }
+/* Crashed or suspended plugin overlays rendered through PluginOverlays
+   (display: contents) float fixed so they never spawn implicit grid rows
+   below .statusbar or get clipped inside .detached-app. */
+[data-plugin-overlays] > .plugin-error-item {
+  position: fixed;
+  right: 12px;
+  bottom: calc(var(--h-status) + 8px);
+  z-index: 60;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 4px 12px var(--shadow);
+}
+.detached-app [data-plugin-overlays] > .plugin-error-item {
+  bottom: 12px;
+}
 
 /* ---------- integrated desktop title bar (macOS) ---------- */
 :root[data-titlebar='mac'] {

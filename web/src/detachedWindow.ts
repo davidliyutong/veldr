@@ -16,7 +16,8 @@ import { useStore } from './state/store';
 import { terms } from './state/terms';
 import * as L from './term/layout';
 import { confirmUnsaved } from './unsaved';
-import { PREVIEW_CYCLE_COMMAND } from './components/terminalPreview/cycle';
+
+export { DETACHED_CORE_COMMANDS } from './detachedCommands';
 
 /** Client-side route served by index.html for a standalone tab window. */
 export const DETACHED_TAB_PATH = '/window/tab';
@@ -24,35 +25,6 @@ export const DETACHED_TAB_PATH = '/window/tab';
 /** Default size of a newly opened standalone tab window. */
 export const DETACHED_WIDTH = 1040;
 export const DETACHED_HEIGHT = 720;
-
-/** Core commands permitted inside a detached standalone tab window (shortcuts,
- * native menu dispatch, and command palette). Plugin commands opt in via
- * `CommandDef.detached` (checked through `isDetachedCommandAllowed`). */
-export const DETACHED_CORE_COMMANDS: ReadonlySet<string> = new Set([
-  'pane.splitRight',
-  'pane.splitDown',
-  'pane.zoom',
-  'pane.close',
-  'pane.leave',
-  'pane.actions',
-  'pane.rename',
-  'pane.focusLeft',
-  'pane.focusRight',
-  'pane.focusUp',
-  'pane.focusDown',
-  'pane.focusNext',
-  'pane.focusPrevious',
-  'tab.close',
-  'find.open',
-  'find.next',
-  'find.previous',
-  // The focused terminal's agent preview curtain, which detached windows draw too.
-  PREVIEW_CYCLE_COMMAND,
-  'view.zoomIn',
-  'view.zoomOut',
-  'view.zoomReset',
-  'app.commandPalette',
-]);
 
 export interface DetachedTarget {
   m: string;

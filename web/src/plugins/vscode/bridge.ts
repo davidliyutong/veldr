@@ -1,7 +1,7 @@
 // The VS Code bridge (extensions/veldr-bridge, docs/features/05): commands
 // for the VS Code window of a pane, and where what a window sends (Send to
 // Agent) goes. Each VS Code pane's iframe is a window of its own; the page
-// names the window when it knows it (codeFrames.ts), asks for a fresh one
+// names the window when it knows it (frames.ts), asks for a fresh one
 // for an iframe it has just made, and the hub goes by folder otherwise.
 
 import { useTerms, type MachineTerms } from '../../state/terms';

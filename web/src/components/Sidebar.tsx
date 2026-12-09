@@ -279,7 +279,7 @@ const SidebarPluginSections = memo(function SidebarPluginSections() {
       {sections.map(({ plugin, section }) => {
         const Section = section.component;
         return (
-          <PluginBoundary key={`${plugin.id}:${section.id}`} plugin={t(plugin.title)} compact>
+          <PluginBoundary key={`${plugin.id}:${section.id}`} plugin={t(plugin.title)} pluginId={plugin.id} compact>
             <Suspense fallback={null}>
               <Section />
             </Suspense>

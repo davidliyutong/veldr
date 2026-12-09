@@ -4,15 +4,14 @@ import { create } from 'zustand';
 import { canUsePlugin, useAccess } from '../access';
 import { PluginBoundary, type PluginBoundaryProps } from '../components/PluginBoundary';
 import type { MenuEntry } from '../contextMenu';
-import { DETACHED_CORE_COMMANDS } from '../detachedWindow';
+import { DETACHED_CORE_COMMANDS } from '../detachedCommands';
 import { t } from '../i18n';
 import { statusRank, type AgentStatus } from '../lib/machine';
 import { builtinDefaults, setSetting, useSettings, type Section } from '../settings';
-import { useTerms } from '../state/terms';
 import type { NotificationTarget } from '../host';
 import * as L from '../term/layout';
 import type { PluginView } from '../term/layout';
-import { registerStandaloneRoute } from '../windowMode';
+import { isStandalonePage, registerStandaloneRoute } from '../windowMode';
 import {
   isHeaderActionEntry,
   type CommandDef,
@@ -40,16 +39,41 @@ const lazyStubs = new Map<string, PluginDef>();
 const standaloneRouteDisposers = new Map<string, Array<() => void>>();
 
 let startupFinished = false;
+const startupListeners = new Set<() => void>();
 const origActivateByEvent = pluginHost.activateByEvent.bind(pluginHost);
 pluginHost.activateByEvent = (event) => {
-  if (event === 'onStartupFinished') startupFinished = true;
+  if (event === 'onStartupFinished') {
+    startupFinished = true;
+    for (const fn of [...startupListeners]) {
+      startupListeners.delete(fn);
+      try {
+        fn();
+      } catch (err) {
+        console.warn('plugin startup listener threw', err);
+      }
+    }
+  }
   return origActivateByEvent(event);
 };
 const origHostReset = pluginHost.reset.bind(pluginHost);
 pluginHost.reset = () => {
   startupFinished = false;
+  startupListeners.clear();
   origHostReset();
 };
+
+/** Runs `fn` once `onStartupFinished` has fired (immediately if already fired);
+ * returns a disposer cancelling a pending callback. */
+export function onStartupFinished(fn: () => void): () => void {
+  if (startupFinished) {
+    fn();
+    return () => {};
+  }
+  startupListeners.add(fn);
+  return () => {
+    startupListeners.delete(fn);
+  };
+}
 
 function syncStandaloneRoutes(p: PluginDef) {
   const prev = standaloneRouteDisposers.get(p.id);
@@ -119,7 +143,7 @@ export function replacePlugin(id: string, next: PluginDef, expected?: PluginDef)
   plugins = [...plugins.slice(0, idx), next, ...plugins.slice(idx + 1)];
   if (next.standaloneRoutes?.length) syncStandaloneRoutes(next);
   pluginHost.applyLoadedModule(id, next);
-  if (next.activate && pluginHost.getState(id) === 'registered' && pluginOn(next)) {
+  if (!isStandalonePage() && next.activate && pluginHost.getState(id) === 'registered' && pluginOn(next)) {
     void pluginHost.activate(id);
   }
   usePluginList.setState({ list: plugins });
@@ -142,8 +166,11 @@ export function definePlugins(list: PluginDef[]) {
   }
   for (const p of list) {
     syncStandaloneRoutes(p);
+  }
+  const standalone = isStandalonePage();
+  for (const p of list) {
     registerInHost(p);
-    if (p.activate && lazyStubs.get(p.id) !== p && pluginHost.getState(p.id) === 'registered' && pluginOn(p)) {
+    if (!standalone && p.activate && lazyStubs.get(p.id) !== p && pluginHost.getState(p.id) === 'registered' && pluginOn(p)) {
       void pluginHost.activate(p.id);
     }
   }
@@ -196,12 +223,13 @@ pluginHost.setEnabledCheck((id) => {
 function followSwitches(): void {
   const values = useSettings.getState().values;
   const caps = useAccess.getState().capabilities;
+  const standalone = isStandalonePage();
   for (const p of plugins) {
     const state = pluginHost.getState(p.id);
     const enabled = pluginSwitchOn(p, values) && canUsePlugin(caps, p.id);
     if ((state === 'active' || state === 'activating') && !enabled) {
       pluginHost.deactivate(p.id);
-    } else if ((state === 'registered' || state === 'deactivated') && enabled && !isPluginSuspended(p.id)) {
+    } else if (!standalone && (state === 'registered' || state === 'deactivated') && enabled && !isPluginSuspended(p.id)) {
       const isStub = lazyStubs.get(p.id) === p;
       if (!isStub && p.activate) {
         void pluginHost.activate(p.id);
@@ -508,7 +536,7 @@ export function leafView(leaf: L.Leaf): L.PluginView | undefined {
  * leaf kind claimed by `legacyLeafKind`). */
 export function openPanesForPlugin(
   pluginOrId: string | Pick<PluginDef, 'id' | 'legacyLeafKind'>,
-  machines: Record<string, { layout?: L.Layout }> = useTerms.getState().machines,
+  machines: Record<string, { layout?: L.Layout }>,
 ): number {
   const p = typeof pluginOrId === 'string' ? plugins.find((x) => x.id === pluginOrId) : pluginOrId;
   const pluginId = typeof pluginOrId === 'string' ? pluginOrId : pluginOrId.id;
@@ -772,6 +800,7 @@ function statusChanged() {
 function subscribeStatuses() {
   for (const off of statusSubs) off();
   statusSubs = plugins.flatMap((p) => {
+    if (!pluginOn(p)) return [];
     const def = p.viewStatus;
     return def ? [guarded(p, 'subscribe', () => def.subscribe(statusChanged)) ?? (() => {})] : [];
   });
@@ -795,19 +824,19 @@ export function onViewStatus(fn: () => void): () => void {
       const now = statusPlugins();
       if (now === on) return;
       on = now;
+      subscribeStatuses();
+      statusChanged();
+    };
+    const resub = () => {
+      subscribeStatuses();
+      on = statusPlugins();
       statusChanged();
     };
     statusOff = [
-      usePluginList.subscribe(() => {
-        subscribeStatuses();
-        on = statusPlugins();
-        statusChanged();
-      }),
+      usePluginList.subscribe(resub),
       useSettings.subscribe(checkStatusPlugins),
-      subscribeSuspendedPlugins(() => {
-        subscribeStatuses();
-        checkStatusPlugins();
-      }),
+      useAccess.subscribe(checkStatusPlugins),
+      subscribeSuspendedPlugins(resub),
     ];
   }
   return () => {
@@ -860,7 +889,7 @@ function viewsChanged() {
 function subscribeViews() {
   for (const off of viewSubs) off();
   viewSubs = plugins.flatMap((p) => {
-    if (isPluginSuspended(p.id)) return [];
+    if (!pluginOn(p)) return [];
     return Object.entries(p.paneViews ?? {}).flatMap(([kind, def]) => {
       if (!def.subscribe) return [];
       const off = safeInvoke(p.id, `paneViews.${kind}.subscribe`, () => def.subscribe!(viewsChanged));
@@ -869,6 +898,12 @@ function subscribeViews() {
   });
 }
 
+const viewPlugins = () =>
+  activePlugins()
+    .filter((p) => Object.values(p.paneViews ?? {}).some((def) => def.subscribe))
+    .map((p) => p.id)
+    .join();
+
 /** Calls fn whenever what the app shows of a plugin's pane (describeView,
  * PaneViewDef.iconFor) may have changed: the plugin's state its drawer
  * reads (PaneViewDef.subscribe), or the plugins; returns an unsubscribe. */
@@ -876,11 +911,25 @@ export function onViewChange(fn: () => void): () => void {
   viewListeners.add(fn);
   if (viewListeners.size === 1) {
     subscribeViews();
-    const resub = () => {
+    let on = viewPlugins();
+    const checkViewPlugins = () => {
+      const now = viewPlugins();
+      if (now === on) return;
+      on = now;
       subscribeViews();
       viewsChanged();
     };
-    viewOff = [usePluginList.subscribe(resub), subscribeSuspendedPlugins(resub)];
+    const resub = () => {
+      subscribeViews();
+      on = viewPlugins();
+      viewsChanged();
+    };
+    viewOff = [
+      usePluginList.subscribe(resub),
+      useSettings.subscribe(checkViewPlugins),
+      useAccess.subscribe(checkViewPlugins),
+      subscribeSuspendedPlugins(resub),
+    ];
   }
   return () => {
     if (!viewListeners.delete(fn) || viewListeners.size) return;
@@ -930,7 +979,7 @@ function indicatorsChanged() {
 function subscribeIndicators() {
   for (const off of indicatorSubs) off();
   indicatorSubs = plugins.flatMap((p) => {
-    if (isPluginSuspended(p.id) || !p.workspaceIndicator) return [];
+    if (!pluginOn(p) || !p.workspaceIndicator) return [];
     const off = safeInvoke(p.id, 'workspaceIndicator.subscribe', () => p.workspaceIndicator!.subscribe(indicatorsChanged));
     return off ? [off] : [];
   });
@@ -952,6 +1001,7 @@ export function onWorkspaceIndicatorChange(fn: () => void): () => void {
       const now = indicatorPlugins();
       if (now === on) return;
       on = now;
+      subscribeIndicators();
       indicatorsChanged();
     };
     const resub = () => {

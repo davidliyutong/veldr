@@ -51,7 +51,16 @@ import { hasSqliteExtension } from '../../lib/sqliteSniff';
 import { DatabasesService, resolveService, SearchService, serviceRegistry, type FileExplorerApi, type FileMenuOptions } from '../platform';
 import { recentSpots } from '../../paneHistory';
 import { settingValue } from '../../settings';
-import { attachExplorerOps, loadRevealable, openEditor, openFiles, openFolder, revealInSystem, useRevealable } from './opener';
+import {
+  attachExplorerOps,
+  loadRevealable,
+  openEditor,
+  openFiles,
+  openFolder,
+  revealInSystem,
+  useRevealable,
+  type ExplorerOpHooks,
+} from './opener';
 import {
   chooseFiles,
   clipboardLocalPaths,
@@ -246,7 +255,7 @@ export function openFolderInExplorer(m: string, dir: string) {
   else showRoot(m, dir);
 }
 
-attachExplorerOps({
+export const explorerOpHooks: ExplorerOpHooks = {
   revealInExplorer,
   openFolderInExplorer,
   revealAndExpand: (m, path) => {
@@ -254,7 +263,9 @@ attachExplorerOps({
     setExpanded(path, true);
   },
   openFileMenu,
-});
+};
+
+attachExplorerOps(explorerOpHooks);
 
 /** Reveal in Finder (Reveal in File Manager elsewhere) for path, when the
  * hub offers it for m: the system's file manager of the hub's computer

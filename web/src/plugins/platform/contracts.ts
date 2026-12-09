@@ -425,6 +425,8 @@ export interface FileOpenerApi {
   useRevealable: ReadonlyServiceStore<Record<string, boolean>>;
   /** Opens path in Finder / system file manager on the hub host. */
   revealInSystem(m: string, path: string): Promise<void>;
+  /** Builds file-path context menu entries eagerly without requiring FileExplorerService to load first. */
+  fileMenuEntries?(m: string, paths: readonly string[], opts?: FileMenuOptions): MenuEntry[];
 }
 
 export const FileOpenerService = createServiceToken<FileOpenerApi>('files.opener');

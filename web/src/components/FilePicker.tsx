@@ -15,8 +15,8 @@ import { join as joinPosix, normalizeDir, parentOf, relativePosix } from '../lib
 import { useStore } from '../state/store';
 import { usePersistentState } from '../lib/persistentState';
 import { rangeOf } from '../ui/selection';
+import { FileWatchService, useService } from '../plugins/platform';
 import { PathBar, folderKey } from './PathBar';
-import { useFollowFile } from './PluginPane';
 import { TreeRow } from './tree/TreeRow';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -108,7 +108,7 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
     [m],
   );
 
-  const follow = useFollowFile();
+  const follow = useService(FileWatchService)?.followFile;
   const watchedPickerDirsKey = useMemo(() => [dir, ...Object.keys(expanded).sort()].join('\n'), [dir, expanded]);
   useEffect(() => {
     if (!m || !follow || listDirRef.current !== defaultListDir) return;

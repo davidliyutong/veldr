@@ -40,8 +40,8 @@ import { isDetachedWindow } from '../detachedWindow';
 import { useStore } from '../state/store';
 import type { Leaf, PluginView } from '../term/layout';
 import type { StandaloneRoute } from '../windowMode';
-import { isPluginSuspended, safeInvoke } from './platform';
-import { isDetachedCommandAllowed, registerPluginLoader, replacePlugin } from './registry';
+import { isPluginSuspended, pluginHost, safeInvoke } from './platform';
+import { isDetachedCommandAllowed, pluginOn, registerPluginLoader, replacePlugin } from './registry';
 
 const Empty: ComponentType<Record<string, never>> = () => null;
 const EmptyLayout: ComponentType<PluginSettingsLayoutProps> = ({ defs, rows, lead, footer }) =>
@@ -182,6 +182,11 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
   let buffered: Array<{ m: string; data: unknown }> = [];
   let bufferedHubEvents: Array<{ type: string; msg: Record<string, unknown> }> = [];
 
+  const guiWindowSig = (state: Record<string, unknown>): string => {
+    if (!Array.isArray(state.windows)) return '';
+    return state.windows.map((w) => (w && typeof w === 'object' && 'id' in w ? String((w as { id: unknown }).id) : '')).join(',');
+  };
+
   const bufferHubEvent = (type: string, msg: Record<string, unknown>) => {
     if (type === 'gui') {
       const state = msg.state;
@@ -190,17 +195,52 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
           ? ((state as Record<string, unknown>).m as string)
           : undefined;
       if (m !== undefined) {
-        const idx = bufferedHubEvents.findIndex(
-          (ev) =>
-            ev.type === 'gui' && ev.msg.state && typeof ev.msg.state === 'object' && (ev.msg.state as Record<string, unknown>).m === m,
-        );
-        if (idx >= 0) {
-          bufferedHubEvents[idx] = { type, msg };
+        // Coalesce latest snapshot per machine in place when its window set is
+        // unchanged, but preserve the first (baseline) snapshot alongside the
+        // latest when window sets differ so useGui.setState still marks new
+        // windows unseen and initGuiAuto() can open them.
+        const matches: number[] = [];
+        for (let i = 0; i < bufferedHubEvents.length; i++) {
+          const ev = bufferedHubEvents[i]!;
+          if (ev.type === 'gui' && ev.msg.state && typeof ev.msg.state === 'object' && (ev.msg.state as Record<string, unknown>).m === m) {
+            matches.push(i);
+          }
+        }
+        if (matches.length >= 2) {
+          bufferedHubEvents[matches[matches.length - 1]!] = { type, msg };
           return;
+        }
+        if (matches.length === 1) {
+          const firstState = bufferedHubEvents[matches[0]!]!.msg.state as Record<string, unknown>;
+          if (guiWindowSig(firstState) === guiWindowSig(state as Record<string, unknown>)) {
+            bufferedHubEvents[matches[0]!] = { type, msg };
+            return;
+          }
         }
       }
     }
     if (bufferedHubEvents.length < 64) bufferedHubEvents.push({ type, msg });
+  };
+
+  const drainBuffered = (real: PluginDef) => {
+    const queued = buffered;
+    buffered = [];
+    const queuedHub = bufferedHubEvents;
+    bufferedHubEvents = [];
+    if (!pluginOn(real)) return;
+    for (const msg of queued) {
+      if (!pluginOn(real)) break;
+      safeInvoke(stub.id, 'onMessage', () => real.onMessage?.(msg.m, msg.data));
+    }
+    for (const ev of queuedHub) {
+      if (!pluginOn(real)) break;
+      safeInvoke(stub.id, `hubEvents.${ev.type}`, () => real.hubEvents?.[ev.type]?.(ev.msg));
+    }
+  };
+
+  const discardBuffered = () => {
+    buffered = [];
+    bufferedHubEvents = [];
   };
 
   const reportLoadFailure = (err: unknown, toastUser: boolean) => {
@@ -214,20 +254,30 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
   const ensure = (): Promise<PluginDef> => {
     if (loaded) return Promise.resolve(loaded);
     pending ??= load()
-      .then((real) => {
+      .then(async (real) => {
         loaded = real;
+        const hostActivatingBeforeReplace = pluginHost.getState(stub.id) === 'activating';
         replacePlugin(stub.id, real, def);
-        const queued = buffered;
-        buffered = [];
-        for (const msg of queued) {
-          if (isPluginSuspended(stub.id)) break;
-          safeInvoke(stub.id, 'onMessage', () => real.onMessage?.(msg.m, msg.data));
-        }
-        const queuedHub = bufferedHubEvents;
-        bufferedHubEvents = [];
-        for (const ev of queuedHub) {
-          if (isPluginSuspended(stub.id)) break;
-          safeInvoke(stub.id, `hubEvents.${ev.type}`, () => real.hubEvents?.[ev.type]?.(ev.msg));
+        if (pluginHost.getState(stub.id) === 'activating') {
+          // Defer buffered replay until real.activate(ctx) completes so
+          // subscriptions installed in activate() (e.g. initGuiAuto()) observe
+          // replayed events. When pluginHost.activate() is awaiting this ensure()
+          // promise, return without awaiting settled to avoid deadlock.
+          const settled = new Promise<void>((resolve) => {
+            const finish = () => {
+              const st = pluginHost.getState(stub.id);
+              if (st === 'activating') return;
+              off();
+              if (st === 'active') drainBuffered(real);
+              else discardBuffered();
+              resolve();
+            };
+            const off = pluginHost.subscribeState(finish);
+            finish();
+          });
+          if (!hostActivatingBeforeReplace) await settled;
+        } else {
+          drainBuffered(real);
         }
         return real;
       })
@@ -295,7 +345,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
                       stub.id,
                       `paneViews.${kind}.aboutTitle`,
                       () => loaded?.paneViews?.[kind]?.aboutTitle?.(m, view) ?? v.aboutTitle!(m, view),
-                      v.aboutTitle!(m, view),
+                      stub.id,
                     ),
                 }
               : {}),

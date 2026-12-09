@@ -41,7 +41,7 @@ import type ReactMarkdown from 'react-markdown';
 import type { Components, Options } from 'react-markdown';
 import { AlertTriangle, Copy, FileText, Image as ImageIcon, Info, Lightbulb, MessageSquareWarning, OctagonAlert } from 'lucide-react';
 import { copyImage } from '../lib/copyImage';
-import { FileExplorerService, serviceRegistry } from '../plugins/platform';
+import { FileExplorerService, FileOpenerService, serviceRegistry } from '../plugins/platform';
 import { copyWithFeedback } from '../ui/toast';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { findFilePaths, formatPathLocation, parseInlineFilePath } from '../terminal/links';
@@ -359,10 +359,10 @@ function openPathContextMenu(
  * Reveal…) when the explorer is there, without what the menu has already
  * (its Open File and Open in VS Code). */
 function explorerEntries(base: MarkdownBase | undefined, path: string, have: readonly MenuEntry[]): MenuEntry[] {
-  const explorer = base?.m ? serviceRegistry.peek(FileExplorerService) : undefined;
-  if (!explorer || !base) return [];
+  const provider = base?.m ? (serviceRegistry.peek(FileExplorerService) ?? serviceRegistry.peek(FileOpenerService)) : undefined;
+  if (!provider?.fileMenuEntries || !base) return [];
   const taken = new Set(have.flatMap((e) => (e === 'sep' ? [] : [e.label])));
-  return explorer.fileMenuEntries(base.m, [path], { root: base.dir, omitOpen: true }).filter((e) => e === 'sep' || !taken.has(e.label));
+  return provider.fileMenuEntries(base.m, [path], { root: base.dir, omitOpen: true }).filter((e) => e === 'sep' || !taken.has(e.label));
 }
 
 function linkifyProseString(

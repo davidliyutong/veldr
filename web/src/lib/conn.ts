@@ -238,6 +238,33 @@ class Conn {
   stop(machine: string) {
     this.send({ t: 'stop', m: machine });
   }
+
+  /** Closes the active event socket and clears pending reconnect/flush timers. */
+  close() {
+    this.listener = undefined;
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    if (this.flushRaf !== undefined) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.flushRaf);
+      this.flushRaf = undefined;
+    }
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    this.incoming = [];
+    this.connected = false;
+    const ws = this.ws;
+    this.ws = undefined;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.close();
+    }
+  }
 }
 
 export const conn = new Conn();

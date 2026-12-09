@@ -16,10 +16,9 @@ import {
   PANEL_VIEW,
   setPluginSwitch,
   useActivePlugins,
-  usePluginList,
   useViewsOf,
 } from '../plugins/registry';
-import { FileWatchService, useService, type FileWatchApi } from '../plugins/platform';
+import { FileWatchService, isPluginSuspended, useService, type FileWatchApi } from '../plugins/platform';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
 import { ErrorState, LoadingState } from '../ui/States';
@@ -71,6 +70,7 @@ export const PluginPane = memo(function PluginPane({
     [m, pane],
   );
   const Body = on ? def?.component : undefined;
+  const suspended = !!def && isPluginSuspended(view.plugin);
   const loading = on && !Body && isPluginPending(view.plugin);
   // A plugin whose code could not be fetched (offline, a hub restarted
   // with another build) says so and offers to try again, never a blank pane.
@@ -93,9 +93,9 @@ export const PluginPane = memo(function PluginPane({
   };
   return (
     <div ref={ref} className="plugin-pane" tabIndex={-1} onMouseDownCapture={activate} onFocusCapture={activate}>
-      {Body ? (
-        <PluginBoundary plugin={pluginName(view.plugin)} resetKey={JSON.stringify(view)}>
-          <Body m={m} pane={pane} view={view} focused={focused} shown={shown} />
+      {Body || suspended ? (
+        <PluginBoundary plugin={pluginName(view.plugin)} pluginId={view.plugin} resetKey={JSON.stringify(view)}>
+          {Body && <Body m={m} pane={pane} view={view} focused={focused} shown={shown} />}
         </PluginBoundary>
       ) : loading ? (
         failed !== undefined ? (
@@ -131,7 +131,7 @@ interface TitleProps {
  * struck through while what it shows is gone (PaneViewDef.useGone), its
  * tooltip then saying so. */
 export function ViewTitle(p: TitleProps & { view: L.PluginView }) {
-  usePluginList((s) => s.list);
+  useActivePlugins();
   const { def, on } = paneView(p.view.plugin, p.view.kind);
   const preview = useViewsOf(() => !!paneView(p.view.plugin, p.view.kind).def?.preview?.(p.m, p.view));
   const className = `${p.className} ${preview ? 'is-preview' : ''}`;
@@ -208,7 +208,7 @@ function leafIcon(m: string, leaf: L.Leaf) {
 
 /** Optional colored dot on a plugin pane's tab header (`PaneViewDef.useTabIndicator`). */
 export function TabIndicatorMark({ m, view }: { m: string; view: L.PluginView }) {
-  usePluginList((s) => s.list);
+  useActivePlugins();
   const { def, on } = paneView(view.plugin, view.kind);
   const use = on ? def?.useTabIndicator : undefined;
   return use ? <TabIndicatorInner key={`${view.plugin}:${view.kind}`} useIndicator={() => use(m, view)} /> : null;

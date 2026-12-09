@@ -25,7 +25,7 @@ export function initGuiAuto(): () => void {
     });
   });
   const tried = new Set<string>();
-  const offGui = useGui.subscribe((g) => {
+  const check = (g: ReturnType<typeof useGui.getState>) => {
     for (const st of Object.values(g.machines)) {
       for (const w of st.windows) {
         const k = guiKey(st.m, w.id);
@@ -42,7 +42,9 @@ export function initGuiAuto(): () => void {
         }
       }
     }
-  });
+  };
+  const offGui = useGui.subscribe(check);
+  check(useGui.getState());
   return () => {
     offCollapsed();
     offGui();

@@ -14,7 +14,7 @@ import { isMac } from '../keys';
 import { errorText } from '../lib/api';
 import { listDir, type RemoteStat } from '../lib/files';
 import { crumbs, normalizeDir, parentOf } from '../lib/paths';
-import { useFollowFile } from './PluginPane';
+import { FileWatchService, useService } from '../plugins/platform';
 
 export interface PathBarProps {
   /** The folder shown (absolute). */
@@ -120,7 +120,7 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'bas
 export function useFolder(m: string, dir: string, reload = 0): Folder {
   const [folder, setFolder] = useState<Folder>({ path: dir });
   const [watchTick, setWatchTick] = useState(0);
-  const follow = useFollowFile();
+  const follow = useService(FileWatchService)?.followFile;
   useEffect(() => {
     if (!m || !dir || !follow) return;
     let seen: string | undefined;

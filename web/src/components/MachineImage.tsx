@@ -7,10 +7,10 @@
 import type { ImgHTMLAttributes } from 'react';
 import { fileUrl } from '../lib/files';
 import { useMedia } from '../lib/mediaCache';
-import { useFollowFile } from './PluginPane';
+import { FileWatchService, useService } from '../plugins/platform';
 
 export function MachineImage({ m, path, ...img }: { m: string; path: string } & Omit<ImgHTMLAttributes<HTMLImageElement>, 'src'>) {
-  const follow = useFollowFile();
+  const follow = useService(FileWatchService)?.followFile;
   const media = useMedia(m, path, { shown: true, reload: 0, follow });
   const url = fileUrl(m, path);
   if (media?.status === 'error') return <span className="muted">{img.alt}</span>;

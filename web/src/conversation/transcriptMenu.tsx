@@ -22,7 +22,7 @@ import { t } from '../i18n';
 import { relativePath, within } from '../lib/paths';
 import { safeWebUrl } from '../lib/webUrl';
 import { markdownHost } from '../markdown/host';
-import { FileExplorerService, serviceRegistry } from '../plugins/platform';
+import { FileExplorerService, FileOpenerService, serviceRegistry } from '../plugins/platform';
 import { pluginMenuEntries } from '../plugins/registry';
 import { rangeAnchor, selectionMenuItems, selectionWithin } from '../selectionActions';
 import { copyWithFeedback } from '../ui/toast';
@@ -155,9 +155,9 @@ function fileEntries(
     });
   }
   const m = ctx?.machine;
-  const explorer = m ? serviceRegistry.peek(FileExplorerService) : undefined;
-  if (m && explorer) {
-    const more = explorer.fileMenuEntries(m, [filePath], {
+  const menuProvider = m ? (serviceRegistry.peek(FileExplorerService) ?? serviceRegistry.peek(FileOpenerService)) : undefined;
+  if (m && menuProvider?.fileMenuEntries) {
+    const more = menuProvider.fileMenuEntries(m, [filePath], {
       ...(ctx?.dir ? { root: ctx.dir } : {}),
       ...(ctx?.openFile ? { omitOpen: true } : {}),
     });

@@ -18,7 +18,9 @@ import { applies, handleForwardedShortcut } from '../../keymap';
 import { gestureOf } from '../../keys';
 import { nativeViewsFor, nudgeNativeViews } from '../../lib/nativeViews';
 import { startVisiblePolling } from '../../lib/scheduler';
+import { isPluginOn } from '../registry';
 import {
+  boundPopupViews,
   forgetFrames,
   forwardKey,
   frameKey,
@@ -154,6 +156,31 @@ function destroyNativeFrame(k: string) {
   else b.destroy(vid);
 }
 
+/** Destroys all live native browser views (and any pre-bound popup views)
+ * owned by this window (hiding frames detached into another window while the
+ * plugin remains enabled) and clears frame state. */
+export function destroyLiveFrames() {
+  const cur = useFrames.getState().frames;
+  const records = useDetachedTabs.getState().records;
+  const det = isDetachedWindow();
+  const keepDetached = !det && isPluginOn(BROWSER_PLUGIN);
+  const handled = new Set<string>();
+  for (const [k, fr] of Object.entries(cur)) {
+    handled.add(k);
+    if (keepDetached && detachedRecordForPane(fr.m, L.viewKey(fr.id), records)) {
+      host().browser.place(nativeViewId(k), null);
+    } else {
+      destroyNativeFrame(k);
+    }
+  }
+  for (const [k, vid] of boundPopupViews()) {
+    if (!handled.has(k)) host().browser.closePopup(vid);
+    unbindPopupView(k);
+  }
+  forgetFrames({});
+  useFrames.setState({ frames: {}, pages: {}, nav: {}, viewErrors: {}, nativeFocused: undefined });
+}
+
 /** Per-frame subscribers for Electron `browser.foundInPage` updates. */
 const foundListeners = new Map<string, (ev: BrowserFoundInPageEvent) => void>();
 
@@ -194,23 +221,8 @@ export function BrowserLayer() {
     }
   }, [shown, views, detachedRecords, detachedWin]);
 
-  // With the plugin turned off, destroy live non-detached native views and clear state.
-  useEffect(() => {
-    return () => {
-      const cur = useFrames.getState().frames;
-      const records = useDetachedTabs.getState().records;
-      const det = isDetachedWindow();
-      for (const [k, fr] of Object.entries(cur)) {
-        if (!det && detachedRecordForPane(fr.m, L.viewKey(fr.id), records)) {
-          host().browser.place(nativeViewId(k), null);
-        } else {
-          destroyNativeFrame(k);
-        }
-      }
-      forgetFrames({});
-      useFrames.setState({ frames: {}, pages: {}, nav: {}, viewErrors: {}, nativeFocused: undefined });
-    };
-  }, []);
+  // With the plugin turned off or unmounted, destroy live native views and clear state.
+  useEffect(() => destroyLiveFrames, []);
 
   // Register up to 64 canonical app shortcuts with main process.
   useEffect(() => {

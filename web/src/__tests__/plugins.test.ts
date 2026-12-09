@@ -12,6 +12,7 @@ import { Files, GitBranch } from 'lucide-react';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { moveRailId, orderRailItems, useStore } from '../state/store';
+import { setTermModel, terms } from '../state/terms';
 import { useSettings } from '../settings';
 import { resetAccessForTests, useAccess, type CallerCapabilities } from '../access';
 import {
@@ -20,10 +21,14 @@ import {
   adaptLegacyLeaf,
   definePlugins,
   describeView,
+  ensurePluginLoaded,
   isCommandCapturedInEditor,
   isDetachedCommandAllowed,
   isSettingHiddenByPlugin,
   newTabGroups,
+  onViewChange,
+  onViewStatus,
+  onWorkspaceIndicatorChange,
   openPanesForPlugin,
   pluginCommand,
   pluginHasSettingsPage,
@@ -40,12 +45,25 @@ import {
   useWorkspaceDialogSections,
   useWorkspaceIndicators,
 } from '../plugins/registry';
-import { activateByEvent, FileExplorerService, FileOpenerService, pluginHost, resetPluginHost, serviceRegistry } from '../plugins/platform';
+import {
+  activateByEvent,
+  FAULT_THRESHOLD,
+  FileDecorationsService,
+  FileExplorerService,
+  FileOpenerService,
+  FileWatchService,
+  isPluginSuspended,
+  pluginHost,
+  QuickDiffService,
+  resetPluginHost,
+  resolveService,
+  serviceRegistry,
+} from '../plugins/platform';
 import { filesPlugin } from '../plugins/files';
 import { FakeHub, settle } from './fakeTerms';
 import { lazyPlugin } from '../plugins/lazy';
 import { RightBar } from '../components/RightBar';
-import { PluginPane } from '../components/PluginPane';
+import { PluginPane, TabIndicatorMark, ViewTitle } from '../components/PluginPane';
 import { SettingsPage } from '../components/SettingsPage';
 import { pluginSettingsPage, resolveSettingsPage, settingsPages } from '../components/settings/pages';
 import { shownInRows } from '../components/settings/helpers';
@@ -55,7 +73,7 @@ import '../commands';
 import { newTabMenu } from '../menus';
 import { fakeSettingsApi } from './fakeSettings';
 import { NewTabGroup, type NewTabItem, type PluginDef } from '../plugins/api';
-import { FILES_PLUGIN, SCRATCH_KIND } from '../plugins/files/view';
+import { FILES_PLUGIN, SCRATCH_KIND, SCRATCH_STORAGE } from '../plugins/files/view';
 import { WHITEBOARD_PLUGIN } from '../plugins/whiteboard/view';
 import { appPlugins } from '../plugins';
 import { isStandalonePage, matchStandaloneRoute, registerStandaloneRoute } from '../windowMode';
@@ -63,9 +81,11 @@ import { activeNativeFocus, registerNativeFocusProvider } from '../nativeFocus';
 import { dispatchUiEvent, onUiEvent, startUiChannel } from '../lib/uiChannel';
 import * as transport from '../lib/transport';
 import { initDebugHandle, registerDebugHandle } from '../debugHandle';
-import { APP_SLUG } from '../brand';
+import { APP_SLUG, storage } from '../brand';
 import * as L from '../term/layout';
-import { flushMicrotasks, withPlugins } from './fixtures';
+import { t } from '../i18n';
+import { expectConsole } from './consoleGuard';
+import { flushMicrotasks, withoutService, withPlugins } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -120,6 +140,7 @@ describe('plugins', () => {
     act(() => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   // A viewer's plugins of operations it may not use are off as if switched
@@ -605,7 +626,7 @@ describe('plugins', () => {
   });
 
   it('runs beforeDock across active plugins with error isolation and without loading dormant lazy plugins', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const warn = expectConsole(['warn']);
     const calls: string[] = [];
     let lazyLoads = 0;
     const p1: PluginDef = {
@@ -633,7 +654,8 @@ describe('plugins', () => {
     await runBeforeDock('m1', [{ terminal: 't1' }]);
     expect(calls).toEqual(['m1:1']);
     expect(lazyLoads).toBe(0);
-    expect(warn).toHaveBeenCalled();
+    expect(warn.calls.length).toBeGreaterThan(0);
+    warn.restore();
   });
 
   it('adapts legacy CodeLeaf views and counts open panes generically via legacyLeafKind', () => {
@@ -681,45 +703,49 @@ describe('plugins', () => {
   });
 
   it('collects pluginMenuEntries and routes tryOpenWebLink with error isolation', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const p1: PluginDef = {
-      id: 'menuone',
-      title: 'plugins.gui.title',
-      icon: Files,
-      menus: {
-        filePath: (ctx) => [{ label: `open:${ctx.path}`, run: () => {} }],
-        machine: (ctx) => (ctx.ready ? [{ label: `stop:${ctx.label}`, run: () => {} }] : []),
-      },
-      openWebLink: (url) => url.startsWith('http://localhost'),
-    };
-    const p2: PluginDef = {
-      id: 'menubad',
-      title: 'plugins.gui.title',
-      icon: Files,
-      menus: {
-        filePath: () => {
-          throw new Error('menu boom');
+    const warn = expectConsole(['warn']);
+    try {
+      const p1: PluginDef = {
+        id: 'menuone',
+        title: 'plugins.gui.title',
+        icon: Files,
+        menus: {
+          filePath: (ctx) => [{ label: `open:${ctx.path}`, run: () => {} }],
+          machine: (ctx) => (ctx.ready ? [{ label: `stop:${ctx.label}`, run: () => {} }] : []),
         },
-      },
-      openWebLink: () => {
-        throw new Error('link boom');
-      },
-    };
-    definePlugins([p2, p1]);
+        openWebLink: (url) => url.startsWith('http://localhost'),
+      };
+      const p2: PluginDef = {
+        id: 'menubad',
+        title: 'plugins.gui.title',
+        icon: Files,
+        menus: {
+          filePath: () => {
+            throw new Error('menu boom');
+          },
+        },
+        openWebLink: () => {
+          throw new Error('link boom');
+        },
+      };
+      definePlugins([p2, p1]);
 
-    const fileItems = pluginMenuEntries('filePath', { m: 'm1', path: '/a.ts' });
-    expect(fileItems).toHaveLength(1);
-    expect(fileItems[0]).toMatchObject({ label: 'open:/a.ts' });
-    expect(pluginMenuEntries('machine', { m: 'm1', label: 'box', ready: true })).toHaveLength(1);
-    expect(pluginMenuEntries('machine', { m: 'm1', label: 'box', ready: false })).toEqual([]);
+      const fileItems = pluginMenuEntries('filePath', { m: 'm1', path: '/a.ts' });
+      expect(fileItems).toHaveLength(1);
+      expect(fileItems[0]).toMatchObject({ label: 'open:/a.ts' });
+      expect(pluginMenuEntries('machine', { m: 'm1', label: 'box', ready: true })).toHaveLength(1);
+      expect(pluginMenuEntries('machine', { m: 'm1', label: 'box', ready: false })).toEqual([]);
 
-    expect(tryOpenWebLink('http://localhost:3000', 'm1')).toBe(true);
-    expect(tryOpenWebLink('https://example.com', 'm1')).toBe(false);
-    expect(warn).toHaveBeenCalled();
+      expect(tryOpenWebLink('http://localhost:3000', 'm1')).toBe(true);
+      expect(tryOpenWebLink('https://example.com', 'm1')).toBe(false);
+      expect(warn.calls.length).toBeGreaterThanOrEqual(2);
 
-    setValue('plugins.menuone.enabled', false);
-    expect(tryOpenWebLink('http://localhost:3000', 'm1')).toBe(false);
-    expect(pluginMenuEntries('filePath', { m: 'm1', path: '/a.ts' })).toEqual([]);
+      setValue('plugins.menuone.enabled', false);
+      expect(tryOpenWebLink('http://localhost:3000', 'm1')).toBe(false);
+      expect(pluginMenuEntries('filePath', { m: 'm1', path: '/a.ts' })).toEqual([]);
+    } finally {
+      warn.restore();
+    }
   });
 
   it('wraps keepInNarrow TerminalHeaderActions in .pane-plugin-pinned', async () => {
@@ -1012,18 +1038,24 @@ describe('plugins', () => {
 
     // 3. debugHandle preserves pre-registered plugin handles across initDebugHandle.
     const handleKey = `__${APP_SLUG}`;
+    const prevHandle = (window as unknown as Record<string, unknown>)[handleKey];
     delete (window as unknown as Record<string, unknown>)[handleKey];
-    const offDbg = registerDebugHandle('pluginVal', 123);
-    initDebugHandle({ coreVal: 456 });
-    const dbg = (window as unknown as Record<string, Record<string, unknown>>)[handleKey];
-    expect(dbg.pluginVal).toBe(123);
-    expect(dbg.coreVal).toBe(456);
-    offDbg();
-    expect('pluginVal' in dbg).toBe(false);
-    expect(dbg.coreVal).toBe(456);
+    try {
+      const offDbg = registerDebugHandle('pluginVal', 123);
+      initDebugHandle({ coreVal: 456 });
+      const dbg = (window as unknown as Record<string, Record<string, unknown>>)[handleKey];
+      expect(dbg.pluginVal).toBe(123);
+      expect(dbg.coreVal).toBe(456);
+      offDbg();
+      expect('pluginVal' in dbg).toBe(false);
+      expect(dbg.coreVal).toBe(456);
+    } finally {
+      if (prevHandle === undefined) delete (window as unknown as Record<string, unknown>)[handleKey];
+      else (window as unknown as Record<string, unknown>)[handleKey] = prevHandle;
+    }
 
     // 4. uiChannel dispatch + startUiChannel WebSocket lifecycle.
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const warn = expectConsole(['warn']);
     const uiMsgs: Record<string, unknown>[] = [];
     const offUi1 = onUiEvent('webApps', (m) => uiMsgs.push(m));
     const offUi2 = onUiEvent('webApps', () => {
@@ -1031,7 +1063,8 @@ describe('plugins', () => {
     });
     dispatchUiEvent({ t: 'webApps', rev: 1 });
     expect(uiMsgs).toEqual([{ t: 'webApps', rev: 1 }]);
-    expect(warn).toHaveBeenCalled();
+    expect(warn.calls.length).toBeGreaterThan(0);
+    warn.restore();
     offUi2();
 
     const sockets: Array<{
@@ -1056,6 +1089,7 @@ describe('plugins', () => {
       sockets.push(sock);
       return sock as unknown as WebSocket;
     });
+    let realConnToClose: { close(): void } | undefined;
     try {
       const stopUi = startUiChannel({ reconnectMs: 10 });
       expect(sockets).toHaveLength(1);
@@ -1072,6 +1106,7 @@ describe('plugins', () => {
 
       // 5. Real conn.onEvent and Listener.onUnhandledEvent dispatch.
       const { conn: realConn } = await vi.importActual<typeof import('../lib/conn')>('../lib/conn');
+      realConnToClose = realConn;
       const unhandled: Array<{ type: string; msg: Record<string, unknown> }> = [];
       const subscribed: Record<string, unknown>[] = [];
       const offConnEv = realConn.onEvent('custom.ev', (m) => subscribed.push(m));
@@ -1091,6 +1126,7 @@ describe('plugins', () => {
       expect(subscribed).toEqual([{ t: 'custom.ev', x: 7 }]);
       offConnEv();
     } finally {
+      realConnToClose?.close();
       openSpy.mockRestore();
     }
   });
@@ -1162,6 +1198,13 @@ describe('files eager shell latency-safety and static import closure', () => {
   });
 
   it('mutates layout synchronously on first FileOpenerService.openEditor call without loading FileExplorerService', async () => {
+    const prevTerms = terms;
+    const prevStore = {
+      machines: useStore.getState().machines,
+      order: useStore.getState().order,
+      machineId: useStore.getState().machineId,
+      viewOnly: useStore.getState().viewOnly,
+    };
     const hub = new FakeHub();
     hub.machine('a', [FakeHub.term('t1', { cwd: '/work' })], {
       version: 2,
@@ -1184,6 +1227,14 @@ describe('files eager shell latency-safety and static import closure', () => {
       expect(opener).toBeDefined();
       expect(serviceRegistry.peek(FileExplorerService)).toBeUndefined();
 
+      // Cold context menus work eagerly via FileOpenerService before FileExplorerService loads.
+      const menu = opener!.fileMenuEntries?.('a', ['/work/foo.ts'], { root: '/work', omitOpen: true }) ?? [];
+      const labels = menu.filter((e) => e !== 'sep').map((e) => e.label);
+      expect(labels).toContain(t('files.openToSide'));
+      expect(labels).toContain(t('files.openInTerminal'));
+      expect(labels).toContain(t('files.revealInExplorer'));
+      expect(serviceRegistry.peek(FileExplorerService)).toBeUndefined();
+
       const opening = opener!.openEditor('a', '/work/foo.ts', { preview: true });
       // Frame 0: layout must already contain the editor pane synchronously before any microtask/await.
       const views = L.pluginViews(hub.model.layout('a')!.workspaces[0], 'files', 'editor');
@@ -1194,6 +1245,360 @@ describe('files eager shell latency-safety and static import closure', () => {
       expect(serviceRegistry.peek(FileExplorerService)).toBeUndefined();
     } finally {
       definePlugins([]);
+      resetPluginHost();
+      setTermModel(prevTerms);
+      useStore.setState(prevStore);
+    }
+  });
+
+  it('restores explorer services, FileProperties overlay, and FilesPanel after files OFF -> ON cycle', async () => {
+    resetPluginHost();
+    useSettings.setState({ values: {} });
+    definePlugins([filesPlugin]);
+    const panelHost = document.createElement('div');
+    document.body.append(panelHost);
+    const panelRoot = createRoot(panelHost);
+    try {
+      // First load: resolve FileExplorerService and confirm services are active.
+      const exp1 = await resolveService(FileExplorerService);
+      expect(exp1).toBeDefined();
+      expect(serviceRegistry.peek(FileDecorationsService)).toBeDefined();
+      expect(serviceRegistry.peek(QuickDiffService)).toBeDefined();
+      expect(serviceRegistry.peek(FileWatchService)).toBeDefined();
+
+      // Disable files: all services tear down cleanly.
+      setValue('plugins.files.enabled', false);
+      expect(serviceRegistry.peek(FileOpenerService)).toBeUndefined();
+      expect(serviceRegistry.peek(FileExplorerService)).toBeUndefined();
+      expect(serviceRegistry.peek(FileDecorationsService)).toBeUndefined();
+      expect(serviceRegistry.peek(QuickDiffService)).toBeUndefined();
+      expect(serviceRegistry.peek(FileWatchService)).toBeUndefined();
+
+      // Re-enable files: FileOpenerService returns immediately; mounting FilesPanelShell
+      // restores FileExplorerService, FileDecorationsService, QuickDiffService, and FileWatchService
+      // even though module-level React.lazy has already resolved once.
+      setValue('plugins.files.enabled', true);
+      expect(serviceRegistry.peek(FileOpenerService)).toBeDefined();
+      expect(serviceRegistry.peek(FileExplorerService)).toBeUndefined();
+
+      const PanelComp = filesPlugin.panels![0]!.component;
+      await act(async () => {
+        panelRoot.render(createElement(PanelComp));
+        await flushMicrotasks();
+      });
+      await settle();
+
+      expect(serviceRegistry.peek(FileExplorerService)).toBeDefined();
+      expect(serviceRegistry.peek(FileDecorationsService)).toBeDefined();
+      expect(serviceRegistry.peek(QuickDiffService)).toBeDefined();
+      expect(serviceRegistry.peek(FileWatchService)).toBeDefined();
+    } finally {
+      act(() => panelRoot.unmount());
+      panelHost.remove();
+      useSettings.setState({ values: {} });
+      definePlugins([]);
+      resetPluginHost();
+    }
+  });
+
+  it('does not activate filesPlugin in standalone routes and defers SCRATCH_STORAGE until onStartupFinished', async () => {
+    withoutService(FileOpenerService);
+    resetPluginHost();
+    useSettings.setState({ values: {} });
+    const prevScratch = storage.get(SCRATCH_STORAGE);
+    storage.set(SCRATCH_STORAGE, JSON.stringify({ 'm1\ns1': 'draft note' }));
+    const offRoute = registerStandaloneRoute({
+      id: 'test-standalone',
+      match: () => ({ ok: '1' }),
+      load: async () => () => null,
+    });
+    try {
+      definePlugins([filesPlugin]);
+      // Standalone window: filesPlugin must NOT activate at all.
+      expect(pluginHost.getState('files')).toBe('registered');
+      expect(serviceRegistry.peek(FileOpenerService)).toBeUndefined();
+      offRoute();
+
+      // Normal window: definePlugins activates FileOpenerService, but does not run
+      // scratch follower before onStartupFinished; disabling before onStartupFinished skips it.
+      definePlugins([filesPlugin]);
+      expect(serviceRegistry.peek(FileOpenerService)).toBeDefined();
+      setValue('plugins.files.enabled', false);
+      await activateByEvent('onStartupFinished');
+      expect(serviceRegistry.peek(FileOpenerService)).toBeUndefined();
+    } finally {
+      offRoute();
+      if (prevScratch === null) storage.remove(SCRATCH_STORAGE);
+      else storage.set(SCRATCH_STORAGE, prevScratch);
+      useSettings.setState({ values: {} });
+      definePlugins([]);
+      resetPluginHost();
+    }
+  });
+});
+
+describe('plugin lifecycle regressions (suspended UX, lazy replay & access subscriptions)', () => {
+  afterEach(() => {
+    resetAccessForTests();
+    useSettings.setState({ values: {} });
+    definePlugins([]);
+    resetPluginHost();
+    vi.restoreAllMocks();
+  });
+
+  it('shows Resume UI in PluginPane when suspended, trips circuit breaker on repeated render crashes, and updates ViewTitle/TabIndicatorMark on disable/suspend', async () => {
+    const errors = expectConsole(['error']);
+    let crash = true;
+    const useGoneSpy = vi.fn(() => 'deleted');
+    const useIndSpy = vi.fn(() => ({ color: '#ff0000', title: 'work' }));
+    const flaky: PluginDef = {
+      id: 'flakypane',
+      title: 'plugins.gui.title',
+      icon: Files,
+      paneViews: {
+        box: {
+          icon: Files,
+          title: () => 'Box',
+          useGone: useGoneSpy,
+          useTabIndicator: useIndSpy,
+          component: () => {
+            if (crash) throw new Error('pane exploded');
+            return createElement('div', { className: 'box-ok' }, 'recovered');
+          },
+        },
+      },
+    };
+    definePlugins([flaky]);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const view: L.PluginView = { id: 'v1', plugin: 'flakypane', kind: 'box' };
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            'div',
+            null,
+            createElement(PluginPane, { m: 'm1', pane: 'view:v1', view, focused: true }),
+            createElement(ViewTitle, { m: 'm1', view, className: 'vt', tooltip: (g) => g ?? 'ok', children: 'Box' }),
+            createElement(TabIndicatorMark, { m: 'm1', view }),
+          ),
+        );
+      });
+      expect(host.querySelector('.tab-profile-dot')).not.toBeNull();
+      expect(host.querySelector('.vt.is-gone')).not.toBeNull();
+
+      // Repeated Retry clicks trip PluginFaultTracker because PluginPane passes pluginId.
+      for (let i = 1; i < FAULT_THRESHOLD; i++) {
+        const retryBtn = host.querySelector<HTMLButtonElement>('.plugin-error button.btn');
+        expect(retryBtn).not.toBeNull();
+        await act(async () => retryBtn!.click());
+      }
+      expect(isPluginSuspended('flakypane')).toBe(true);
+      // Suspended PluginPane shows suspended message + Resume (NOT "Turn on"),
+      // and ViewTitle / TabIndicatorMark clear gone/dot immediately.
+      expect(host.querySelector('[data-plugin-suspended="flakypane"]')).not.toBeNull();
+      expect(host.textContent).toContain(t('plugins.resume'));
+      expect(host.querySelector('.plugin-pane-off')).toBeNull();
+      expect(host.querySelector('.tab-profile-dot')).toBeNull();
+      expect(host.querySelector('.vt.is-gone')).toBeNull();
+
+      // Resume restores the pane cleanly once the fault clears.
+      crash = false;
+      const resumeBtn = host.querySelector<HTMLButtonElement>('[data-plugin-suspended="flakypane"] button.btn')!;
+      await act(async () => resumeBtn.click());
+      expect(isPluginSuspended('flakypane')).toBe(false);
+      expect(host.querySelector('.box-ok')?.textContent).toBe('recovered');
+      expect(host.querySelector('.tab-profile-dot')).not.toBeNull();
+
+      // Disabling via setting also stops ViewTitle / TabIndicatorMark immediately.
+      await act(async () => setValue('plugins.flakypane.enabled', false));
+      expect(host.querySelector('.tab-profile-dot')).toBeNull();
+      expect(host.querySelector('.vt.is-gone')).toBeNull();
+      expect(errors.calls.length).toBeGreaterThanOrEqual(FAULT_THRESHOLD);
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+      errors.restore();
+    }
+  });
+
+  it('guards lazyPlugin buffered replay against disabled plugins, awaits activate() before hubEvents replay, and preserves baseline+latest gui snapshots', async () => {
+    const order: string[] = [];
+    const seenGui: Array<{ m: string; windows: number[] }> = [];
+    let resolveLoad!: (p: PluginDef) => void;
+    const guiStub = lazyPlugin(
+      {
+        id: 'gui',
+        title: 'plugins.gui.title',
+        icon: Files,
+        enableSetting: 'gui.enabled',
+        activationEvents: ['onStartupFinished'],
+        hubEventTypes: ['gui'],
+      },
+      () => new Promise<PluginDef>((r) => (resolveLoad = r)),
+    );
+    definePlugins([guiStub]);
+
+    // Three gui snapshots arrive for m1 while ./gui is loading:
+    // baseline (empty), intermediate ([1]), latest ([1, 2]).
+    pluginHubEvent('gui', { t: 'gui', state: { m: 'm1', phase: 'ready', windows: [] } });
+    pluginHubEvent('gui', { t: 'gui', state: { m: 'm1', phase: 'ready', windows: [{ id: 1 }] } });
+    pluginHubEvent('gui', { t: 'gui', state: { m: 'm1', phase: 'ready', windows: [{ id: 1 }, { id: 2 }] } });
+
+    const activating = pluginHost.activate('gui');
+    resolveLoad({
+      id: 'gui',
+      title: 'plugins.gui.title',
+      icon: Files,
+      enableSetting: 'gui.enabled',
+      activationEvents: ['onStartupFinished'],
+      activate() {
+        order.push('activate');
+      },
+      hubEvents: {
+        gui(msg) {
+          const st = msg.state as { m: string; windows: Array<{ id: number }> };
+          order.push(`gui:${st.windows.map((w) => w.id).join(',')}`);
+          seenGui.push({ m: st.m, windows: st.windows.map((w) => w.id) });
+        },
+      },
+    });
+    await activating;
+
+    // activate() MUST run before buffered hubEvents replay, and baseline ([]) + latest ([1, 2])
+    // are both delivered so unseen-window diffing detects windows 1 and 2.
+    expect(order).toEqual(['activate', 'gui:', 'gui:1,2']);
+    expect(seenGui).toEqual([
+      { m: 'm1', windows: [] },
+      { m: 'm1', windows: [1, 2] },
+    ]);
+
+    // Disabled-in-flight test: buffered onMessage / hubEvents must NOT deliver if plugin turns off while loading.
+    const dropped: unknown[] = [];
+    let resolveDisabled!: (p: PluginDef) => void;
+    const disStub = lazyPlugin(
+      {
+        id: 'lateoff',
+        title: 'plugins.gui.title',
+        icon: Files,
+        receivesMessages: true,
+        hubEventTypes: ['late.ev'],
+      },
+      () => new Promise<PluginDef>((r) => (resolveDisabled = r)),
+    );
+    definePlugins([disStub]);
+    pluginMessage('lateoff', 'm1', { n: 1 });
+    pluginHubEvent('late.ev', { t: 'late.ev', n: 2 });
+    setValue('plugins.lateoff.enabled', false);
+    resolveDisabled({
+      id: 'lateoff',
+      title: 'plugins.gui.title',
+      icon: Files,
+      onMessage: (_m, d) => dropped.push(d),
+      hubEvents: { 'late.ev': (msg) => dropped.push(msg) },
+    });
+    await ensurePluginLoaded('lateoff');
+    await flushMicrotasks();
+    expect(dropped).toEqual([]);
+  });
+
+  it('catches throwing stub aboutTitle inside safeInvoke instead of evaluating fallback eagerly', () => {
+    const warn = expectConsole(['warn']);
+    const stub = lazyPlugin(
+      {
+        id: 'badabout',
+        title: 'plugins.gui.title',
+        icon: Files,
+        paneViews: {
+          v: {
+            icon: Files,
+            title: () => 'ok',
+            aboutTitle: () => {
+              throw new Error('about boom');
+            },
+          },
+        },
+      },
+      () => new Promise<PluginDef>(() => {}),
+    );
+    definePlugins([stub]);
+    expect(describeView('m1', { id: '1', plugin: 'badabout', kind: 'v' }).aboutTitle).toBe('badabout');
+    expect(warn.calls.length).toBeGreaterThan(0);
+    warn.restore();
+  });
+
+  it('notifies onViewStatus on access capability changes and detaches disabled plugin subscriptions', () => {
+    let statusSubCount = 0;
+    let viewSubCount = 0;
+    let indSubCount = 0;
+    const p: PluginDef = {
+      id: 'files',
+      title: 'plugins.gui.title',
+      icon: Files,
+      viewStatus: {
+        status: () => 'working',
+        subscribe: () => {
+          statusSubCount++;
+          return () => statusSubCount--;
+        },
+      },
+      paneViews: {
+        v: {
+          icon: Files,
+          title: () => 't',
+          subscribe: () => {
+            viewSubCount++;
+            return () => viewSubCount--;
+          },
+          component: () => null,
+        },
+      },
+      workspaceIndicator: {
+        get: () => undefined,
+        subscribe: () => {
+          indSubCount++;
+          return () => indSubCount--;
+        },
+      },
+    };
+    definePlugins([p]);
+    const statusNotified = vi.fn();
+    const viewNotified = vi.fn();
+    const indNotified = vi.fn();
+    const off1 = onViewStatus(statusNotified);
+    const off2 = onViewChange(viewNotified);
+    const off3 = onWorkspaceIndicatorChange(indNotified);
+    try {
+      expect([statusSubCount, viewSubCount, indSubCount]).toEqual([1, 1, 1]);
+
+      // Access revocation for 'files' notifies onViewStatus/onViewChange/onWorkspaceIndicatorChange
+      // and detaches all three subscriptions.
+      useAccess.setState({
+        capabilities: {
+          rev: 2,
+          user: 'u',
+          client: 'remote',
+          deviceClass: 'desktop',
+          level: 'view',
+          canAdmin: false,
+          operations: {},
+          viewOperations: ['terminal'],
+          machines: {},
+          workspaces: {},
+          plugins: {
+            files: { level: 'view', tags: [], canView: true, canOperate: false, canAdmin: false, operation: 'files' },
+          },
+        },
+      });
+      expect(statusNotified).toHaveBeenCalledTimes(1);
+      expect(viewNotified).toHaveBeenCalledTimes(1);
+      expect(indNotified).toHaveBeenCalledTimes(1);
+      expect([statusSubCount, viewSubCount, indSubCount]).toEqual([0, 0, 0]);
+    } finally {
+      off1();
+      off2();
+      off3();
     }
   });
 });

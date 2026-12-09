@@ -25,7 +25,7 @@ import { SETTINGS_FIND_KEY, useFindTarget } from '../findTarget';
 import { t } from '../i18n';
 import { useKeys } from '../keybindings';
 import { FileOpenerService, serviceRegistry } from '../plugins/platform';
-import { enableSetting, ensurePluginLoaded, PluginSettingsBoundary, usePluginList } from '../plugins/registry';
+import { enableSetting, ensurePluginLoaded, pluginOn, PluginSettingsBoundary, usePluginList } from '../plugins/registry';
 import { removeUnknownSettings, useSettings } from '../settings';
 import { canOpenSettingsFile, hubMachine, openSettingsFile } from '../settingsFile';
 import { useStore, type SettingsView } from '../state/store';
@@ -114,10 +114,6 @@ function SettingsBody({ view }: { view: SettingsView }) {
   const currentPage = pages.find((x) => x.id === current);
   const currentPlugin = plugins.find((p) => p.id === currentPage?.plugin);
   const currentPluginId = currentPlugin?.id;
-  useEffect(() => {
-    if (currentPluginId)
-      void ensurePluginLoaded(currentPluginId).catch((err) => console.warn(`plugin ${currentPluginId}: failed to load`, err));
-  }, [currentPluginId]);
   const CurrentExtra = currentPlugin?.settings?.section === current ? currentPlugin.settings.extra : undefined;
   const currentExtraScope = currentPlugin?.settings?.extraScope ?? (currentPlugin?.settings?.extraInMachineScope ? 'both' : 'user');
   const showCurrentExtra =
@@ -127,6 +123,16 @@ function SettingsBody({ view }: { view: SettingsView }) {
       ? currentExtraScope === 'both' || currentExtraScope === 'machine'
       : currentExtraScope === 'user' || currentExtraScope === 'both');
   const currentLayout = currentPlugin?.settings?.section === current ? currentPlugin.settings.layout : undefined;
+  const hasCustomControls =
+    currentPlugin?.settings?.section === current &&
+    !!currentPlugin.settings.controls &&
+    Object.keys(currentPlugin.settings.controls).length > 0;
+  const currentPluginOn = currentPlugin ? pluginOn(currentPlugin, st.values, caps) : false;
+  useEffect(() => {
+    if (currentPluginId && currentPluginOn && (currentLayout || showCurrentExtra || hasCustomControls)) {
+      void ensurePluginLoaded(currentPluginId).catch((err) => console.warn(`plugin ${currentPluginId}: failed to load`, err));
+    }
+  }, [currentPluginId, currentPluginOn, currentLayout, showCurrentExtra, hasCustomControls]);
   const labelCtx = useMemo(() => ({ core, plugins, allSections: st.sections }), [core, plugins, st.sections]);
   const searching = query.trim() !== '';
   const fileProblems = st.problems.filter((p) => !p.key || !st.defs.some((d) => d.key === p.key));

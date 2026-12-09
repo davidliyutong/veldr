@@ -15,7 +15,9 @@ import type { MachineState } from '../../../lib/machine';
 import * as L from '../../../term/layout';
 import { browserPlugin } from '..';
 import { forwardGranted, grantForward, openBrowserTab, openNativePopup, resetGrants, revokeForward, useForwards } from '../api';
-import { resetFrames } from '../frames';
+import { definePlugins } from '../../../plugins/registry';
+import { bindPopupView, boundPopupViews, resetFrames, useFrames } from '../frames';
+import { pluginHost } from '../../platform';
 import { t } from '../../../i18n';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import { withPlugins } from '../../../__tests__/fixtures';
@@ -200,6 +202,22 @@ describe('the pane of a popup’s view', () => {
     await click([...h.host.querySelectorAll('button')].find((b) => b.textContent === t('browser.askForward')));
     await flush();
     expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:41000/');
+  });
+
+  it('tears down live views and pre-bound popup views on browserPlugin deactivate', async () => {
+    fakeBrowserApi();
+    definePlugins([browserPlugin]);
+    await pluginHost.activate('browser');
+    useFrames.setState({ frames: { 'a|f1': { m: 'a', id: 'f1', load: 0 } } });
+    // Pre-bound popup whose BrowserPane has not called showPage yet.
+    bindPopupView('a|pop-early', 'popup-view-99', 'a|f1');
+    expect(boundPopupViews()).toEqual([['a|pop-early', 'popup-view-99']]);
+
+    pluginHost.deactivate('browser');
+    expect(desktop!.browserDestroys).toContain('a|f1');
+    expect(desktop!.browserClosePopups).toContain('popup-view-99');
+    expect(boundPopupViews()).toEqual([]);
+    expect(useFrames.getState().frames).toEqual({});
   });
 });
 

@@ -8,7 +8,7 @@
 import { memo, useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, SquareArrowOutUpLeft, X } from 'lucide-react';
 import { moveRailId, orderRailItems, PANEL_WIDTH, useStore } from '../state/store';
-import { usePanels } from '../plugins/registry';
+import { panelPlugin, usePanels } from '../plugins/registry';
 import { keyContext, keyHint } from '../keymap';
 import { t } from '../i18n';
 import type { PanelDef } from '../plugins/api';
@@ -148,6 +148,7 @@ export const RightBar = memo(function RightBar() {
 const Panel = memo(function Panel({ panel }: { panel: PanelDef }) {
   const Body = panel.component;
   const Actions = panel.actions;
+  const pluginId = panelPlugin(panel)?.id;
   const viewOnly = useStore((s) => s.viewOnly);
   // Where the body's own actions go (PanelActions): the header's slot.
   const [slot, setSlot] = useState<HTMLElement | null>(null);
@@ -173,7 +174,7 @@ const Panel = memo(function Panel({ panel }: { panel: PanelDef }) {
           </span>
           <span className="panel-actions">
             {Actions && (
-              <PluginBoundary plugin={t(panel.title)} compact resetKey={panel.id}>
+              <PluginBoundary plugin={t(panel.title)} pluginId={pluginId} compact resetKey={panel.id}>
                 <Actions />
               </PluginBoundary>
             )}
@@ -203,7 +204,7 @@ const Panel = memo(function Panel({ panel }: { panel: PanelDef }) {
       </div>
       <div className="panel-body">
         <PanelActionsSlot.Provider value={slot}>
-          <PluginBoundary plugin={t(panel.title)} resetKey={panel.id}>
+          <PluginBoundary plugin={t(panel.title)} pluginId={pluginId} resetKey={panel.id}>
             <Body />
           </PluginBoundary>
         </PanelActionsSlot.Provider>
