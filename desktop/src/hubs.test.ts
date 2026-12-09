@@ -53,6 +53,7 @@ import { HublinkStreamPort } from '../../backend/shared/proto/hublink/streamport
 import { RemoteWindowRouter, sendHublinkRequest } from './remoteRouter';
 import { RemoteVaultRouter } from './remoteVault';
 import { proofMac, verifier } from './verify';
+import { HUB_BIN } from '../../backend/shared/lib/brand';
 
 function fakeSafeStorage(available = true): SafeStorage {
   const prefix = Buffer.from('ENC:');
@@ -832,6 +833,14 @@ test('SSH pairing says its own failures by code, leaving stderr to ssh and the r
     assert.equal(json.ok, false);
     assert.equal(!json.ok && json.error, 'invalid_instance');
     assert.equal(!json.ok && json.stderr, undefined);
+    // A hub without `pair` (0.7 and earlier) answers with its usage line,
+    // which names `dial` but is no dial-only key.
+    const old = await pair({
+      code: 2,
+      stdout: '',
+      stderr: `usage: ${HUB_BIN} [serve] [flags] | fetch-assets [flags] DIR | node serve|dial|stop [flags] | mcp [flags] | version\n`,
+    });
+    assert.equal(!old.ok && old.error, 'hub_too_old');
     // ssh's own words stay, under its code.
     const ssh = await pair({ code: 255, stdout: '', stderr: 'ssh: connect to host lab port 22: Network is unreachable' });
     assert.equal(!ssh.ok && ssh.error, 'pair_failed');

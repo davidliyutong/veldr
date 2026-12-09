@@ -235,6 +235,9 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     fi
   fi
 
+  # The shell's bundle takes the hub's shared modules (hublink's transports
+  # among them), which resolve their packages from backend/node_modules.
+  pnpm -C backend install --frozen-lockfile
   pnpm -C desktop install --frozen-lockfile
   pnpm -C desktop build
 fi
