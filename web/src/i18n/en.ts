@@ -1957,6 +1957,7 @@ export const en = {
   'hubs.pairError.invalid_pubkey': 'The Hub public key is not valid.',
   'hubs.pairError.restricted_ssh_requires_pubkey':
     'This SSH key only lets the app dial the Hub: enter the Hub’s public key to send a pairing request.',
+  'hubs.pairError.hub_too_old': 'The Hub on this host is an earlier release without remote access: upgrade it there first.',
   'hubs.pairError.invalid_pair_reply': 'The Hub’s answer to the pairing was not understood.',
   'hubs.pairError.save_failed': 'The paired Hub could not be saved on this computer.',
   'hubs.pairError.already_paired': 'This Hub is paired already.',
